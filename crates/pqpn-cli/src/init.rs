@@ -1,0 +1,461 @@
+//! `pqpn init` and `pqpn authorize`: one-command setup helpers.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use pqpn_crypto::{CipherSuite, IdentityKeyPair, KemKeyPair, PeerId};
+
+use crate::config::{self, CliError, SuiteArg};
+
+/// Write a secret with mode 0600, refusing to overwrite or follow symlinks.
+pub fn write_secret_file(path: &Path, data: &[u8]) -> Result<(), CliError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Write a non-secret file (0644) without overwriting unless `force`.
+fn write_text(path: &Path, text: &str, force: bool) -> Result<(), CliError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true);
+    if force {
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
+    }
+    let mut f = opts.open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "{} already exists (use --force to overwrite)",
+                path.display()
+            )
+        } else {
+            format!("cannot write {}: {e}", path.display())
+        }
+    })?;
+    f.write_all(text.as_bytes())?;
+    Ok(())
+}
+
+/// Generate `identity.json` and `kem.json` in `dir`.
+pub fn keygen(dir: &Path, suite: CipherSuite) -> Result<PeerId, CliError> {
+    fs::create_dir_all(dir)?;
+    let id = IdentityKeyPair::generate(suite.sig())?;
+    let kem = KemKeyPair::generate(suite.kem())?;
+    let id_path = dir.join("identity.json");
+    let kem_path = dir.join("kem.json");
+    write_secret_file(&id_path, id.to_seed_json()?.as_ref())?;
+    write_secret_file(&kem_path, kem.to_seed_json()?.as_ref())?;
+    println!("Generated post-quantum keys ({suite}):");
+    println!("  identity: {}", id_path.display());
+    println!("  kem:      {}", kem_path.display());
+    println!("  peer-id:  {}", id.peer_id());
+    Ok(id.peer_id())
+}
+
+/// Reuse existing keys in `dir` or generate new ones; returns the peer ID.
+fn ensure_keys(dir: &Path, suite: CipherSuite) -> Result<PeerId, CliError> {
+    let id_path = dir.join("identity.json");
+    let kem_path = dir.join("kem.json");
+    match (id_path.exists(), kem_path.exists()) {
+        (true, true) => {
+            println!("Reusing existing keys in {}", dir.display());
+            Ok(IdentityKeyPair::from_seed_json(&fs::read(&id_path)?)?.peer_id())
+        }
+        (false, false) => keygen(dir, suite),
+        _ => Err(format!(
+            "{} has only one of identity.json / kem.json; remove it or fix the directory",
+            dir.display()
+        )
+        .into()),
+    }
+}
+
+fn display_path(p: &Path) -> String {
+    let p = p.display().to_string();
+    match std::env::var("HOME") {
+        Ok(home) if p.starts_with(&home) => format!("~{}", &p[home.len()..]),
+        _ => p,
+    }
+}
+
+/// Arguments of `pqpn init server`.
+#[derive(Debug, clap::Args)]
+pub struct InitServerArgs {
+    /// Directory for keys, certificate and `server.toml` (default: the user config dir).
+    #[arg(long)]
+    dir: Option<PathBuf>,
+    /// Address the gateway will listen on.
+    #[arg(long, default_value = "0.0.0.0:8443")]
+    listen: String,
+    /// Public host name of this gateway; used for the self-signed certificate
+    /// and printed in the client command.
+    #[arg(long, default_value = "localhost")]
+    hostname: String,
+    /// Post-quantum suite for the generated keys.
+    #[arg(long, value_enum, default_value_t = SuiteArg::Cat3)]
+    suite: SuiteArg,
+    /// Tunnel MTU to push to clients.
+    #[arg(long, default_value_t = 9000)]
+    mtu: u16,
+    /// Do not generate a self-signed TLS certificate (supply your own).
+    #[arg(long)]
+    no_cert: bool,
+    /// Overwrite an existing `server.toml`.
+    #[arg(long)]
+    force: bool,
+}
+
+/// `pqpn init server`.
+pub fn init_server(args: InitServerArgs) -> Result<(), CliError> {
+    let dir = args.dir.unwrap_or_else(config::config_dir);
+    fs::create_dir_all(&dir)?;
+    let suite: CipherSuite = args.suite.into();
+    let cfg_path = dir.join("server.toml");
+    if cfg_path.exists() && !args.force {
+        return Err(format!(
+            "{} already exists (use --force to overwrite, or edit it directly)",
+            cfg_path.display()
+        )
+        .into());
+    }
+
+    let peer_id = ensure_keys(&dir, suite)?;
+
+    let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+    let mut cert_note = String::new();
+    if cert.exists() && key.exists() {
+        println!("Reusing existing TLS certificate {}", cert.display());
+    } else if args.no_cert {
+        cert_note =
+            "# Put your TLS certificate chain and key here (e.g. from Let's Encrypt).\n".into();
+    } else {
+        match self_signed_cert(&args.hostname, &cert, &key) {
+            Ok(()) => println!(
+                "Generated self-signed TLS certificate for `{}` (10 years)",
+                args.hostname
+            ),
+            Err(e) => {
+                eprintln!("warning: could not create a TLS certificate: {e}");
+                cert_note = "# TLS certificate not generated; provide cert.pem / key.pem.\n".into();
+            }
+        }
+    }
+
+    let peers = dir.join("authorized_peers");
+    if !peers.exists() {
+        write_text(
+            &peers,
+            "# Authorized client peer IDs, one per line. `#` starts a comment.\n\
+             # Add one with: pqpn authorize <PEER_ID> --name laptop\n",
+            false,
+        )?;
+    }
+
+    let toml = format!(
+        "# pqpn gateway configuration (see `pqpn server --help`; flags override this file).\n\
+         # Relative paths are relative to this file.\n\n\
+         listen = \"{listen}\"\n\
+         identity = \"identity.json\"\n\
+         kem = \"kem.json\"\n\
+         {cert_note}tls_cert = \"cert.pem\"\n\
+         tls_key = \"key.pem\"\n\n\
+         # Who may connect: peer IDs here and/or in the file below.\n\
+         allow_peers = []\n\
+         allow_peers_file = \"authorized_peers\"\n\n\
+         # Virtual network handed out to clients.\n\
+         subnet = \"10.100.0.0/16\"\n\
+         # push_routes = [\"10.100.0.0/16\"]\n\
+         # dns = [\"10.100.0.1\"]\n\
+         # The outer transport is a reliable stream, so a large MTU is safe and fast.\n\
+         mtu = {mtu}\n\n\
+         # Egress policy (anti-SSRF defaults always apply):\n\
+         # deny_cidrs = []\n\
+         # allow_cidrs = []\n",
+        listen = args.listen,
+        mtu = args.mtu,
+    );
+    write_text(&cfg_path, &toml, args.force)?;
+
+    let port = args.listen.rsplit_once(':').map_or("8443", |(_, p)| p);
+    println!("\nGateway configured in {}", display_path(&dir));
+    println!("  server peer-id: {peer_id}");
+    println!("\nNext steps:");
+    println!(
+        "  1. Start the gateway:        pqpn server{}",
+        if dir == config::config_dir() {
+            String::new()
+        } else {
+            format!(" --config {}", display_path(&cfg_path))
+        }
+    );
+    println!(
+        "  2. On each client machine:   pqpn init client --server {}:{port} --server-peer-id {peer_id}",
+        args.hostname
+    );
+    println!(
+        "  3. Authorize that client:    pqpn authorize <CLIENT_PEER_ID> --name <label>{}",
+        if dir == config::config_dir() {
+            String::new()
+        } else {
+            format!(" --config {}", display_path(&cfg_path))
+        }
+    );
+    println!("     (restart the gateway to pick up new peers)");
+    Ok(())
+}
+
+fn self_signed_cert(host: &str, cert: &Path, key: &Path) -> Result<(), CliError> {
+    let san = if host.parse::<std::net::IpAddr>().is_ok() {
+        format!("subjectAltName=IP:{host}")
+    } else {
+        format!("subjectAltName=DNS:{host}")
+    };
+    let out = Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+        ])
+        .args([
+            "-nodes",
+            "-days",
+            "3650",
+            "-subj",
+            &format!("/CN={host}"),
+            "-addext",
+            &san,
+        ])
+        .arg("-keyout")
+        .arg(key)
+        .arg("-out")
+        .arg(cert)
+        .output()
+        .map_err(|e| format!("`openssl` not found ({e}); install it or use --no-cert"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "openssl failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )
+        .into());
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(key, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// Arguments of `pqpn init client`.
+#[derive(Debug, clap::Args)]
+pub struct InitClientArgs {
+    /// Gateway `host:port`.
+    #[arg(long)]
+    server: String,
+    /// Gateway peer ID (printed by `pqpn init server`).
+    #[arg(long)]
+    server_peer_id: PeerId,
+    /// Profile name; the file is `<dir>/<name>.toml` and is used by `pqpn connect <name>`.
+    #[arg(long, default_value = "client")]
+    name: String,
+    /// Directory for the profile and its keys (default: the user config dir).
+    #[arg(long)]
+    dir: Option<PathBuf>,
+    /// TLS SNI / authority if different from the server host.
+    #[arg(long)]
+    sni: Option<String>,
+    /// CA bundle verifying the gateway's TLS certificate (recommended with a real certificate).
+    #[arg(long)]
+    ca_cert: Option<PathBuf>,
+    /// Post-quantum suite for the generated keys.
+    #[arg(long, value_enum, default_value_t = SuiteArg::Cat3)]
+    suite: SuiteArg,
+    /// Default to rootless L3 mode (`pqpn connect` runs a command in a private network namespace).
+    #[arg(long)]
+    netns: bool,
+    /// Parallel connections for `--netns` mode.
+    #[arg(long, default_value_t = 1)]
+    shards: u8,
+    /// Overwrite an existing profile.
+    #[arg(long)]
+    force: bool,
+}
+
+/// `pqpn init client`.
+pub fn init_client(args: InitClientArgs) -> Result<(), CliError> {
+    if args.name.contains('/') || args.name.is_empty() {
+        return Err("--name must be a simple profile name".into());
+    }
+    let dir = args.dir.unwrap_or_else(config::config_dir);
+    fs::create_dir_all(&dir)?;
+    let suite: CipherSuite = args.suite.into();
+    let profile = dir.join(format!("{}.toml", args.name));
+    if profile.exists() && !args.force {
+        return Err(format!(
+            "{} already exists (use --force to overwrite, or choose another --name)",
+            profile.display()
+        )
+        .into());
+    }
+    let key_dir = dir.join(&args.name);
+    let my_id = ensure_keys(&key_dir, suite)?;
+
+    let mut toml = format!(
+        "# pqpn client profile; run with `pqpn connect{}`.\n\
+         # Command-line flags override this file. Relative paths are relative to it.\n\n\
+         server = \"{}\"\n\
+         server_peer_id = \"{}\"\n\
+         identity = \"{}/identity.json\"\n",
+        if args.name == "client" {
+            String::new()
+        } else {
+            format!(" {}", args.name)
+        },
+        args.server,
+        args.server_peer_id,
+        args.name,
+    );
+    if let Some(sni) = &args.sni {
+        let _ = writeln!(toml, "sni = \"{sni}\"");
+    }
+    match &args.ca_cert {
+        Some(ca) => {
+            let _ = writeln!(toml, "ca_cert = \"{}\"", ca.display());
+        }
+        None => toml.push_str("# ca_cert = \"ca.pem\"   # verify the gateway's TLS certificate\n"),
+    }
+    if suite != CipherSuite::MlKem768MlDsa65Aes256Gcm {
+        toml.push_str("suite = 1024\n");
+    }
+    toml.push_str("\n# Local SOCKS5 / HTTP CONNECT proxy (default mode):\n");
+    toml.push_str("# proxy_listen = \"127.0.0.1:1080\"\n");
+    toml.push_str("\n# Rootless L3 mode: run a command in a private network namespace.\n");
+    let _ = writeln!(toml, "netns = {}", args.netns);
+    let _ = writeln!(
+        toml,
+        "# shards = {}   # parallel connections for multi-flow throughput",
+        args.shards.max(1)
+    );
+    if args.shards > 1 {
+        let _ = writeln!(toml, "shards = {}", args.shards);
+    }
+    toml.push_str("# command = [\"ssh\", \"10.100.0.7\"]   # default: your $SHELL\n");
+    toml.push_str("\n# routes = []          # extra CIDRs to send through the tunnel\n# exclude_routes = []  # CIDRs that bypass it (proxy mode)\n");
+    write_text(&profile, &toml, args.force)?;
+
+    println!("\nClient profile written to {}", display_path(&profile));
+    println!("\nNext steps:");
+    println!("  1. On the gateway, authorize this client:");
+    println!("       pqpn authorize {my_id} --name {}", args.name);
+    println!("     and restart the gateway.");
+    println!(
+        "  2. Connect:  pqpn connect{}{}",
+        if args.name == "client" {
+            String::new()
+        } else {
+            format!(" {}", args.name)
+        },
+        if args.netns { " -- <command>" } else { "" },
+    );
+    Ok(())
+}
+
+/// Arguments of `pqpn authorize`.
+#[derive(Debug, clap::Args)]
+pub struct AuthorizeArgs {
+    /// Client peer ID to authorize.
+    peer_id: PeerId,
+    /// Label recorded next to the ID.
+    #[arg(long)]
+    name: Option<String>,
+    /// Server config whose `allow_peers_file` receives the entry.
+    #[arg(short, long, conflicts_with = "file")]
+    config: Option<PathBuf>,
+    /// Authorized-peers file to append to directly.
+    #[arg(long)]
+    file: Option<PathBuf>,
+}
+
+/// `pqpn authorize`.
+pub fn authorize(args: &AuthorizeArgs) -> Result<(), CliError> {
+    let file = if let Some(f) = &args.file {
+        f.clone()
+    } else {
+        let cfg_path = match &args.config {
+            Some(c) => c.clone(),
+            None => config::first_existing(&config::server_config_candidates()).ok_or(
+                "no server config found; pass --config <server.toml> or --file <authorized_peers>",
+            )?,
+        };
+        let cfg: config::ServerFile = config::load(&cfg_path)?;
+        cfg.allow_peers_file.ok_or_else(|| {
+            format!(
+                "{} has no `allow_peers_file`; add one (e.g. `allow_peers_file = \"authorized_peers\"`) or use --file",
+                cfg_path.display()
+            )
+        })?
+    };
+    let existing = if file.exists() {
+        config::read_peers_file(&file)?
+    } else {
+        Vec::new()
+    };
+    if existing.contains(&args.peer_id) {
+        println!(
+            "{} is already authorized in {}",
+            args.peer_id,
+            file.display()
+        );
+        return Ok(());
+    }
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)?;
+    match &args.name {
+        Some(n) => writeln!(f, "{}  # {}", args.peer_id, n.replace('\n', " "))?,
+        None => writeln!(f, "{}", args.peer_id)?,
+    }
+    println!("Authorized {} in {}", args.peer_id, file.display());
+    println!("Restart the gateway for the change to take effect.");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authorize_appends_once_and_is_readable() {
+        let dir = std::env::temp_dir().join(format!("pqpn-auth-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("peers");
+        let id = PeerId::from_bytes([7; 32]);
+        let args = AuthorizeArgs {
+            peer_id: id,
+            name: Some("laptop".into()),
+            config: None,
+            file: Some(file.clone()),
+        };
+        authorize(&args).unwrap();
+        authorize(&args).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("# laptop"));
+        assert_eq!(config::read_peers_file(&file).unwrap(), vec![id]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
