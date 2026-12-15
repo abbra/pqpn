@@ -6,6 +6,7 @@
 
 mod error;
 mod frame;
+pub mod kuipa;
 pub mod routing;
 mod session;
 pub mod state;
@@ -16,6 +17,11 @@ pub use frame::{
     ClientFinish, ClientHello, EncryptedFrame, FRAME_HEADER_LEN, FRAME_MAGIC, FrameHeader,
     FrameKind, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION, PlainFrame, ServerHello, SessionId,
     pack_ip_batch, unpack_ip_batch,
+};
+pub use kuipa::{
+    EscrowRequestMeta, KUIPA_ESCROW_REQ_MAGIC, KUIPA_OFFLINE_FILE_MAGIC, KUIPA_SEALED_FILE_MAGIC,
+    MAX_KUIPA_REQUEST_LEN, SealedFileMeta, encode_test_escrow_request, encode_test_sealed_file,
+    inspect_escrow_request, inspect_sealed_file, is_plausible_principal, is_safe_segment,
 };
 pub use routing::{
     AclRule, DEFAULT_MTU, DestinationAcl, IpNet, IpPacketMeta, RouteAction, RouteConfig,
