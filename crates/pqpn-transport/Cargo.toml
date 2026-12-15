@@ -1,0 +1,23 @@
+[package]
+name = "pqpn-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Async HTTPS/2 transport, typestate Tunnel, scalable Gateway, and unprivileged SOCKS5/CONNECT proxy for PQPN"
+
+[dependencies]
+pqpn-crypto.workspace = true
+pqpn-proto.workspace = true
+rustls.workspace = true
+rustls-native-ossl.workspace = true
+rustls-pki-types.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+h2.workspace = true
+http.workspace = true
+bytes.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
