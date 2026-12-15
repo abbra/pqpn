@@ -68,6 +68,8 @@ pqpn peer-id --identity <PATH>
 
 ## `pqpn server`
 
+> Options marked *Required* may instead come from `server.toml` (see below).
+
 Run the scalable HTTPS/2 post-quantum VPN gateway. Requires no root privileges
 when binding a port `>= 1024`.
 
@@ -90,6 +92,7 @@ pqpn server \
 | `--allow-peer <PEER_ID>` | No | *(empty)* | Authorized client `PeerId`. Repeat for multiple clients. |
 | `--allow-any` | No | `false` | Accept any cryptographically valid ML-DSA peer (lab/development only). |
 | `--subnet <CIDR>` | No | `10.100.0.0/16` | Virtual IPv4 CIDR pool assigned to connected peers (must have prefix length `<= 29`). |
+| `--mtu <N>` | No | `1380` | Tunnel MTU pushed to clients (576-65000). The outer transport is a reliable stream, so large values such as `9000` are safe and substantially raise throughput. |
 | `--push-route <CIDR>` | No | `--subnet` | CIDR route pushed to clients in `RouteConfig`. Repeat for multiple routes (e.g., `--push-route 0.0.0.0/0` for full-tunnel). |
 | `--dns <IP>` | No | *(none)* | DNS server IPv4/IPv6 address pushed to clients. Repeat for multiple resolvers. |
 | `--deny-cidr <CIDR>` | No | *(anti-SSRF defaults)* | Additional CIDR destinations denied on gateway egress. Repeat for multiple rules. |
@@ -97,7 +100,26 @@ pqpn server \
 
 ---
 
+## Configuration files and setup commands
+
+Both `pqpn server` and `pqpn connect` read TOML config files, so every option
+below can be set in a file (flags override it); see
+[CONFIGURATION.md](CONFIGURATION.md) for keys and lookup rules. Extra
+commands:
+
+| Command | Purpose |
+|---|---|
+| `pqpn init server [--hostname H] [--listen A] [--mtu N] [--dir D]` | Create gateway keys, a self-signed certificate (needs `openssl`), `server.toml` and an empty `authorized_peers`. |
+| `pqpn init client --server H:P --server-peer-id ID [--name N] [--netns]` | Create client keys and the profile `<name>.toml`. |
+| `pqpn authorize <PEER_ID> [--name LABEL] [-c server.toml \| --file F]` | Append a client to the gateway's authorized-peers file. |
+| `pqpn server --check` / `pqpn connect [PROFILE] --check` | Validate and print the effective configuration (with the origin of each value). |
+| `pqpn nm install\|add\|keyfile\|list\|remove` | Linux desktop `NetworkManager` VPN plugin setup and connection management (see [NETWORKMANAGER.md](NETWORKMANAGER.md)). |
+| `pqpn completions <shell>` | Shell completion script. |
+| `-v` / `-vv` / `-q` | Log verbosity (any command). |
+
 ## `pqpn connect`
+
+> Usage: `pqpn connect [PROFILE] [OPTIONS] [-- COMMAND...]`. Options marked *Required* may instead come from the profile.
 
 Connect to a `pqpn` gateway over HTTPS/2, authenticate mutually with ML-DSA
 and dual ML-KEM, receive the gateway's `RouteConfig`, and expose a local
@@ -122,3 +144,35 @@ pqpn connect \
 | `--suite <768\|1024>` | No | `768` | Post-quantum cipher suite (must match the key algorithm in `--identity`). |
 | `--route <CIDR>` | No | *(none)* | Additional CIDRs to route through the tunnel (merged with gateway-pushed routes). Repeat for multiple routes. |
 | `--exclude-route <CIDR>` | No | *(none)* | CIDRs that bypass the tunnel and connect directly (split-tunnel exclusions). Repeat for multiple exclusions. |
+| `--netns` | No | off | Rootless full L3 mode (Linux), see below. |
+| `--ifname <NAME>` | No | `pqpn0` | TUN interface name inside the namespace (`--netns` only). |
+| `--shards <N>` | No | `1` | Parallel tunnel connections (1-16, `--netns` only). Extra connections authenticate as the same peer and join the session via `ShardJoin`; flows are pinned to one connection by a 5-tuple hash, so several flows scale across cores without reordering. |
+| `-- <COMMAND...>` | No | `$SHELL` | Command to run inside the namespace (`--netns` only). |
+
+### Rootless L3 mode (`--netns`, Linux)
+
+Like rootless Podman, `pqpn connect --netns -- <command>` runs the command in a
+private **user + network namespace**. Inside it, `pqpn` creates a TUN device
+(`pqpn0`) with the gateway-assigned `/32` address and installs the
+gateway-pushed (plus `--route`) IPv4 routes, so **any** program — TCP, UDP,
+ICMP, no proxy support needed — is tunneled by normal OS routing. The TUN fd is
+passed back to the unprivileged `pqpn` process, which bridges it to the
+post-quantum tunnel. No root or `CAP_NET_ADMIN` is needed, only `/dev/net/tun`
+and unprivileged user namespaces.
+
+```sh
+pqpn connect --server vpn.example.test:8443 --server-peer-id "$GW_ID" \
+  --identity ~/.config/pqpn/laptop/identity.json --netns -- ssh 10.100.0.7
+```
+
+Notes:
+
+- The namespace has no other uplink: destinations outside the tunnel's routes
+  are unreachable, and `--exclude-route` is ignored (with a warning).
+- Gateway-pushed DNS servers are bind-mounted over `/etc/resolv.conf` inside
+  the namespace only; the host is untouched.
+- The command keeps your uid/gid. IPv6 routes are skipped. Unprivileged `ping`
+  needs `net.ipv4.ping_group_range` to include your gid.
+- The gateway's L3 router forwards between peers' virtual IPs; it does not NAT
+  to the Internet.
+- `pqpn` exits with the command's exit status.

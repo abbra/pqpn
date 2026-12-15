@@ -152,6 +152,7 @@ TCP port 443:
 
 - **Available today (unprivileged)**: run `pqpn connect` and point browsers,
   system proxy settings, or SSH at `127.0.0.1:1080` (SOCKS5 + HTTP `CONNECT`).
+- **Linux without root**: `pqpn connect --netns -- <command>` (see the CLI reference).
 - **Full-device L3 tunnel**: implement `PacketDevice` over **Wintun** (Windows)
   or `utun` / `NEPacketTunnelProvider` (macOS) and connect it via
   `TunnelMux::bridge_packet_device`.

@@ -49,6 +49,12 @@ install -m 0755 target/release/pqpn ~/.local/bin/pqpn
 
 ---
 
+> **Shortcut.** `pqpn init server` and `pqpn init client` do sections 3–6 in
+> one step (keys, self-signed certificate, config files, peer list), after
+> which `pqpn server` and `pqpn connect` need no flags. See
+> [CONFIGURATION.md](CONFIGURATION.md). The sections below show the same
+> setup done manually with flags.
+
 ## 3. Creating Post-Quantum Identities
 
 Every `pqpn` node is identified by an **ML-DSA** signing key pair whose

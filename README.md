@@ -31,11 +31,30 @@ RustCrypto or BoringSSL/`ring` dependencies.
   - Gateway-pushed `RouteConfig` (virtual IP, routes, DNS, MTU) and client
     split-tunneling (`--route` / `--exclude-route`).
   - Anti-SSRF `DestinationAcl` enabled by default on gateway egress.
+- **Rootless full-device L3 on Linux** (`pqpn connect --netns -- <cmd>`): like
+  rootless Podman, the command runs in a private user+network namespace with a
+  TUN interface and routes into the tunnel. No proxy awareness, no root.
+- **Linux desktop NetworkManager integration** (`pqpn nm install`, `pqpn nm add`):
+  native `NetworkManager` VPN plugin (`nm-pqpn-service`) exposing full OS-level
+  L3 routing, DNS, and desktop VPN toggles (see [docs/NETWORKMANAGER.md](docs/NETWORKMANAGER.md)).
 - **Cross-platform & mobile ready**: Pure I/O-free protocol core (`pqpn-proto`)
   and `PacketDevice` abstraction ready for Linux TUN FDs, Android `VpnService`,
   iOS `NEPacketTunnelProvider`, Windows Wintun, and macOS `utun`.
 
 ## Quick Start
+
+After building, the fastest path is the guided setup (details in
+[docs/CONFIGURATION.md](docs/CONFIGURATION.md)):
+
+```sh
+pqpn init server --hostname vpn.example.com        # gateway: keys, cert, server.toml
+pqpn init client --server vpn.example.com:8443 --server-peer-id <GATEWAY_ID>
+pqpn authorize <CLIENT_ID> --name laptop           # on the gateway, then restart it
+pqpn server                                        # gateway
+pqpn connect                                       # client (or: pqpn connect -- ssh 10.100.0.7 with netns = true)
+```
+
+The manual, flag-by-flag setup follows.
 
 ### Requirements
 
