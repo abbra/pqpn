@@ -1,0 +1,15 @@
+[package]
+name = "pqpn-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Post-quantum cryptographic primitives for PQPN over OpenSSL (ML-KEM, ML-DSA, HKDF, AES-256-GCM)"
+
+[dependencies]
+native-ossl.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
