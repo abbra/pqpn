@@ -40,13 +40,11 @@ pub fn open_tun(name: &str) -> io::Result<(OwnedFd, String)> {
         .write(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open("/dev/net/tun")?;
+    let flags = libc::c_short::try_from(libc::IFF_TUN | libc::IFF_NO_PI)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "TUN flags overflow c_short"))?;
     let mut req = IfReq {
         name: [0; libc::IFNAMSIZ],
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "IFF_* flags fit in 16 bits"
-        )]
-        flags: (libc::IFF_TUN | libc::IFF_NO_PI) as libc::c_short,
+        flags,
         _pad: [0; 22],
     };
     req.name[..name.len()].copy_from_slice(name.as_bytes());
@@ -90,23 +88,13 @@ impl TunDevice {
 fn read_fd(fd: i32, buf: &mut [u8]) -> io::Result<usize> {
     // SAFETY: `buf` is a valid writable region of `buf.len()` bytes.
     let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-    #[allow(clippy::cast_sign_loss, reason = "checked non-negative")]
-    if n < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(n as usize)
-    }
+    usize::try_from(n).map_err(|_| io::Error::last_os_error())
 }
 
 fn write_fd(fd: i32, buf: &[u8]) -> io::Result<usize> {
     // SAFETY: `buf` is a valid readable region of `buf.len()` bytes.
     let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
-    #[allow(clippy::cast_sign_loss, reason = "checked non-negative")]
-    if n < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(n as usize)
-    }
+    usize::try_from(n).map_err(|_| io::Error::last_os_error())
 }
 
 impl PacketDevice for TunDevice {

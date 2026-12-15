@@ -65,7 +65,7 @@ impl Netlink {
         attrs: &[(u16, Vec<u8>)],
     ) -> io::Result<()> {
         self.seq += 1;
-        let msg = build_message(ty, flags | NLM_F_REQUEST | NLM_F_ACK, self.seq, body, attrs);
+        let msg = build_message(ty, flags | NLM_F_REQUEST | NLM_F_ACK, self.seq, body, attrs)?;
         // SAFETY: `msg` is a valid readable buffer of `msg.len()` bytes.
         let sent = unsafe { libc::send(self.fd.as_raw_fd(), msg.as_ptr().cast(), msg.len(), 0) };
         if sent < 0 {
@@ -74,11 +74,8 @@ impl Netlink {
         let mut buf = [0u8; 4096];
         // SAFETY: `buf` is a valid writable buffer of `buf.len()` bytes.
         let got = unsafe { libc::recv(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
-        if got < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        #[allow(clippy::cast_sign_loss, reason = "checked non-negative above")]
-        parse_ack(&buf[..got as usize])
+        let got = usize::try_from(got).map_err(|_| io::Error::last_os_error())?;
+        parse_ack(&buf[..got])
     }
 
     /// Set the link administratively up and optionally set its MTU.
@@ -146,28 +143,33 @@ pub(crate) fn if_index(name: &str) -> io::Result<u32> {
     }
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "netlink messages are far below 64 KiB"
-)]
-fn build_message(ty: u16, flags: u16, seq: u32, body: &[u8], attrs: &[(u16, Vec<u8>)]) -> Vec<u8> {
+fn build_message(
+    ty: u16,
+    flags: u16,
+    seq: u32,
+    body: &[u8],
+    attrs: &[(u16, Vec<u8>)],
+) -> io::Result<Vec<u8>> {
     let mut m = vec![0u8; 16];
     m.extend_from_slice(body);
     for (kind, data) in attrs {
-        let len = 4 + data.len();
-        m.extend_from_slice(&(len as u16).to_ne_bytes());
+        let len = u16::try_from(4 + data.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "netlink attribute too large")
+        })?;
+        m.extend_from_slice(&len.to_ne_bytes());
         m.extend_from_slice(&kind.to_ne_bytes());
         m.extend_from_slice(data);
         while !m.len().is_multiple_of(4) {
             m.push(0);
         }
     }
-    let total = m.len() as u32;
+    let total = u32::try_from(m.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "netlink message too large"))?;
     m[0..4].copy_from_slice(&total.to_ne_bytes());
     m[4..6].copy_from_slice(&ty.to_ne_bytes());
     m[6..8].copy_from_slice(&flags.to_ne_bytes());
     m[8..12].copy_from_slice(&seq.to_ne_bytes());
-    m
+    Ok(m)
 }
 
 fn parse_ack(mut buf: &[u8]) -> io::Result<()> {
@@ -205,7 +207,8 @@ mod tests {
             7,
             &[0u8; 8],
             &[(IFA_LOCAL, vec![10, 0, 0, 1])],
-        );
+        )
+        .unwrap();
         assert_eq!(m.len(), 16 + 8 + 8);
         assert_eq!(u32::from_ne_bytes(m[0..4].try_into().unwrap()), 32);
         assert_eq!(u16::from_ne_bytes(m[4..6].try_into().unwrap()), RTM_NEWADDR);
