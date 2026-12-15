@@ -395,17 +395,21 @@ impl Tunnel<Active> {
 
         let session = Arc::new(Mutex::new(session));
         let (out_tx, out_rx) = mpsc::channel::<PlainFrame>(256);
+        // Pre-sealed frames (rekey acks) that must precede any frame sealed
+        // under the new epoch.
+        let (raw_tx, raw_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (ip_tx, ip_rx) = mpsc::channel::<Vec<u8>>(256);
         let (route_tx, route_rx) = watch::channel::<Option<RouteConfig>>(None);
         let streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
-        spawn_mux_writer(Arc::clone(&session), writer, out_rx);
+        spawn_mux_writer(Arc::clone(&session), writer, out_rx, raw_rx);
         spawn_mux_reader(
             session,
             reader,
             Arc::clone(&streams),
             out_tx.clone(),
+            raw_tx,
             ip_tx,
             route_tx,
         );
@@ -426,13 +430,44 @@ fn spawn_mux_writer(
     session: Arc<Mutex<Session<Client, Established>>>,
     mut writer: H2FrameWriter,
     mut out_rx: mpsc::Receiver<PlainFrame>,
+    mut raw_rx: mpsc::UnboundedReceiver<Vec<u8>>,
 ) {
     tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            let enc = {
-                let mut guard = session.lock().await;
-                guard.seal_frame(&frame)
+        loop {
+            let frame = tokio::select! {
+                biased;
+                raw = raw_rx.recv() => {
+                    let Some(raw) = raw else { break };
+                    if let Err(err) = writer.write_message(&raw).await {
+                        tracing::debug!(error = %err, "tunnel writer stopped");
+                        break;
+                    }
+                    continue;
+                }
+                frame = out_rx.recv() => match frame {
+                    Some(frame) => frame,
+                    None => break,
+                },
             };
+            // Seal and drain queued pre-sealed frames under one lock so a
+            // rekey ack (queued while the lock was held) is always written
+            // before any frame sealed under the new epoch.
+            let (pre, enc) = {
+                let mut guard = session.lock().await;
+                let enc = guard.seal_frame(&frame);
+                let mut pre = Vec::new();
+                while let Ok(raw) = raw_rx.try_recv() {
+                    pre.push(raw);
+                }
+                (pre, enc)
+            };
+            for raw in pre {
+                if let Err(err) = writer.write_message(&raw).await {
+                    tracing::debug!(error = %err, "tunnel writer stopped");
+                    let _ = writer.finish();
+                    return;
+                }
+            }
             match enc.and_then(|f| f.to_bytes()) {
                 Ok(wire) => {
                     if let Err(err) = writer.write_message(&wire).await {
@@ -455,6 +490,7 @@ fn spawn_mux_reader(
     mut reader: H2FrameReader,
     streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>,
     ack_tx: mpsc::Sender<PlainFrame>,
+    raw_tx: mpsc::UnboundedSender<Vec<u8>>,
     ip_tx: mpsc::Sender<Vec<u8>>,
     route_tx: watch::Sender<Option<RouteConfig>>,
 ) {
@@ -495,15 +531,17 @@ fn spawn_mux_reader(
                     let _ = streams.lock().await.remove(&plain.stream_id);
                 }
                 FrameKind::RekeyInit => {
-                    let ack = {
+                    let epoch = {
                         let mut guard = session.lock().await;
-                        guard.respond_rekey(&plain.payload)
+                        // Queue the old-epoch ack while holding the lock.
+                        guard.respond_rekey(&plain.payload).ok().and_then(|ack| {
+                            let wire = ack.to_bytes().ok()?;
+                            raw_tx.send(wire).ok()?;
+                            Some(guard.epoch())
+                        })
                     };
-                    if let Ok(ack_frame) = ack {
-                        tracing::info!(
-                            epoch = ack_frame.epoch + 1,
-                            "rotated to new epoch on peer rekey"
-                        );
+                    if let Some(epoch) = epoch {
+                        tracing::info!(epoch, "rotated to new epoch on peer rekey");
                     }
                 }
                 FrameKind::Keepalive => {
