@@ -4,6 +4,8 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use http::{Method, Response, StatusCode};
 use pqpn_crypto::{IdentityKeyPair, KemKeyPair, PeerId};
@@ -13,7 +15,8 @@ use pqpn_proto::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
+use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
 use crate::error::{Error, Result};
@@ -24,6 +27,24 @@ use crate::tunnel::TUNNEL_PATH;
 
 /// Number of independent shards in [`SessionTable`] to avoid global lock contention.
 const SESSION_SHARDS: usize = 16;
+
+/// Maximum concurrent TCP connections accepted by [`Gateway::serve_listener`].
+const MAX_CONNECTIONS: usize = 1024;
+
+/// Deadline for the TLS and HTTP/2 handshakes of a new connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Deadline for the PQPN handshake once an HTTP/2 tunnel stream is open.
+const PQ_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum concurrent HTTP/2 streams per connection.
+const MAX_H2_STREAMS: u32 = 32;
+
+/// Maximum concurrent (or pending) proxied TCP streams per session.
+const MAX_TCP_STREAMS_PER_SESSION: usize = 256;
+
+/// Deadline for resolving and connecting an outbound `TcpOpen` target.
+const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 type StreamMap = Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>;
 type SharedServerSession = Arc<Mutex<Session<pqpn_proto::Server, pqpn_proto::Established>>>;
@@ -232,20 +253,29 @@ impl Gateway {
         listener: TcpListener,
         acceptor: TlsAcceptor,
     ) -> Result<()> {
+        let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         loop {
             let (tcp, remote) = listener.accept().await?;
+            let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
+                tracing::warn!(%remote, "connection limit reached; dropping connection");
+                continue;
+            };
             let _ = tcp.set_nodelay(true);
             let acceptor = acceptor.clone();
             let gw = Arc::clone(&self);
             tokio::spawn(async move {
-                match acceptor.accept(tcp).await {
-                    Ok(tls) => {
+                let _permit = permit;
+                match timeout(CONNECT_TIMEOUT, acceptor.accept(tcp)).await {
+                    Ok(Ok(tls)) => {
                         if let Err(err) = gw.serve_h2_io(tls).await {
                             tracing::debug!(%remote, error = %err, "h2 connection closed");
                         }
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         tracing::debug!(%remote, error = %err, "TLS handshake failed");
+                    }
+                    Err(_) => {
+                        tracing::debug!(%remote, "TLS handshake timed out");
                     }
                 }
             });
@@ -266,8 +296,11 @@ impl Gateway {
         builder
             .initial_window_size(4 * 1024 * 1024)
             .initial_connection_window_size(8 * 1024 * 1024)
-            .max_frame_size(65_536);
-        let mut conn = builder.handshake(io).await?;
+            .max_frame_size(65_536)
+            .max_concurrent_streams(MAX_H2_STREAMS);
+        let mut conn = timeout(CONNECT_TIMEOUT, builder.handshake(io))
+            .await
+            .map_err(|_| Error::Protocol("HTTP/2 handshake timed out"))??;
         while let Some(res) = conn.accept().await {
             let (req, mut respond) = res?;
             if req.method() != Method::POST || req.uri().path() != TUNNEL_PATH {
@@ -323,7 +356,12 @@ impl Gateway {
     ) -> Result<()> {
         let mut reader = H2FrameReader::new(recv_stream);
         let mut writer = H2FrameWriter::new(send_stream);
-        let established = self.handshake_tunnel(&mut reader, &mut writer).await?;
+        let established = timeout(
+            PQ_HANDSHAKE_TIMEOUT,
+            self.handshake_tunnel(&mut reader, &mut writer),
+        )
+        .await
+        .map_err(|_| Error::Protocol("PQPN handshake timed out"))??;
 
         let session_id = established.session_id();
         let peer_id = established.peer_id();
@@ -348,6 +386,7 @@ impl Gateway {
         let session: SharedServerSession = Arc::new(Mutex::new(established));
         let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
         let tcp_streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let tcp_budget = Arc::new(AtomicUsize::new(0));
 
         let write_task = tokio::spawn(async move {
             while let Some(wire) = out_rx.recv().await {
@@ -377,6 +416,7 @@ impl Gateway {
                     &session,
                     &out_tx,
                     &tcp_streams,
+                    &tcp_budget,
                 )
                 .await?
             {
@@ -431,6 +471,7 @@ impl Gateway {
         session: &SharedServerSession,
         out_tx: &mpsc::Sender<Vec<u8>>,
         tcp_streams: &StreamMap,
+        tcp_budget: &Arc<AtomicUsize>,
     ) -> Result<bool> {
         match plain.kind {
             FrameKind::IpPacket => {
@@ -445,14 +486,21 @@ impl Gateway {
             FrameKind::TcpOpen => {
                 let target = String::from_utf8(plain.payload)
                     .map_err(|_| Error::Protocol("invalid TcpOpen target"))?;
-                spawn_outbound_tcp(
-                    plain.stream_id,
-                    target,
-                    Arc::clone(&self.router),
-                    Arc::clone(session),
-                    out_tx.clone(),
-                    Arc::clone(tcp_streams),
-                );
+                if tcp_budget.fetch_add(1, Ordering::AcqRel) >= MAX_TCP_STREAMS_PER_SESSION {
+                    tcp_budget.fetch_sub(1, Ordering::AcqRel);
+                    tracing::warn!(%session_id, "per-session TCP stream limit reached");
+                    send_tcp_close(session, plain.stream_id, out_tx).await;
+                } else {
+                    spawn_outbound_tcp(
+                        plain.stream_id,
+                        target,
+                        Arc::clone(&self.router),
+                        Arc::clone(session),
+                        out_tx.clone(),
+                        Arc::clone(tcp_streams),
+                        Arc::clone(tcp_budget),
+                    );
+                }
             }
             FrameKind::TcpData => {
                 let tx = tcp_streams.lock().await.get(&plain.stream_id).cloned();
@@ -464,12 +512,15 @@ impl Gateway {
                 let _ = tcp_streams.lock().await.remove(&plain.stream_id);
             }
             FrameKind::RekeyInit => {
-                let (ack_wire, new_epoch) = {
+                // Enqueue the ack (sealed under the old epoch) while still
+                // holding the session lock so no frame sealed under the new
+                // epoch can be queued ahead of it.
+                let new_epoch = {
                     let mut guard = session.lock().await;
                     let ack = guard.respond_rekey(&plain.payload)?;
-                    (ack.to_bytes()?, guard.epoch())
+                    let _ = out_tx.send(ack.to_bytes()?).await;
+                    guard.epoch()
                 };
-                let _ = out_tx.send(ack_wire).await;
                 self.sessions
                     .insert(
                         session_id,
@@ -535,22 +586,37 @@ fn spawn_outbound_tcp(
     session: SharedServerSession,
     out_tx: mpsc::Sender<Vec<u8>>,
     tcp_streams: StreamMap,
+    tcp_budget: Arc<AtomicUsize>,
 ) {
     tokio::spawn(async move {
-        let allowed_addr = match lookup_host(&target).await {
-            Ok(addrs) => addrs.into_iter().find(|addr| {
-                router.acl().check(addr.ip(), Some(addr.port())) == RouteAction::Allow
-            }),
-            Err(_) => None,
-        };
-        let Some(dial_addr) = allowed_addr else {
-            tracing::warn!(%target, "outbound TcpOpen blocked by gateway ACL or DNS failure");
-            send_tcp_close(&session, stream_id, &out_tx).await;
-            return;
-        };
+        run_outbound_tcp(stream_id, target, router, &session, &out_tx, &tcp_streams).await;
+        tcp_budget.fetch_sub(1, Ordering::AcqRel);
+    });
+}
 
-        let Ok(stream) = TcpStream::connect(dial_addr).await else {
-            send_tcp_close(&session, stream_id, &out_tx).await;
+async fn run_outbound_tcp(
+    stream_id: u32,
+    target: String,
+    router: Arc<L3Router>,
+    session: &SharedServerSession,
+    out_tx: &mpsc::Sender<Vec<u8>>,
+    tcp_streams: &StreamMap,
+) {
+    {
+        let connected = timeout(OUTBOUND_CONNECT_TIMEOUT, async {
+            let addrs = lookup_host(&target).await.ok()?;
+            let dial_addr = addrs.into_iter().find(|addr| {
+                router.acl().check(addr.ip(), Some(addr.port())) == RouteAction::Allow
+            });
+            let Some(dial_addr) = dial_addr else {
+                tracing::warn!(%target, "outbound TcpOpen blocked by gateway ACL");
+                return None;
+            };
+            TcpStream::connect(dial_addr).await.ok()
+        })
+        .await;
+        let Ok(Some(stream)) = connected else {
+            send_tcp_close(session, stream_id, out_tx).await;
             return;
         };
         let _ = stream.set_nodelay(true);
@@ -603,8 +669,8 @@ fn spawn_outbound_tcp(
             let _ = map.remove(&stream_id);
         }
         write_loop.abort();
-        send_tcp_close(&session, stream_id, &out_tx).await;
-    });
+        send_tcp_close(session, stream_id, out_tx).await;
+    }
 }
 
 async fn send_tcp_close(
