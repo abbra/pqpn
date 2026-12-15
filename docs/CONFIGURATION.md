@@ -106,3 +106,4 @@ command = ["ssh", "10.100.0.7"]
 - `pqpn completions bash|zsh|fish|…` prints a shell completion script.
 - `pqpn init server|client --help` lists every setup option (suite, MTU, directory, profile name, …).
 - On Linux desktops, `pqpn nm install` and `pqpn nm add [profile]` register the profile as a native `NetworkManager` VPN connection (see [NETWORKMANAGER.md](NETWORKMANAGER.md)).
+- In `kuipa` deployments, `identity` can be a `kuipa`-sealed `.sealed` file unlocked through the gateway's pre-auth relay (see [KUIPA-INTEGRATION.md](KUIPA-INTEGRATION.md)).

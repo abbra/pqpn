@@ -37,6 +37,9 @@ RustCrypto or BoringSSL/`ring` dependencies.
 - **Linux desktop NetworkManager integration** (`pqpn nm install`, `pqpn nm add`):
   native `NetworkManager` VPN plugin (`nm-pqpn-service`) exposing full OS-level
   L3 routing, DNS, and desktop VPN toggles (see [docs/NETWORKMANAGER.md](docs/NETWORKMANAGER.md)).
+- **`kuipa seal` integration**: seal client `identity.json` at rest and unlock
+  it in RAM through the gateway's allowlisted pre-auth `kuipa` recovery relay
+  with optional same-connection fresh-unlock binding (see [docs/KUIPA-INTEGRATION.md](docs/KUIPA-INTEGRATION.md)).
 - **Cross-platform & mobile ready**: Pure I/O-free protocol core (`pqpn-proto`)
   and `PacketDevice` abstraction ready for Linux TUN FDs, Android `VpnService`,
   iOS `NEPacketTunnelProvider`, Windows Wintun, and macOS `utun`.
