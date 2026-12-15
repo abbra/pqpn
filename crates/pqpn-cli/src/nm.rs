@@ -90,10 +90,9 @@ impl Plugin {
 }
 
 #[zbus::interface(name = "org.freedesktop.NetworkManager.VPN.Plugin")]
-#[allow(clippy::needless_pass_by_value)]
 impl Plugin {
     async fn connect(&self, connection: Connection) -> fdo::Result<()> {
-        self.start(&connection).await
+        self.start(connection).await
     }
 
     async fn connect_interactive(
@@ -101,20 +100,48 @@ impl Plugin {
         connection: Connection,
         details: HashMap<String, OwnedValue>,
     ) -> fdo::Result<()> {
-        let _ = details;
-        self.start(&connection).await
+        tracing::debug!(
+            bus = ?self.conn.unique_name(),
+            detail_keys = ?details.into_keys().collect::<Vec<_>>(),
+            "ConnectInteractive called"
+        );
+        self.start(connection).await
     }
 
-    /// No secrets are needed: identity keys are files, not interactive passwords.
-    #[allow(clippy::unused_self)]
-    fn need_secrets(&self, connection: Connection) -> String {
-        let _ = connection;
-        String::new()
+    /// Ask `NetworkManager` for `"vpn"` secrets only when `kuipa-ask-passphrase`
+    /// is enabled in `vpn.data` and `kuipa-passphrase` is not already supplied.
+    fn need_secrets(&self, mut connection: Connection) -> String {
+        let Some(vpn) = connection.remove("vpn") else {
+            return String::new();
+        };
+        let data = vpn_string_map(&vpn, "data").unwrap_or_default();
+        let asks = data
+            .get("kuipa-ask-passphrase")
+            .is_some_and(|v| matches!(v.trim(), "yes" | "true" | "1"));
+        if !asks {
+            return String::new();
+        }
+        let secrets = vpn_string_map(&vpn, "secrets").unwrap_or_default();
+        if secrets
+            .get("kuipa-passphrase")
+            .is_some_and(|s| !s.is_empty())
+        {
+            String::new()
+        } else {
+            tracing::debug!(
+                bus = ?self.conn.unique_name(),
+                "requesting kuipa-passphrase secret from NetworkManager"
+            );
+            "vpn".to_owned()
+        }
     }
 
-    #[allow(clippy::unused_self)]
     fn new_secrets(&self, connection: Connection) {
-        let _ = connection;
+        tracing::debug!(
+            bus = ?self.conn.unique_name(),
+            sections = ?connection.into_keys().collect::<Vec<_>>(),
+            "received NewSecrets from NetworkManager"
+        );
     }
 
     async fn disconnect(&self) -> fdo::Result<()> {
@@ -132,24 +159,36 @@ impl Plugin {
         Ok(())
     }
 
-    #[allow(clippy::unused_self)]
     fn set_config(&self, config: HashMap<String, OwnedValue>) {
-        let _ = config;
+        tracing::debug!(
+            bus = ?self.conn.unique_name(),
+            keys = ?config.into_keys().collect::<Vec<_>>(),
+            "ignoring external SetConfig (config is reported internally)"
+        );
     }
 
-    #[allow(clippy::unused_self)]
     fn set_ip4_config(&self, config: HashMap<String, OwnedValue>) {
-        let _ = config;
+        tracing::debug!(
+            bus = ?self.conn.unique_name(),
+            keys = ?config.into_keys().collect::<Vec<_>>(),
+            "ignoring external SetIp4Config (config is reported internally)"
+        );
     }
 
-    #[allow(clippy::unused_self)]
     fn set_ip6_config(&self, config: HashMap<String, OwnedValue>) {
-        let _ = config;
+        tracing::debug!(
+            bus = ?self.conn.unique_name(),
+            keys = ?config.into_keys().collect::<Vec<_>>(),
+            "ignoring external SetIp6Config (config is reported internally)"
+        );
     }
 
-    #[allow(clippy::unused_self)]
-    fn set_failure(&self, reason: &str) {
-        tracing::warn!(%reason, "NetworkManager reported failure");
+    async fn set_failure(&self, reason: &str) {
+        tracing::warn!(bus = ?self.conn.unique_name(), %reason, "NetworkManager reported failure");
+        if let Ok(e) = self.emitter() {
+            let _ = Self::failure(&e, failure::CONNECT_FAILED).await;
+        }
+        self.set_state(state::STOPPED).await;
     }
 
     #[zbus(property)]
@@ -187,12 +226,12 @@ impl Plugin {
 
     /// Validate the request synchronously (so `NetworkManager` gets an
     /// immediate error for bad settings), then run the tunnel in the background.
-    async fn start(&self, connection: &Connection) -> fdo::Result<()> {
+    async fn start(&self, connection: Connection) -> fdo::Result<()> {
         let mut inner = self.inner.lock().await;
         if inner.task.is_some() {
             return Err(fdo::Error::Failed("a connection is already active".into()));
         }
-        let settings = settings_from_connection(connection)
+        let settings = settings_from_connection(&connection)
             .map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
         inner.state = state::STARTING;
         let shared = Arc::clone(&self.inner);
@@ -348,6 +387,11 @@ fn connect_argv(data: &HashMap<String, String>) -> Result<Vec<OsString>, CliErro
                 | "suite"
                 | "shards"
                 | "routes"
+                | "kuipa-bin"
+                | "kuipa-passphrase-file"
+                | "kuipa-passkey-pin-file"
+                | "kuipa-request"
+                | "kuipa-ask-passphrase"
                 | "service-type"
                 | "connection-type"
         ) {
@@ -369,6 +413,13 @@ fn connect_argv(data: &HashMap<String, String>) -> Result<Vec<OsString>, CliErro
     flag("--ca-cert", data.get("ca-cert"));
     flag("--suite", data.get("suite"));
     flag("--shards", data.get("shards"));
+    flag("--kuipa-bin", data.get("kuipa-bin"));
+    flag("--kuipa-passphrase-file", data.get("kuipa-passphrase-file"));
+    flag(
+        "--kuipa-passkey-pin-file",
+        data.get("kuipa-passkey-pin-file"),
+    );
+    flag("--kuipa-request", data.get("kuipa-request"));
     if let Some(routes) = data.get("routes") {
         for r in routes.split(',').map(str::trim).filter(|r| !r.is_empty()) {
             argv.push("--route".into());
@@ -385,19 +436,27 @@ struct ArgvParser {
     args: ConnectArgs,
 }
 
+fn vpn_string_map(vpn: &Setting, field: &str) -> Result<HashMap<String, String>, CliError> {
+    Ok(vpn
+        .get(field)
+        .map(|v| HashMap::<String, String>::try_from(v.try_clone()?))
+        .transpose()
+        .map_err(|e: zbus::zvariant::Error| format!("malformed vpn.{field}: {e}"))?
+        .unwrap_or_default())
+}
+
 fn settings_from_connection(connection: &Connection) -> Result<ConnectSettings, CliError> {
     let vpn = connection
         .get("vpn")
         .ok_or("connection has no `vpn` setting")?;
-    let data: HashMap<String, String> = vpn
-        .get("data")
-        .map(|v| HashMap::<String, String>::try_from(v.try_clone()?))
-        .transpose()
-        .map_err(|e: zbus::zvariant::Error| format!("malformed vpn.data: {e}"))?
-        .unwrap_or_default();
+    let data = vpn_string_map(vpn, "data")?;
+    let secrets = vpn_string_map(vpn, "secrets")?;
     let argv = connect_argv(&data)?;
     let parsed = ArgvParser::try_parse_from(argv).map_err(|e| e.to_string())?;
-    let (settings, _report) = resolve_connect(parsed.args)?;
+    let (mut settings, _report) = resolve_connect(parsed.args)?;
+    if let Some(pw) = secrets.get("kuipa-passphrase").filter(|s| !s.is_empty()) {
+        settings.kuipa.passphrase_secret = Some(pw.clone());
+    }
     Ok(settings)
 }
 

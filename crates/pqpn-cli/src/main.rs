@@ -2,23 +2,27 @@
 
 mod config;
 mod init;
+mod kuipa_shim;
 #[cfg(target_os = "linux")]
 mod nm;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use config::{CliError, Report, SuiteArg};
+use kuipa_shim::KuipaClientOptions;
 use pqpn_crypto::{CipherSuite, IdentityKeyPair, KemKeyPair, PeerId};
 use pqpn_proto::{AclRule, DestinationAcl, IpNet, RouteAction, SplitTunnelPolicy};
 use pqpn_transport::{
-    Gateway, GatewayConfig, IpPool, PeerAllowlist, ProxyServer, TlsCertPolicy, Tunnel,
+    Gateway, GatewayConfig, H2Connection, IpPool, KuipaRelayConfig, PeerAllowlist, ProxyServer,
+    TlsCertPolicy, Tunnel,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -138,6 +142,23 @@ struct ServerArgs {
     /// CIDR destinations to allow on gateway egress (overrides default denies).
     #[arg(long = "allow-cidr")]
     allow_cidrs: Vec<IpNet>,
+    /// Allowlisted `kuipa` server relay entry (`NAME=URL`, e.g.
+    /// `ipa1.corp.example=https://ipa1.corp.example/ipa/ku/` or `unix:/run/kuipad/kuipad.sock`).
+    #[arg(long = "kuipa-server", value_name = "NAME=URL")]
+    kuipa_servers: Vec<String>,
+    /// Optional PEM CA bundle for verifying upstream `https://` `kuipad` servers.
+    #[arg(long)]
+    kuipa_ca_cert: Option<PathBuf>,
+    /// Require a fresh `200 OK` `kuipa` seal recovery on the same HTTPS/2
+    /// connection before admitting a peer to `/pqpn/v1/tunnel`.
+    #[arg(long)]
+    kuipa_require_fresh_unlock: bool,
+    /// Per-client-IP request limit per minute for the `kuipa` relay [default: 30].
+    #[arg(long)]
+    kuipa_rate_limit: Option<u32>,
+    /// Validity window in seconds for a fresh `kuipa` unlock [default: 60].
+    #[arg(long)]
+    kuipa_fresh_ttl: Option<u64>,
 }
 
 /// Client options. Anything not given here is read from the profile
@@ -161,9 +182,21 @@ struct ConnectArgs {
     /// Pinned gateway ML-DSA `PeerId`.
     #[arg(long)]
     server_peer_id: Option<PeerId>,
-    /// Path to client ML-DSA `identity.json`.
+    /// Path to client ML-DSA `identity.json` (or `kuipa`-sealed `identity.json.sealed`).
     #[arg(long)]
     identity: Option<PathBuf>,
+    /// Path or name of the `kuipa` CLI binary when unlocking a `.sealed` identity [default: kuipa].
+    #[arg(long)]
+    kuipa_bin: Option<String>,
+    /// Passphrase file forwarded to `kuipa seal open --passphrase-file`.
+    #[arg(long)]
+    kuipa_passphrase_file: Option<PathBuf>,
+    /// FIDO2 passkey PIN file forwarded to `kuipa seal open --passkey-pin-file`.
+    #[arg(long)]
+    kuipa_passkey_pin_file: Option<PathBuf>,
+    /// Approved release request ID forwarded to `kuipa seal open --request`.
+    #[arg(long)]
+    kuipa_request: Option<String>,
     /// PEM CA bundle for outer TLS verification (default: trust the inner ML-DSA pin only).
     #[arg(long)]
     ca_cert: Option<PathBuf>,
@@ -212,6 +245,7 @@ struct ServerSettings {
     mtu: u16,
     deny_cidrs: Vec<IpNet>,
     allow_cidrs: Vec<IpNet>,
+    kuipa_relay: Option<KuipaRelayConfig>,
 }
 
 /// Fully resolved client settings.
@@ -229,6 +263,7 @@ struct ConnectSettings {
     netns: bool,
     ifname: String,
     command: Vec<OsString>,
+    kuipa: KuipaClientOptions,
 }
 
 /// Pick `flag > config > default`, remembering the origin for `--check`.
@@ -253,7 +288,109 @@ fn require_file(label: &str, path: &Path) -> Result<(), CliError> {
     }
 }
 
-fn resolve_server(args: ServerArgs) -> Result<(ServerSettings, Report), CliError> {
+struct ResolvedPeers {
+    allow_peers: Vec<PeerId>,
+    peer_principals: HashMap<PeerId, String>,
+    allow_any: bool,
+}
+
+fn resolve_server_peers(
+    args: &ServerArgs,
+    file: &config::ServerFile,
+    report: &mut Report,
+) -> Result<ResolvedPeers, CliError> {
+    let mut allow_peers = Vec::new();
+    let mut peer_principals: HashMap<PeerId, String> = HashMap::new();
+    for text in &file.allow_peers {
+        allow_peers.push(config::parse_peer(text, "allow_peers")?);
+    }
+    let peers_file = args
+        .allow_peers_file
+        .as_ref()
+        .or(file.allow_peers_file.as_ref());
+    if let Some(f) = peers_file {
+        for entry in config::read_peers_file_entries(f)? {
+            allow_peers.push(entry.peer_id);
+            if let Some(principal) = entry.principal {
+                peer_principals.insert(entry.peer_id, principal);
+            }
+        }
+    }
+    let allow_peers = config::merge_lists(&allow_peers, &args.allow_peers);
+    let allow_any = args.allow_any || file.allow_any;
+    report.line(
+        "authorized peers",
+        if allow_any {
+            "ANY (development mode)".to_owned()
+        } else {
+            allow_peers.len().to_string()
+        },
+        if args.allow_any { "flag" } else { "config" },
+    );
+    if !allow_any && allow_peers.is_empty() {
+        eprintln!(
+            "warning: no authorized peers configured; nobody can connect. Use \
+             `pqpn authorize <PEER_ID>` (or allow_peers / allow_peers_file)."
+        );
+    }
+    Ok(ResolvedPeers {
+        allow_peers,
+        peer_principals,
+        allow_any,
+    })
+}
+
+fn resolve_kuipa_relay(
+    args: &ServerArgs,
+    kuipa_file: config::KuipaServerFile,
+    peer_principals: HashMap<PeerId, String>,
+    report: &mut Report,
+) -> Result<Option<KuipaRelayConfig>, CliError> {
+    let mut kuipa_servers = kuipa_file.servers;
+    for raw in &args.kuipa_servers {
+        let (name, url) = raw
+            .split_once('=')
+            .ok_or_else(|| format!("--kuipa-server `{raw}` must have the form NAME=URL"))?;
+        kuipa_servers.insert(name.trim().to_owned(), url.trim().to_owned());
+    }
+    let kuipa_ca = args.kuipa_ca_cert.clone().or(kuipa_file.ca_cert);
+    if let Some(ca) = &kuipa_ca {
+        require_file("kuipa.ca_cert", ca)?;
+    }
+    let require_fresh = args.kuipa_require_fresh_unlock || kuipa_file.require_fresh_unlock;
+    if kuipa_servers.is_empty() && !require_fresh && peer_principals.is_empty() {
+        return Ok(None);
+    }
+    let rate_limit = args
+        .kuipa_rate_limit
+        .or(kuipa_file.rate_limit_per_min)
+        .unwrap_or(30);
+    let ttl_secs = args
+        .kuipa_fresh_ttl
+        .or(kuipa_file.fresh_unlock_ttl_secs)
+        .unwrap_or(60);
+    let ca_cert_pem = kuipa_ca.as_deref().map(fs::read).transpose()?;
+    report.line(
+        "kuipa_relay",
+        format!(
+            "{} server(s), fresh_unlock={require_fresh}, bound_peers={}",
+            kuipa_servers.len(),
+            peer_principals.len()
+        ),
+        "config+flag",
+    );
+    Ok(Some(KuipaRelayConfig {
+        servers: kuipa_servers,
+        ca_cert_pem,
+        max_requests_per_min: rate_limit,
+        fresh_unlock_ttl: Duration::from_secs(ttl_secs),
+        require_fresh_unlock: require_fresh,
+        peer_principals,
+        ..KuipaRelayConfig::default()
+    }))
+}
+
+fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliError> {
     let hint = "Run `pqpn init server` to create a configuration.";
     let cfg_path = match &args.config {
         Some(p) => Some(p.clone()),
@@ -286,7 +423,12 @@ fn resolve_server(args: ServerArgs) -> Result<(ServerSettings, Report), CliError
         require_file(label, p)?;
     }
 
-    let (listen, o) = pick(args.listen, file.listen, Some("127.0.0.1:8443".to_owned())).unwrap();
+    let (listen, o) = pick(
+        args.listen.clone(),
+        file.listen.clone(),
+        Some("127.0.0.1:8443".to_owned()),
+    )
+    .unwrap();
     report.line("listen", &listen, o);
     let (subnet, o) = pick(args.subnet, file.subnet, Some(IpPool::default_subnet())).unwrap();
     report.line("subnet", subnet, o);
@@ -296,41 +438,20 @@ fn resolve_server(args: ServerArgs) -> Result<(ServerSettings, Report), CliError
     }
     report.line("mtu", mtu, o);
 
-    let mut allow_peers = Vec::new();
-    for text in &file.allow_peers {
-        allow_peers.push(config::parse_peer(text, "allow_peers")?);
-    }
-    let peers_file = args
-        .allow_peers_file
-        .clone()
-        .or(file.allow_peers_file.clone());
-    if let Some(f) = &peers_file {
-        allow_peers.extend(config::read_peers_file(f)?);
-    }
-    let allow_peers = config::merge_lists(&allow_peers, &args.allow_peers);
-    let allow_any = args.allow_any || file.allow_any;
-    report.line(
-        "authorized peers",
-        if allow_any {
-            "ANY (development mode)".to_owned()
-        } else {
-            allow_peers.len().to_string()
-        },
-        if args.allow_any { "flag" } else { "config" },
-    );
-    if !allow_any && allow_peers.is_empty() {
-        eprintln!(
-            "warning: no authorized peers configured; nobody can connect. Use \
-             `pqpn authorize <PEER_ID>` (or allow_peers / allow_peers_file)."
-        );
-    }
-
+    let peers = resolve_server_peers(args, &file, &mut report)?;
     let push_routes = config::merge_lists(&file.push_routes, &args.push_routes);
     let dns_servers = config::merge_lists(&file.dns, &args.dns_servers);
     let deny_cidrs = config::merge_lists(&file.deny_cidrs, &args.deny_cidrs);
     let allow_cidrs = config::merge_lists(&file.allow_cidrs, &args.allow_cidrs);
     report.line("push_routes", format!("{push_routes:?}"), "config+flag");
     report.line("dns", format!("{dns_servers:?}"), "config+flag");
+
+    let kuipa_relay = resolve_kuipa_relay(
+        args,
+        file.kuipa.unwrap_or_default(),
+        peers.peer_principals,
+        &mut report,
+    )?;
 
     Ok((
         ServerSettings {
@@ -339,22 +460,21 @@ fn resolve_server(args: ServerArgs) -> Result<(ServerSettings, Report), CliError
             kem,
             tls_cert,
             tls_key,
-            allow_peers,
-            allow_any,
+            allow_peers: peers.allow_peers,
+            allow_any: peers.allow_any,
             subnet,
             push_routes,
             dns_servers,
             mtu,
             deny_cidrs,
             allow_cidrs,
+            kuipa_relay,
         },
         report,
     ))
 }
 
-#[expect(clippy::too_many_lines, reason = "flat settings resolution")]
-fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliError> {
-    let hint = "Run `pqpn init client --server HOST:PORT --server-peer-id ID` to create a profile.";
+fn load_client_profile(args: &ConnectArgs) -> Result<(config::ClientFile, String), CliError> {
     // Explicit profile/--config must exist; the default profile is optional.
     let explicit = args
         .config
@@ -371,37 +491,142 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
         }
         None => Some(config::client_profile_path("client")).filter(|p| p.is_file()),
     };
-    let (file, source): (config::ClientFile, String) = match &cfg_path {
+    Ok(match &cfg_path {
         Some(p) => (config::load(p)?, p.display().to_string()),
         None => (config::ClientFile::default(), "no config file".into()),
-    };
+    })
+}
+
+fn resolve_client_kuipa(
+    args: &ConnectArgs,
+    file: &config::ClientFile,
+    identity: &Path,
+    report: &mut Report,
+) -> Result<KuipaClientOptions, CliError> {
+    let passphrase_file = args
+        .kuipa_passphrase_file
+        .clone()
+        .or_else(|| file.kuipa_passphrase_file.clone());
+    if let Some(p) = &passphrase_file {
+        require_file("kuipa_passphrase_file", p)?;
+    }
+    let passkey_pin_file = args
+        .kuipa_passkey_pin_file
+        .clone()
+        .or_else(|| file.kuipa_passkey_pin_file.clone());
+    if let Some(p) = &passkey_pin_file {
+        require_file("kuipa_passkey_pin_file", p)?;
+    }
+    let (bin, _) = pick(
+        args.kuipa_bin.clone(),
+        file.kuipa_bin.clone(),
+        Some("kuipa".to_owned()),
+    )
+    .unwrap();
+    let request = args
+        .kuipa_request
+        .clone()
+        .or_else(|| file.kuipa_request.clone());
+    if kuipa_shim::is_sealed_identity(identity) {
+        report.line("kuipa_seal", "enabled (unlock via gateway relay)", "auto");
+    }
+    Ok(KuipaClientOptions {
+        bin,
+        passphrase_file,
+        passphrase_secret: None,
+        passkey_pin_file,
+        request,
+    })
+}
+
+struct ClientMode {
+    netns: bool,
+    proxy_listen: String,
+    ifname: String,
+    shards: u8,
+}
+
+fn resolve_client_mode(
+    args: &ConnectArgs,
+    file: &config::ClientFile,
+    report: &mut Report,
+) -> Result<ClientMode, CliError> {
+    let (proxy_listen, o) = pick(
+        args.proxy_listen.clone(),
+        file.proxy_listen.clone(),
+        Some("127.0.0.1:1080".to_owned()),
+    )
+    .unwrap();
+    let netns = !args.proxy && (args.netns || file.netns);
+    report.line(
+        "mode",
+        if netns {
+            "netns (rootless L3)"
+        } else {
+            "proxy (SOCKS5/CONNECT)"
+        },
+        if args.netns || args.proxy {
+            "flag"
+        } else {
+            "config"
+        },
+    );
+    let (ifname, ifname_origin) = pick(
+        args.ifname.clone(),
+        file.ifname.clone(),
+        Some("pqpn0".to_owned()),
+    )
+    .unwrap();
+    if netns {
+        report.line("ifname", &ifname, ifname_origin);
+    } else {
+        report.line("proxy_listen", &proxy_listen, o);
+    }
+    let (shards, o) = pick(args.shards, file.shards, Some(1)).unwrap();
+    if !(1..=16).contains(&shards) {
+        return Err(format!("shards {shards} out of range (1-16)").into());
+    }
+    if netns {
+        report.line("shards", shards, o);
+    }
+    Ok(ClientMode {
+        netns,
+        proxy_listen,
+        ifname,
+        shards,
+    })
+}
+
+fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliError> {
+    let hint = "Run `pqpn init client --server HOST:PORT --server-peer-id ID` to create a profile.";
+    let (file, source) = load_client_profile(&args)?;
     let mut report = Report::new(&format!("Client configuration ({source})"));
 
-    let (server, o) =
-        pick(args.server, file.server, None).ok_or_else(|| missing("server", "--server", hint))?;
+    let (server, o) = pick(args.server.clone(), file.server.clone(), None)
+        .ok_or_else(|| missing("server", "--server", hint))?;
     report.line("server", &server, o);
     let (sni, o) = pick(
-        args.sni,
-        file.sni,
+        args.sni.clone(),
+        file.sni.clone(),
         Some(config::host_of(&server).to_owned()),
     )
     .unwrap();
     report.line("sni", &sni, o);
 
-    let (peer_text, o) = match (args.server_peer_id, file.server_peer_id) {
+    let (peer_text, o) = match (args.server_peer_id, file.server_peer_id.as_deref()) {
         (Some(id), _) => (id.to_string(), "flag"),
-        (None, Some(t)) => (t, "config"),
+        (None, Some(t)) => (t.to_owned(), "config"),
         (None, None) => return Err(missing("server_peer_id", "--server-peer-id", hint)),
     };
     let server_peer_id = config::parse_peer(&peer_text, "server_peer_id")?;
     report.line("server_peer_id", server_peer_id, o);
 
-    let (identity, o) = pick(args.identity, file.identity, None)
+    let (identity, o) = pick(args.identity.clone(), file.identity.clone(), None)
         .ok_or_else(|| missing("identity", "--identity", hint))?;
     require_file("identity", &identity)?;
     report.line("identity", identity.display(), o);
 
-    let ca_cert = args.ca_cert.or(file.ca_cert);
+    let ca_cert = args.ca_cert.clone().or_else(|| file.ca_cert.clone());
     if let Some(ca) = &ca_cert {
         require_file("ca_cert", ca)?;
         report.line("ca_cert", ca.display(), "config");
@@ -421,39 +646,8 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
             return Err(format!("suite `{other}` is not valid; use 768 or 1024").into());
         }
     };
-    let (proxy_listen, o) = pick(
-        args.proxy_listen,
-        file.proxy_listen,
-        Some("127.0.0.1:1080".to_owned()),
-    )
-    .unwrap();
-    let netns = !args.proxy && (args.netns || file.netns);
-    report.line(
-        "mode",
-        if netns {
-            "netns (rootless L3)"
-        } else {
-            "proxy (SOCKS5/CONNECT)"
-        },
-        if args.netns || args.proxy {
-            "flag"
-        } else {
-            "config"
-        },
-    );
-    if netns {
-        report.line("ifname", "pqpn0", "default");
-    } else {
-        report.line("proxy_listen", &proxy_listen, o);
-    }
-    let (shards, o) = pick(args.shards, file.shards, Some(1)).unwrap();
-    if !(1..=16).contains(&shards) {
-        return Err(format!("shards {shards} out of range (1-16)").into());
-    }
-    if netns {
-        report.line("shards", shards, o);
-    }
-    let (ifname, _) = pick(args.ifname, file.ifname, Some("pqpn0".to_owned())).unwrap();
+    let mode = resolve_client_mode(&args, &file, &mut report)?;
+    let kuipa = resolve_client_kuipa(&args, &file, &identity, &mut report)?;
     let command: Vec<OsString> = if args.command.is_empty() {
         file.command.iter().map(OsString::from).collect()
     } else {
@@ -467,14 +661,15 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
             server_peer_id,
             identity,
             ca_cert,
-            proxy_listen,
+            proxy_listen: mode.proxy_listen,
             suite,
             routes: config::merge_lists(&file.routes, &args.routes),
             exclude_routes: config::merge_lists(&file.exclude_routes, &args.exclude_routes),
-            shards,
-            netns,
-            ifname,
+            shards: mode.shards,
+            netns: mode.netns,
+            ifname: mode.ifname,
             command,
+            kuipa,
         },
         report,
     ))
@@ -546,9 +741,10 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         dns_servers: args.dns_servers,
         acl,
         mtu: args.mtu,
+        kuipa_relay: args.kuipa_relay,
     };
 
-    let gateway = Arc::new(Gateway::with_config(id, kem, allowlist, gw_cfg));
+    let gateway = Arc::new(Gateway::try_with_config(id, kem, allowlist, gw_cfg)?);
     println!(
         "PQPN gateway PeerId: {} (subnet {})",
         gateway.peer_id(),
@@ -584,11 +780,20 @@ fn tls_policy_for(args: &ConnectSettings) -> Result<TlsCertPolicy, CliError> {
 /// `NetworkManager` service.
 async fn open_session(args: &ConnectSettings, shards: u8) -> Result<Established, CliError> {
     let suite: CipherSuite = args.suite.into();
-    let id = IdentityKeyPair::from_seed_json(&read_secret_file(&args.identity)?)?;
     let tls_policy = tls_policy_for(args)?;
 
-    let active = Tunnel::new()
-        .connect_https(&args.server, &args.sni, &tls_policy)
+    // Open the primary HTTPS/2 connection first so a kuipa-sealed identity can
+    // be unlocked over the gateway's pre-auth relay on the *exact same*
+    // connection (satisfying fresh-unlock binding if enabled on the gateway).
+    let h2 = H2Connection::connect_https(&args.server, &args.sni, &tls_policy).await?;
+    let id = if kuipa_shim::is_sealed_identity(&args.identity) {
+        kuipa_shim::unlock_sealed_identity(&h2, &args.identity, &args.kuipa).await?
+    } else {
+        IdentityKeyPair::from_seed_json(&read_secret_file(&args.identity)?)?
+    };
+
+    let active = h2
+        .open_tunnel()
         .await?
         .handshake(suite, &id, args.server_peer_id)
         .await?;
@@ -630,26 +835,14 @@ async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
     let Established { mux, route } =
         open_session(&args, if args.netns { args.shards } else { 1 }).await?;
     let mut pushed = route.routes.clone();
-    #[cfg(target_os = "linux")]
-    let (dns, assigned, mtu) = (route.dns_servers.clone(), route.assigned_ipv4, route.mtu);
-    pushed.extend(args.routes);
+    pushed.extend(&args.routes);
     #[cfg(not(target_os = "linux"))]
     if args.netns {
         return Err("--netns is only supported on Linux".into());
     }
     #[cfg(target_os = "linux")]
     if args.netns {
-        let code = run_netns(
-            mux,
-            assigned,
-            mtu,
-            &pushed,
-            dns,
-            &args.exclude_routes,
-            args.ifname,
-            args.command,
-        )
-        .await?;
+        let code = run_netns(mux, &route, &pushed, &args).await?;
         std::process::exit(code);
     }
     let policy = if pushed.is_empty() && args.exclude_routes.is_empty() {
@@ -670,21 +863,18 @@ async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
 #[cfg(target_os = "linux")]
 /// Rootless L3 mode: spawn COMMAND in a private user+net namespace and bridge
 /// its TUN device to the tunnel. Returns the command's exit status.
-#[allow(clippy::too_many_arguments)]
 async fn run_netns(
     mux: pqpn_transport::TunnelMux,
-    assigned: Option<std::net::Ipv4Addr>,
-    mtu: u16,
+    route: &pqpn_proto::RouteConfig,
     routes: &[IpNet],
-    dns: Vec<IpAddr>,
-    exclude_routes: &[IpNet],
-    ifname: String,
-    mut command: Vec<OsString>,
+    args: &ConnectSettings,
 ) -> Result<i32, CliError> {
     use std::os::unix::process::ExitStatusExt;
 
-    let addr = assigned.ok_or("gateway did not assign an IPv4 address; --netns needs one")?;
-    if !exclude_routes.is_empty() {
+    let addr = route
+        .assigned_ipv4
+        .ok_or("gateway did not assign an IPv4 address; --netns needs one")?;
+    if !args.exclude_routes.is_empty() {
         eprintln!(
             "warning: --exclude-route is ignored with --netns (the namespace has no direct \
              uplink; unmatched destinations are unreachable)"
@@ -702,15 +892,16 @@ async fn run_netns(
             eprintln!("warning: skipping IPv6 route {net} (not supported with --netns yet)");
         }
     }
+    let mut command = args.command.clone();
     if command.is_empty() {
         command.push(std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into()));
     }
     let spec = pqpn_tun::NetnsSpec {
-        ifname,
+        ifname: args.ifname.clone(),
         addr,
-        mtu,
+        mtu: route.mtu,
         routes: v4,
-        dns,
+        dns: route.dns_servers.clone(),
     };
     let netns = pqpn_tun::spawn_netns(&spec, &command).await?;
     println!(
@@ -759,7 +950,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         }
         Command::Server(args) => {
             let check = args.check;
-            let (settings, report) = resolve_server(args)?;
+            let (settings, report) = resolve_server(&args)?;
             if check {
                 report.print();
                 println!("Configuration OK");

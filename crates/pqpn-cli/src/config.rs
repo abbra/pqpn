@@ -6,7 +6,7 @@
 //! then command-line additions. Relative paths inside a config file are
 //! resolved against that file's directory and `~/` expands to `$HOME`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -80,6 +80,25 @@ fn string_or_int<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::E
     }))
 }
 
+/// `[kuipa]` section inside `server.toml`: pre-authentication `kuipa` recovery
+/// relay and optional fresh-unlock authorization binding.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct KuipaServerFile {
+    /// Allowlisted IPA server name → upstream `kuipad` endpoint
+    /// (`https://ipa1.corp.example`, `http://...`, or `unix:/path/to.sock`).
+    pub servers: HashMap<String, String>,
+    /// Optional PEM CA bundle verifying upstream `https://` `kuipad` endpoints.
+    pub ca_cert: Option<PathBuf>,
+    /// Require a fresh `200 OK` `kuipa` unlock on the same HTTPS/2 connection
+    /// before admitting a peer to `/pqpn/v1/tunnel`.
+    pub require_fresh_unlock: bool,
+    /// Per-client-IP requests allowed per 60-second window (default `30`).
+    pub rate_limit_per_min: Option<u32>,
+    /// Validity window in seconds for a fresh unlock on a connection (default `60`).
+    pub fresh_unlock_ttl_secs: Option<u64>,
+}
+
 /// Contents of `server.toml`. Unknown keys are rejected to catch typos.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -112,6 +131,8 @@ pub struct ServerFile {
     pub deny_cidrs: Vec<IpNet>,
     /// Egress destinations to allow despite the anti-SSRF defaults.
     pub allow_cidrs: Vec<IpNet>,
+    /// Optional pre-auth `kuipa` recovery relay configuration.
+    pub kuipa: Option<KuipaServerFile>,
 }
 
 /// Contents of a client profile (`client.toml`, `<name>.toml`).
@@ -145,6 +166,14 @@ pub struct ClientFile {
     pub ifname: Option<String>,
     /// Command to run in the namespace (`netns` mode; default `$SHELL`).
     pub command: Vec<String>,
+    /// Path or name of the `kuipa` CLI binary when `identity` is `.sealed`.
+    pub kuipa_bin: Option<String>,
+    /// Optional passphrase file forwarded to `kuipa seal open`.
+    pub kuipa_passphrase_file: Option<PathBuf>,
+    /// Optional FIDO2 passkey PIN file forwarded to `kuipa seal open`.
+    pub kuipa_passkey_pin_file: Option<PathBuf>,
+    /// Optional approval request ID forwarded to `kuipa seal open --request`.
+    pub kuipa_request: Option<String>,
 }
 
 /// Rebase file-relative paths of a config against the file's directory.
@@ -170,6 +199,9 @@ impl Rebase for ServerFile {
         ] {
             rebase_opt(p, base);
         }
+        if let Some(kuipa) = &mut self.kuipa {
+            rebase_opt(&mut kuipa.ca_cert, base);
+        }
     }
 }
 
@@ -177,6 +209,8 @@ impl Rebase for ClientFile {
     fn rebase(&mut self, base: &Path) {
         rebase_opt(&mut self.identity, base);
         rebase_opt(&mut self.ca_cert, base);
+        rebase_opt(&mut self.kuipa_passphrase_file, base);
+        rebase_opt(&mut self.kuipa_passkey_pin_file, base);
     }
 }
 
@@ -231,18 +265,52 @@ pub fn parse_peer(text: &str, origin: &str) -> Result<PeerId, CliError> {
         .map_err(|e| format!("{origin}: invalid peer ID `{}`: {e}", text.trim()).into())
 }
 
-/// Read an authorized-peers file: one peer ID per line, `#` starts a comment.
-pub fn read_peers_file(path: &Path) -> Result<Vec<PeerId>, CliError> {
+/// One entry from an `authorized_peers` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedPeerEntry {
+    /// Authorized ML-DSA peer ID.
+    pub peer_id: PeerId,
+    /// Optional IPA principal binding (`principal=alice@CORP.EXAMPLE`) enforced
+    /// when `kuipa` fresh-unlock binding is enabled on the gateway.
+    pub principal: Option<String>,
+}
+
+/// Read an authorized-peers file: one peer ID per line, optional
+/// `principal=<IPA_PRINCIPAL>` token, and `#` comments.
+pub fn read_peers_file_entries(path: &Path) -> Result<Vec<AuthorizedPeerEntry>, CliError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read allow_peers_file {}: {e}", path.display()))?;
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
-        if let Some(token) = line.split_whitespace().next() {
-            out.push(parse_peer(token, &format!("{}:{}", path.display(), n + 1))?);
+        let mut tokens = line.split_whitespace();
+        let Some(first) = tokens.next() else {
+            continue;
+        };
+        let origin = format!("{}:{}", path.display(), n + 1);
+        let peer_id = parse_peer(first, &origin)?;
+        let mut principal = None;
+        for tok in tokens {
+            if let Some(p) = tok.strip_prefix("principal=") {
+                if !pqpn_proto::is_plausible_principal(p) {
+                    return Err(format!("{origin}: invalid principal `{p}`").into());
+                }
+                principal = Some(p.to_owned());
+            } else {
+                return Err(format!("{origin}: unknown peer attribute `{tok}`").into());
+            }
         }
+        out.push(AuthorizedPeerEntry { peer_id, principal });
     }
     Ok(out)
+}
+
+/// Read an authorized-peers file returning just the peer IDs.
+pub fn read_peers_file(path: &Path) -> Result<Vec<PeerId>, CliError> {
+    Ok(read_peers_file_entries(path)?
+        .into_iter()
+        .map(|e| e.peer_id)
+        .collect())
 }
 
 /// Concatenate config-file and command-line list values, dropping duplicates

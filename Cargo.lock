@@ -818,6 +818,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "clap_complete",
+ "http",
  "pqpn-crypto",
  "pqpn-proto",
  "pqpn-transport",

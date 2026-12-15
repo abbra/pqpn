@@ -181,7 +181,12 @@ pub fn init_server(args: InitServerArgs) -> Result<(), CliError> {
          mtu = {mtu}\n\n\
          # Egress policy (anti-SSRF defaults always apply):\n\
          # deny_cidrs = []\n\
-         # allow_cidrs = []\n",
+         # allow_cidrs = []\n\n\
+         # Optional pre-auth kuipa recovery relay (for kuipa-sealed client identities):\n\
+         # [kuipa]\n\
+         # servers = {{ \"ipa1.corp.example\" = \"https://ipa1.corp.example/ipa/ku/\" }}\n\
+         # ca_cert = \"/etc/ipa/ca.crt\"\n\
+         # require_fresh_unlock = true\n",
         listen = args.listen,
         mtu = args.mtu,
     );
@@ -381,6 +386,10 @@ pub struct AuthorizeArgs {
     /// Label recorded next to the ID.
     #[arg(long)]
     name: Option<String>,
+    /// Optional IPA principal (e.g. `alice@CORP.EXAMPLE`) required for `kuipa`
+    /// fresh-unlock binding on this peer.
+    #[arg(long)]
+    principal: Option<String>,
     /// Server config whose `allow_peers_file` receives the entry.
     #[arg(short, long, conflicts_with = "file")]
     config: Option<PathBuf>,
@@ -421,14 +430,23 @@ pub fn authorize(args: &AuthorizeArgs) -> Result<(), CliError> {
         );
         return Ok(());
     }
+    if let Some(p) = &args.principal
+        && !pqpn_proto::is_plausible_principal(p)
+    {
+        return Err(format!("invalid IPA principal `{p}`").into());
+    }
     let mut f = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&file)?;
-    match &args.name {
-        Some(n) => writeln!(f, "{}  # {}", args.peer_id, n.replace('\n', " "))?,
-        None => writeln!(f, "{}", args.peer_id)?,
+    let mut line = args.peer_id.to_string();
+    if let Some(p) = &args.principal {
+        let _ = write!(line, "  principal={p}");
     }
+    if let Some(n) = &args.name {
+        let _ = write!(line, "  # {}", n.replace('\n', " "));
+    }
+    writeln!(f, "{line}")?;
     println!("Authorized {} in {}", args.peer_id, file.display());
     println!("Restart the gateway for the change to take effect.");
     Ok(())
@@ -447,6 +465,7 @@ mod tests {
         let args = AuthorizeArgs {
             peer_id: id,
             name: Some("laptop".into()),
+            principal: Some("alice@CORP.EXAMPLE".into()),
             config: None,
             file: Some(file.clone()),
         };
@@ -455,7 +474,11 @@ mod tests {
         let text = fs::read_to_string(&file).unwrap();
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(text.contains("# laptop"));
-        assert_eq!(config::read_peers_file(&file).unwrap(), vec![id]);
+        assert!(text.contains("principal=alice@CORP.EXAMPLE"));
+        let entries = config::read_peers_file_entries(&file).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].peer_id, id);
+        assert_eq!(entries[0].principal.as_deref(), Some("alice@CORP.EXAMPLE"));
         fs::remove_dir_all(&dir).unwrap();
     }
 }
