@@ -3,6 +3,7 @@ members = [
     "crates/pqpn-crypto",
     "crates/pqpn-proto",
     "crates/pqpn-transport",
+    "crates/pqpn-tun",
     "crates/pqpn-cli",
 ]
 resolver = "3"
@@ -17,6 +18,7 @@ license = "GPL-3.0-or-later"
 pqpn-crypto = { path = "crates/pqpn-crypto" }
 pqpn-proto = { path = "crates/pqpn-proto" }
 pqpn-transport = { path = "crates/pqpn-transport" }
+pqpn-tun = { path = "crates/pqpn-tun" }
 
 # OpenSSL-backed cryptography & TLS (matching kuipa's dependency policy)
 native-ossl = "0.4.0"

@@ -1,0 +1,286 @@
+//! Rootless user + network namespace setup (the Podman-style trick).
+
+#![allow(unsafe_code)]
+
+use std::ffi::{CString, OsString};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command};
+
+use crate::fdpass::{recv_fd, send_fd};
+use crate::netlink::{Netlink, if_index};
+use crate::tun::{TunDevice, open_tun};
+
+/// First argument that makes the `pqpn` binary act as the in-namespace helper.
+pub const HELPER_ARG: &str = "__netns-exec";
+
+/// Exit status used by the helper when namespace setup fails (as `podman`).
+const SETUP_FAILED: i32 = 125;
+
+/// Network configuration to apply inside the private namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetnsSpec {
+    /// TUN interface name (e.g. `pqpn0`).
+    pub ifname: String,
+    /// Virtual address assigned by the gateway (configured as a `/32`).
+    pub addr: Ipv4Addr,
+    /// Interface MTU.
+    pub mtu: u16,
+    /// IPv4 destinations routed through the tunnel as `(network, prefix)`.
+    /// An empty list installs a default route.
+    pub routes: Vec<(Ipv4Addr, u8)>,
+    /// Resolvers written to a private `/etc/resolv.conf` (mount namespace).
+    pub dns: Vec<IpAddr>,
+}
+
+/// A running namespaced command plus the TUN device carrying its traffic.
+#[derive(Debug)]
+pub struct NetnsChild {
+    /// The user's command (already `exec`ed inside the namespace).
+    pub child: Child,
+    /// Packet device attached to the namespace's interface.
+    pub device: TunDevice,
+}
+
+/// Re-execute the current binary as the namespace helper, wait for it to hand
+/// back the TUN fd, and return both. Must be called from a Tokio runtime.
+///
+/// # Errors
+///
+/// Fails if the helper cannot be spawned, namespace setup fails (the helper
+/// prints the reason on stderr), or the fd cannot be registered.
+pub async fn spawn_netns(spec: &NetnsSpec, command: &[OsString]) -> io::Result<NetnsChild> {
+    if command.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty command"));
+    }
+    let (ours, theirs) = UnixStream::pair()?;
+    let sock_fd: RawFd = theirs.as_raw_fd();
+
+    let join = |items: Vec<String>| {
+        if items.is_empty() {
+            "-".to_owned()
+        } else {
+            items.join(",")
+        }
+    };
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg(HELPER_ARG)
+        .arg(sock_fd.to_string())
+        .arg(&spec.ifname)
+        .arg(spec.addr.to_string())
+        .arg(spec.mtu.to_string())
+        .arg(join(
+            spec.routes
+                .iter()
+                .map(|(n, p)| format!("{n}/{p}"))
+                .collect(),
+        ))
+        .arg(join(spec.dns.iter().map(ToString::to_string).collect()))
+        .arg("--")
+        .args(command);
+    // SAFETY: the closure runs between fork and exec and only calls the
+    // async-signal-safe `fcntl(2)` to clear CLOEXEC on the inherited socket.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(sock_fd, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    drop(theirs); // so that a failing helper yields EOF rather than a hang
+
+    let received = tokio::task::spawn_blocking(move || recv_fd(&ours))
+        .await
+        .map_err(io::Error::other)?;
+    let tun_fd = match received {
+        Ok(fd) => fd,
+        Err(err) => {
+            let _ = child.wait();
+            return Err(io::Error::new(
+                err.kind(),
+                format!("rootless namespace setup failed ({err}); see helper output above"),
+            ));
+        }
+    };
+    Ok(NetnsChild {
+        child,
+        device: TunDevice::new(tun_fd)?,
+    })
+}
+
+/// Entry point of the helper process (`pqpn __netns-exec ...`).
+///
+/// Runs single-threaded (required by `unshare(CLONE_NEWUSER)`), builds the
+/// namespace, passes the TUN fd to the parent and `exec`s the command. It
+/// only returns — with a process exit code — if something failed.
+#[must_use]
+pub fn helper_main(args: &[OsString]) -> i32 {
+    match helper(args) {
+        Ok(never) => match never {},
+        Err(err) => {
+            eprintln!("pqpn: rootless network namespace: {err}");
+            SETUP_FAILED
+        }
+    }
+}
+
+fn bad(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.to_owned())
+}
+
+fn helper(args: &[OsString]) -> io::Result<std::convert::Infallible> {
+    let text = |i: usize| -> io::Result<&str> {
+        args.get(i)
+            .and_then(|a| a.to_str())
+            .ok_or_else(|| bad("malformed helper arguments"))
+    };
+    let sock_fd: RawFd = text(0)?.parse().map_err(|_| bad("bad socket fd"))?;
+    let list = |s: &str| -> Vec<String> {
+        if s == "-" {
+            Vec::new()
+        } else {
+            s.split(',').map(str::to_owned).collect()
+        }
+    };
+    let spec = NetnsSpec {
+        ifname: text(1)?.to_owned(),
+        addr: text(2)?.parse().map_err(|_| bad("bad address"))?,
+        mtu: text(3)?.parse().map_err(|_| bad("bad mtu"))?,
+        routes: list(text(4)?)
+            .iter()
+            .map(|r| {
+                let (n, p) = r.split_once('/').ok_or_else(|| bad("bad route"))?;
+                Ok((
+                    n.parse().map_err(|_| bad("bad route network"))?,
+                    p.parse().map_err(|_| bad("bad route prefix"))?,
+                ))
+            })
+            .collect::<io::Result<_>>()?,
+        dns: list(text(5)?)
+            .iter()
+            .map(|d| d.parse().map_err(|_| bad("bad dns address")))
+            .collect::<io::Result<_>>()?,
+    };
+    if text(6)? != "--" || args.len() < 8 {
+        return Err(bad("missing command"));
+    }
+    let command = &args[7..];
+
+    // SAFETY: the parent passed this fd to us (CLOEXEC cleared) and nothing
+    // else in this process owns it.
+    let sock = unsafe { UnixStream::from_raw_fd(sock_fd) };
+
+    let tun = enter_and_configure(&spec)?;
+    send_fd(&sock, tun.as_raw_fd())?;
+    drop(tun);
+    drop(sock);
+
+    let mut cmd = Command::new(&command[0]);
+    cmd.args(&command[1..]);
+    let err = cmd.exec();
+    Err(io::Error::new(
+        err.kind(),
+        format!("exec {}: {err}", command[0].display()),
+    ))
+}
+
+/// Create the user/net(/mount) namespaces, then bring up loopback, the TUN
+/// device, its address and routes. Returns the TUN fd.
+fn enter_and_configure(spec: &NetnsSpec) -> io::Result<OwnedFd> {
+    // SAFETY: `getuid`/`getgid` are infallible.
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let mut flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNET;
+    if !spec.dns.is_empty() {
+        flags |= libc::CLONE_NEWNS;
+    }
+    // SAFETY: we are single-threaded (helper runs before any runtime starts),
+    // which `CLONE_NEWUSER` requires; `unshare` has no memory-safety impact.
+    if unsafe { libc::unshare(flags) } < 0 {
+        return Err(annotate(
+            &io::Error::last_os_error(),
+            "unshare(user+net) — are unprivileged user namespaces enabled?",
+        ));
+    }
+    // Map our own uid/gid to themselves: the command keeps its identity (and
+    // file ownership) while this process holds full capabilities in the new
+    // userns until `exec` drops them.
+    std::fs::write("/proc/self/setgroups", "deny")?;
+    std::fs::write("/proc/self/uid_map", format!("{uid} {uid} 1"))?;
+    std::fs::write("/proc/self/gid_map", format!("{gid} {gid} 1"))?;
+
+    if !spec.dns.is_empty()
+        && let Err(err) = bind_resolv_conf(&spec.dns)
+    {
+        eprintln!("pqpn: warning: could not install DNS servers: {err}");
+    }
+
+    let mut nl = Netlink::open()?;
+    nl.link_up(if_index("lo")?, None)?;
+
+    let (tun, name) = open_tun(&spec.ifname)?;
+    let idx = if_index(&name)?;
+    nl.addr_add(idx, spec.addr, 32)?;
+    nl.link_up(idx, Some(u32::from(spec.mtu)))?;
+    if spec.routes.is_empty() {
+        nl.route_add_dev(idx, Ipv4Addr::UNSPECIFIED, 0)?;
+    }
+    for &(net, prefix) in &spec.routes {
+        nl.route_add_dev(idx, net, prefix)?;
+    }
+    Ok(tun)
+}
+
+fn annotate(err: &io::Error, ctx: &str) -> io::Error {
+    io::Error::new(err.kind(), format!("{ctx}: {err}"))
+}
+
+/// Bind-mount a private resolv.conf over `/etc/resolv.conf` in our mount ns.
+fn bind_resolv_conf(dns: &[IpAddr]) -> io::Result<()> {
+    let contents = dns.iter().fold(String::new(), |mut acc, d| {
+        use std::fmt::Write as _;
+        let _ = writeln!(acc, "nameserver {d}");
+        acc
+    });
+    let tmp = std::env::temp_dir().join(format!("pqpn-resolv-{}", std::process::id()));
+    std::fs::write(&tmp, contents)?;
+    let result = (|| {
+        let root = CString::new("/").unwrap();
+        // SAFETY: valid NUL-terminated strings, null optional pointers.
+        if unsafe {
+            libc::mount(
+                std::ptr::null(),
+                root.as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                std::ptr::null(),
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let src = CString::new(tmp.as_os_str().as_encoded_bytes())
+            .map_err(|_| bad("temp path contains NUL"))?;
+        let dst = CString::new("/etc/resolv.conf").unwrap();
+        // SAFETY: as above.
+        if unsafe {
+            libc::mount(
+                src.as_ptr(),
+                dst.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND,
+                std::ptr::null(),
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&tmp); // the bind mount keeps the inode alive
+    result
+}

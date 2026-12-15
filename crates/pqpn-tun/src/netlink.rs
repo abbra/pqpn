@@ -1,0 +1,226 @@
+//! Minimal `NETLINK_ROUTE` client: link up/MTU, IPv4 address and route install.
+//!
+//! Netlink (rather than the legacy `SIOC*` ioctls) keeps the message layout
+//! independent of the target architecture's `struct rtentry`/`ifreq` ABI.
+
+#![allow(unsafe_code)]
+
+use std::io;
+use std::net::Ipv4Addr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+const AF_INET: u8 = 2;
+const NLMSG_ERROR: u16 = 2;
+const NLM_F_REQUEST: u16 = 0x1;
+const NLM_F_ACK: u16 = 0x4;
+const NLM_F_EXCL: u16 = 0x200;
+const NLM_F_CREATE: u16 = 0x400;
+
+const RTM_NEWLINK: u16 = 16;
+const RTM_NEWADDR: u16 = 20;
+const RTM_NEWROUTE: u16 = 24;
+
+const IFLA_MTU: u16 = 4;
+const IFA_ADDRESS: u16 = 1;
+const IFA_LOCAL: u16 = 2;
+const RTA_DST: u16 = 1;
+const RTA_OIF: u16 = 4;
+
+const RT_TABLE_MAIN: u8 = 254;
+const RTPROT_BOOT: u8 = 3;
+const RT_SCOPE_UNIVERSE: u8 = 0;
+const RT_SCOPE_LINK: u8 = 253;
+const RTN_UNICAST: u8 = 1;
+const IFF_UP: u32 = 0x1;
+
+/// A connected `AF_NETLINK`/`NETLINK_ROUTE` socket.
+pub(crate) struct Netlink {
+    fd: OwnedFd,
+    seq: u32,
+}
+
+impl Netlink {
+    pub(crate) fn open() -> io::Result<Self> {
+        // SAFETY: plain `socket(2)` call with constant arguments.
+        let raw = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                libc::NETLINK_ROUTE,
+            )
+        };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a freshly created fd that nothing else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        Ok(Self { fd, seq: 0 })
+    }
+
+    fn request(
+        &mut self,
+        ty: u16,
+        flags: u16,
+        body: &[u8],
+        attrs: &[(u16, Vec<u8>)],
+    ) -> io::Result<()> {
+        self.seq += 1;
+        let msg = build_message(ty, flags | NLM_F_REQUEST | NLM_F_ACK, self.seq, body, attrs);
+        // SAFETY: `msg` is a valid readable buffer of `msg.len()` bytes.
+        let sent = unsafe { libc::send(self.fd.as_raw_fd(), msg.as_ptr().cast(), msg.len(), 0) };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = [0u8; 4096];
+        // SAFETY: `buf` is a valid writable buffer of `buf.len()` bytes.
+        let got = unsafe { libc::recv(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+        if got < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        #[allow(clippy::cast_sign_loss, reason = "checked non-negative above")]
+        parse_ack(&buf[..got as usize])
+    }
+
+    /// Set the link administratively up and optionally set its MTU.
+    pub(crate) fn link_up(&mut self, ifindex: u32, mtu: Option<u32>) -> io::Result<()> {
+        let mut body = vec![0u8; 16]; // struct ifinfomsg
+        body[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+        body[8..12].copy_from_slice(&IFF_UP.to_ne_bytes()); // ifi_flags
+        body[12..16].copy_from_slice(&IFF_UP.to_ne_bytes()); // ifi_change
+        let attrs: Vec<_> = mtu
+            .map(|m| (IFLA_MTU, m.to_ne_bytes().to_vec()))
+            .into_iter()
+            .collect();
+        self.request(RTM_NEWLINK, 0, &body, &attrs)
+    }
+
+    /// Assign `addr/prefix` to the interface.
+    pub(crate) fn addr_add(&mut self, ifindex: u32, addr: Ipv4Addr, prefix: u8) -> io::Result<()> {
+        let mut body = vec![0u8; 8]; // struct ifaddrmsg
+        body[0] = AF_INET;
+        body[1] = prefix;
+        body[3] = RT_SCOPE_UNIVERSE;
+        body[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+        let a = addr.octets().to_vec();
+        self.request(
+            RTM_NEWADDR,
+            NLM_F_CREATE | NLM_F_EXCL,
+            &body,
+            &[(IFA_LOCAL, a.clone()), (IFA_ADDRESS, a)],
+        )
+    }
+
+    /// Install `net/prefix` as an on-link route through the interface.
+    pub(crate) fn route_add_dev(
+        &mut self,
+        ifindex: u32,
+        net: Ipv4Addr,
+        prefix: u8,
+    ) -> io::Result<()> {
+        let mut body = vec![0u8; 12]; // struct rtmsg
+        body[0] = AF_INET;
+        body[1] = prefix; // rtm_dst_len
+        body[4] = RT_TABLE_MAIN;
+        body[5] = RTPROT_BOOT;
+        body[6] = RT_SCOPE_LINK;
+        body[7] = RTN_UNICAST;
+        let mut attrs = Vec::new();
+        if prefix > 0 {
+            attrs.push((RTA_DST, net.octets().to_vec()));
+        }
+        attrs.push((RTA_OIF, ifindex.to_ne_bytes().to_vec()));
+        self.request(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &body, &attrs)
+    }
+}
+
+/// Resolve an interface name to its index.
+pub(crate) fn if_index(name: &str) -> io::Result<u32> {
+    let c = std::ffi::CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name contains NUL"))?;
+    // SAFETY: `c` is a valid NUL-terminated string.
+    let idx = unsafe { libc::if_nametoindex(c.as_ptr()) };
+    if idx == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(idx)
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "netlink messages are far below 64 KiB"
+)]
+fn build_message(ty: u16, flags: u16, seq: u32, body: &[u8], attrs: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let mut m = vec![0u8; 16];
+    m.extend_from_slice(body);
+    for (kind, data) in attrs {
+        let len = 4 + data.len();
+        m.extend_from_slice(&(len as u16).to_ne_bytes());
+        m.extend_from_slice(&kind.to_ne_bytes());
+        m.extend_from_slice(data);
+        while !m.len().is_multiple_of(4) {
+            m.push(0);
+        }
+    }
+    let total = m.len() as u32;
+    m[0..4].copy_from_slice(&total.to_ne_bytes());
+    m[4..6].copy_from_slice(&ty.to_ne_bytes());
+    m[6..8].copy_from_slice(&flags.to_ne_bytes());
+    m[8..12].copy_from_slice(&seq.to_ne_bytes());
+    m
+}
+
+fn parse_ack(mut buf: &[u8]) -> io::Result<()> {
+    while buf.len() >= 16 {
+        let len = u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize;
+        let ty = u16::from_ne_bytes(buf[4..6].try_into().unwrap());
+        if len < 16 || len > buf.len() {
+            break;
+        }
+        if ty == NLMSG_ERROR && len >= 20 {
+            let code = i32::from_ne_bytes(buf[16..20].try_into().unwrap());
+            return if code == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(-code))
+            };
+        }
+        buf = &buf[len.next_multiple_of(4).min(buf.len())..];
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "missing netlink ack",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_layout_is_aligned_and_sized() {
+        let m = build_message(
+            RTM_NEWADDR,
+            1,
+            7,
+            &[0u8; 8],
+            &[(IFA_LOCAL, vec![10, 0, 0, 1])],
+        );
+        assert_eq!(m.len(), 16 + 8 + 8);
+        assert_eq!(u32::from_ne_bytes(m[0..4].try_into().unwrap()), 32);
+        assert_eq!(u16::from_ne_bytes(m[4..6].try_into().unwrap()), RTM_NEWADDR);
+    }
+
+    #[test]
+    fn ack_parsing() {
+        let mut ok = vec![0u8; 36];
+        ok[0..4].copy_from_slice(&36u32.to_ne_bytes());
+        ok[4..6].copy_from_slice(&NLMSG_ERROR.to_ne_bytes());
+        assert!(parse_ack(&ok).is_ok());
+        ok[16..20].copy_from_slice(&(-libc::EEXIST).to_ne_bytes());
+        assert_eq!(
+            parse_ack(&ok).unwrap_err().raw_os_error(),
+            Some(libc::EEXIST)
+        );
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "pqpn-tun"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Rootless Linux TUN + user/network-namespace dataplane for PQPN (podman-style unprivileged L3 VPN)"
+
+[dependencies]
+pqpn-transport.workspace = true
+libc = "0.2"
+tokio.workspace = true
+tracing.workspace = true
+
+# This crate wraps raw Linux syscalls and therefore cannot inherit the
+# workspace-wide `unsafe_code = "forbid"`; every `unsafe` block carries a
+# `SAFETY:` justification and all other workspace lints still apply.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
