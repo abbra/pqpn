@@ -87,6 +87,17 @@ Blocked by default to prevent Server-Side Request Forgery (SSRF):
 | `::1/128` | IPv6 loopback on the gateway host |
 | `169.254.0.0/16` | IPv4 link-local & cloud instance metadata (`169.254.169.254`) |
 | `fe80::/10` | IPv6 link-local |
+| `0.0.0.0/8`, `::/128` | Unspecified addresses (reach the local host on Linux) |
+| `64:ff9b::/96` | NAT64 (can encode arbitrary IPv4 targets) |
+
+IPv4-mapped IPv6 destinations (`::ffff:a.b.c.d`) are canonicalized to IPv4
+before matching, so IPv4 rules apply to them.
+
+> **Note:** private ranges (RFC 1918, `100.64.0.0/10`, `fc00::/7`) are *not*
+> denied by default, because peer-to-peer traffic uses the virtual subnet
+> (`10.100.0.0/16`). If the gateway host can reach internal networks, add
+> `--deny-cidr` rules for them (and `--allow-cidr` for exceptions). L3 packets
+> carry no port, so port-scoped deny rules only apply to `TcpOpen`.
 
 ### Customizing ACLs
 

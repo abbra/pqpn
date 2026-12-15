@@ -501,12 +501,28 @@ pub struct DestinationAcl {
 }
 
 impl DestinationAcl {
-    /// Secure default ACL: blocks loopback (`127.0.0.0/8`, `::1/128`) and
-    /// cloud-metadata / link-local ranges (`169.254.0.0/16`, `fe80::/10`),
-    /// allowing other destinations.
+    /// Secure default ACL: blocks loopback (`127.0.0.0/8`, `::1/128`),
+    /// unspecified addresses (`0.0.0.0/8`, `::/128`, which reach the local host
+    /// on Linux), NAT64 (`64:ff9b::/96`) and cloud-metadata / link-local ranges
+    /// (`169.254.0.0/16`, `fe80::/10`). IPv4-mapped IPv6 destinations are
+    /// canonicalized to IPv4 before matching. Other destinations, including
+    /// private RFC 1918 / ULA ranges, are allowed: add `--deny-cidr` rules for
+    /// internal networks the gateway can reach.
     #[must_use]
     pub fn default_secure() -> Self {
         let deny_nets = [
+            IpNet::V4 {
+                network: Ipv4Addr::UNSPECIFIED,
+                prefix_len: 8,
+            },
+            IpNet::V6 {
+                network: Ipv6Addr::UNSPECIFIED,
+                prefix_len: 128,
+            },
+            IpNet::V6 {
+                network: Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0),
+                prefix_len: 96,
+            },
             IpNet::V4 {
                 network: Ipv4Addr::new(127, 0, 0, 0),
                 prefix_len: 8,
@@ -555,6 +571,9 @@ impl DestinationAcl {
     /// Evaluate the most specific matching rule for `(dst, port)`.
     #[must_use]
     pub fn check(&self, dst: IpAddr, port: Option<u16>) -> RouteAction {
+        // Map `::ffff:a.b.c.d` onto IPv4 so IPv4 rules cannot be bypassed via
+        // IPv4-mapped IPv6 literals.
+        let dst = dst.to_canonical();
         let best = self
             .rules
             .iter()
@@ -727,6 +746,17 @@ mod tests {
             acl.check(IpAddr::V4(Ipv4Addr::new(10, 100, 0, 3)), Some(443)),
             RouteAction::Allow
         );
+        for denied in [
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "0.0.0.0",
+            "::",
+            "::ffff:0.0.0.0",
+            "64:ff9b::7f00:1",
+        ] {
+            let ip: IpAddr = denied.parse().expect("ip");
+            assert_eq!(acl.check(ip, Some(80)), RouteAction::Deny, "{denied}");
+        }
 
         let policy = SplitTunnelPolicy::from_routes(
             &["0.0.0.0/0".parse().expect("default")],
