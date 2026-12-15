@@ -1,0 +1,432 @@
+"""Standalone Qt6 (PyQt6) configuration editor for PQPN (KDE Plasma & Qt desktops)."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QSplitter,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import backend
+from .backend import ClientProfile
+
+
+class PqpnQtWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("PQPN VPN Editor")
+        self.resize(920, 660)
+
+        self._profiles: list[ClientProfile] = []
+        self._current: ClientProfile | None = None
+        self._loading = False
+        self._nm_active = False
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.setCentralWidget(splitter)
+
+        # ── Left sidebar: profiles ───────────────────────────────────────
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.addWidget(QLabel("<b>Client Profiles</b>"))
+        self._list = QListWidget()
+        self._list.currentRowChanged.connect(self._on_row_changed)
+        left_layout.addWidget(self._list)
+
+        list_btns = QHBoxLayout()
+        new_btn = QPushButton("New…")
+        new_btn.clicked.connect(self._on_new_profile)
+        del_btn = QPushButton("Delete")
+        del_btn.clicked.connect(self._on_delete_profile)
+        list_btns.addWidget(new_btn)
+        list_btns.addWidget(del_btn)
+        left_layout.addLayout(list_btns)
+        splitter.addWidget(left)
+
+        # ── Right panel: tabbed settings + action bar ────────────────────
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+
+        tabs = QTabWidget()
+        right_layout.addWidget(tabs)
+
+        # Tab 1: Gateway & Identity
+        conn_tab = QWidget()
+        conn_layout = QVBoxLayout(conn_tab)
+
+        gw_box = QGroupBox("Gateway")
+        gw_form = QFormLayout(gw_box)
+        self._server = QLineEdit()
+        self._server.setPlaceholderText("vpn.example.com:8443")
+        self._peer_id = QLineEdit()
+        self._peer_id.setPlaceholderText("64-character hex SHA-256 PeerId")
+        self._sni = QLineEdit()
+        self._sni.setPlaceholderText("(optional, defaults to gateway host)")
+        self._ca_cert = QLineEdit()
+        ca_row = self._with_browse(self._ca_cert, "Select CA Certificate PEM")
+        gw_form.addRow("Gateway (host:port):", self._server)
+        gw_form.addRow("Gateway Peer ID:", self._peer_id)
+        gw_form.addRow("TLS SNI:", self._sni)
+        gw_form.addRow("CA Certificate:", ca_row)
+        conn_layout.addWidget(gw_box)
+
+        id_box = QGroupBox("Client Identity & Post-Quantum Crypto")
+        id_form = QFormLayout(id_box)
+        self._suite = QComboBox()
+        self._suite.addItem("768 — ML-KEM-768 / ML-DSA-65 / AES-256-GCM", "768")
+        self._suite.addItem("1024 — ML-KEM-1024 / ML-DSA-87 / AES-256-GCM", "1024")
+        self._identity = QLineEdit()
+        self._identity.textChanged.connect(self._refresh_client_peer_id)
+        id_row_w = QWidget()
+        id_row = QHBoxLayout(id_row_w)
+        id_row.setContentsMargins(0, 0, 0, 0)
+        id_row.addWidget(self._identity)
+        id_browse = QPushButton("Browse…")
+        id_browse.clicked.connect(lambda: self._browse_into(self._identity, "Select identity.json"))
+        id_gen = QPushButton("Generate")
+        id_gen.clicked.connect(self._on_generate_keys)
+        id_row.addWidget(id_browse)
+        id_row.addWidget(id_gen)
+
+        self._client_peer = QLineEdit()
+        self._client_peer.setReadOnly(True)
+        peer_w = QWidget()
+        peer_row = QHBoxLayout(peer_w)
+        peer_row.setContentsMargins(0, 0, 0, 0)
+        peer_row.addWidget(self._client_peer)
+        copy_btn = QPushButton("Copy Authorize Cmd")
+        copy_btn.clicked.connect(self._on_copy_authorize)
+        peer_row.addWidget(copy_btn)
+
+        id_form.addRow("Cipher Suite:", self._suite)
+        id_form.addRow("Identity Key:", id_row_w)
+        id_form.addRow("Client Peer ID:", peer_w)
+        conn_layout.addWidget(id_box)
+        conn_layout.addStretch(1)
+        tabs.addTab(conn_tab, "Connection")
+
+        # Tab 2: Routing & Mode
+        route_tab = QWidget()
+        route_form = QFormLayout(route_tab)
+        self._routes = QLineEdit()
+        self._routes.setPlaceholderText("10.100.0.0/16, 192.168.50.0/24")
+        self._exclude = QLineEdit()
+        self._exclude.setPlaceholderText("192.168.0.0/16, 127.0.0.0/8 (proxy mode)")
+        self._shards = QSpinBox()
+        self._shards.setRange(1, 16)
+        self._netns = QCheckBox("Use rootless L3 network namespace (--netns) by default in CLI")
+        self._ifname = QLineEdit()
+        self._proxy = QLineEdit()
+        route_form.addRow("Extra Tunneled Routes:", self._routes)
+        route_form.addRow("Excluded Routes:", self._exclude)
+        route_form.addRow("Parallel Shards (1–16):", self._shards)
+        route_form.addRow("", self._netns)
+        route_form.addRow("TUN Interface Name:", self._ifname)
+        route_form.addRow("Local Proxy Listen:", self._proxy)
+        tabs.addTab(route_tab, "Routing & Mode")
+
+        # Tab 3: NetworkManager
+        nm_tab = QWidget()
+        nm_layout = QVBoxLayout(nm_tab)
+        nm_box = QGroupBox("NetworkManager Integration")
+        nm_form = QFormLayout(nm_box)
+        self._nm_status = QLabel("Checking…")
+        self._nm_inline = QCheckBox(
+            "Store all settings inline in NetworkManager vpn.data (instead of referencing .toml)"
+        )
+        nm_form.addRow("Status:", self._nm_status)
+        nm_form.addRow("", self._nm_inline)
+
+        nm_btns = QHBoxLayout()
+        self._nm_sync_btn = QPushButton("Sync to NetworkManager")
+        self._nm_sync_btn.clicked.connect(self._on_nm_sync)
+        self._nm_toggle_btn = QPushButton("Connect")
+        self._nm_toggle_btn.clicked.connect(self._on_nm_toggle)
+        nm_export_btn = QPushButton("Export .nmconnection…")
+        nm_export_btn.clicked.connect(self._on_nm_export)
+        nm_btns.addWidget(self._nm_sync_btn)
+        nm_btns.addWidget(self._nm_toggle_btn)
+        nm_btns.addWidget(nm_export_btn)
+        nm_form.addRow(nm_btns)
+
+        nm_layout.addWidget(nm_box)
+        nm_layout.addStretch(1)
+        tabs.addTab(nm_tab, "NetworkManager")
+
+        # Bottom action bar
+        bottom = QHBoxLayout()
+        bottom.addStretch(1)
+        check_btn = QPushButton("Check Config")
+        check_btn.clicked.connect(self._on_check)
+        save_btn = QPushButton("Save Profile")
+        save_btn.setDefault(True)
+        save_btn.clicked.connect(self._on_save)
+        bottom.addWidget(check_btn)
+        bottom.addWidget(save_btn)
+        right_layout.addLayout(bottom)
+
+        splitter.addWidget(right)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 3)
+
+        self._reload_profiles()
+
+    def _with_browse(self, edit: QLineEdit, title: str) -> QWidget:
+        w = QWidget()
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.addWidget(edit)
+        btn = QPushButton("Browse…")
+        btn.clicked.connect(lambda: self._browse_into(edit, title))
+        h.addWidget(btn)
+        return w
+
+    def _browse_into(self, edit: QLineEdit, title: str) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, title)
+        if path:
+            edit.setText(path)
+
+    def _status(self, msg: str) -> None:
+        bar = self.statusBar()
+        if bar is not None:
+            bar.showMessage(msg, 5000)
+
+    def _reload_profiles(self, select_name: str | None = None) -> None:
+        self._profiles = backend.list_profiles()
+        if not self._profiles:
+            self._profiles = [ClientProfile.new_default("client")]
+        self._list.blockSignals(True)
+        self._list.clear()
+        target = 0
+        for idx, prof in enumerate(self._profiles):
+            label = f"{prof.name}  ({prof.server or 'unconfigured'})"
+            self._list.addItem(QListWidgetItem(label))
+            if select_name is not None and prof.name == select_name:
+                target = idx
+        self._list.blockSignals(False)
+        self._list.setCurrentRow(target)
+        self._on_row_changed(target)
+
+    def _on_row_changed(self, row: int) -> None:
+        if 0 <= row < len(self._profiles):
+            self._load_into_form(self._profiles[row])
+
+    def _load_into_form(self, prof: ClientProfile) -> None:
+        self._loading = True
+        self._current = prof
+        self.setWindowTitle(f"PQPN VPN Editor — {prof.name}")
+        self._server.setText(prof.server)
+        self._peer_id.setText(prof.server_peer_id)
+        self._sni.setText(prof.sni)
+        self._ca_cert.setText(prof.ca_cert)
+        self._suite.setCurrentIndex(1 if prof.suite == "1024" else 0)
+        self._identity.setText(prof.identity)
+        self._routes.setText(", ".join(prof.routes))
+        self._exclude.setText(", ".join(prof.exclude_routes))
+        self._shards.setValue(max(1, min(16, prof.shards)))
+        self._netns.setChecked(prof.netns)
+        self._ifname.setText(prof.ifname or "pqpn0")
+        self._proxy.setText(prof.proxy_listen or "127.0.0.1:1080")
+        self._loading = False
+        self._refresh_client_peer_id()
+        self._refresh_nm_status()
+
+    def _read_from_form(self) -> ClientProfile | None:
+        if self._current is None:
+            return None
+        prof = self._current
+        prof.server = self._server.text().strip()
+        prof.server_peer_id = self._peer_id.text().strip()
+        prof.sni = self._sni.text().strip()
+        prof.ca_cert = self._ca_cert.text().strip()
+        prof.suite = str(self._suite.currentData() or "768")
+        prof.identity = self._identity.text().strip()
+        prof.routes = backend.parse_csv(self._routes.text())
+        prof.exclude_routes = backend.parse_csv(self._exclude.text())
+        prof.shards = int(self._shards.value())
+        prof.netns = self._netns.isChecked()
+        prof.ifname = self._ifname.text().strip() or "pqpn0"
+        prof.proxy_listen = self._proxy.text().strip() or "127.0.0.1:1080"
+        return prof
+
+    def _refresh_client_peer_id(self) -> None:
+        if self._loading or self._current is None:
+            return
+        self._current.identity = self._identity.text().strip()
+        resolved = self._current.resolved_identity()
+        if resolved is None:
+            self._client_peer.setText("")
+            self._client_peer.setPlaceholderText("No identity key configured")
+            return
+        ok, out = backend.read_peer_id(resolved)
+        self._client_peer.setText(out if ok else f"Unavailable: {out}")
+
+    def _refresh_nm_status(self) -> None:
+        if self._current is None:
+            return
+        con = self._current.nm_connection_name()
+        status = backend.nm_connection_status(con)
+        self._nm_active = status == "active"
+        labels = {
+            "active": f"{con} — Connected",
+            "inactive": f"{con} — Disconnected",
+            "not-registered": f"{con} — Not registered in NetworkManager",
+            "unavailable": "NetworkManager is not running on this system",
+        }
+        self._nm_status.setText(labels.get(status, status))
+        self._nm_toggle_btn.setText("Disconnect" if self._nm_active else "Connect")
+        self._nm_toggle_btn.setEnabled(status in ("active", "inactive"))
+
+    def _on_new_profile(self) -> None:
+        name, ok = QInputDialog.getText(
+            self, "New Client Profile", "Profile name (~/.config/pqpn/<name>.toml):"
+        )
+        name = name.strip()
+        if not ok or not name or "/" in name:
+            return
+        prof = ClientProfile.new_default(name)
+        if not prof.path.exists():
+            prof.save()
+        self._reload_profiles(select_name=name)
+        self._status(f"Created profile `{name}`")
+
+    def _on_delete_profile(self) -> None:
+        if self._current is None:
+            return
+        prof = self._current
+        if prof.path.exists():
+            prof.path.unlink()
+            self._status(f"Deleted {prof.path.name}")
+        self._reload_profiles()
+
+    def _on_save(self) -> bool:
+        prof = self._read_from_form()
+        if prof is None:
+            return False
+        errs = prof.validate()
+        if errs:
+            QMessageBox.warning(self, "Invalid Profile", "\n".join(errs))
+            return False
+        prof.save()
+        self._reload_profiles(select_name=prof.name)
+        self._status(f"Saved {prof.path}")
+        return True
+
+    def _on_check(self) -> None:
+        if not self._on_save():
+            return
+        assert self._current is not None
+        ok, out = backend.check_profile(self._current)
+        if ok:
+            QMessageBox.information(self, "Configuration OK", out)
+        else:
+            QMessageBox.critical(self, "Configuration Error", out)
+
+    def _on_generate_keys(self) -> None:
+        prof = self._read_from_form()
+        if prof is None:
+            return
+        key_dir = prof.path.parent / prof.name
+        if (key_dir / "identity.json").exists():
+            self._status(f"Keys already exist in {key_dir}")
+            return
+        ok, out = backend.generate_keys(key_dir, suite=prof.suite)
+        if ok:
+            self._identity.setText(f"{prof.name}/identity.json")
+            self._refresh_client_peer_id()
+            self._status(f"Generated post-quantum keys in {key_dir}")
+        else:
+            QMessageBox.critical(self, "Keygen Failed", out)
+
+    def _on_copy_authorize(self) -> None:
+        if self._current is None:
+            return
+        resolved = self._current.resolved_identity()
+        if resolved is None:
+            return
+        ok, pid = backend.read_peer_id(resolved)
+        if not ok:
+            self._status(pid)
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(f"pqpn authorize {pid.strip()} --name {self._current.name}")
+        self._status("Copied `pqpn authorize` command to clipboard")
+
+    def _on_nm_sync(self) -> None:
+        if not self._on_save():
+            return
+        assert self._current is not None
+        ok, out = backend.nm_sync_profile(self._current, inline=self._nm_inline.isChecked())
+        self._refresh_nm_status()
+        if ok:
+            self._status(f"Synced {self._current.nm_connection_name()} to NetworkManager")
+        else:
+            QMessageBox.warning(self, "NetworkManager Sync Failed", out)
+
+    def _on_nm_toggle(self) -> None:
+        if self._current is None:
+            return
+        con = self._current.nm_connection_name()
+        ok, out = backend.nm_set_active(con, not self._nm_active)
+        self._refresh_nm_status()
+        if ok:
+            self._status(f"Updated {con}")
+        else:
+            QMessageBox.warning(self, "NetworkManager Error", out)
+
+    def _on_nm_export(self) -> None:
+        if not self._on_save():
+            return
+        assert self._current is not None
+        prof = self._current
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export NetworkManager Keyfile",
+            f"{prof.nm_connection_name()}.nmconnection",
+            "NetworkManager Connections (*.nmconnection);;All Files (*)",
+        )
+        if not path:
+            return
+        ok, out = backend.nm_export_keyfile(
+            prof, Path(path), inline=self._nm_inline.isChecked()
+        )
+        if ok:
+            self._status(f"Exported {path}")
+        else:
+            QMessageBox.warning(self, "Export Failed", out)
+
+
+def main(argv: list[str] | None = None) -> int:
+    app = QApplication(argv if argv is not None else sys.argv)
+    app.setApplicationName("PQPN VPN Editor")
+    app.setDesktopFileName("org.pqpn.Editor")
+    win = PqpnQtWindow()
+    win.show()
+    return int(app.exec())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

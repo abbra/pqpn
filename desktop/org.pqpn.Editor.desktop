@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=PQPN VPN Editor
+GenericName=Post-Quantum VPN Configuration
+Comment=Configure PQPN post-quantum VPN profiles and NetworkManager connections
+Exec=pqpn-editor
+Icon=network-vpn
+Terminal=false
+Categories=Network;Settings;
+Keywords=vpn;pqpn;post-quantum;networkmanager;
+StartupNotify=true

@@ -1,0 +1,483 @@
+"""Standalone GTK4 / Libadwaita configuration editor for PQPN."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, Gtk  # noqa: E402
+
+from . import backend  # noqa: E402
+from .backend import ClientProfile  # noqa: E402
+
+
+class PqpnGtkWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application) -> None:
+        super().__init__(application=app, title="PQPN VPN Editor")
+        self.set_default_size(920, 680)
+
+        self._profiles: list[ClientProfile] = []
+        self._current: ClientProfile | None = None
+        self._loading = False
+        self._nm_active = False
+
+        self._toast_overlay = Adw.ToastOverlay()
+        self.set_content(self._toast_overlay)
+
+        self._split = Adw.NavigationSplitView()
+        self._toast_overlay.set_child(self._split)
+
+        # ── Sidebar: profile list ────────────────────────────────────────
+        sidebar_toolbar = Adw.ToolbarView()
+        sidebar_header = Adw.HeaderBar()
+        add_btn = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="New profile")
+        add_btn.connect("clicked", self._on_new_profile)
+        sidebar_header.pack_start(add_btn)
+
+        del_btn = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Delete profile")
+        del_btn.connect("clicked", self._on_delete_profile)
+        sidebar_header.pack_end(del_btn)
+        sidebar_toolbar.add_top_bar(sidebar_header)
+
+        self._list_box = Gtk.ListBox()
+        self._list_box.add_css_class("navigation-sidebar")
+        self._list_box.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self._list_box.connect("row-selected", self._on_row_selected)
+
+        list_scroll = Gtk.ScrolledWindow(vexpand=True)
+        list_scroll.set_child(self._list_box)
+        sidebar_toolbar.set_content(list_scroll)
+
+        self._split.set_sidebar(Adw.NavigationPage.new(sidebar_toolbar, "Profiles"))
+
+        # ── Content: preferences form ────────────────────────────────────
+        content_toolbar = Adw.ToolbarView()
+        content_header = Adw.HeaderBar()
+
+        self._save_btn = Gtk.Button(label="Save")
+        self._save_btn.add_css_class("suggested-action")
+        self._save_btn.connect("clicked", self._on_save)
+        content_header.pack_end(self._save_btn)
+
+        check_btn = Gtk.Button(label="Check", tooltip_text="Validate with `pqpn connect --check`")
+        check_btn.connect("clicked", self._on_check)
+        content_header.pack_end(check_btn)
+
+        content_toolbar.add_top_bar(content_header)
+
+        prefs = Adw.PreferencesPage()
+        content_toolbar.set_content(prefs)
+
+        # Group 1: Gateway
+        gw_group = Adw.PreferencesGroup(
+            title="Gateway",
+            description="HTTPS/2 post-quantum VPN gateway endpoint and identity pin.",
+        )
+        self._server_row = Adw.EntryRow(title="Gateway (host:port)")
+        self._peer_id_row = Adw.EntryRow(title="Gateway Peer ID (64-hex SHA-256)")
+        self._sni_row = Adw.EntryRow(title="TLS SNI (optional, defaults to gateway host)")
+        self._ca_row = Adw.EntryRow(title="CA Certificate PEM (optional)")
+        ca_browse = Gtk.Button(icon_name="document-open-symbolic", valign=Gtk.Align.CENTER)
+        ca_browse.add_css_class("flat")
+        ca_browse.set_tooltip_text("Browse CA bundle")
+        ca_browse.connect("clicked", lambda *_: self._pick_file("Select CA Certificate", self._ca_row))
+        self._ca_row.add_suffix(ca_browse)
+
+        for r in (self._server_row, self._peer_id_row, self._sni_row, self._ca_row):
+            gw_group.add(r)
+        prefs.add(gw_group)
+
+        # Group 2: Client Identity & Crypto
+        id_group = Adw.PreferencesGroup(
+            title="Client Identity",
+            description="Post-quantum ML-DSA identity key used to authenticate to the gateway.",
+        )
+        self._suite_row = Adw.ComboRow(title="Post-Quantum Cipher Suite")
+        self._suite_row.set_model(
+            Gtk.StringList.new(
+                [
+                    "768 — ML-KEM-768 / ML-DSA-65 / AES-256-GCM",
+                    "1024 — ML-KEM-1024 / ML-DSA-87 / AES-256-GCM",
+                ]
+            )
+        )
+        self._identity_row = Adw.EntryRow(title="Identity Key (identity.json)")
+        self._identity_row.connect("changed", lambda *_: self._refresh_client_peer_id())
+
+        id_browse = Gtk.Button(icon_name="document-open-symbolic", valign=Gtk.Align.CENTER)
+        id_browse.add_css_class("flat")
+        id_browse.set_tooltip_text("Browse identity.json")
+        id_browse.connect(
+            "clicked", lambda *_: self._pick_file("Select identity.json", self._identity_row)
+        )
+        id_gen = Gtk.Button(label="Generate", valign=Gtk.Align.CENTER)
+        id_gen.set_tooltip_text("Generate new post-quantum keys for this profile")
+        id_gen.connect("clicked", self._on_generate_keys)
+        self._identity_row.add_suffix(id_browse)
+        self._identity_row.add_suffix(id_gen)
+
+        self._client_peer_row = Adw.ActionRow(
+            title="Client Peer ID",
+            subtitle="Generate or select identity.json to view",
+        )
+        self._client_peer_row.set_subtitle_selectable(True)
+        copy_btn = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER)
+        copy_btn.add_css_class("flat")
+        copy_btn.set_tooltip_text("Copy `pqpn authorize` command")
+        copy_btn.connect("clicked", self._on_copy_authorize)
+        self._client_peer_row.add_suffix(copy_btn)
+
+        for r in (self._suite_row, self._identity_row, self._client_peer_row):
+            id_group.add(r)
+        prefs.add(id_group)
+
+        # Group 3: Tunnel & Routing
+        route_group = Adw.PreferencesGroup(
+            title="Tunnel &amp; Routing",
+            description="CIDR routes, parallel sharding, and rootless namespace / proxy options.",
+        )
+        self._routes_row = Adw.EntryRow(title="Extra Tunneled Routes (comma-separated CIDRs)")
+        self._exclude_row = Adw.EntryRow(title="Excluded Routes (proxy mode, comma-separated)")
+        self._shards_row = Adw.SpinRow.new_with_range(1, 16, 1)
+        self._shards_row.set_title("Parallel Tunnel Shards")
+        self._shards_row.set_subtitle("Parallel connections for multi-flow L3 throughput (1–16)")
+        self._netns_row = Adw.SwitchRow(
+            title="Rootless L3 Namespace Mode (--netns)",
+            subtitle="Default for CLI `pqpn connect`; NetworkManager always uses a host TUN",
+        )
+        self._ifname_row = Adw.EntryRow(title="TUN Interface Name (--netns)")
+        self._proxy_row = Adw.EntryRow(title="Local SOCKS5 / CONNECT Proxy Address")
+
+        for r in (
+            self._routes_row,
+            self._exclude_row,
+            self._shards_row,
+            self._netns_row,
+            self._ifname_row,
+            self._proxy_row,
+        ):
+            route_group.add(r)
+        prefs.add(route_group)
+
+        # Group 4: NetworkManager integration
+        nm_group = Adw.PreferencesGroup(
+            title="NetworkManager",
+            description="Manage this profile as a native Linux desktop VPN connection.",
+        )
+        self._nm_status_row = Adw.ActionRow(title="Connection Status", subtitle="Checking…")
+        self._nm_toggle_btn = Gtk.Button(label="Connect", valign=Gtk.Align.CENTER)
+        self._nm_toggle_btn.connect("clicked", self._on_nm_toggle)
+        self._nm_status_row.add_suffix(self._nm_toggle_btn)
+
+        self._nm_inline_row = Adw.SwitchRow(
+            title="Store settings inline in NetworkManager",
+            subtitle="Copy values into vpn.data instead of referencing the .toml file",
+        )
+        nm_actions = Adw.ActionRow(
+            title="Synchronize &amp; Export",
+            subtitle="Register with NetworkManager or export a .nmconnection keyfile",
+        )
+        sync_btn = Gtk.Button(label="Sync to NM", valign=Gtk.Align.CENTER)
+        sync_btn.connect("clicked", self._on_nm_sync)
+        export_btn = Gtk.Button(label="Export Keyfile…", valign=Gtk.Align.CENTER)
+        export_btn.connect("clicked", self._on_nm_export)
+        nm_actions.add_suffix(sync_btn)
+        nm_actions.add_suffix(export_btn)
+
+        for r in (self._nm_status_row, self._nm_inline_row, nm_actions):
+            nm_group.add(r)
+        prefs.add(nm_group)
+
+        self._content_page = Adw.NavigationPage.new(content_toolbar, "Profile")
+        self._split.set_content(self._content_page)
+
+        self._reload_profiles()
+
+    def _toast(self, message: str) -> None:
+        self._toast_overlay.add_toast(Adw.Toast.new(message))
+
+    def _reload_profiles(self, select_name: str | None = None) -> None:
+        self._profiles = backend.list_profiles()
+        if not self._profiles:
+            self._profiles = [ClientProfile.new_default("client")]
+
+        while (child := self._list_box.get_first_child()) is not None:
+            self._list_box.remove(child)
+
+        target_row = None
+        for prof in self._profiles:
+            row = Gtk.ListBoxRow()
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            box.set_margin_top(8)
+            box.set_margin_bottom(8)
+            box.set_margin_start(8)
+            box.set_margin_end(8)
+            title = Gtk.Label(label=prof.name, xalign=0)
+            title.add_css_class("heading")
+            sub = Gtk.Label(label=prof.server or "(unconfigured)", xalign=0)
+            sub.add_css_class("dim-label")
+            sub.add_css_class("caption")
+            box.append(title)
+            box.append(sub)
+            row.set_child(box)
+            self._list_box.append(row)
+            if select_name is None or prof.name == select_name:
+                if target_row is None:
+                    target_row = row
+
+        if target_row is None:
+            target_row = self._list_box.get_row_at_index(0)
+        if target_row is not None:
+            self._list_box.select_row(target_row)
+
+    def _on_row_selected(self, _box: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
+        if row is None:
+            return
+        idx = row.get_index()
+        if 0 <= idx < len(self._profiles):
+            self._load_into_form(self._profiles[idx])
+
+    def _load_into_form(self, prof: ClientProfile) -> None:
+        self._loading = True
+        self._current = prof
+        self._content_page.set_title(f"Profile: {prof.name}")
+        self._server_row.set_text(prof.server)
+        self._peer_id_row.set_text(prof.server_peer_id)
+        self._sni_row.set_text(prof.sni)
+        self._ca_row.set_text(prof.ca_cert)
+        self._suite_row.set_selected(1 if prof.suite == "1024" else 0)
+        self._identity_row.set_text(prof.identity)
+        self._routes_row.set_text(", ".join(prof.routes))
+        self._exclude_row.set_text(", ".join(prof.exclude_routes))
+        self._shards_row.set_value(max(1, min(16, prof.shards)))
+        self._netns_row.set_active(prof.netns)
+        self._ifname_row.set_text(prof.ifname or "pqpn0")
+        self._proxy_row.set_text(prof.proxy_listen or "127.0.0.1:1080")
+        self._loading = False
+        self._refresh_client_peer_id()
+        self._refresh_nm_status()
+
+    def _read_from_form(self) -> ClientProfile | None:
+        if self._current is None:
+            return None
+        prof = self._current
+        prof.server = self._server_row.get_text().strip()
+        prof.server_peer_id = self._peer_id_row.get_text().strip()
+        prof.sni = self._sni_row.get_text().strip()
+        prof.ca_cert = self._ca_row.get_text().strip()
+        prof.suite = "1024" if self._suite_row.get_selected() == 1 else "768"
+        prof.identity = self._identity_row.get_text().strip()
+        prof.routes = backend.parse_csv(self._routes_row.get_text())
+        prof.exclude_routes = backend.parse_csv(self._exclude_row.get_text())
+        prof.shards = int(self._shards_row.get_value())
+        prof.netns = self._netns_row.get_active()
+        prof.ifname = self._ifname_row.get_text().strip() or "pqpn0"
+        prof.proxy_listen = self._proxy_row.get_text().strip() or "127.0.0.1:1080"
+        return prof
+
+    def _refresh_client_peer_id(self) -> None:
+        if self._loading or self._current is None:
+            return
+        self._current.identity = self._identity_row.get_text().strip()
+        resolved = self._current.resolved_identity()
+        if resolved is None:
+            self._client_peer_row.set_subtitle("No identity key configured")
+            return
+        ok, out = backend.read_peer_id(resolved)
+        self._client_peer_row.set_subtitle(out if ok else f"Unavailable ({out})")
+
+    def _refresh_nm_status(self) -> None:
+        if self._current is None:
+            return
+        con = self._current.nm_connection_name()
+        status = backend.nm_connection_status(con)
+        self._nm_active = status == "active"
+        labels = {
+            "active": f"{con} — Connected",
+            "inactive": f"{con} — Disconnected",
+            "not-registered": f"{con} — Not registered in NetworkManager",
+            "unavailable": "NetworkManager is not running on this system",
+        }
+        self._nm_status_row.set_subtitle(labels.get(status, status))
+        self._nm_toggle_btn.set_label("Disconnect" if self._nm_active else "Connect")
+        self._nm_toggle_btn.set_sensitive(status in ("active", "inactive"))
+
+    def _pick_file(self, title: str, row: Adw.EntryRow) -> None:
+        dialog = Gtk.FileDialog(title=title)
+
+        def on_done(dlg: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                f = dlg.open_finish(res)
+            except Exception:
+                return
+            if f and f.get_path():
+                row.set_text(f.get_path())
+
+        dialog.open(self, None, on_done)
+
+    def _on_new_profile(self, _btn: Gtk.Button) -> None:
+        dlg = Adw.AlertDialog(
+            heading="New Client Profile",
+            body="Enter a short name (saved under ~/.config/pqpn/<name>.toml):",
+        )
+        entry = Gtk.Entry(placeholder_text="work")
+        dlg.set_extra_child(entry)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("create", "Create")
+        dlg.set_response_appearance("create", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("create")
+
+        def on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp != "create":
+                return
+            name = entry.get_text().strip()
+            if not name or "/" in name:
+                self._toast("Invalid profile name")
+                return
+            prof = ClientProfile.new_default(name)
+            if not prof.path.exists():
+                prof.save()
+            self._reload_profiles(select_name=name)
+            self._toast(f"Created profile `{name}`")
+
+        dlg.connect("response", on_resp)
+        dlg.present(self)
+
+    def _on_delete_profile(self, _btn: Gtk.Button) -> None:
+        if self._current is None:
+            return
+        prof = self._current
+        if prof.path.exists():
+            prof.path.unlink()
+            self._toast(f"Deleted {prof.path.name}")
+        self._reload_profiles()
+
+    def _on_save(self, _btn: Gtk.Button) -> bool:
+        prof = self._read_from_form()
+        if prof is None:
+            return False
+        errs = prof.validate()
+        if errs:
+            self._toast(errs[0])
+            return False
+        prof.save()
+        self._reload_profiles(select_name=prof.name)
+        self._toast(f"Saved {prof.path}")
+        return True
+
+    def _on_check(self, _btn: Gtk.Button) -> None:
+        if not self._on_save(_btn):
+            return
+        assert self._current is not None
+        ok, out = backend.check_profile(self._current)
+        dlg = Adw.AlertDialog(
+            heading="Configuration OK" if ok else "Configuration Error",
+            body=out or ("Valid" if ok else "Validation failed"),
+        )
+        dlg.add_response("ok", "Close")
+        dlg.present(self)
+
+    def _on_generate_keys(self, _btn: Gtk.Button) -> None:
+        prof = self._read_from_form()
+        if prof is None:
+            return
+        key_dir = prof.path.parent / prof.name
+        if (key_dir / "identity.json").exists():
+            self._toast(f"Keys already exist in {key_dir}")
+            return
+        ok, out = backend.generate_keys(key_dir, suite=prof.suite)
+        if ok:
+            self._identity_row.set_text(f"{prof.name}/identity.json")
+            self._refresh_client_peer_id()
+            self._toast(f"Generated post-quantum keys in {key_dir}")
+        else:
+            self._toast(f"Keygen failed: {out}")
+
+    def _on_copy_authorize(self, _btn: Gtk.Button) -> None:
+        if self._current is None:
+            return
+        resolved = self._current.resolved_identity()
+        if resolved is None:
+            self._toast("No identity key configured")
+            return
+        ok, pid = backend.read_peer_id(resolved)
+        if not ok:
+            self._toast(pid)
+            return
+        cmd = f"pqpn authorize {pid.strip()} --name {self._current.name}"
+        display = Gdk.Display.get_default()
+        if display is not None:
+            display.get_clipboard().set(cmd)
+        self._toast("Copied `pqpn authorize` command to clipboard")
+
+    def _on_nm_sync(self, _btn: Gtk.Button) -> None:
+        if not self._on_save(_btn):
+            return
+        assert self._current is not None
+        ok, out = backend.nm_sync_profile(self._current, inline=self._nm_inline_row.get_active())
+        self._refresh_nm_status()
+        self._toast(
+            f"Synced {self._current.nm_connection_name()} to NetworkManager"
+            if ok
+            else f"NetworkManager sync failed: {out.splitlines()[0] if out else 'error'}"
+        )
+
+    def _on_nm_toggle(self, _btn: Gtk.Button) -> None:
+        if self._current is None:
+            return
+        con = self._current.nm_connection_name()
+        ok, out = backend.nm_set_active(con, not self._nm_active)
+        self._refresh_nm_status()
+        self._toast(
+            f"{'Disconnected' if self._nm_active is False else 'Connected'} {con}"
+            if ok
+            else f"Failed: {out.splitlines()[0] if out else 'error'}"
+        )
+
+    def _on_nm_export(self, _btn: Gtk.Button) -> None:
+        if not self._on_save(_btn):
+            return
+        assert self._current is not None
+        prof = self._current
+        dialog = Gtk.FileDialog(
+            title="Export NetworkManager Keyfile",
+            initial_name=f"{prof.nm_connection_name()}.nmconnection",
+        )
+
+        def on_done(dlg: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                f = dlg.save_finish(res)
+            except Exception:
+                return
+            if not f or not f.get_path():
+                return
+            ok, out = backend.nm_export_keyfile(
+                prof, Path(f.get_path()), inline=self._nm_inline_row.get_active()
+            )
+            self._toast(f"Exported {f.get_path()}" if ok else f"Export failed: {out}")
+
+        dialog.save(self, None, on_done)
+
+
+class PqpnGtkApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id="org.pqpn.Editor")
+
+    def do_activate(self) -> None:
+        win = self.props.active_window
+        if not win:
+            win = PqpnGtkWindow(self)
+        win.present()
+
+
+def main(argv: list[str] | None = None) -> int:
+    app = PqpnGtkApp()
+    return int(app.run(argv if argv is not None else sys.argv))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
