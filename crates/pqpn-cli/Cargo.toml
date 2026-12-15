@@ -1,0 +1,23 @@
+[package]
+name = "pqpn-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Unprivileged post-quantum VPN CLI and HTTPS/2 gateway binary"
+
+[[bin]]
+name = "pqpn"
+path = "src/main.rs"
+
+[dependencies]
+pqpn-crypto.workspace = true
+pqpn-proto.workspace = true
+pqpn-transport.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
