@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use pqpn_proto::{SplitAction, SplitTunnelPolicy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, lookup_host};
+use tokio::net::{TcpListener, TcpStream};
 
 use crate::error::{Error, Result};
 use crate::tunnel::TunnelMux;
@@ -100,7 +100,13 @@ impl ProxyServer {
     }
 }
 
-async fn resolve_split_action(target: &str, policy: &SplitTunnelPolicy) -> SplitAction {
+/// Decide how to route `target` without any local DNS lookup.
+///
+/// Only literal IP targets are subject to split-tunnel rules. Hostnames are
+/// always tunneled so the gateway resolves them: resolving locally would leak
+/// queries outside the VPN and let attacker-influenced DNS answers steer
+/// traffic onto the direct path.
+fn resolve_split_action(target: &str, policy: &SplitTunnelPolicy) -> SplitAction {
     if let Ok(sock) = target.parse::<SocketAddr>() {
         return policy.decide(sock.ip());
     }
@@ -110,11 +116,6 @@ async fn resolve_split_action(target: &str, policy: &SplitTunnelPolicy) -> Split
             .parse::<IpAddr>()
     {
         return policy.decide(ip);
-    }
-    if let Ok(mut addrs) = lookup_host(target).await
-        && let Some(first) = addrs.next()
-    {
-        return policy.decide(first.ip());
     }
     SplitAction::Tunnel
 }
@@ -133,7 +134,7 @@ async fn handle_proxy_client(
         negotiate_http_connect(&mut stream, first[0]).await?
     };
 
-    match resolve_split_action(&target, &policy).await {
+    match resolve_split_action(&target, &policy) {
         SplitAction::Block => {
             tracing::debug!(%target, "blocked by local split-tunnel policy");
             return Ok(());
