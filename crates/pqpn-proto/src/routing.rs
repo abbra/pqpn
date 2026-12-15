@@ -460,6 +460,42 @@ pub fn inspect_ip_packet(packet: &[u8]) -> Result<IpPacketMeta> {
     }
 }
 
+/// Stable per-flow hash (FNV-1a over addresses, protocol and, for unfragmented
+/// TCP/UDP, the ports) used to pin every packet of a flow to one tunnel shard
+/// so that a flow is never reordered by parallel connections.
+///
+/// Malformed packets hash to `0`.
+#[must_use]
+pub fn flow_hash(packet: &[u8]) -> u32 {
+    fn fnv(mut h: u32, bytes: &[u8]) -> u32 {
+        for &b in bytes {
+            h ^= u32::from(b);
+            h = h.wrapping_mul(16_777_619);
+        }
+        h
+    }
+    let Ok(meta) = inspect_ip_packet(packet) else {
+        return 0;
+    };
+    let mut h = 2_166_136_261u32;
+    let (l4_off, fragmented) = if packet[0] >> 4 == 4 {
+        h = fnv(h, &packet[12..20]);
+        let frag = u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff != 0;
+        (usize::from(packet[0] & 0x0f) * 4, frag)
+    } else {
+        h = fnv(h, &packet[8..40]);
+        (40, false)
+    };
+    h = fnv(h, &[meta.protocol]);
+    if matches!(meta.protocol, 6 | 17)
+        && !fragmented
+        && let Some(ports) = packet.get(l4_off..l4_off + 4)
+    {
+        h = fnv(h, ports);
+    }
+    h
+}
+
 // ── Gateway Destination ACL & Client Split-Tunneling Policy ─────────────────
 
 /// Access control decision for gateway destinations.
@@ -770,5 +806,42 @@ mod tests {
             policy.decide(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
             SplitAction::Tunnel
         );
+    }
+}
+
+#[cfg(test)]
+mod flow_hash_tests {
+    use super::*;
+
+    fn tcp4(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16) -> Vec<u8> {
+        let mut p = vec![0u8; 40];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&40u16.to_be_bytes());
+        p[9] = 6;
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&dport.to_be_bytes());
+        p
+    }
+
+    #[test]
+    fn same_flow_same_hash_different_flow_differs() {
+        let a = tcp4([10, 0, 0, 2], [10, 0, 0, 3], 40000, 5201);
+        let b = tcp4([10, 0, 0, 2], [10, 0, 0, 3], 40000, 5201);
+        let c = tcp4([10, 0, 0, 2], [10, 0, 0, 3], 40001, 5201);
+        assert_eq!(flow_hash(&a), flow_hash(&b));
+        assert_ne!(flow_hash(&a), flow_hash(&c));
+        assert_eq!(flow_hash(&[1, 2, 3]), 0);
+    }
+
+    #[test]
+    fn flows_spread_across_shards() {
+        let mut buckets = [0u32; 4];
+        for port in 40000..40400u16 {
+            let p = tcp4([10, 0, 0, 2], [10, 0, 0, 3], port, 5201);
+            buckets[(flow_hash(&p) % 4) as usize] += 1;
+        }
+        assert!(buckets.iter().all(|&n| n > 50), "{buckets:?}");
     }
 }

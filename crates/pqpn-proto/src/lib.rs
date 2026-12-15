@@ -13,12 +13,13 @@ mod wire;
 
 pub use error::{Error, Result};
 pub use frame::{
-    ClientFinish, ClientHello, EncryptedFrame, FRAME_HEADER_LEN, FRAME_MAGIC, FrameKind,
-    MAX_FRAME_PAYLOAD, PROTOCOL_VERSION, PlainFrame, ServerHello, SessionId,
+    ClientFinish, ClientHello, EncryptedFrame, FRAME_HEADER_LEN, FRAME_MAGIC, FrameHeader,
+    FrameKind, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION, PlainFrame, ServerHello, SessionId,
+    pack_ip_batch, unpack_ip_batch,
 };
 pub use routing::{
     AclRule, DEFAULT_MTU, DestinationAcl, IpNet, IpPacketMeta, RouteAction, RouteConfig,
-    RoutingTable, SplitAction, SplitTunnelPolicy, inspect_ip_packet,
+    RoutingTable, SplitAction, SplitTunnelPolicy, flow_hash, inspect_ip_packet,
 };
 pub use session::{PeerAuthorizer, Session};
 pub use state::{
@@ -153,6 +154,35 @@ mod tests {
         // Graceful close consumes session
         let closed = client_v1.close();
         assert_eq!(closed.state().final_epoch(), 1);
+    }
+
+    #[test]
+    fn wire_seal_open_matches_frame_api() {
+        let (mut client, mut server) = run_handshake(CipherSuite::MlKem768MlDsa65Aes256Gcm);
+        let msg = PlainFrame {
+            kind: FrameKind::IpPacketBatch,
+            stream_id: 0,
+            payload: vec![0xAB; 9000],
+        };
+        // seal_frame_wire output is byte-identical in structure to seal_frame().to_bytes()
+        let wire = client.seal_frame_wire(&msg).expect("seal wire");
+        let decoded = EncryptedFrame::from_bytes(&wire).expect("legacy decode");
+        assert_eq!(decoded.kind, FrameKind::IpPacketBatch);
+        assert_eq!(decoded.to_bytes().expect("re-encode"), wire);
+        // open_wire accepts it, and rejects a replay and a tampered copy.
+        assert_eq!(server.open_wire(&wire).expect("open wire"), msg);
+        assert!(server.open_wire(&wire).is_err());
+        let mut forged = client.seal_frame_wire(&msg).expect("seal 2");
+        let last = forged.len() - 1;
+        forged[last] ^= 1;
+        assert!(server.open_wire(&forged).is_err());
+        // Frames sealed by the legacy API open through open_wire as well.
+        let legacy = client
+            .seal_frame(&msg)
+            .expect("legacy seal")
+            .to_bytes()
+            .unwrap();
+        assert_eq!(server.open_wire(&legacy).expect("open legacy"), msg);
     }
 
     #[test]

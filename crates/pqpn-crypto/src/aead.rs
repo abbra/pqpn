@@ -67,6 +67,45 @@ impl TrafficKey {
         Ok(out)
     }
 
+    /// Like [`seal`](Self::seal) but appends `ciphertext || tag` to `out`,
+    /// letting callers build a wire buffer (header first) without a second copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::OpenSsl`] if encryption fails; `out` is left unchanged.
+    pub fn seal_into(
+        &self,
+        counter: u64,
+        aad: &[u8],
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let nonce = make_nonce(self.iv_prefix, counter);
+        let mut ctx = AeadEncryptCtx::new(&aes_256_gcm()?, self.key.as_ref(), &nonce, None)?;
+        if !aad.is_empty() {
+            ctx.set_aad(aad)?;
+        }
+        let start = out.len();
+        out.resize(start + plaintext.len() + TAG_LEN, 0);
+        let res = (|| {
+            let buf = &mut out[start..];
+            let n = ctx.update(plaintext, buf)?;
+            let n = n + ctx.finalize(&mut buf[n..])?;
+            ctx.tag(&mut buf[n..n + TAG_LEN])?;
+            Ok(n + TAG_LEN)
+        })();
+        match res {
+            Ok(total) => {
+                out.truncate(start + total);
+                Ok(())
+            }
+            Err(e) => {
+                out.truncate(start);
+                Err(e)
+            }
+        }
+    }
+
     /// Open `sealed` (`ciphertext || tag`) under `counter` and `aad`.
     ///
     /// # Errors

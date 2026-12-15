@@ -24,6 +24,13 @@ pub trait PacketDevice: Send + Sync {
     /// Read the next raw IPv4/IPv6 packet from the OS interface into `buf`.
     fn read_packet(&self, buf: &mut [u8]) -> impl Future<Output = Result<usize>> + Send;
 
+    /// Non-blocking read of an already-queued packet, used to batch several
+    /// packets per wake-up. Returns `None` if nothing is immediately
+    /// available (the default, which disables batching for this device).
+    fn try_read_packet(&self, _buf: &mut [u8]) -> Option<Result<usize>> {
+        None
+    }
+
     /// Write a decrypted raw IPv4/IPv6 packet to the OS interface.
     fn write_packet(&self, packet: &[u8]) -> impl Future<Output = Result<()>> + Send;
 }

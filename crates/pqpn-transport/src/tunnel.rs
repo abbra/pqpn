@@ -4,13 +4,14 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use http::{Method, Request, StatusCode, Uri};
 use pqpn_crypto::{CipherSuite, IdentityKeyPair, PeerId};
 use pqpn_proto::{
     Client, EncryptedFrame, Established, FrameKind, PlainFrame, RouteConfig, ServerHello, Session,
-    SessionId,
+    SessionId, flow_hash, pack_ip_batch, unpack_ip_batch,
 };
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -387,32 +388,11 @@ impl Tunnel<Active> {
     pub fn into_multiplexed(self) -> TunnelMux {
         let session_id = self.state.session.session_id();
         let peer_id = self.state.session.peer_id();
-        let Active {
-            session,
-            reader,
-            writer,
-        } = self.state;
-
-        let session = Arc::new(Mutex::new(session));
-        let (out_tx, out_rx) = mpsc::channel::<PlainFrame>(256);
-        // Pre-sealed frames (rekey acks) that must precede any frame sealed
-        // under the new epoch.
-        let (raw_tx, raw_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (ip_tx, ip_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (ip_tx, ip_rx) = mpsc::channel::<Vec<u8>>(1024);
         let (route_tx, route_rx) = watch::channel::<Option<RouteConfig>>(None);
         let streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-
-        spawn_mux_writer(Arc::clone(&session), writer, out_rx, raw_rx);
-        spawn_mux_reader(
-            session,
-            reader,
-            Arc::clone(&streams),
-            out_tx.clone(),
-            raw_tx,
-            ip_tx,
-            route_tx,
-        );
+        let out_tx = spawn_session_tasks(self.state, Arc::clone(&streams), ip_tx.clone(), route_tx);
 
         TunnelMux {
             session_id,
@@ -420,11 +400,70 @@ impl Tunnel<Active> {
             next_stream_id: Arc::new(AtomicU32::new(1)),
             out_tx,
             streams,
+            ip_tx,
             ip_rx: Arc::new(Mutex::new(Some(ip_rx))),
             route_rx,
+            shards: Arc::new(RwLock::new(Vec::new())),
         }
     }
 }
+
+/// Queue `packets` on one connection as a single (batch) frame.
+async fn send_ip_frame(tx: &mpsc::Sender<PlainFrame>, mut packets: Vec<Vec<u8>>) -> Result<()> {
+    let frame = if packets.len() == 1 {
+        PlainFrame {
+            kind: FrameKind::IpPacket,
+            stream_id: 0,
+            payload: packets.remove(0),
+        }
+    } else {
+        PlainFrame {
+            kind: FrameKind::IpPacketBatch,
+            stream_id: 0,
+            payload: pack_ip_batch(&packets)?,
+        }
+    };
+    tx.send(frame).await.map_err(|_| Error::Closed)
+}
+
+/// Spawn the reader/writer tasks of one authenticated connection and return
+/// the sender used to queue frames on it.
+fn spawn_session_tasks(
+    state: Active,
+    streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>,
+    ip_tx: mpsc::Sender<Vec<u8>>,
+    route_tx: watch::Sender<Option<RouteConfig>>,
+) -> mpsc::Sender<PlainFrame> {
+    let Active {
+        session,
+        reader,
+        writer,
+    } = state;
+    let session = Arc::new(Mutex::new(session));
+    let (out_tx, out_rx) = mpsc::channel::<PlainFrame>(1024);
+    // Pre-sealed frames (rekey acks) that must precede any frame sealed
+    // under the new epoch.
+    let (raw_tx, raw_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    spawn_mux_writer(Arc::clone(&session), writer, out_rx, raw_rx);
+    spawn_mux_reader(
+        session,
+        reader,
+        streams,
+        out_tx.clone(),
+        raw_tx,
+        ip_tx,
+        route_tx,
+    );
+    out_tx
+}
+
+/// Maximum number of queued frames coalesced into a single HTTP/2 write.
+const WRITE_BATCH: usize = 32;
+
+/// Maximum packets / payload bytes packed into one `IpPacketBatch` frame
+/// (the byte budget stays below `MAX_FRAME_PAYLOAD`).
+pub(crate) const IP_BATCH_MAX: usize = 64;
+pub(crate) const IP_BATCH_BYTES: usize = 60_000;
 
 fn spawn_mux_writer(
     session: Arc<Mutex<Session<Client, Established>>>,
@@ -434,7 +473,7 @@ fn spawn_mux_writer(
 ) {
     tokio::spawn(async move {
         loop {
-            let frame = tokio::select! {
+            let first = tokio::select! {
                 biased;
                 raw = raw_rx.recv() => {
                     let Some(raw) = raw else { break };
@@ -449,36 +488,47 @@ fn spawn_mux_writer(
                     None => break,
                 },
             };
-            // Seal and drain queued pre-sealed frames under one lock so a
-            // rekey ack (queued while the lock was held) is always written
-            // before any frame sealed under the new epoch.
-            let (pre, enc) = {
+            // Coalesce already-queued frames so they share one h2 write.
+            let mut frames = vec![first];
+            while frames.len() < WRITE_BATCH {
+                match out_rx.try_recv() {
+                    Ok(f) => frames.push(f),
+                    Err(_) => break,
+                }
+            }
+            // Seal the batch and drain queued pre-sealed frames under one lock
+            // so a rekey ack (queued while the lock was held) is always
+            // written before any frame sealed under the new epoch.
+            let (pre, sealed) = {
                 let mut guard = session.lock().await;
-                let enc = guard.seal_frame(&frame);
+                let sealed: Vec<_> = frames.iter().map(|f| guard.seal_frame_wire(f)).collect();
                 let mut pre = Vec::new();
                 while let Ok(raw) = raw_rx.try_recv() {
                     pre.push(raw);
                 }
-                (pre, enc)
+                (pre, sealed)
             };
-            for raw in pre {
-                if let Err(err) = writer.write_message(&raw).await {
-                    tracing::debug!(error = %err, "tunnel writer stopped");
-                    let _ = writer.finish();
-                    return;
-                }
+            if !pre.is_empty()
+                && let Err(err) = writer.write_messages(&pre).await
+            {
+                tracing::debug!(error = %err, "tunnel writer stopped");
+                let _ = writer.finish();
+                return;
             }
-            match enc.and_then(|f| f.to_bytes()) {
-                Ok(wire) => {
-                    if let Err(err) = writer.write_message(&wire).await {
-                        tracing::debug!(error = %err, "tunnel writer stopped");
-                        break;
+            let mut wires = Vec::with_capacity(sealed.len());
+            for res in sealed {
+                match res {
+                    Ok(wire) => wires.push(wire),
+                    Err(err) => {
+                        tracing::error!(error = %err, "failed to seal outgoing frame");
+                        let _ = writer.finish();
+                        return;
                     }
                 }
-                Err(err) => {
-                    tracing::error!(error = %err, "failed to seal outgoing frame");
-                    break;
-                }
+            }
+            if let Err(err) = writer.write_messages(&wires).await {
+                tracing::debug!(error = %err, "tunnel writer stopped");
+                break;
             }
         }
         let _ = writer.finish();
@@ -496,12 +546,9 @@ fn spawn_mux_reader(
 ) {
     tokio::spawn(async move {
         while let Ok(Some(wire)) = reader.read_message().await {
-            let Ok(enc) = EncryptedFrame::from_bytes(&wire) else {
-                continue;
-            };
             let plain = {
                 let mut guard = session.lock().await;
-                guard.open_frame(&enc)
+                guard.open_wire(&wire)
             };
             let Ok(plain) = plain else {
                 continue;
@@ -509,6 +556,12 @@ fn spawn_mux_reader(
             match plain.kind {
                 FrameKind::IpPacket => {
                     let _ = ip_tx.try_send(plain.payload);
+                }
+                FrameKind::IpPacketBatch => {
+                    for pkt in unpack_ip_batch(&plain.payload) {
+                        let Ok(pkt) = pkt else { break };
+                        let _ = ip_tx.try_send(pkt.to_vec());
+                    }
                 }
                 FrameKind::RouteConfig => {
                     if let Ok(cfg) = RouteConfig::from_bytes(&plain.payload) {
@@ -571,7 +624,10 @@ pub struct TunnelMux {
     next_stream_id: Arc<AtomicU32>,
     out_tx: mpsc::Sender<PlainFrame>,
     streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>,
+    ip_tx: mpsc::Sender<Vec<u8>>,
     ip_rx: Arc<Mutex<Option<mpsc::Receiver<Vec<u8>>>>>,
+    /// Extra data-shard connections (the primary `out_tx` is shard 0).
+    shards: Arc<RwLock<Vec<mpsc::Sender<PlainFrame>>>>,
     route_rx: watch::Receiver<Option<RouteConfig>>,
 }
 
@@ -651,14 +707,72 @@ impl TunnelMux {
     ///
     /// Returns [`Error::Closed`] if the underlying tunnel has shut down.
     pub async fn send_ip_packet(&self, packet: Vec<u8>) -> Result<()> {
-        self.out_tx
+        self.send_ip_packets(vec![packet]).await
+    }
+
+    /// Send several raw L3 packets in one sealed frame (one AEAD operation and
+    /// one queue slot instead of one per packet).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] if the underlying tunnel has shut down, or a
+    /// protocol error if a packet cannot be encoded.
+    pub async fn send_ip_packets(&self, packets: Vec<Vec<u8>>) -> Result<()> {
+        let extra: Vec<mpsc::Sender<PlainFrame>> = self
+            .shards
+            .read()
+            .map_or_else(|_| Vec::new(), |g| g.clone());
+        if extra.is_empty() {
+            return send_ip_frame(&self.out_tx, packets).await;
+        }
+        // Pin each flow to one connection; keep per-flow packet order.
+        let n = extra.len() + 1;
+        let mut groups: Vec<Vec<Vec<u8>>> = vec![Vec::new(); n];
+        for pkt in packets {
+            groups[flow_hash(&pkt) as usize % n].push(pkt);
+        }
+        for (i, group) in groups.into_iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            let tx = if i == 0 { &self.out_tx } else { &extra[i - 1] };
+            send_ip_frame(tx, group).await?;
+        }
+        Ok(())
+    }
+
+    /// Number of data connections carrying L3 traffic (primary plus shards).
+    #[must_use]
+    pub fn shard_count(&self) -> usize {
+        1 + self.shards.read().map_or(0, |g| g.len())
+    }
+
+    /// Add an additional authenticated connection of the *same peer* as a data
+    /// shard: it is bound to this session's virtual IP via
+    /// [`FrameKind::ShardJoin`], and L3 flows are then spread across all
+    /// connections so that TLS, HTTP/2 and sealing work proceed in parallel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] if the new connection is already gone.
+    pub async fn attach_shard(&self, tunnel: Tunnel<Active>) -> Result<()> {
+        let (route_tx, _route_rx) = watch::channel::<Option<RouteConfig>>(None);
+        let out_tx = spawn_session_tasks(
+            tunnel.state,
+            Arc::clone(&self.streams),
+            self.ip_tx.clone(),
+            route_tx,
+        );
+        out_tx
             .send(PlainFrame {
-                kind: FrameKind::IpPacket,
+                kind: FrameKind::ShardJoin,
                 stream_id: 0,
-                payload: packet,
+                payload: self.session_id.as_bytes().to_vec(),
             })
             .await
-            .map_err(|_| Error::Closed)
+            .map_err(|_| Error::Closed)?;
+        self.shards.write().map_err(|_| Error::Closed)?.push(out_tx);
+        Ok(())
     }
 
     /// Take ownership of the incoming decrypted L3 IP packet channel (once).
@@ -689,32 +803,72 @@ impl TunnelMux {
     /// Bridge a platform [`PacketDevice`] (TUN FD, Android `VpnService`, iOS
     /// `NEPacketTunnelProvider`, Wintun, `utun`) bidirectionally to this tunnel.
     ///
+    /// Returns a [`JoinHandle`](tokio::task::JoinHandle) that completes when
+    /// either direction ends (device error or tunnel closed), so callers can
+    /// react to a dead tunnel. Dropping the handle detaches the bridge.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Closed`] if the L3 IP receiver was already taken.
     pub async fn bridge_packet_device<D: PacketDevice + 'static>(
         &self,
         device: Arc<D>,
-    ) -> Result<()> {
+    ) -> Result<tokio::task::JoinHandle<()>> {
         let mut ip_rx = self.take_ip_receiver().await.ok_or(Error::Closed)?;
         let dev_tx = Arc::clone(&device);
         let mux = self.clone();
-        tokio::spawn(async move {
+        let upstream = async move {
             let mut buf = vec![0u8; 65_536];
-            while let Ok(n) = dev_tx.read_packet(&mut buf).await {
-                if n == 0 || mux.send_ip_packet(buf[..n].to_vec()).await.is_err() {
+            let mut batch: Vec<Vec<u8>> = Vec::with_capacity(IP_BATCH_MAX);
+            let mut carry: Option<Vec<u8>> = None;
+            loop {
+                let first = match carry.take() {
+                    Some(p) => p,
+                    None => match dev_tx.read_packet(&mut buf).await {
+                        Ok(n) if n > 0 => buf[..n].to_vec(),
+                        _ => break,
+                    },
+                };
+                let mut bytes = first.len() + 2;
+                batch.push(first);
+                // Drain whatever is already queued in the device so that the
+                // whole burst shares one sealed frame.
+                while batch.len() < IP_BATCH_MAX {
+                    match dev_tx.try_read_packet(&mut buf) {
+                        Some(Ok(n)) if n > 0 => {
+                            let pkt = buf[..n].to_vec();
+                            if bytes + n + 2 > IP_BATCH_BYTES {
+                                carry = Some(pkt);
+                                break;
+                            }
+                            bytes += n + 2;
+                            batch.push(pkt);
+                        }
+                        _ => break,
+                    }
+                }
+                if mux
+                    .send_ip_packets(std::mem::take(&mut batch))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
-        });
-        tokio::spawn(async move {
+        };
+        let downstream = async move {
             while let Some(pkt) = ip_rx.recv().await {
                 if device.write_packet(&pkt).await.is_err() {
                     break;
                 }
             }
-        });
-        Ok(())
+        };
+        Ok(tokio::spawn(async move {
+            tokio::select! {
+                () = upstream => {},
+                () = downstream => {},
+            }
+        }))
     }
 }
 

@@ -10,8 +10,8 @@ use pqpn_crypto::{
 
 use crate::error::{Error, Result};
 use crate::frame::{
-    ClientFinish, ClientHello, EncryptedFrame, FrameKind, MAX_FRAME_PAYLOAD, PlainFrame,
-    ServerHello, SessionId,
+    ClientFinish, ClientHello, EncryptedFrame, FrameHeader, FrameKind, MAX_FRAME_PAYLOAD,
+    PlainFrame, ServerHello, SessionId,
 };
 use crate::state::{
     ActiveKeys, AuthenticatedState, AwaitingFinish, Client, Closed, Established, HelloSent, Init,
@@ -517,6 +517,39 @@ impl<R: Role, S: TrafficState> Session<R, S> {
         })
     }
 
+    /// Seal `frame` directly into canonical wire bytes (header `||`
+    /// ciphertext), avoiding the intermediate [`EncryptedFrame`] copy.
+    /// Equivalent to `seal_frame(frame)?.to_bytes()`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`seal_frame`](Self::seal_frame).
+    pub fn seal_frame_wire(&mut self, frame: &PlainFrame) -> Result<Vec<u8>> {
+        if frame.payload.len() > MAX_FRAME_PAYLOAD {
+            return Err(Error::FrameTooLarge(frame.payload.len()));
+        }
+        let keys = self.state.keys_mut();
+        let counter = keys.send_counter;
+        keys.send_counter = counter
+            .checked_add(1)
+            .ok_or(pqpn_crypto::Error::CounterExhausted)?;
+        let ct_len = u32::try_from(frame.payload.len() + pqpn_crypto::TAG_LEN)
+            .map_err(|_| Error::FrameTooLarge(frame.payload.len()))?;
+        let hdr = EncryptedFrame::header_bytes(
+            frame.kind,
+            keys.epoch,
+            frame.stream_id,
+            counter,
+            keys.session_id,
+            ct_len,
+        );
+        let mut out = Vec::with_capacity(hdr.len() + ct_len as usize);
+        out.extend_from_slice(&hdr);
+        keys.send_key
+            .seal_into(counter, &hdr, &frame.payload, &mut out)?;
+        Ok(out)
+    }
+
     /// Authenticate, anti-replay check, and decrypt an [`EncryptedFrame`].
     ///
     /// Supports both the current epoch and the immediately preceding epoch
@@ -527,12 +560,35 @@ impl<R: Role, S: TrafficState> Session<R, S> {
     /// Returns [`Error::SessionMismatch`], [`Error::UnknownEpoch`], or
     /// [`Error::Crypto`] (including replay or AEAD authentication failure).
     pub fn open_frame(&mut self, frame: &EncryptedFrame) -> Result<PlainFrame> {
+        let hdr = FrameHeader {
+            kind: frame.kind,
+            epoch: frame.epoch,
+            stream_id: frame.stream_id,
+            counter: frame.counter,
+            session_id: frame.session_id,
+        };
+        self.open_parts(&hdr, &frame.ciphertext)
+    }
+
+    /// Parse and open a wire frame in one step without copying the ciphertext.
+    /// Equivalent to `open_frame(&EncryptedFrame::from_bytes(wire)?)`.
+    ///
+    /// # Errors
+    ///
+    /// Parse errors from [`FrameHeader::parse`] plus those of
+    /// [`open_frame`](Self::open_frame).
+    pub fn open_wire(&mut self, wire: &[u8]) -> Result<PlainFrame> {
+        let (hdr, ciphertext) = FrameHeader::parse(wire)?;
+        self.open_parts(&hdr, ciphertext)
+    }
+
+    fn open_parts(&mut self, frame: &FrameHeader, ciphertext: &[u8]) -> Result<PlainFrame> {
         let keys = self.state.keys_mut();
         if frame.session_id != keys.session_id {
             return Err(Error::SessionMismatch);
         }
-        let ct_len = u32::try_from(frame.ciphertext.len())
-            .map_err(|_| Error::FrameTooLarge(frame.ciphertext.len()))?;
+        let ct_len =
+            u32::try_from(ciphertext.len()).map_err(|_| Error::FrameTooLarge(ciphertext.len()))?;
         let aad = EncryptedFrame::header_bytes(
             frame.kind,
             frame.epoch,
@@ -544,14 +600,14 @@ impl<R: Role, S: TrafficState> Session<R, S> {
 
         let payload = if frame.epoch == keys.epoch {
             keys.recv_window.check(frame.counter)?;
-            let pt = keys.recv_key.open(frame.counter, &aad, &frame.ciphertext)?;
+            let pt = keys.recv_key.open(frame.counter, &aad, ciphertext)?;
             keys.recv_window.accept(frame.counter)?;
             pt
         } else if let Some((prev_epoch, prev_key, prev_window)) = &mut keys.prev_recv
             && *prev_epoch == frame.epoch
         {
             prev_window.check(frame.counter)?;
-            let pt = prev_key.open(frame.counter, &aad, &frame.ciphertext)?;
+            let pt = prev_key.open(frame.counter, &aad, ciphertext)?;
             prev_window.accept(frame.counter)?;
             pt
         } else {

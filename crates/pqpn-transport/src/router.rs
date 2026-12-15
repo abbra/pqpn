@@ -1,11 +1,13 @@
 //! Virtual IP address pool and L3 longest-prefix-match peer-to-peer router.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use pqpn_crypto::PeerId;
-use pqpn_proto::{DestinationAcl, IpNet, RouteAction, RoutingTable, SessionId, inspect_ip_packet};
+use pqpn_proto::{
+    DestinationAcl, IpNet, RouteAction, RoutingTable, SessionId, flow_hash, inspect_ip_packet,
+};
 use tokio::sync::{RwLock, mpsc};
 
 /// Thread-safe virtual IPv4 address pool backed by a CIDR subnet.
@@ -133,7 +135,27 @@ pub struct PeerRouteHandle {
     pub assigned_ip: Ipv4Addr,
     /// Channel delivering plaintext L3 packets to be encrypted and sent to this peer.
     pub packet_tx: mpsc::Sender<Vec<u8>>,
+    /// Additional connections ("shards") of the same peer. When non-empty,
+    /// packets are spread over `packet_tx` and these by [`flow_hash`], so each
+    /// flow stays on one connection while flows proceed in parallel.
+    pub shards: Arc<Vec<mpsc::Sender<Vec<u8>>>>,
 }
+
+impl PeerRouteHandle {
+    fn sender_for(&self, packet: &[u8]) -> &mpsc::Sender<Vec<u8>> {
+        if self.shards.is_empty() {
+            return &self.packet_tx;
+        }
+        let n = self.shards.len() + 1;
+        match flow_hash(packet) as usize % n {
+            0 => &self.packet_tx,
+            i => &self.shards[i - 1],
+        }
+    }
+}
+
+/// Maximum additional shard connections per peer.
+pub const MAX_SHARDS: usize = 15;
 
 /// Outcome of routing an L3 IP packet through [`L3Router`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +178,7 @@ pub struct L3Router {
     pool: IpPool,
     acl: DestinationAcl,
     table: RwLock<RoutingTable<PeerRouteHandle>>,
+    by_session: Mutex<HashMap<SessionId, Ipv4Addr>>,
 }
 
 impl L3Router {
@@ -166,6 +189,7 @@ impl L3Router {
             pool: IpPool::new_v4(subnet),
             acl,
             table: RwLock::new(RoutingTable::new()),
+            by_session: Mutex::new(HashMap::new()),
         }
     }
 
@@ -189,6 +213,10 @@ impl L3Router {
 
     /// Allocate a virtual IP for a newly authenticated peer and install its
     /// `/32` host route in the routing table.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal session-map mutex is poisoned.
     pub async fn register_peer(
         &self,
         session_id: SessionId,
@@ -201,18 +229,79 @@ impl L3Router {
             peer_id,
             assigned_ip,
             packet_tx,
+            shards: Arc::new(Vec::new()),
         };
         let mut table = self.table.write().await;
         table.insert(IpNet::host(IpAddr::V4(assigned_ip)), handle);
+        self.by_session
+            .lock()
+            .expect("by_session lock poisoned")
+            .insert(session_id, assigned_ip);
         Some(assigned_ip)
     }
 
+    /// Bind an additional connection (`tx`) of the same authenticated peer to
+    /// the route of its `primary` session. Returns the primary's virtual IP,
+    /// or `None` if the primary is unknown, belongs to a different peer, or
+    /// already has [`MAX_SHARDS`] shards.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal session-map mutex is poisoned.
+    pub async fn attach_shard(
+        &self,
+        primary: SessionId,
+        peer_id: PeerId,
+        tx: mpsc::Sender<Vec<u8>>,
+    ) -> Option<Ipv4Addr> {
+        let ip = *self
+            .by_session
+            .lock()
+            .expect("by_session lock poisoned")
+            .get(&primary)?;
+        let net = IpNet::host(IpAddr::V4(ip));
+        let mut table = self.table.write().await;
+        let mut handle = table.remove(net)?;
+        let ok = handle.peer_id == peer_id && handle.shards.len() < MAX_SHARDS;
+        if ok {
+            let mut shards = (*handle.shards).clone();
+            shards.push(tx);
+            handle.shards = Arc::new(shards);
+        }
+        table.insert(net, handle);
+        ok.then_some(ip)
+    }
+
+    /// Remove a shard connection previously added with [`attach_shard`](Self::attach_shard).
+    pub async fn detach_shard(&self, ip: Ipv4Addr, tx: &mpsc::Sender<Vec<u8>>) {
+        let net = IpNet::host(IpAddr::V4(ip));
+        let mut table = self.table.write().await;
+        if let Some(mut handle) = table.remove(net) {
+            let shards: Vec<_> = handle
+                .shards
+                .iter()
+                .filter(|s| !s.same_channel(tx))
+                .cloned()
+                .collect();
+            handle.shards = Arc::new(shards);
+            table.insert(net, handle);
+        }
+    }
+
     /// Remove a disconnecting peer's route and release its virtual IP.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal session-map mutex is poisoned.
     pub async fn unregister_peer(&self, assigned_ip: Ipv4Addr) {
         {
             let mut table = self.table.write().await;
             let _ = table.remove(IpNet::host(IpAddr::V4(assigned_ip)));
         }
+        self.by_session
+            .lock()
+            .expect("by_session lock poisoned")
+            .retain(|_, ip| *ip != assigned_ip);
         self.pool.release(assigned_ip);
     }
 
@@ -232,7 +321,7 @@ impl L3Router {
             let table = self.table.read().await;
             table
                 .lookup(meta.dst)
-                .map(|(_, h)| (h.session_id, h.packet_tx.clone()))
+                .map(|(_, h)| (h.session_id, h.sender_for(&raw_packet).clone()))
         };
 
         if let Some((dst_session, tx)) = target {
@@ -244,5 +333,104 @@ impl L3Router {
         } else {
             RouteOutcome::NoRoute
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pid(n: u8) -> PeerId {
+        PeerId::from_bytes([n; 32])
+    }
+
+    fn sid(n: u8) -> SessionId {
+        SessionId::from_bytes([n; 16])
+    }
+
+    fn tcp4(src: Ipv4Addr, dst: Ipv4Addr, sport: u16) -> Vec<u8> {
+        let mut p = vec![0u8; 40];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&40u16.to_be_bytes());
+        p[9] = 6;
+        p[12..16].copy_from_slice(&src.octets());
+        p[16..20].copy_from_slice(&dst.octets());
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&5201u16.to_be_bytes());
+        p
+    }
+
+    fn router() -> L3Router {
+        L3Router::new(IpPool::default_subnet(), DestinationAcl::allow_all())
+    }
+
+    #[tokio::test]
+    async fn shards_share_one_ip_and_only_for_same_peer() {
+        let r = router();
+        let (a_tx, _a_rx) = mpsc::channel(8);
+        let (b_tx, mut b_rx) = mpsc::channel(256);
+        let (b2_tx, mut b2_rx) = mpsc::channel(256);
+        let a_ip = r.register_peer(sid(1), pid(1), a_tx).await.unwrap();
+        let b_ip = r.register_peer(sid(2), pid(2), b_tx).await.unwrap();
+
+        // A different peer may not join B's session; unknown sessions fail.
+        let (evil_tx, _evil_rx) = mpsc::channel(8);
+        assert!(
+            r.attach_shard(sid(2), pid(1), evil_tx.clone())
+                .await
+                .is_none()
+        );
+        assert!(r.attach_shard(sid(9), pid(2), evil_tx).await.is_none());
+
+        assert_eq!(
+            r.attach_shard(sid(2), pid(2), b2_tx.clone()).await,
+            Some(b_ip)
+        );
+
+        // Flows to B are pinned per flow, and both connections get traffic.
+        let mut per_flow = std::collections::HashMap::new();
+        for sport in 40000..40200u16 {
+            let pkt = tcp4(a_ip, b_ip, sport);
+            assert!(matches!(
+                r.route_packet(a_ip, pkt.clone()).await,
+                RouteOutcome::DeliveredToPeer(_)
+            ));
+            assert!(matches!(
+                r.route_packet(a_ip, pkt).await,
+                RouteOutcome::DeliveredToPeer(_)
+            ));
+            let on_primary = b_rx.try_recv().is_ok();
+            let on_shard = b2_rx.try_recv().is_ok();
+            assert_ne!(on_primary, on_shard, "each packet goes to exactly one conn");
+            // second packet of the flow lands on the same connection
+            assert_eq!(on_primary, b_rx.try_recv().is_ok());
+            if !on_primary {
+                assert!(b2_rx.try_recv().is_ok());
+            }
+            per_flow.insert(sport, on_primary);
+        }
+        assert!(per_flow.values().any(|&p| p) && per_flow.values().any(|&p| !p));
+
+        // After detaching, everything goes to the primary again.
+        r.detach_shard(b_ip, &b2_tx).await;
+        assert!(matches!(
+            r.route_packet(a_ip, tcp4(a_ip, b_ip, 40001)).await,
+            RouteOutcome::DeliveredToPeer(_)
+        ));
+        assert!(b_rx.try_recv().is_ok());
+        assert!(b2_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn shard_count_is_capped() {
+        let r = router();
+        let (tx, _rx) = mpsc::channel(8);
+        r.register_peer(sid(1), pid(1), tx).await.unwrap();
+        for _ in 0..MAX_SHARDS {
+            let (s, _r) = mpsc::channel(8);
+            assert!(r.attach_shard(sid(1), pid(1), s).await.is_some());
+        }
+        let (s, _r) = mpsc::channel(8);
+        assert!(r.attach_shard(sid(1), pid(1), s).await.is_none());
     }
 }

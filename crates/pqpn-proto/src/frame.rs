@@ -298,6 +298,13 @@ pub enum FrameKind {
     Close = 0x09,
     /// Gateway-pushed virtual IP, DNS, and CIDR route configuration.
     RouteConfig = 0x0A,
+    /// Several raw L3 packets sealed together (see [`pack_ip_batch`]); amortises
+    /// the per-frame AEAD and framing cost of small packets.
+    IpPacketBatch = 0x0B,
+    /// Sent first on an additional connection to bind it to an existing
+    /// session's virtual IP as a data *shard*; payload is the primary
+    /// [`SessionId`] (16 bytes). Only honoured for the same authenticated peer.
+    ShardJoin = 0x0C,
 }
 
 impl FrameKind {
@@ -318,9 +325,58 @@ impl FrameKind {
             0x08 => Ok(Self::RekeyAck),
             0x09 => Ok(Self::Close),
             0x0A => Ok(Self::RouteConfig),
+            0x0B => Ok(Self::IpPacketBatch),
+            0x0C => Ok(Self::ShardJoin),
             _ => Err(Error::Malformed("frame kind")),
         }
     }
+}
+
+/// Concatenate L3 packets into an [`FrameKind::IpPacketBatch`] payload:
+/// `repeat { u16_be length || packet }`.
+///
+/// # Errors
+///
+/// Returns [`Error::Malformed`] if a packet is empty or longer than `u16::MAX`.
+pub fn pack_ip_batch<T: AsRef<[u8]>>(packets: &[T]) -> Result<Vec<u8>> {
+    let total = packets.iter().map(|p| 2 + p.as_ref().len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for packet in packets {
+        let packet = packet.as_ref();
+        let len = u16::try_from(packet.len())
+            .ok()
+            .filter(|&l| l > 0)
+            .ok_or(Error::Malformed("ip batch packet length"))?;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(packet);
+    }
+    Ok(out)
+}
+
+/// Iterate over the packets of an [`FrameKind::IpPacketBatch`] payload.
+///
+/// # Errors
+///
+/// Returns [`Error::Malformed`] (from the iterator) if the payload is truncated.
+pub fn unpack_ip_batch(payload: &[u8]) -> impl Iterator<Item = Result<&[u8]>> {
+    let mut rest = payload;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let Some((hdr, tail)) = rest.split_first_chunk::<2>() else {
+            rest = &[];
+            return Some(Err(Error::Malformed("ip batch truncated")));
+        };
+        let len = usize::from(u16::from_be_bytes(*hdr));
+        if len == 0 || tail.len() < len {
+            rest = &[];
+            return Some(Err(Error::Malformed("ip batch truncated")));
+        }
+        let (packet, tail) = tail.split_at(len);
+        rest = tail;
+        Some(Ok(packet))
+    })
 }
 
 /// Decrypted tunnel frame delivered to or from the application layer.
@@ -332,6 +388,60 @@ pub struct PlainFrame {
     pub stream_id: u32,
     /// Plaintext payload bytes.
     pub payload: Vec<u8>,
+}
+
+/// Parsed fixed header of an [`EncryptedFrame`] (everything but the ciphertext).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameHeader {
+    /// Frame kind (authenticated via AAD).
+    pub kind: FrameKind,
+    /// Key epoch under which the frame was encrypted.
+    pub epoch: u32,
+    /// Logical multiplexed stream identifier.
+    pub stream_id: u32,
+    /// Strictly monotonic per-direction packet counter.
+    pub counter: u64,
+    /// Session identifier this frame belongs to.
+    pub session_id: SessionId,
+}
+
+impl FrameHeader {
+    /// Parse a wire frame into its header and a borrowed ciphertext slice,
+    /// without copying the ciphertext.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Malformed`], [`Error::UnsupportedVersion`], or
+    /// [`Error::FrameTooLarge`].
+    pub fn parse(bytes: &[u8]) -> Result<(Self, &[u8])> {
+        let mut r = Reader::new(bytes, "EncryptedFrame");
+        let magic = r.fixed::<2>()?;
+        if magic != FRAME_MAGIC {
+            return Err(Error::Malformed("frame magic"));
+        }
+        let ver = r.u8()?;
+        if ver != PROTOCOL_VERSION {
+            return Err(Error::UnsupportedVersion(ver));
+        }
+        let kind = FrameKind::from_u8(r.u8()?)?;
+        let epoch = r.u32()?;
+        let stream_id = r.u32()?;
+        let counter = r.u64()?;
+        let session_id = SessionId::from_bytes(r.fixed::<16>()?);
+        let max_ct = MAX_FRAME_PAYLOAD + pqpn_crypto::TAG_LEN;
+        let ciphertext = r.bytes_u32(max_ct)?;
+        r.finish()?;
+        Ok((
+            Self {
+                kind,
+                epoch,
+                stream_id,
+                counter,
+                session_id,
+            },
+            ciphertext,
+        ))
+    }
 }
 
 /// Authenticated and encrypted wire frame ready to send over HTTPS/2.
@@ -428,5 +538,34 @@ impl EncryptedFrame {
             session_id,
             ciphertext,
         })
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    #[test]
+    fn ip_batch_round_trip() {
+        let pkts = [vec![1u8; 20], vec![2u8; 1380], vec![3u8; 40]];
+        let wire = pack_ip_batch(&pkts).unwrap();
+        let got: Vec<_> = unpack_ip_batch(&wire)
+            .map(|r| r.unwrap().to_vec())
+            .collect();
+        assert_eq!(got, pkts);
+    }
+
+    #[test]
+    fn ip_batch_rejects_truncation_and_empty() {
+        assert!(pack_ip_batch(&[Vec::<u8>::new()]).is_err());
+        let mut wire = pack_ip_batch(&[vec![9u8; 10]]).unwrap();
+        wire.pop();
+        assert!(unpack_ip_batch(&wire).any(|r| r.is_err()));
+        assert!(unpack_ip_batch(&[0, 0]).any(|r| r.is_err()));
+    }
+
+    #[test]
+    fn batch_kind_wire_tag() {
+        assert_eq!(FrameKind::from_u8(0x0B).unwrap(), FrameKind::IpPacketBatch);
     }
 }

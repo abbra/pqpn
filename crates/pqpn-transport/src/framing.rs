@@ -32,7 +32,7 @@ impl H2FrameReader {
     ///
     /// Returns [`Error::H2`] on HTTP/2 errors or [`Error::Protocol`] if a
     /// message exceeds [`MAX_H2_MESSAGE_LEN`] or is truncated at EOF.
-    pub async fn read_message(&mut self) -> Result<Option<Vec<u8>>> {
+    pub async fn read_message(&mut self) -> Result<Option<Bytes>> {
         loop {
             if self.buf.len() >= 4 {
                 let len = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]])
@@ -43,7 +43,7 @@ impl H2FrameReader {
                 if self.buf.len() >= 4 + len {
                     let _ = self.buf.split_to(4);
                     let msg = self.buf.split_to(len);
-                    return Ok(Some(msg.to_vec()));
+                    return Ok(Some(msg.freeze()));
                 }
             }
 
@@ -83,14 +83,33 @@ impl H2FrameWriter {
     /// Returns [`Error::Protocol`] if `payload` exceeds [`MAX_H2_MESSAGE_LEN`]
     /// or [`Error::H2`] on send failure.
     pub async fn write_message(&mut self, payload: &[u8]) -> Result<()> {
-        if payload.len() > MAX_H2_MESSAGE_LEN {
-            return Err(Error::Protocol("outgoing h2 message exceeds max length"));
+        self.write_messages(&[payload]).await
+    }
+
+    /// Write several length-prefixed messages coalesced into as few HTTP/2
+    /// `DATA` frames as flow control allows.
+    ///
+    /// Batching amortises the per-frame cost (capacity negotiation, `h2`
+    /// connection-task wakeups, TLS record framing) that dominates when the
+    /// payloads are small L3 packets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] if any payload exceeds [`MAX_H2_MESSAGE_LEN`]
+    /// or [`Error::H2`] on send failure.
+    pub async fn write_messages<T: AsRef<[u8]>>(&mut self, payloads: &[T]) -> Result<()> {
+        let total: usize = payloads.iter().map(|p| 4 + p.as_ref().len()).sum();
+        let mut framed = BytesMut::with_capacity(total);
+        for payload in payloads {
+            let payload = payload.as_ref();
+            if payload.len() > MAX_H2_MESSAGE_LEN {
+                return Err(Error::Protocol("outgoing h2 message exceeds max length"));
+            }
+            let len = u32::try_from(payload.len())
+                .map_err(|_| Error::Protocol("outgoing message too large"))?;
+            framed.put_u32(len);
+            framed.extend_from_slice(payload);
         }
-        let len = u32::try_from(payload.len())
-            .map_err(|_| Error::Protocol("outgoing message too large"))?;
-        let mut framed = BytesMut::with_capacity(4 + payload.len());
-        framed.put_u32(len);
-        framed.extend_from_slice(payload);
         let mut remaining = framed.freeze();
 
         while !remaining.is_empty() {
