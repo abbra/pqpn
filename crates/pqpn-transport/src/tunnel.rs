@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use http::{Method, Request, StatusCode, Uri};
+use bytes::Bytes;
+use http::{Method, Request, StatusCode, Uri, header};
 use pqpn_crypto::{CipherSuite, IdentityKeyPair, PeerId};
 use pqpn_proto::{
     Client, EncryptedFrame, Established, FrameKind, PlainFrame, RouteConfig, ServerHello, Session,
@@ -22,6 +23,7 @@ use tokio_rustls::TlsConnector;
 use crate::dataplane::PacketDevice;
 use crate::error::{Error, Result};
 use crate::framing::{H2FrameReader, H2FrameWriter};
+use crate::kuipa_relay::KUIPA_RELAY_PREFIX;
 use crate::tls::{TlsCertPolicy, client_config};
 
 /// HTTP/2 tunnel endpoint path.
@@ -161,6 +163,171 @@ impl<S: ActiveTunnelState> Tunnel<S> {
     }
 }
 
+/// Reusable client-side HTTPS/2 connection to a PQPN gateway.
+///
+/// Allows executing pre-authentication `kuipa` recovery requests over
+/// `/pqpn/v1/kuipa/...` and then opening `/pqpn/v1/tunnel` on the **exact same
+/// HTTPS/2 connection**, enabling gateway-side fresh-unlock binding.
+#[derive(Clone)]
+pub struct H2Connection {
+    send_req: h2::client::SendRequest<Bytes>,
+    authority: String,
+}
+
+impl fmt::Debug for H2Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("H2Connection")
+            .field("authority", &self.authority)
+            .finish_non_exhaustive()
+    }
+}
+
+impl H2Connection {
+    /// Establish TCP + TLS 1.3 + HTTP/2 to a PQPN gateway.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`], [`Error::Tls`], [`Error::H2`], or [`Error::Protocol`].
+    pub async fn connect_https(
+        addr: &str,
+        server_name: &str,
+        tls_policy: &TlsCertPolicy,
+    ) -> Result<Self> {
+        let tcp = TcpStream::connect(addr).await?;
+        let _ = tcp.set_nodelay(true);
+        let cfg = client_config(tls_policy)?;
+        let connector = TlsConnector::from(cfg);
+        let sni = ServerName::try_from(server_name.to_owned())
+            .map_err(|_| Error::Protocol("invalid TLS server name"))?;
+        let tls_stream = connector.connect(sni, tcp).await?;
+        Self::connect_over_io(tls_stream, server_name).await
+    }
+
+    /// Establish HTTP/2 over any async stream `IO` (TLS stream or duplex).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::H2`] if the HTTP/2 handshake fails.
+    pub async fn connect_over_io<IO>(io: IO, authority: &str) -> Result<Self>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let mut builder = h2::client::Builder::new();
+        builder
+            .initial_window_size(4 * 1024 * 1024)
+            .initial_connection_window_size(8 * 1024 * 1024)
+            .max_frame_size(65_536);
+        let (send_req, conn) = builder.handshake(io).await?;
+        tokio::spawn(async move {
+            if let Err(err) = conn.await {
+                tracing::debug!(error = %err, "h2 client connection ended");
+            }
+        });
+        Ok(Self {
+            send_req,
+            authority: authority.to_owned(),
+        })
+    }
+
+    /// Send a pre-authentication `kuipa` relay request (`POST rec/{kid}` or
+    /// `GET adv`) to `server` through this gateway HTTPS/2 connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::H2`], [`Error::Http`], or [`Error::Protocol`].
+    pub async fn relay_kuipa(
+        &self,
+        method: Method,
+        server: &str,
+        subpath: &str,
+        body: Vec<u8>,
+    ) -> Result<(StatusCode, Option<String>, Vec<u8>)> {
+        let mut send_req = self.send_req.clone().ready().await?;
+        let clean_sub = subpath.trim_start_matches('/');
+        let uri: Uri = format!(
+            "https://{}{KUIPA_RELAY_PREFIX}{server}/{clean_sub}",
+            self.authority
+        )
+        .parse()
+        .map_err(|_| Error::Protocol("invalid kuipa relay URI"))?;
+        let mut req_builder = Request::builder().method(method).uri(uri);
+        if !body.is_empty() {
+            req_builder = req_builder.header(header::CONTENT_TYPE, "application/octet-stream");
+        }
+        let req = req_builder.body(())?;
+
+        let end_of_stream = body.is_empty();
+        let (resp_fut, mut send_stream) = send_req.send_request(req, end_of_stream)?;
+        if !end_of_stream {
+            let mut remaining = Bytes::from(body);
+            while !remaining.is_empty() {
+                send_stream.reserve_capacity(remaining.len());
+                // The server may send an early HTTP/2 error response (403/404/413/429)
+                // and stop reading the request body; break and read `resp_fut`.
+                let Ok(avail) = std::future::poll_fn(|cx| send_stream.poll_capacity(cx))
+                    .await
+                    .ok_or(Error::Closed)
+                    .and_then(|r| r.map_err(Error::from))
+                else {
+                    break;
+                };
+                let chunk = remaining.split_to(avail.min(remaining.len()));
+                let end = remaining.is_empty();
+                if send_stream.send_data(chunk, end).is_err() {
+                    break;
+                }
+            }
+        }
+
+        let response = resp_fut.await?;
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let mut recv = response.into_body();
+        let mut out = Vec::new();
+        while let Some(chunk) = recv.data().await {
+            let chunk = chunk?;
+            let _ = recv.flow_control().release_capacity(chunk.len());
+            out.extend_from_slice(&chunk);
+        }
+        Ok((status, content_type, out))
+    }
+
+    /// Open a bidirectional VPN tunnel stream (`POST /pqpn/v1/tunnel`) on this
+    /// HTTPS/2 connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::H2`], [`Error::Http`], or [`Error::Protocol`].
+    pub async fn open_tunnel(&self) -> Result<Tunnel<H2Ready>> {
+        let mut send_req = self.send_req.clone().ready().await?;
+        let uri: Uri = format!("https://{}{TUNNEL_PATH}", self.authority)
+            .parse()
+            .map_err(|_| Error::Protocol("invalid tunnel URI"))?;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(())?;
+
+        let (resp_fut, send_stream) = send_req.send_request(req, false)?;
+        let response = resp_fut.await?;
+        if response.status() != StatusCode::OK {
+            return Err(Error::Protocol("gateway rejected tunnel HTTP/2 stream"));
+        }
+        let recv_stream = response.into_body();
+        Ok(Tunnel {
+            state: H2Ready {
+                reader: H2FrameReader::new(recv_stream),
+                writer: H2FrameWriter::new(send_stream),
+            },
+        })
+    }
+}
+
 impl Tunnel<Disconnected> {
     /// Create a new disconnected tunnel handle.
     #[must_use]
@@ -182,14 +349,10 @@ impl Tunnel<Disconnected> {
         server_name: &str,
         tls_policy: &TlsCertPolicy,
     ) -> Result<Tunnel<H2Ready>> {
-        let tcp = TcpStream::connect(addr).await?;
-        let _ = tcp.set_nodelay(true);
-        let cfg = client_config(tls_policy)?;
-        let connector = TlsConnector::from(cfg);
-        let sni = ServerName::try_from(server_name.to_owned())
-            .map_err(|_| Error::Protocol("invalid TLS server name"))?;
-        let tls_stream = connector.connect(sni, tcp).await?;
-        self.connect_over_io(tls_stream, server_name).await
+        H2Connection::connect_https(addr, server_name, tls_policy)
+            .await?
+            .open_tunnel()
+            .await
     }
 
     /// Open an HTTP/2 bidirectional tunnel stream over any async stream `IO`
@@ -202,39 +365,10 @@ impl Tunnel<Disconnected> {
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let mut builder = h2::client::Builder::new();
-        builder
-            .initial_window_size(4 * 1024 * 1024)
-            .initial_connection_window_size(8 * 1024 * 1024)
-            .max_frame_size(65_536);
-        let (mut send_req, conn) = builder.handshake(io).await?;
-        tokio::spawn(async move {
-            if let Err(err) = conn.await {
-                tracing::debug!(error = %err, "h2 client connection ended");
-            }
-        });
-
-        let uri: Uri = format!("https://{authority}{TUNNEL_PATH}")
-            .parse()
-            .map_err(|_| Error::Protocol("invalid tunnel URI"))?;
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri(uri)
-            .header("content-type", "application/octet-stream")
-            .body(())?;
-
-        let (resp_fut, send_stream) = send_req.send_request(req, false)?;
-        let response = resp_fut.await?;
-        if response.status() != StatusCode::OK {
-            return Err(Error::Protocol("gateway rejected tunnel HTTP/2 stream"));
-        }
-        let recv_stream = response.into_body();
-        Ok(Tunnel {
-            state: H2Ready {
-                reader: H2FrameReader::new(recv_stream),
-                writer: H2FrameWriter::new(send_stream),
-            },
-        })
+        H2Connection::connect_over_io(io, authority)
+            .await?
+            .open_tunnel()
+            .await
     }
 }
 

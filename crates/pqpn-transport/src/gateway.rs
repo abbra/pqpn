@@ -21,6 +21,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::error::{Error, Result};
 use crate::framing::{H2FrameReader, H2FrameWriter};
+use crate::kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelay, KuipaRelayConfig, UnlockedPrincipals};
 use crate::router::{IpPool, L3Router, RouteOutcome};
 use crate::tls::server_config;
 use crate::tunnel::TUNNEL_PATH;
@@ -53,6 +54,19 @@ const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 type StreamMap = Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>;
 type SharedServerSession = Arc<Mutex<Session<pqpn_proto::Server, pqpn_proto::Established>>>;
+
+/// Per-stream runtime context for an authenticated gateway tunnel session.
+struct TunnelSessionCtx {
+    session_id: SessionId,
+    peer_id: PeerId,
+    assigned_ip: Ipv4Addr,
+    shard_of: Option<Ipv4Addr>,
+    l3_tx: mpsc::Sender<Vec<u8>>,
+    session: SharedServerSession,
+    out_tx: mpsc::Sender<Vec<u8>>,
+    tcp_streams: StreamMap,
+    tcp_budget: Arc<AtomicUsize>,
+}
 
 /// Peer authorization policy for the gateway.
 #[derive(Debug, Clone)]
@@ -148,6 +162,8 @@ pub struct GatewayConfig {
     pub mtu: u16,
     /// Destination ACL enforced on both L3 `IpPacket` and L4 `TcpOpen` traffic.
     pub acl: DestinationAcl,
+    /// Optional pre-authentication `kuipa` recovery relay configuration.
+    pub kuipa_relay: Option<KuipaRelayConfig>,
 }
 
 impl Default for GatewayConfig {
@@ -159,6 +175,7 @@ impl Default for GatewayConfig {
             dns_servers: Vec::new(),
             mtu: DEFAULT_MTU,
             acl: DestinationAcl::default_secure(),
+            kuipa_relay: None,
         }
     }
 }
@@ -173,6 +190,31 @@ pub struct Gateway {
     pushed_routes: Vec<IpNet>,
     dns_servers: Vec<IpAddr>,
     mtu: u16,
+    kuipa_relay: Option<Arc<KuipaRelay>>,
+}
+
+struct ConnectionAuthorizer<'a> {
+    allowlist: &'a PeerAllowlist,
+    kuipa_relay: Option<&'a KuipaRelay>,
+    unlocked: &'a UnlockedPrincipals,
+}
+
+impl PeerAuthorizer for ConnectionAuthorizer<'_> {
+    fn is_authorized(&self, peer_id: PeerId) -> bool {
+        if !self.allowlist.is_authorized(peer_id) {
+            return false;
+        }
+        if let Some(relay) = self.kuipa_relay
+            && !relay.check_fresh_unlock(peer_id, self.unlocked)
+        {
+            tracing::warn!(
+                %peer_id,
+                "rejected peer: fresh kuipa seal unlock required on this connection"
+            );
+            return false;
+        }
+        true
+    }
 }
 
 impl Gateway {
@@ -184,6 +226,12 @@ impl Gateway {
     }
 
     /// Create a new gateway with an explicit [`GatewayConfig`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `config.kuipa_relay` contains an invalid server name or URL.
+    /// Prefer [`try_with_config`](Self::try_with_config) when configuring a
+    /// `kuipa` relay.
     #[must_use]
     pub fn with_config(
         identity: IdentityKeyPair,
@@ -191,8 +239,28 @@ impl Gateway {
         allowlist: PeerAllowlist,
         config: GatewayConfig,
     ) -> Self {
+        Self::try_with_config(identity, kem, allowlist, config).expect("valid gateway config")
+    }
+
+    /// Create a new gateway with an explicit [`GatewayConfig`], returning an
+    /// error if `config.kuipa_relay` has invalid upstream endpoints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] if a `kuipa` relay server name or URL is malformed.
+    pub fn try_with_config(
+        identity: IdentityKeyPair,
+        kem: KemKeyPair,
+        allowlist: PeerAllowlist,
+        config: GatewayConfig,
+    ) -> Result<Self> {
+        let kuipa_relay = config
+            .kuipa_relay
+            .map(KuipaRelay::new)
+            .transpose()?
+            .map(Arc::new);
         let router = Arc::new(L3Router::new(config.subnet, config.acl));
-        Self {
+        Ok(Self {
             identity: Arc::new(identity),
             kem: Arc::new(kem),
             allowlist: Arc::new(allowlist),
@@ -201,7 +269,8 @@ impl Gateway {
             pushed_routes: config.pushed_routes,
             dns_servers: config.dns_servers,
             mtu: config.mtu,
-        }
+            kuipa_relay,
+        })
     }
 
     /// Gateway's ML-DSA [`PeerId`] that clients pin.
@@ -272,7 +341,7 @@ impl Gateway {
                 let _permit = permit;
                 match timeout(CONNECT_TIMEOUT, acceptor.accept(tcp)).await {
                     Ok(Ok(tls)) => {
-                        if let Err(err) = gw.serve_h2_io(tls).await {
+                        if let Err(err) = gw.serve_h2_io_with_remote(tls, remote.ip()).await {
                             tracing::debug!(%remote, error = %err, "h2 connection closed");
                         }
                     }
@@ -297,6 +366,14 @@ impl Gateway {
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.serve_h2_io_with_remote(io, IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
+    }
+
+    async fn serve_h2_io_with_remote<IO>(self: Arc<Self>, io: IO, remote_ip: IpAddr) -> Result<()>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let mut builder = h2::server::Builder::new();
         builder
             .initial_window_size(4 * 1024 * 1024)
@@ -306,8 +383,21 @@ impl Gateway {
         let mut conn = timeout(CONNECT_TIMEOUT, builder.handshake(io))
             .await
             .map_err(|_| Error::Protocol("HTTP/2 handshake timed out"))??;
+        let unlocked = Arc::new(UnlockedPrincipals::default());
         while let Some(res) = conn.accept().await {
             let (req, mut respond) = res?;
+            if req.uri().path().starts_with(KUIPA_RELAY_PREFIX)
+                && let Some(relay) = &self.kuipa_relay
+            {
+                let relay = Arc::clone(relay);
+                let unlocked = Arc::clone(&unlocked);
+                tokio::spawn(async move {
+                    relay
+                        .handle_h2_request(req, respond, remote_ip, unlocked)
+                        .await;
+                });
+                continue;
+            }
             if req.method() != Method::POST || req.uri().path() != TUNNEL_PATH {
                 let resp = Response::builder().status(StatusCode::NOT_FOUND).body(())?;
                 let _ = respond.send_response(resp, true);
@@ -317,8 +407,12 @@ impl Gateway {
             let send_stream = respond.send_response(resp, false)?;
             let recv_stream = req.into_body();
             let gw = Arc::clone(&self);
+            let unlocked = Arc::clone(&unlocked);
             tokio::spawn(async move {
-                if let Err(err) = gw.handle_tunnel_stream(recv_stream, send_stream).await {
+                if let Err(err) = gw
+                    .handle_tunnel_stream(recv_stream, send_stream, unlocked)
+                    .await
+                {
                     tracing::debug!(error = %err, "gateway tunnel stream ended");
                 }
             });
@@ -330,6 +424,7 @@ impl Gateway {
         &self,
         reader: &mut H2FrameReader,
         writer: &mut H2FrameWriter,
+        unlocked: &UnlockedPrincipals,
     ) -> Result<Session<pqpn_proto::Server, pqpn_proto::Established>> {
         let hello_bytes = reader
             .read_message()
@@ -338,10 +433,15 @@ impl Gateway {
         let client_hello = ClientHello::from_bytes(&hello_bytes)?;
         let suite = client_hello.suite;
 
+        let authorizer = ConnectionAuthorizer {
+            allowlist: self.allowlist.as_ref(),
+            kuipa_relay: self.kuipa_relay.as_deref(),
+            unlocked,
+        };
         let (awaiting, server_hello) = Session::new_server().accept_client_hello(
             &self.identity,
             &self.kem,
-            self.allowlist.as_ref(),
+            &authorizer,
             &client_hello,
         )?;
         writer.write_message(&server_hello.to_bytes()?).await?;
@@ -354,17 +454,17 @@ impl Gateway {
         Ok(awaiting.handle_client_finish(&self.kem, &client_finish)?)
     }
 
-    #[expect(clippy::too_many_lines, reason = "linear session lifecycle")]
     async fn handle_tunnel_stream(
         self: Arc<Self>,
         recv_stream: h2::RecvStream,
         send_stream: h2::SendStream<bytes::Bytes>,
+        unlocked: Arc<UnlockedPrincipals>,
     ) -> Result<()> {
         let mut reader = H2FrameReader::new(recv_stream);
         let mut writer = H2FrameWriter::new(send_stream);
         let established = timeout(
             PQ_HANDSHAKE_TIMEOUT,
-            self.handshake_tunnel(&mut reader, &mut writer),
+            self.handshake_tunnel(&mut reader, &mut writer, &unlocked),
         )
         .await
         .map_err(|_| Error::Protocol("PQPN handshake timed out"))??;
@@ -390,98 +490,84 @@ impl Gateway {
         tracing::info!(%session_id, %peer_id, %assigned_ip, "client authenticated");
 
         let session: SharedServerSession = Arc::new(Mutex::new(established));
-        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(1024);
-        let tcp_streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
-        let tcp_budget = Arc::new(AtomicUsize::new(0));
-
-        let write_task = tokio::spawn(async move {
-            let mut batch: Vec<Vec<u8>> = Vec::with_capacity(WRITE_BATCH);
-            while let Some(wire) = out_rx.recv().await {
-                // Coalesce whatever is already queued into one h2 write.
-                batch.push(wire);
-                while batch.len() < WRITE_BATCH {
-                    match out_rx.try_recv() {
-                        Ok(w) => batch.push(w),
-                        Err(_) => break,
-                    }
-                }
-                let res = writer.write_messages(&batch).await;
-                batch.clear();
-                if res.is_err() {
-                    break;
-                }
-            }
-            let _ = writer.finish();
-        });
-
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(1024);
+        let write_task = spawn_frame_writer(writer, out_rx);
         self.push_route_config(assigned_ip, &session, &out_tx)
             .await?;
         let l3_task = spawn_l3_sender(Arc::clone(&session), out_tx.clone(), l3_rx);
 
-        // `assigned_ip` follows the primary session's IP once this connection
-        // joins it as a data shard (see `FrameKind::ShardJoin`).
-        let mut assigned_ip = assigned_ip;
-        let mut shard_of: Option<Ipv4Addr> = None;
-        let loop_result: Result<()> = async {
-            while let Some(wire) = reader.read_message().await? {
-                let plain = {
-                    let mut guard = session.lock().await;
-                    guard.open_wire(&wire)?
-                };
-                if plain.kind == FrameKind::ShardJoin {
-                    let raw: [u8; 16] = plain
-                        .payload
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| Error::Protocol("malformed ShardJoin"))?;
-                    if shard_of.is_some() {
-                        return Err(Error::Protocol("duplicate ShardJoin"));
-                    }
-                    let primary = SessionId::from_bytes(raw);
-                    let ip = self
-                        .router
-                        .attach_shard(primary, peer_id, l3_tx.clone())
-                        .await
-                        .ok_or(Error::Protocol("ShardJoin rejected"))?;
-                    // This connection no longer needs its own address.
-                    self.router.unregister_peer(assigned_ip).await;
-                    assigned_ip = ip;
-                    shard_of = Some(ip);
-                    tracing::info!(%session_id, %primary, %ip, "connection joined as data shard");
-                    continue;
-                }
-                if self
-                    .dispatch_frame(
-                        plain,
-                        session_id,
-                        peer_id,
-                        assigned_ip,
-                        &session,
-                        &out_tx,
-                        &tcp_streams,
-                        &tcp_budget,
-                    )
-                    .await?
-                {
-                    break;
-                }
-            }
-            Ok(())
-        }
-        .await;
+        let mut ctx = TunnelSessionCtx {
+            session_id,
+            peer_id,
+            assigned_ip,
+            shard_of: None,
+            l3_tx,
+            session,
+            out_tx,
+            tcp_streams: Arc::new(Mutex::new(HashMap::new())),
+            tcp_budget: Arc::new(AtomicUsize::new(0)),
+        };
+        let loop_result = self.run_session_loop(&mut reader, &mut ctx).await;
 
         l3_task.abort();
-        tcp_streams.lock().await.clear();
-        drop(out_tx);
+        ctx.tcp_streams.lock().await.clear();
+        drop(ctx.out_tx);
         let _ = write_task.await;
-        if shard_of.is_some() {
-            self.router.detach_shard(assigned_ip, &l3_tx).await;
+        if ctx.shard_of.is_some() {
+            self.router.detach_shard(ctx.assigned_ip, &ctx.l3_tx).await;
         } else {
-            self.router.unregister_peer(assigned_ip).await;
+            self.router.unregister_peer(ctx.assigned_ip).await;
         }
-        self.sessions.remove(session_id).await;
-        tracing::info!(%session_id, %peer_id, %assigned_ip, "client disconnected");
+        self.sessions.remove(ctx.session_id).await;
+        tracing::info!(
+            session_id = %ctx.session_id,
+            peer_id = %ctx.peer_id,
+            assigned_ip = %ctx.assigned_ip,
+            "client disconnected"
+        );
         loop_result
+    }
+
+    async fn run_session_loop(
+        &self,
+        reader: &mut H2FrameReader,
+        ctx: &mut TunnelSessionCtx,
+    ) -> Result<()> {
+        while let Some(wire) = reader.read_message().await? {
+            let plain = {
+                let mut guard = ctx.session.lock().await;
+                guard.open_wire(&wire)?
+            };
+            if plain.kind == FrameKind::ShardJoin {
+                self.handle_shard_join(&plain.payload, ctx).await?;
+                continue;
+            }
+            if self.dispatch_frame(plain, ctx).await? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_shard_join(&self, payload: &[u8], ctx: &mut TunnelSessionCtx) -> Result<()> {
+        let raw: [u8; 16] = payload
+            .try_into()
+            .map_err(|_| Error::Protocol("malformed ShardJoin"))?;
+        if ctx.shard_of.is_some() {
+            return Err(Error::Protocol("duplicate ShardJoin"));
+        }
+        let primary = SessionId::from_bytes(raw);
+        let ip = self
+            .router
+            .attach_shard(primary, ctx.peer_id, ctx.l3_tx.clone())
+            .await
+            .ok_or(Error::Protocol("ShardJoin rejected"))?;
+        // This connection no longer needs its own address.
+        self.router.unregister_peer(ctx.assigned_ip).await;
+        ctx.assigned_ip = ip;
+        ctx.shard_of = Some(ip);
+        tracing::info!(session_id = %ctx.session_id, %primary, %ip, "connection joined as data shard");
+        Ok(())
     }
 
     async fn route_ip(&self, assigned_ip: Ipv4Addr, session_id: SessionId, packet: Vec<u8>) {
@@ -521,80 +607,75 @@ impl Gateway {
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments, reason = "internal frame dispatcher")]
-    async fn dispatch_frame(
-        &self,
-        plain: PlainFrame,
-        session_id: SessionId,
-        peer_id: PeerId,
-        assigned_ip: Ipv4Addr,
-        session: &SharedServerSession,
-        out_tx: &mpsc::Sender<Vec<u8>>,
-        tcp_streams: &StreamMap,
-        tcp_budget: &Arc<AtomicUsize>,
-    ) -> Result<bool> {
+    async fn dispatch_frame(&self, plain: PlainFrame, ctx: &TunnelSessionCtx) -> Result<bool> {
         match plain.kind {
             FrameKind::IpPacket => {
-                self.route_ip(assigned_ip, session_id, plain.payload).await;
+                self.route_ip(ctx.assigned_ip, ctx.session_id, plain.payload)
+                    .await;
             }
             FrameKind::IpPacketBatch => {
                 for pkt in unpack_ip_batch(&plain.payload) {
                     let pkt = pkt?;
-                    self.route_ip(assigned_ip, session_id, pkt.to_vec()).await;
+                    self.route_ip(ctx.assigned_ip, ctx.session_id, pkt.to_vec())
+                        .await;
                 }
             }
             FrameKind::TcpOpen => {
                 let target = String::from_utf8(plain.payload)
                     .map_err(|_| Error::Protocol("invalid TcpOpen target"))?;
-                if tcp_budget.fetch_add(1, Ordering::AcqRel) >= MAX_TCP_STREAMS_PER_SESSION {
-                    tcp_budget.fetch_sub(1, Ordering::AcqRel);
-                    tracing::warn!(%session_id, "per-session TCP stream limit reached");
-                    send_tcp_close(session, plain.stream_id, out_tx).await;
+                if ctx.tcp_budget.fetch_add(1, Ordering::AcqRel) >= MAX_TCP_STREAMS_PER_SESSION {
+                    ctx.tcp_budget.fetch_sub(1, Ordering::AcqRel);
+                    tracing::warn!(session_id = %ctx.session_id, "per-session TCP stream limit reached");
+                    send_tcp_close(&ctx.session, plain.stream_id, &ctx.out_tx).await;
                 } else {
                     spawn_outbound_tcp(
                         plain.stream_id,
                         target,
                         Arc::clone(&self.router),
-                        Arc::clone(session),
-                        out_tx.clone(),
-                        Arc::clone(tcp_streams),
-                        Arc::clone(tcp_budget),
+                        Arc::clone(&ctx.session),
+                        ctx.out_tx.clone(),
+                        Arc::clone(&ctx.tcp_streams),
+                        Arc::clone(&ctx.tcp_budget),
                     );
                 }
             }
             FrameKind::TcpData => {
-                let tx = tcp_streams.lock().await.get(&plain.stream_id).cloned();
+                let tx = ctx.tcp_streams.lock().await.get(&plain.stream_id).cloned();
                 if let Some(tx) = tx {
                     let _ = tx.send(plain.payload).await;
                 }
             }
             FrameKind::TcpClose => {
-                let _ = tcp_streams.lock().await.remove(&plain.stream_id);
+                let _ = ctx.tcp_streams.lock().await.remove(&plain.stream_id);
             }
             FrameKind::RekeyInit => {
                 // Enqueue the ack (sealed under the old epoch) while still
                 // holding the session lock so no frame sealed under the new
                 // epoch can be queued ahead of it.
                 let new_epoch = {
-                    let mut guard = session.lock().await;
+                    let mut guard = ctx.session.lock().await;
                     let ack = guard.respond_rekey(&plain.payload)?;
-                    let _ = out_tx.send(ack.to_bytes()?).await;
+                    let _ = ctx.out_tx.send(ack.to_bytes()?).await;
                     guard.epoch()
                 };
                 self.sessions
                     .insert(
-                        session_id,
+                        ctx.session_id,
                         SessionInfo {
-                            peer_id,
+                            peer_id: ctx.peer_id,
                             epoch: new_epoch,
                         },
                     )
                     .await;
-                tracing::info!(%session_id, epoch = new_epoch, "gateway rotated session epoch");
+                tracing::info!(
+                    session_id = %ctx.session_id,
+                    epoch = new_epoch,
+                    "gateway rotated session epoch"
+                );
             }
             FrameKind::Keepalive => {
                 let pong_wire = {
-                    let mut guard = session.lock().await;
+                    let mut guard = ctx.session.lock().await;
                     guard
                         .seal_frame(&PlainFrame {
                             kind: FrameKind::Keepalive,
@@ -603,7 +684,7 @@ impl Gateway {
                         })?
                         .to_bytes()?
                 };
-                let _ = out_tx.send(pong_wire).await;
+                let _ = ctx.out_tx.send(pong_wire).await;
             }
             FrameKind::Close => return Ok(true),
             FrameKind::UdpDatagram
@@ -613,6 +694,31 @@ impl Gateway {
         }
         Ok(false)
     }
+}
+
+fn spawn_frame_writer(
+    mut writer: H2FrameWriter,
+    mut out_rx: mpsc::Receiver<Vec<u8>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(WRITE_BATCH);
+        while let Some(wire) = out_rx.recv().await {
+            // Coalesce whatever is already queued into one h2 write.
+            batch.push(wire);
+            while batch.len() < WRITE_BATCH {
+                match out_rx.try_recv() {
+                    Ok(w) => batch.push(w),
+                    Err(_) => break,
+                }
+            }
+            let res = writer.write_messages(&batch).await;
+            batch.clear();
+            if res.is_err() {
+                break;
+            }
+        }
+        let _ = writer.finish();
+    })
 }
 
 fn spawn_l3_sender(

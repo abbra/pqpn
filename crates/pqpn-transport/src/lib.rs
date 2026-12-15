@@ -5,6 +5,7 @@ mod dataplane;
 mod error;
 mod framing;
 mod gateway;
+mod kuipa_relay;
 mod router;
 pub mod tls;
 mod tunnel;
@@ -12,11 +13,12 @@ mod tunnel;
 pub use dataplane::{PacketDevice, ProxyServer};
 pub use error::{Error, Result};
 pub use gateway::{Gateway, GatewayConfig, PeerAllowlist, SessionInfo, SessionTable};
+pub use kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelayConfig};
 pub use router::{IpPool, L3Router, PeerRouteHandle, RouteOutcome};
 pub use tls::TlsCertPolicy;
 pub use tunnel::{
-    Active, ActiveTunnelState, Closed, Disconnected, H2Ready, TUNNEL_PATH, Tunnel, TunnelMux,
-    TunnelState,
+    Active, ActiveTunnelState, Closed, Disconnected, H2Connection, H2Ready, TUNNEL_PATH, Tunnel,
+    TunnelMux, TunnelState,
 };
 
 #[cfg(test)]
@@ -329,5 +331,159 @@ mod tests {
 
         proxy_task.abort();
         gw_task.abort();
+    }
+
+    #[tokio::test]
+    async fn kuipa_relay_and_fresh_unlock_binding() {
+        use std::collections::HashMap;
+
+        use http::{Method, StatusCode};
+        use pqpn_proto::encode_test_escrow_request;
+
+        // Start a mock internal kuipad HTTP/1.1 server that validates the path
+        // and echoes a synthetic recovery answer.
+        let mock_kuipad = TcpListener::bind("127.0.0.1:0").await.expect("kuipad");
+        let kuipad_addr = mock_kuipad.local_addr().expect("kuipad addr");
+        let kuipad_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = mock_kuipad.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let resp = if first.starts_with("POST /ipa/ku/rec/kid123 ") {
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.ipa-ku.rec-rsp\r\nContent-Length: 9\r\nConnection: close\r\n\r\nIPVA-MOCK".to_vec()
+                    } else if first.starts_with("GET /ipa/ku/adv ") {
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"adv\":123}".to_vec()
+                    } else {
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    };
+                    let _ = s.write_all(&resp).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let gw_id = IdentityKeyPair::generate(suite.sig()).expect("gw id");
+        let gw_kem = KemKeyPair::generate(suite.kem()).expect("gw kem");
+        let client_id = IdentityKeyPair::generate(suite.sig()).expect("cli id");
+
+        let mut allowed = HashSet::new();
+        allowed.insert(client_id.peer_id());
+        let mut servers = HashMap::new();
+        servers.insert(
+            "ipa1.corp.example".to_owned(),
+            format!("http://{kuipad_addr}"),
+        );
+        let mut peer_principals = HashMap::new();
+        peer_principals.insert(client_id.peer_id(), "alice@CORP.EXAMPLE".to_owned());
+
+        let gw = Arc::new(
+            Gateway::try_with_config(
+                gw_id,
+                gw_kem,
+                PeerAllowlist::AllowSet(allowed),
+                GatewayConfig {
+                    kuipa_relay: Some(KuipaRelayConfig {
+                        servers,
+                        require_fresh_unlock: true,
+                        peer_principals,
+                        max_requests_per_min: 10,
+                        ..KuipaRelayConfig::default()
+                    }),
+                    ..GatewayConfig::default()
+                },
+            )
+            .expect("gateway with relay"),
+        );
+        let gw_peer_id = gw.peer_id();
+
+        // 1. Connecting without a fresh kuipa unlock on this H2 connection must fail.
+        let (c1, s1) = tokio::io::duplex(64 * 1024);
+        let gw1 = Arc::clone(&gw);
+        let t1 = tokio::spawn(async move { gw1.serve_h2_io(s1).await });
+        let conn1 = H2Connection::connect_over_io(c1, "gw.test")
+            .await
+            .expect("h2 1");
+        let err = conn1
+            .open_tunnel()
+            .await
+            .expect("open")
+            .handshake(suite, &client_id, gw_peer_id)
+            .await
+            .expect_err("must reject without fresh kuipa unlock");
+        assert!(
+            matches!(err, Error::H2(_) | Error::Protocol(_) | Error::Proto(_)),
+            "unexpected error: {err}"
+        );
+        t1.abort();
+
+        // 2. Relay guardrails + fresh unlock + same-connection tunnel handshake succeeds.
+        let (c2, s2) = tokio::io::duplex(64 * 1024);
+        let gw2 = Arc::clone(&gw);
+        let t2 = tokio::spawn(async move { gw2.serve_h2_io(s2).await });
+        let conn2 = H2Connection::connect_over_io(c2, "gw.test")
+            .await
+            .expect("h2 2");
+
+        // Unknown server -> 404; forbidden path -> 403; malformed body -> 400.
+        let (st, _, _) = conn2
+            .relay_kuipa(Method::GET, "evil.example", "adv", Vec::new())
+            .await
+            .expect("unknown");
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _, _) = conn2
+            .relay_kuipa(
+                Method::POST,
+                "ipa1.corp.example",
+                "peer/sync",
+                b"x".to_vec(),
+            )
+            .await
+            .expect("forbidden");
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _, _) = conn2
+            .relay_kuipa(
+                Method::POST,
+                "ipa1.corp.example",
+                "rec/kid123",
+                b"not-ipeq".to_vec(),
+            )
+            .await
+            .expect("malformed");
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Public adv fetch succeeds.
+        let (st, _, adv) = conn2
+            .relay_kuipa(Method::GET, "ipa1.corp.example", "adv", Vec::new())
+            .await
+            .expect("adv");
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(adv, b"{\"adv\":123}");
+
+        // Valid EscrowRequest for alice@CORP.EXAMPLE succeeds and unlocks this H2 conn.
+        let req = encode_test_escrow_request("alice@CORP.EXAMPLE", [7; 16], b"kem-ct", None);
+        let (st, ct, rsp) = conn2
+            .relay_kuipa(Method::POST, "ipa1.corp.example", "rec/kid123", req)
+            .await
+            .expect("rec");
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ct.as_deref(), Some("application/vnd.ipa-ku.rec-rsp"));
+        assert_eq!(rsp, b"IPVA-MOCK");
+
+        // Now opening /pqpn/v1/tunnel on the SAME H2 connection succeeds!
+        let active = conn2
+            .open_tunnel()
+            .await
+            .expect("open tunnel")
+            .handshake(suite, &client_id, gw_peer_id)
+            .await
+            .expect("handshake after fresh unlock");
+        assert_eq!(active.peer_id(), gw_peer_id);
+
+        t2.abort();
+        kuipad_task.abort();
     }
 }

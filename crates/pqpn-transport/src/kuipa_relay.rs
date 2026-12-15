@@ -1,0 +1,663 @@
+//! Pre-authentication `kuipa` recovery relay for [`Gateway`](crate::Gateway).
+//!
+//! When a roaming PQPN client cannot reach an internal `kuipad` server prior to
+//! bringing up the VPN, the gateway (which *can* reach `kuipad`) exposes a
+//! strictly allowlisted pre-auth endpoint on the same HTTPS/2 listener:
+//!
+//! - `POST /pqpn/v1/kuipa/{server}/rec/{kid}` → forwards a validated `IPEQ`
+//!   `EscrowRequest` to `{upstream}/ipa/ku/rec/{kid}`.
+//! - `GET  /pqpn/v1/kuipa/{server}/adv`       → forwards a public signed
+//!   advertisement lookup to `{upstream}/ipa/ku/adv`.
+//!
+//! Because `kuipa`'s recovery protocol is end-to-end encrypted and
+//! authenticated independent of TLS, relaying these endpoints never exposes
+//! the client's sealed file, device key, or recovered key share to the gateway.
+//!
+//! When `kuipad` responds `200 OK` to a recovery request, the relay records
+//! `(principal, Instant::now())` on that HTTPS/2 connection so the gateway can
+//! optionally enforce **same-connection fresh-unlock binding** during the
+//! subsequent `/pqpn/v1/tunnel` handshake.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode, header};
+use pqpn_crypto::PeerId;
+use pqpn_proto::{MAX_KUIPA_REQUEST_LEN, inspect_escrow_request, is_safe_segment};
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+
+use crate::error::{Error, Result};
+use crate::tls::{TlsCertPolicy, client_config};
+
+/// URL prefix for the pre-auth `kuipa` relay on the gateway's HTTPS/2 server.
+pub const KUIPA_RELAY_PREFIX: &str = "/pqpn/v1/kuipa/";
+
+/// Maximum response size accepted from an upstream `kuipad` server (256 KiB).
+const MAX_UPSTREAM_RESPONSE_LEN: usize = 256 * 1024;
+/// Maximum tracked client IP buckets in the per-IP rate limiter.
+const MAX_RATE_LIMIT_BUCKETS: usize = 4096;
+
+/// Configuration for the gateway's pre-authentication `kuipa` relay.
+#[derive(Debug, Clone)]
+pub struct KuipaRelayConfig {
+    /// Allowlisted IPA server name → upstream `kuipad` endpoint
+    /// (`https://ipa1.corp.example`, `http://127.0.0.1:8080`, or
+    /// `unix:/run/kuipad/kuipad.sock`).
+    pub servers: HashMap<String, String>,
+    /// Optional PEM CA bundle for verifying upstream `https://` `kuipad`
+    /// servers. When `None`, upstream TLS uses inner-protocol trust (matching
+    /// `kuipa` §10.3).
+    pub ca_cert_pem: Option<Vec<u8>>,
+    /// Per-client-IP request limit per 60-second sliding window (default `30`).
+    pub max_requests_per_min: u32,
+    /// How long a `200 OK` recovery on an HTTPS/2 connection satisfies
+    /// fresh-unlock authorization on that same connection (default `60s`).
+    pub fresh_unlock_ttl: Duration,
+    /// Upstream connect + response timeout (default `15s`).
+    pub upstream_timeout: Duration,
+    /// Require a fresh `200 OK` `kuipa` unlock on the same HTTPS/2 connection
+    /// before admitting a peer to `/pqpn/v1/tunnel`.
+    pub require_fresh_unlock: bool,
+    /// Optional `PeerId → IPA principal` bindings enforced when a peer has a
+    /// binding (or for all peers when `require_fresh_unlock` is `true`).
+    pub peer_principals: HashMap<PeerId, String>,
+}
+
+impl Default for KuipaRelayConfig {
+    fn default() -> Self {
+        Self {
+            servers: HashMap::new(),
+            ca_cert_pem: None,
+            max_requests_per_min: 30,
+            fresh_unlock_ttl: Duration::from_secs(60),
+            upstream_timeout: Duration::from_secs(15),
+            require_fresh_unlock: false,
+            peer_principals: HashMap::new(),
+        }
+    }
+}
+
+/// Per-HTTPS/2-connection record of principals that recently completed a
+/// `200 OK` `kuipa` recovery through this connection.
+#[derive(Debug, Default)]
+pub(crate) struct UnlockedPrincipals {
+    entries: Mutex<HashMap<String, Instant>>,
+}
+
+impl UnlockedPrincipals {
+    pub(crate) fn record(&self, principal: String) {
+        if let Ok(mut map) = self.entries.lock() {
+            map.insert(principal, Instant::now());
+        }
+    }
+
+    pub(crate) fn is_fresh(&self, principal: &str, ttl: Duration) -> bool {
+        self.entries
+            .lock()
+            .ok()
+            .and_then(|map| map.get(principal).copied())
+            .is_some_and(|when| when.elapsed() <= ttl)
+    }
+}
+
+/// Sliding-window per-IP rate limiter for unauthenticated relay traffic.
+struct RateLimiter {
+    max_per_min: usize,
+    buckets: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+}
+
+impl RateLimiter {
+    fn new(max_per_min: u32) -> Self {
+        Self {
+            max_per_min: (max_per_min.max(1)) as usize,
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn allow(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
+        let Ok(mut map) = self.buckets.lock() else {
+            return false;
+        };
+        if map.len() >= MAX_RATE_LIMIT_BUCKETS && !map.contains_key(&ip) {
+            map.retain(|_, q| {
+                while q.front().is_some_and(|&t| t < cutoff) {
+                    let _ = q.pop_front();
+                }
+                !q.is_empty()
+            });
+            if map.len() >= MAX_RATE_LIMIT_BUCKETS {
+                return false;
+            }
+        }
+        let q = map.entry(ip).or_default();
+        while q.front().is_some_and(|&t| t < cutoff) {
+            let _ = q.pop_front();
+        }
+        if q.len() >= self.max_per_min {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+}
+
+/// Parsed upstream target for one allowlisted `kuipad` server.
+#[derive(Debug, Clone)]
+enum UpstreamTarget {
+    Http {
+        host: String,
+        port: u16,
+        base_path: String,
+    },
+    Https {
+        host: String,
+        port: u16,
+        base_path: String,
+    },
+    #[cfg(unix)]
+    Unix {
+        socket_path: String,
+        base_path: String,
+    },
+}
+
+impl UpstreamTarget {
+    fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        #[cfg(unix)]
+        if let Some(path) = trimmed.strip_prefix("unix:") {
+            if path.is_empty() {
+                return Err(Error::Protocol("empty unix: kuipad socket path"));
+            }
+            return Ok(Self::Unix {
+                socket_path: path.to_owned(),
+                base_path: "/ipa/ku".to_owned(),
+            });
+        }
+
+        let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = trimmed.strip_prefix("http://") {
+            (false, r)
+        } else {
+            (true, trimmed)
+        };
+
+        let (authority, path_part) = match rest.split_once('/') {
+            Some((a, p)) => (a, format!("/{}", p.trim_end_matches('/'))),
+            None => (rest, String::new()),
+        };
+        let (host, port) = split_host_port(authority, if is_https { 443 } else { 80 })?;
+        let base_path = if path_part.is_empty() {
+            "/ipa/ku".to_owned()
+        } else if path_part.ends_with("/ipa/ku") {
+            path_part
+        } else {
+            format!("{path_part}/ipa/ku")
+        };
+
+        if is_https {
+            Ok(Self::Https {
+                host,
+                port,
+                base_path,
+            })
+        } else {
+            Ok(Self::Http {
+                host,
+                port,
+                base_path,
+            })
+        }
+    }
+}
+
+fn split_host_port(authority: &str, default_port: u16) -> Result<(String, u16)> {
+    if authority.is_empty() {
+        return Err(Error::Protocol("empty kuipad upstream authority"));
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, after) = rest
+            .split_once(']')
+            .ok_or(Error::Protocol("malformed IPv6 kuipad host"))?;
+        let port = if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>()
+                .map_err(|_| Error::Protocol("invalid kuipad port"))?
+        } else if after.is_empty() {
+            default_port
+        } else {
+            return Err(Error::Protocol("malformed kuipad authority"));
+        };
+        return Ok((host.to_owned(), port));
+    }
+    if let Some((host, p)) = authority.rsplit_once(':') {
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| Error::Protocol("invalid kuipad port"))?;
+        return Ok((host.to_owned(), port));
+    }
+    Ok((authority.to_owned(), default_port))
+}
+
+/// Active pre-auth `kuipa` relay held by [`Gateway`](crate::Gateway).
+pub(crate) struct KuipaRelay {
+    servers: HashMap<String, UpstreamTarget>,
+    tls_policy: TlsCertPolicy,
+    limiter: RateLimiter,
+    upstream_timeout: Duration,
+    fresh_unlock_ttl: Duration,
+    require_fresh_unlock: bool,
+    peer_principals: HashMap<PeerId, String>,
+}
+
+impl KuipaRelay {
+    /// Construct a relay from [`KuipaRelayConfig`], validating upstream URLs.
+    pub(crate) fn new(cfg: KuipaRelayConfig) -> Result<Self> {
+        let mut servers = HashMap::with_capacity(cfg.servers.len());
+        for (name, url) in cfg.servers {
+            if !is_safe_segment(&name) {
+                return Err(Error::Protocol("invalid kuipa server name in allowlist"));
+            }
+            servers.insert(name, UpstreamTarget::parse(&url)?);
+        }
+        let tls_policy = match cfg.ca_cert_pem {
+            Some(pem) => TlsCertPolicy::CaRootsPem(pem),
+            None => TlsCertPolicy::InnerPinOnly,
+        };
+        Ok(Self {
+            servers,
+            tls_policy,
+            limiter: RateLimiter::new(cfg.max_requests_per_min),
+            upstream_timeout: cfg.upstream_timeout,
+            fresh_unlock_ttl: cfg.fresh_unlock_ttl,
+            require_fresh_unlock: cfg.require_fresh_unlock,
+            peer_principals: cfg.peer_principals,
+        })
+    }
+
+    /// Check whether `peer_id` satisfies this gateway's fresh-unlock policy on
+    /// the current HTTPS/2 connection.
+    pub(crate) fn check_fresh_unlock(
+        &self,
+        peer_id: PeerId,
+        unlocked: &UnlockedPrincipals,
+    ) -> bool {
+        match self.peer_principals.get(&peer_id) {
+            Some(principal) => unlocked.is_fresh(principal, self.fresh_unlock_ttl),
+            None => !self.require_fresh_unlock,
+        }
+    }
+
+    /// Handle one HTTP/2 stream targeting `/pqpn/v1/kuipa/...`.
+    pub(crate) async fn handle_h2_request(
+        self: Arc<Self>,
+        req: Request<h2::RecvStream>,
+        mut respond: h2::server::SendResponse<Bytes>,
+        remote_ip: IpAddr,
+        unlocked: Arc<UnlockedPrincipals>,
+    ) {
+        let (status, content_type, body) = self.process(req, remote_ip, &unlocked).await;
+        let mut builder = Response::builder().status(status);
+        if let Some(ct) = content_type {
+            builder = builder.header(header::CONTENT_TYPE, ct);
+        }
+        let Ok(resp) = builder.body(()) else {
+            return;
+        };
+        if body.is_empty() {
+            let _ = respond.send_response(resp, true);
+        } else if let Ok(mut send) = respond.send_response(resp, false) {
+            let _ = send_all_h2(&mut send, Bytes::from(body)).await;
+        }
+    }
+
+    async fn process(
+        &self,
+        req: Request<h2::RecvStream>,
+        remote_ip: IpAddr,
+        unlocked: &UnlockedPrincipals,
+    ) -> (StatusCode, Option<String>, Vec<u8>) {
+        if !self.limiter.allow(remote_ip) {
+            tracing::warn!(%remote_ip, "kuipa relay rate limit exceeded");
+            return (StatusCode::TOO_MANY_REQUESTS, None, Vec::new());
+        }
+
+        let (parts, body_stream) = req.into_parts();
+        let Some(rest) = parts.uri.path().strip_prefix(KUIPA_RELAY_PREFIX) else {
+            return (StatusCode::NOT_FOUND, None, Vec::new());
+        };
+        let Some((server_name, subpath)) = rest.split_once('/') else {
+            return (StatusCode::NOT_FOUND, None, Vec::new());
+        };
+        let Some(upstream) = self.servers.get(server_name) else {
+            tracing::warn!(%remote_ip, server = %server_name, "kuipa relay rejected unknown server");
+            return (StatusCode::NOT_FOUND, None, Vec::new());
+        };
+
+        // Strict endpoint allowlist: only `POST rec/{kid}` and `GET adv`.
+        let method = parts.method;
+        let (upstream_subpath, req_body, principal) = if method == Method::POST
+            && let Some(kid) = subpath.strip_prefix("rec/")
+            && is_safe_segment(kid)
+        {
+            let body = match read_bounded_body(body_stream, MAX_KUIPA_REQUEST_LEN).await {
+                Ok(b) => b,
+                Err(status) => return (status, None, Vec::new()),
+            };
+            let meta = match inspect_escrow_request(&body) {
+                Ok(m) => m,
+                Err(err) => {
+                    tracing::warn!(%remote_ip, error = %err, "rejected malformed kuipa EscrowRequest");
+                    return (StatusCode::BAD_REQUEST, None, Vec::new());
+                }
+            };
+            (format!("/rec/{kid}"), body, Some(meta.principal))
+        } else if method == Method::GET && subpath == "adv" {
+            ("/adv".to_owned(), Vec::new(), None)
+        } else {
+            return (StatusCode::FORBIDDEN, None, Vec::new());
+        };
+
+        let result = timeout(
+            self.upstream_timeout,
+            forward_http1(
+                upstream,
+                &self.tls_policy,
+                &method,
+                &upstream_subpath,
+                &req_body,
+            ),
+        )
+        .await;
+
+        match result {
+            Ok(Ok((status, content_type, body))) => {
+                if status == StatusCode::OK
+                    && let Some(principal) = principal
+                {
+                    tracing::info!(
+                        %remote_ip,
+                        server = %server_name,
+                        %principal,
+                        "kuipa seal recovery succeeded via gateway relay"
+                    );
+                    unlocked.record(principal);
+                }
+                (status, content_type, body)
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(%remote_ip, server = %server_name, error = %err, "kuipa upstream error");
+                (StatusCode::BAD_GATEWAY, None, Vec::new())
+            }
+            Err(_) => {
+                tracing::warn!(%remote_ip, server = %server_name, "kuipa upstream timed out");
+                (StatusCode::GATEWAY_TIMEOUT, None, Vec::new())
+            }
+        }
+    }
+}
+
+async fn read_bounded_body(
+    mut stream: h2::RecvStream,
+    max_len: usize,
+) -> std::result::Result<Vec<u8>, StatusCode> {
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.data().await {
+        let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
+        let _ = stream.flow_control().release_capacity(chunk.len());
+        if out.len().saturating_add(chunk.len()) > max_len {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+async fn send_all_h2(send: &mut h2::SendStream<Bytes>, mut remaining: Bytes) -> Result<()> {
+    while !remaining.is_empty() {
+        send.reserve_capacity(remaining.len());
+        let avail = std::future::poll_fn(|cx| send.poll_capacity(cx))
+            .await
+            .ok_or(Error::Closed)??;
+        let chunk = remaining.split_to(avail.min(remaining.len()));
+        let end = remaining.is_empty();
+        send.send_data(chunk, end)?;
+    }
+    Ok(())
+}
+
+async fn forward_http1(
+    upstream: &UpstreamTarget,
+    tls_policy: &TlsCertPolicy,
+    method: &Method,
+    subpath: &str,
+    body: &[u8],
+) -> Result<(StatusCode, Option<String>, Vec<u8>)> {
+    match upstream {
+        UpstreamTarget::Http {
+            host,
+            port,
+            base_path,
+        } => {
+            let mut io = TcpStream::connect((host.as_str(), *port)).await?;
+            let host_hdr = format!("{host}:{port}");
+            let full_path = format!("{base_path}{subpath}");
+            exchange_http1(&mut io, method, &host_hdr, &full_path, body).await
+        }
+        UpstreamTarget::Https {
+            host,
+            port,
+            base_path,
+        } => {
+            let tcp = TcpStream::connect((host.as_str(), *port)).await?;
+            let cfg = client_config(tls_policy)?;
+            let connector = TlsConnector::from(cfg);
+            let sni = ServerName::try_from(host.clone())
+                .map_err(|_| Error::Protocol("invalid upstream kuipad TLS SNI"))?;
+            let mut io = connector.connect(sni, tcp).await?;
+            let host_hdr = if *port == 443 {
+                host.clone()
+            } else {
+                format!("{host}:{port}")
+            };
+            let full_path = format!("{base_path}{subpath}");
+            exchange_http1(&mut io, method, &host_hdr, &full_path, body).await
+        }
+        #[cfg(unix)]
+        UpstreamTarget::Unix {
+            socket_path,
+            base_path,
+        } => {
+            let mut io = tokio::net::UnixStream::connect(socket_path).await?;
+            let full_path = format!("{base_path}{subpath}");
+            exchange_http1(&mut io, method, "localhost", &full_path, body).await
+        }
+    }
+}
+
+/// Perform a single HTTP/1.1 request/response over `io` (`Connection: close`).
+async fn exchange_http1<IO>(
+    io: &mut IO,
+    method: &Method,
+    host: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<(StatusCode, Option<String>, Vec<u8>)>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if !body.is_empty() {
+        head.push_str("Content-Type: application/octet-stream\r\n");
+    }
+    head.push_str("\r\n");
+    io.write_all(head.as_bytes()).await?;
+    if !body.is_empty() {
+        io.write_all(body).await?;
+    }
+    io.flush().await?;
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = io.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        if raw.len().saturating_add(n) > MAX_UPSTREAM_RESPONSE_LEN + 8192 {
+            return Err(Error::Protocol("kuipad response exceeds max size"));
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
+
+    parse_http1_response(&raw)
+}
+
+fn parse_http1_response(raw: &[u8]) -> Result<(StatusCode, Option<String>, Vec<u8>)> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or(Error::Protocol("malformed HTTP/1.1 response from kuipad"))?;
+    let head = std::str::from_utf8(&raw[..split])
+        .map_err(|_| Error::Protocol("non-UTF8 HTTP/1.1 response headers from kuipad"))?;
+    let body_bytes = &raw[split + 4..];
+
+    let mut lines = head.lines();
+    let status_line = lines
+        .next()
+        .ok_or(Error::Protocol("empty HTTP/1.1 status line"))?;
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or(Error::Protocol("invalid HTTP/1.1 status code"))?;
+    let status = StatusCode::from_u16(code)
+        .map_err(|_| Error::Protocol("out-of-range HTTP/1.1 status code"))?;
+
+    let mut content_type = None;
+    let mut chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("content-type") {
+                content_type = Some(v.to_owned());
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            } else if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.parse().ok();
+            }
+        }
+    }
+
+    let body = if chunked {
+        decode_chunked(body_bytes)?
+    } else if let Some(len) = content_length {
+        if body_bytes.len() < len {
+            return Err(Error::Protocol("truncated kuipad response body"));
+        }
+        body_bytes[..len].to_vec()
+    } else {
+        body_bytes.to_vec()
+    };
+
+    Ok((status, content_type, body))
+}
+
+fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let crlf = data
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or(Error::Protocol("malformed chunked response"))?;
+        let size_str = std::str::from_utf8(&data[..crlf])
+            .map_err(|_| Error::Protocol("non-UTF8 chunk size"))?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| Error::Protocol("invalid chunk size"))?;
+        data = &data[crlf + 2..];
+        if size == 0 {
+            break;
+        }
+        if data.len() < size + 2 || out.len().saturating_add(size) > MAX_UPSTREAM_RESPONSE_LEN {
+            return Err(Error::Protocol("truncated or oversized chunk"));
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[size + 2..];
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_target_normalizes_paths() {
+        match UpstreamTarget::parse("https://ipa1.corp.example").unwrap() {
+            UpstreamTarget::Https {
+                host,
+                port,
+                base_path,
+            } => {
+                assert_eq!(host, "ipa1.corp.example");
+                assert_eq!(port, 443);
+                assert_eq!(base_path, "/ipa/ku");
+            }
+            _ => panic!("expected https"),
+        }
+        match UpstreamTarget::parse("http://127.0.0.1:8080/ipa/ku/").unwrap() {
+            UpstreamTarget::Http {
+                host,
+                port,
+                base_path,
+            } => {
+                assert_eq!(host, "127.0.0.1");
+                assert_eq!(port, 8080);
+                assert_eq!(base_path, "/ipa/ku");
+            }
+            _ => panic!("expected http"),
+        }
+    }
+
+    #[test]
+    fn http1_parser_handles_fixed_and_chunked() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.ipa-ku.rec-rsp\r\nContent-Length: 5\r\n\r\nhello";
+        let (st, ct, body) = parse_http1_response(raw).unwrap();
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ct.as_deref(), Some("application/vnd.ipa-ku.rec-rsp"));
+        assert_eq!(body, b"hello");
+
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+        let (_, _, body) = parse_http1_response(chunked).unwrap();
+        assert_eq!(body, b"abcde");
+    }
+
+    #[test]
+    fn rate_limiter_blocks_bursts() {
+        let rl = RateLimiter::new(2);
+        let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        assert!(rl.allow(ip));
+        assert!(rl.allow(ip));
+        assert!(!rl.allow(ip));
+    }
+}
