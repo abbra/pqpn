@@ -19,5 +19,12 @@ http.workspace = true
 bytes.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "transport"
+harness = false
+
 [lints]
 workspace = true
