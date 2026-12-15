@@ -2,6 +2,8 @@
 
 mod config;
 mod init;
+#[cfg(target_os = "linux")]
+mod nm;
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -64,6 +66,10 @@ enum Command {
     Server(ServerArgs),
     /// Connect to a gateway (local SOCKS5/CONNECT proxy, or `--netns` rootless L3 mode).
     Connect(ConnectArgs),
+    /// Manage Linux desktop `NetworkManager` VPN integration (`nm install|add|keyfile|list|remove`).
+    #[cfg(target_os = "linux")]
+    #[command(subcommand)]
+    Nm(nm::NmCommand),
     /// Print a shell completion script.
     Completions {
         /// Target shell.
@@ -771,6 +777,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
             run_connect(settings).await?;
         }
+        #[cfg(target_os = "linux")]
+        Command::Nm(cmd) => nm::nm_command(cmd).await?,
         Command::Completions { shell } => {
             clap_complete::generate(shell, &mut Cli::command(), "pqpn", &mut std::io::stdout());
         }
@@ -788,6 +796,16 @@ fn main() -> ExitCode {
             Ok(code) => ExitCode::from(code),
             Err(_) => ExitCode::FAILURE,
         };
+    }
+    // When invoked via `/usr/libexec/nm-pqpn-service`, act as the NetworkManager
+    // VPN D-Bus service directly.
+    #[cfg(target_os = "linux")]
+    if argv
+        .first()
+        .and_then(|a| Path::new(a).file_name())
+        .is_some_and(|n| n == "nm-pqpn-service")
+    {
+        return nm::service_main(&argv[1..]);
     }
     match tokio::runtime::Runtime::new() {
         Ok(rt) => rt.block_on(async_main()),

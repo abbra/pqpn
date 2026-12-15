@@ -1,0 +1,990 @@
+//! `NetworkManager` VPN plugin service (`nm-pqpn-service`) and CLI helpers.
+//!
+//! `NetworkManager` starts this program (as root) when a `pqpn` VPN connection
+//! is activated and drives it over D-Bus via
+//! `org.freedesktop.NetworkManager.VPN.Plugin`. The service:
+//!
+//! 1. translates the connection's `vpn.data` into the same settings used by
+//!    `pqpn connect` (either referencing a `config=<profile.toml>` or inline
+//!    `gateway`, `server-peer-id`, `identity`, `sni`, `ca-cert`, `suite`,
+//!    `shards`, `routes`),
+//! 2. establishes the post-quantum tunnel (`NetworkManager` installs the host
+//!    route to `gateway` via the underlying interface so the tunnel's own
+//!    traffic never loops),
+//! 3. creates a TUN device in the host network namespace and bridges it to the
+//!    tunnel,
+//! 4. reports `tundev`, the assigned IPv4 address, routes, DNS and MTU back via
+//!    the `Config` and `Ip4Config` signals so `NetworkManager` owns addressing,
+//!    routing, DNS and desktop UI status.
+//!
+//! Root (or `CAP_NET_ADMIN`) is required for the host TUN device; this path
+//! complements the unprivileged `--netns` mode.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::Parser;
+use pqpn_proto::IpNet;
+use tokio::sync::Mutex;
+use zbus::fdo;
+use zbus::object_server::SignalEmitter;
+use zbus::zvariant::{OwnedValue, Value};
+
+use crate::config::SuiteArg;
+use crate::{CliError, ConnectArgs, ConnectSettings, Established, open_session, resolve_connect};
+
+/// Object path every `NetworkManager` VPN plugin exports.
+const PLUGIN_PATH: &str = "/org/freedesktop/NetworkManager/VPN/Plugin";
+/// Default D-Bus service name (overridden by `--bus-name`).
+const DEFAULT_BUS_NAME: &str = "org.freedesktop.NetworkManager.pqpn";
+
+/// `NMVpnServiceState`.
+mod state {
+    pub const INIT: u32 = 1;
+    pub const STARTING: u32 = 3;
+    pub const STARTED: u32 = 4;
+    pub const STOPPING: u32 = 5;
+    pub const STOPPED: u32 = 6;
+}
+
+/// `NMVpnPluginFailure`.
+mod failure {
+    pub const CONNECT_FAILED: u32 = 1;
+}
+
+type Setting = HashMap<String, OwnedValue>;
+type Connection = HashMap<String, Setting>;
+
+/// Aborts a spawned task when dropped so cancelling the activation task
+/// immediately closes the TUN device and tears down the interface.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    state: u32,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+struct Plugin {
+    inner: Arc<Mutex<Inner>>,
+    conn: zbus::Connection,
+    persist: bool,
+}
+
+impl Plugin {
+    fn emitter(&self) -> zbus::Result<SignalEmitter<'static>> {
+        SignalEmitter::new(&self.conn, PLUGIN_PATH)
+    }
+}
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.VPN.Plugin")]
+#[allow(clippy::needless_pass_by_value)]
+impl Plugin {
+    async fn connect(&self, connection: Connection) -> fdo::Result<()> {
+        self.start(&connection).await
+    }
+
+    async fn connect_interactive(
+        &self,
+        connection: Connection,
+        details: HashMap<String, OwnedValue>,
+    ) -> fdo::Result<()> {
+        let _ = details;
+        self.start(&connection).await
+    }
+
+    /// No secrets are needed: identity keys are files, not interactive passwords.
+    #[allow(clippy::unused_self)]
+    fn need_secrets(&self, connection: Connection) -> String {
+        let _ = connection;
+        String::new()
+    }
+
+    #[allow(clippy::unused_self)]
+    fn new_secrets(&self, connection: Connection) {
+        let _ = connection;
+    }
+
+    async fn disconnect(&self) -> fdo::Result<()> {
+        tracing::info!("NetworkManager requested disconnect");
+        self.set_state(state::STOPPING).await;
+        let task = self.inner.lock().await.task.take();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+        self.set_state(state::STOPPED).await;
+        if !self.persist {
+            schedule_exit(0);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::unused_self)]
+    fn set_config(&self, config: HashMap<String, OwnedValue>) {
+        let _ = config;
+    }
+
+    #[allow(clippy::unused_self)]
+    fn set_ip4_config(&self, config: HashMap<String, OwnedValue>) {
+        let _ = config;
+    }
+
+    #[allow(clippy::unused_self)]
+    fn set_ip6_config(&self, config: HashMap<String, OwnedValue>) {
+        let _ = config;
+    }
+
+    #[allow(clippy::unused_self)]
+    fn set_failure(&self, reason: &str) {
+        tracing::warn!(%reason, "NetworkManager reported failure");
+    }
+
+    #[zbus(property)]
+    async fn state(&self) -> u32 {
+        self.inner.lock().await.state
+    }
+
+    #[zbus(signal, name = "StateChanged")]
+    async fn emit_state_changed(emitter: &SignalEmitter<'_>, state: u32) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn config(
+        emitter: &SignalEmitter<'_>,
+        config: HashMap<&str, Value<'_>>,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn ip4_config(
+        emitter: &SignalEmitter<'_>,
+        config: HashMap<&str, Value<'_>>,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn failure(emitter: &SignalEmitter<'_>, reason: u32) -> zbus::Result<()>;
+}
+
+impl Plugin {
+    async fn set_state(&self, new: u32) {
+        self.inner.lock().await.state = new;
+        if let Ok(e) = self.emitter() {
+            let _ = Self::emit_state_changed(&e, new).await;
+            let _ = self.state_changed(&e).await;
+        }
+    }
+
+    /// Validate the request synchronously (so `NetworkManager` gets an
+    /// immediate error for bad settings), then run the tunnel in the background.
+    async fn start(&self, connection: &Connection) -> fdo::Result<()> {
+        let mut inner = self.inner.lock().await;
+        if inner.task.is_some() {
+            return Err(fdo::Error::Failed("a connection is already active".into()));
+        }
+        let settings = settings_from_connection(connection)
+            .map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
+        inner.state = state::STARTING;
+        let shared = Arc::clone(&self.inner);
+        let conn = self.conn.clone();
+        let persist = self.persist;
+        inner.task = Some(tokio::spawn(async move {
+            let emitter = match SignalEmitter::new(&conn, PLUGIN_PATH) {
+                Ok(e) => e,
+                Err(err) => {
+                    tracing::error!(%err, "cannot create signal emitter");
+                    let mut guard = shared.lock().await;
+                    guard.state = state::STOPPED;
+                    guard.task = None;
+                    return;
+                }
+            };
+            let _ = Plugin::emit_state_changed(&emitter, state::STARTING).await;
+            if let Err(err) = run_tunnel(&emitter, &shared, settings).await {
+                tracing::error!(error = %err, "tunnel failed");
+                {
+                    let mut guard = shared.lock().await;
+                    guard.state = state::STOPPED;
+                    guard.task = None;
+                }
+                let _ = Plugin::failure(&emitter, failure::CONNECT_FAILED).await;
+                let _ = Plugin::emit_state_changed(&emitter, state::STOPPED).await;
+                if !persist {
+                    schedule_exit(1);
+                }
+            }
+        }));
+        Ok(())
+    }
+}
+
+/// Exit shortly after returning from the current D-Bus call.
+fn schedule_exit(code: i32) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        std::process::exit(code);
+    });
+}
+
+/// Convert an IPv4 address to the network-byte-order `u32` expected by
+/// `NetworkManager`'s D-Bus API.
+fn ne(ip: Ipv4Addr) -> u32 {
+    u32::from_ne_bytes(ip.octets())
+}
+
+async fn resolve_gateway_v4(server: &str) -> Result<Ipv4Addr, CliError> {
+    tokio::net::lookup_host(server)
+        .await
+        .map_err(|e| format!("cannot resolve {server}: {e}"))?
+        .find_map(|a| match a.ip() {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        })
+        .ok_or_else(|| {
+            format!("{server} has no IPv4 address (IPv6 gateways are not supported yet)").into()
+        })
+}
+
+/// The body of an activation: connect, create the TUN, report, then pump
+/// packets until the tunnel dies or `Disconnect()` aborts this task.
+async fn run_tunnel(
+    emitter: &SignalEmitter<'_>,
+    shared: &Arc<Mutex<Inner>>,
+    settings: ConnectSettings,
+) -> Result<(), CliError> {
+    let gateway_ip = resolve_gateway_v4(&settings.server).await?;
+    let Established { mux, route } = open_session(&settings, settings.shards).await?;
+    let address = route
+        .assigned_ipv4
+        .ok_or("gateway did not assign an IPv4 address")?;
+
+    let (fd, tundev) = pqpn_tun::open_tun("pqpn%d")
+        .map_err(|e| format!("cannot create TUN device (is the service running as root?): {e}"))?;
+    let device = pqpn_tun::TunDevice::new(fd)?;
+    let mut bridge = AbortOnDrop(mux.bridge_packet_device(Arc::new(device)).await?);
+
+    let mut v4_routes: Vec<Vec<u32>> = Vec::new();
+    let mut default_route = false;
+    for net in route.routes.iter().chain(&settings.routes) {
+        match *net {
+            IpNet::V4 {
+                network: _,
+                prefix_len: 0,
+            } => {
+                default_route = true;
+            }
+            IpNet::V4 {
+                network,
+                prefix_len,
+            } => v4_routes.push(vec![ne(network), u32::from(prefix_len), 0, 0]),
+            IpNet::V6 { .. } => tracing::warn!(%net, "skipping IPv6 route"),
+        }
+    }
+    let dns: Vec<u32> = route
+        .dns_servers
+        .iter()
+        .filter_map(|d| match d {
+            IpAddr::V4(v4) => Some(ne(*v4)),
+            IpAddr::V6(_) => None,
+        })
+        .collect();
+
+    let mut config: HashMap<&str, Value<'_>> = HashMap::new();
+    config.insert("tundev", Value::from(tundev.clone()));
+    config.insert("gateway", Value::from(ne(gateway_ip)));
+    config.insert("mtu", Value::from(u32::from(route.mtu)));
+    config.insert("has-ip4", Value::from(true));
+    config.insert("has-ip6", Value::from(false));
+    Plugin::config(emitter, config).await?;
+
+    let mut ip4: HashMap<&str, Value<'_>> = HashMap::new();
+    ip4.insert("address", Value::from(ne(address)));
+    ip4.insert("prefix", Value::from(32u32));
+    ip4.insert("mtu", Value::from(u32::from(route.mtu)));
+    ip4.insert("never-default", Value::from(!default_route));
+    if !dns.is_empty() {
+        ip4.insert("dns", Value::from(dns));
+    }
+    if !v4_routes.is_empty() {
+        ip4.insert("routes", Value::from(v4_routes));
+    }
+    Plugin::ip4_config(emitter, ip4).await?;
+    shared.lock().await.state = state::STARTED;
+    Plugin::emit_state_changed(emitter, state::STARTED).await?;
+    tracing::info!(%tundev, %address, "VPN started");
+
+    // Runs until the tunnel or TUN device fails (a disconnect aborts this task
+    // and drops `bridge`, immediately closing the TUN fd).
+    let _ = (&mut bridge.0).await;
+    Err("tunnel to the gateway closed".into())
+}
+
+/// Translate `NetworkManager` `vpn.data` into the arguments of `pqpn connect`
+/// and resolve them with the same code path (profile file, defaults, checks).
+///
+/// Recognised keys: `config` (path of a pqpn profile), `gateway`, `sni`,
+/// `server-peer-id`, `identity`, `ca-cert`, `suite`, `shards`, and `routes`
+/// (comma-separated CIDRs). Explicit keys override the profile.
+fn connect_argv(data: &HashMap<String, String>) -> Result<Vec<OsString>, CliError> {
+    for key in data.keys() {
+        if !matches!(
+            key.as_str(),
+            "config"
+                | "gateway"
+                | "sni"
+                | "server-peer-id"
+                | "identity"
+                | "ca-cert"
+                | "suite"
+                | "shards"
+                | "routes"
+                | "service-type"
+                | "connection-type"
+        ) {
+            return Err(format!("unknown vpn.data key `{key}`").into());
+        }
+    }
+    let mut argv: Vec<OsString> = vec!["pqpn".into(), "--proxy".into()];
+    let mut flag = |name: &str, value: Option<&String>| {
+        if let Some(v) = value.filter(|v| !v.trim().is_empty()) {
+            argv.push(name.into());
+            argv.push(v.trim().into());
+        }
+    };
+    flag("--config", data.get("config"));
+    flag("--server", data.get("gateway"));
+    flag("--sni", data.get("sni"));
+    flag("--server-peer-id", data.get("server-peer-id"));
+    flag("--identity", data.get("identity"));
+    flag("--ca-cert", data.get("ca-cert"));
+    flag("--suite", data.get("suite"));
+    flag("--shards", data.get("shards"));
+    if let Some(routes) = data.get("routes") {
+        for r in routes.split(',').map(str::trim).filter(|r| !r.is_empty()) {
+            argv.push("--route".into());
+            argv.push(r.into());
+        }
+    }
+    Ok(argv)
+}
+
+/// Wrapper so `ConnectArgs` can be parsed from an argv vector.
+#[derive(Debug, Parser)]
+struct ArgvParser {
+    #[command(flatten)]
+    args: ConnectArgs,
+}
+
+fn settings_from_connection(connection: &Connection) -> Result<ConnectSettings, CliError> {
+    let vpn = connection
+        .get("vpn")
+        .ok_or("connection has no `vpn` setting")?;
+    let data: HashMap<String, String> = vpn
+        .get("data")
+        .map(|v| HashMap::<String, String>::try_from(v.try_clone()?))
+        .transpose()
+        .map_err(|e: zbus::zvariant::Error| format!("malformed vpn.data: {e}"))?
+        .unwrap_or_default();
+    let argv = connect_argv(&data)?;
+    let parsed = ArgvParser::try_parse_from(argv).map_err(|e| e.to_string())?;
+    let (settings, _report) = resolve_connect(parsed.args)?;
+    Ok(settings)
+}
+
+/// Parsed service command line.
+struct ServiceArgs {
+    bus_name: String,
+    session_bus: bool,
+    persist: bool,
+}
+
+fn parse_service_args(args: &[OsString]) -> Result<ServiceArgs, String> {
+    let mut out = ServiceArgs {
+        bus_name: DEFAULT_BUS_NAME.to_owned(),
+        session_bus: false,
+        persist: false,
+    };
+    let mut it = args.iter().map(|a| a.to_string_lossy().into_owned());
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--bus-name" => out.bus_name = it.next().ok_or("--bus-name needs a value")?,
+            "--persist" => out.persist = true,
+            // Test hook: serve on the session bus instead of the system bus.
+            "--session-bus" => out.session_bus = true,
+            "--debug" => {}
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+    }
+    Ok(out)
+}
+
+/// Entry point when invoked as `nm-pqpn-service`: run until `NetworkManager`
+/// disconnects it or `SIGTERM` arrives.
+pub fn service_main(args: &[OsString]) -> ExitCode {
+    let args = match parse_service_args(args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("nm-pqpn-service: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("nm-pqpn-service: cannot start runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match rt.block_on(serve(args)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("nm-pqpn-service: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn serve(args: ServiceArgs) -> zbus::Result<()> {
+    let builder = if args.session_bus {
+        zbus::connection::Builder::session()?
+    } else {
+        zbus::connection::Builder::system()?
+    };
+    // The plugin needs the connection to emit signals, so build it in two steps.
+    let conn = builder.name(args.bus_name.as_str())?.build().await?;
+    let shared = Arc::new(Mutex::new(Inner {
+        state: state::INIT,
+        task: None,
+    }));
+    let plugin = Plugin {
+        inner: Arc::clone(&shared),
+        conn: conn.clone(),
+        persist: args.persist,
+    };
+    conn.object_server().at(PLUGIN_PATH, plugin).await?;
+    tracing::info!(bus_name = %args.bus_name, "pqpn NetworkManager service ready");
+
+    // Wait for SIGTERM/SIGINT so teardown cancels any active tunnel cleanly.
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = async {
+            if let Some(ref mut s) = sigterm {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {}
+    }
+    if let Some(task) = shared.lock().await.task.take() {
+        task.abort();
+        let _ = task.await;
+    }
+    if let Ok(emitter) = SignalEmitter::new(&conn, PLUGIN_PATH) {
+        let _ = Plugin::emit_state_changed(&emitter, state::STOPPED).await;
+    }
+    Ok(())
+}
+
+// ── CLI helpers (`pqpn nm ...`) ────────────────────────────────────────────
+
+const NAME_FILE: &str = include_str!("../dist/networkmanager/nm-pqpn-service.name");
+const DBUS_CONF: &str = include_str!("../dist/networkmanager/nm-pqpn-service.conf");
+
+/// Arguments of `pqpn nm install`.
+#[derive(Debug, clap::Args)]
+pub struct NmInstallArgs {
+    /// Install under this root directory (for packaging); default `/`.
+    #[arg(long, default_value = "/")]
+    root: PathBuf,
+    /// The pqpn binary the plugin service links to [default: this executable].
+    #[arg(long)]
+    program: Option<PathBuf>,
+    /// Remove the plugin files instead of installing them.
+    #[arg(long)]
+    uninstall: bool,
+}
+
+/// Arguments of `pqpn nm add`.
+#[derive(Debug, clap::Args)]
+pub struct NmAddArgs {
+    /// pqpn client profile (name or path) the connection is based on [default: `client`].
+    #[arg(default_value = "client")]
+    profile: String,
+    /// Connection name shown in the desktop [default: `pqpn <profile>`].
+    #[arg(long)]
+    name: Option<String>,
+    /// Copy all profile fields directly into `NetworkManager`'s `vpn.data`
+    /// instead of referencing `config=<path>` (handy for editing via `nmcli`).
+    #[arg(long)]
+    inline: bool,
+}
+
+/// Arguments of `pqpn nm keyfile`.
+#[derive(Debug, clap::Args)]
+pub struct NmKeyfileArgs {
+    /// pqpn client profile (name or path) [default: `client`].
+    #[arg(default_value = "client")]
+    profile: String,
+    /// Connection name shown in the desktop [default: `pqpn <profile>`].
+    #[arg(long)]
+    name: Option<String>,
+    /// Copy all profile fields inline instead of referencing `config=<path>`.
+    #[arg(long)]
+    inline: bool,
+    /// Write the `.nmconnection` file to this path (mode 0600) instead of stdout.
+    #[arg(short, long)]
+    out: Option<PathBuf>,
+}
+
+/// Arguments of `pqpn nm service`.
+#[derive(Debug, clap::Args)]
+pub struct NmServiceArgs {
+    /// D-Bus service name to claim.
+    #[arg(long, default_value = DEFAULT_BUS_NAME)]
+    bus_name: String,
+    /// Keep running after disconnect (instead of exiting).
+    #[arg(long)]
+    persist: bool,
+    /// Connect to the session bus instead of the system bus (for testing).
+    #[arg(long)]
+    session_bus: bool,
+}
+
+/// `pqpn nm ...` subcommands for Linux desktop `NetworkManager` integration.
+#[derive(Debug, clap::Subcommand)]
+pub enum NmCommand {
+    /// Install (or `--uninstall`) the `NetworkManager` VPN plugin files. Needs root.
+    Install(NmInstallArgs),
+    /// Import a pqpn client profile as a `NetworkManager` VPN connection (via `nmcli`).
+    Add(NmAddArgs),
+    /// Generate a `.nmconnection` keyfile from a pqpn client profile.
+    Keyfile(NmKeyfileArgs),
+    /// List `pqpn` VPN connections registered in `NetworkManager`.
+    List,
+    /// Remove a `NetworkManager` VPN connection by name.
+    Remove {
+        /// Connection name.
+        name: String,
+    },
+    /// Run the `NetworkManager` VPN D-Bus service directly.
+    Service(NmServiceArgs),
+}
+
+fn nm_paths(root: &Path) -> [PathBuf; 3] {
+    let at = |p: &str| root.join(p.trim_start_matches('/'));
+    [
+        at("/usr/lib/NetworkManager/VPN/nm-pqpn-service.name"),
+        at("/usr/share/dbus-1/system.d/nm-pqpn-service.conf"),
+        at("/usr/libexec/nm-pqpn-service"),
+    ]
+}
+
+fn nm_install(args: &NmInstallArgs) -> Result<(), CliError> {
+    let [name_path, conf_path, program_path] = nm_paths(&args.root);
+    if args.uninstall {
+        for p in [&name_path, &conf_path, &program_path] {
+            match std::fs::remove_file(p) {
+                Ok(()) => println!("removed {}", p.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot remove {}: {e}", p.display()).into()),
+            }
+        }
+        return Ok(());
+    }
+    let program = match &args.program {
+        Some(p) => p.clone(),
+        None => std::env::current_exe()?.canonicalize()?,
+    };
+    let write = |path: &Path, text: &str| -> Result<(), CliError> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, text)
+            .map_err(|e| format!("cannot write {} (are you root?): {e}", path.display()))?;
+        println!("installed {}", path.display());
+        Ok(())
+    };
+    write(&name_path, NAME_FILE)?;
+    write(&conf_path, DBUS_CONF)?;
+    if let Some(dir) = program_path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let _ = std::fs::remove_file(&program_path);
+    std::os::unix::fs::symlink(&program, &program_path)
+        .map_err(|e| format!("cannot create {}: {e}", program_path.display()))?;
+    println!(
+        "linked    {} -> {}",
+        program_path.display(),
+        program.display()
+    );
+    println!("\nReload D-Bus and NetworkManager to pick up the plugin:");
+    println!("  sudo systemctl reload dbus && sudo systemctl restart NetworkManager");
+    println!("Then import a profile:  pqpn nm add [profile]");
+    Ok(())
+}
+
+/// Build the `vpn.data` entries for a validated profile.
+fn vpn_data_for_profile(profile: &str, inline: bool) -> Result<Vec<(String, String)>, CliError> {
+    let path = crate::config::client_profile_path(profile);
+    let abs = path
+        .canonicalize()
+        .map_err(|e| format!("profile {} not found: {e}", path.display()))?;
+    let probe = ArgvParser::try_parse_from(connect_argv(&HashMap::from([(
+        "config".to_owned(),
+        abs.to_string_lossy().into_owned(),
+    )]))?)
+    .map_err(|e| e.to_string())?;
+    let (settings, _) = resolve_connect(probe.args)?;
+
+    if !inline {
+        return Ok(vec![("config".to_owned(), abs.display().to_string())]);
+    }
+    let mut pairs = vec![
+        ("gateway".to_owned(), settings.server),
+        ("sni".to_owned(), settings.sni),
+        (
+            "server-peer-id".to_owned(),
+            settings.server_peer_id.to_string(),
+        ),
+        (
+            "identity".to_owned(),
+            settings.identity.display().to_string(),
+        ),
+    ];
+    if let Some(ca) = settings.ca_cert {
+        pairs.push(("ca-cert".to_owned(), ca.display().to_string()));
+    }
+    if settings.suite == SuiteArg::Cat5 {
+        pairs.push(("suite".to_owned(), "1024".to_owned()));
+    }
+    if settings.shards > 1 {
+        pairs.push(("shards".to_owned(), settings.shards.to_string()));
+    }
+    if !settings.routes.is_empty() {
+        let joined = settings
+            .routes
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        pairs.push(("routes".to_owned(), joined));
+    }
+    Ok(pairs)
+}
+
+fn default_con_name(profile: &str) -> String {
+    let stem = Path::new(profile)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(profile);
+    format!("pqpn-{stem}")
+}
+
+/// Format a deterministic UUID-v4-shaped identifier for a `.nmconnection` file
+/// from the connection name (so re-exporting is idempotent).
+fn connection_uuid(name: &str) -> String {
+    let hash =
+        pqpn_crypto::kdf::sha256(&[b"pqpn-nm-uuid/v1", name.as_bytes()]).unwrap_or([0u8; 32]);
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&hash[..16]);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    )
+}
+
+fn render_keyfile(name: &str, data: &[(String, String)]) -> String {
+    let uuid = connection_uuid(name);
+    let mut out = String::new();
+    let _ = writeln!(out, "[connection]");
+    let _ = writeln!(out, "id={name}");
+    let _ = writeln!(out, "uuid={uuid}");
+    let _ = writeln!(out, "type=vpn");
+    let _ = writeln!(out, "autoconnect=false");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[vpn]");
+    let _ = writeln!(out, "service-type={DEFAULT_BUS_NAME}");
+    for (k, v) in data {
+        let _ = writeln!(out, "{k}={v}");
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[ipv4]");
+    let _ = writeln!(out, "method=auto");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[ipv6]");
+    let _ = writeln!(out, "method=disabled");
+    out
+}
+
+fn nm_add(args: &NmAddArgs) -> Result<(), CliError> {
+    let pairs = vpn_data_for_profile(&args.profile, args.inline)?;
+    let name = args
+        .name
+        .clone()
+        .unwrap_or_else(|| default_con_name(&args.profile));
+    let vpn_data = pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let status = std::process::Command::new("nmcli")
+        .args([
+            "connection",
+            "add",
+            "type",
+            "vpn",
+            "con-name",
+            &name,
+            "vpn-type",
+            "pqpn",
+            "connection.autoconnect",
+            "no",
+            "vpn.data",
+            &vpn_data,
+        ])
+        .status()
+        .map_err(|e| format!("cannot run nmcli: {e}"))?;
+    if !status.success() {
+        return Err(
+            "nmcli failed (is NetworkManager running and the plugin installed? try `sudo pqpn nm install`)"
+                .into(),
+        );
+    }
+    println!(
+        "\nActivate with:  nmcli connection up \"{name}\"   (or from your desktop's network menu)"
+    );
+    Ok(())
+}
+
+fn nm_keyfile(args: &NmKeyfileArgs) -> Result<(), CliError> {
+    let pairs = vpn_data_for_profile(&args.profile, args.inline)?;
+    let name = args
+        .name
+        .clone()
+        .unwrap_or_else(|| default_con_name(&args.profile));
+    let content = render_keyfile(&name, &pairs);
+    if let Some(path) = &args.out {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        f.write_all(content.as_bytes())?;
+        println!("Wrote NetworkManager keyfile to {}", path.display());
+        println!(
+            "Copy it to /etc/NetworkManager/system-connections/ (owned by root, mode 0600) and run `nmcli connection reload`."
+        );
+    } else {
+        print!("{content}");
+    }
+    Ok(())
+}
+
+fn nm_list() -> Result<(), CliError> {
+    let out = std::process::Command::new("nmcli")
+        .args(["-t", "-f", "NAME,UUID,TYPE,DEVICE", "connection", "show"])
+        .output()
+        .map_err(|e| format!("cannot run nmcli: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "nmcli failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )
+        .into());
+    }
+    let mut found = 0;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.splitn(4, ':');
+        let (Some(name), Some(uuid), Some(ty), Some(dev)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if ty != "vpn" {
+            continue;
+        }
+        let svc = std::process::Command::new("nmcli")
+            .args(["-g", "vpn.service-type", "connection", "show", "uuid", uuid])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default();
+        if svc == DEFAULT_BUS_NAME {
+            let status = if dev.is_empty() || dev == "--" {
+                "inactive"
+            } else {
+                dev
+            };
+            println!("{name:<24} {uuid}  ({status})");
+            found += 1;
+        }
+    }
+    if found == 0 {
+        println!("No pqpn connections in NetworkManager. Add one with `pqpn nm add [profile]`.");
+    }
+    Ok(())
+}
+
+/// Run a `pqpn nm` subcommand.
+pub async fn nm_command(cmd: NmCommand) -> Result<(), CliError> {
+    match cmd {
+        NmCommand::Install(a) => nm_install(&a),
+        NmCommand::Add(a) => nm_add(&a),
+        NmCommand::Keyfile(a) => nm_keyfile(&a),
+        NmCommand::List => nm_list(),
+        NmCommand::Remove { name } => {
+            let status = std::process::Command::new("nmcli")
+                .args(["connection", "delete", &name])
+                .status()
+                .map_err(|e| format!("cannot run nmcli: {e}"))?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err("nmcli failed".into())
+            }
+        }
+        NmCommand::Service(a) => serve(ServiceArgs {
+            bus_name: a.bus_name,
+            session_bus: a.session_bus,
+            persist: a.persist,
+        })
+        .await
+        .map_err(|e| format!("NetworkManager D-Bus service failed: {e}").into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn argv_maps_known_keys_and_forces_proxy_mode() {
+        let argv = connect_argv(&data(&[
+            ("config", "/home/u/.config/pqpn/work.toml"),
+            ("shards", "4"),
+            ("routes", "10.0.0.0/8, 192.168.0.0/16"),
+        ]))
+        .unwrap();
+        let s: Vec<_> = argv
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(s[1], "--proxy");
+        assert!(
+            s.windows(2)
+                .any(|w| w == ["--config", "/home/u/.config/pqpn/work.toml"])
+        );
+        assert!(s.windows(2).any(|w| w == ["--shards", "4"]));
+        assert_eq!(s.iter().filter(|a| *a == "--route").count(), 2);
+        let parsed = ArgvParser::try_parse_from(argv).unwrap();
+        assert_eq!(parsed.args.routes.len(), 2);
+        assert!(parsed.args.proxy);
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        assert!(connect_argv(&data(&[("gatway", "x")])).is_err());
+    }
+
+    #[test]
+    fn network_byte_order_addresses() {
+        assert_eq!(
+            ne(Ipv4Addr::new(10, 100, 0, 2)).to_ne_bytes(),
+            [10, 100, 0, 2]
+        );
+    }
+
+    #[test]
+    fn service_args_parse() {
+        let a =
+            parse_service_args(&["--bus-name".into(), "x.y".into(), "--persist".into()]).unwrap();
+        assert_eq!(a.bus_name, "x.y");
+        assert!(a.persist && !a.session_bus);
+        assert!(parse_service_args(&["--bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn keyfile_and_install_roundtrip() {
+        let kf = render_keyfile(
+            "pqpn-work",
+            &[("config".into(), "/home/u/.config/pqpn/work.toml".into())],
+        );
+        assert!(kf.contains("id=pqpn-work\n"));
+        assert!(kf.contains("service-type=org.freedesktop.NetworkManager.pqpn\n"));
+        assert!(kf.contains("config=/home/u/.config/pqpn/work.toml\n"));
+        assert_eq!(connection_uuid("pqpn-work"), connection_uuid("pqpn-work"));
+        assert_ne!(connection_uuid("pqpn-work"), connection_uuid("pqpn-home"));
+
+        let root = std::env::temp_dir().join(format!("pqpn-nm-inst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let args = NmInstallArgs {
+            root: root.clone(),
+            program: Some(PathBuf::from("/usr/bin/pqpn")),
+            uninstall: false,
+        };
+        nm_install(&args).unwrap();
+        for p in nm_paths(&root) {
+            assert!(p.exists() || p.is_symlink(), "missing {}", p.display());
+        }
+        nm_install(&NmInstallArgs {
+            uninstall: true,
+            ..args
+        })
+        .unwrap();
+        for p in nm_paths(&root) {
+            assert!(
+                !p.exists() && !p.is_symlink(),
+                "left behind {}",
+                p.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
