@@ -140,21 +140,51 @@ struct ConnectArgs {
 }
 
 fn write_secret_file(path: &Path, data: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
-    fs::write(path, data)?;
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    // `create_new` refuses to overwrite (or follow a symlink to) an existing key.
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        // Create with 0600 atomically so the secret is never world-readable.
+        opts.mode(0o600);
     }
+    let mut file = opts.open(path)?;
+    file.write_all(data)?;
+    file.sync_all()?;
     Ok(())
 }
 
-async fn run_server(args: ServerArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let id = IdentityKeyPair::from_seed_json(&fs::read(&args.identity)?)?;
-    let kem = KemKeyPair::from_seed_json(&fs::read(&args.kem)?)?;
-    let cert_pem = fs::read(&args.tls_cert)?;
-    let key_pem = fs::read(&args.tls_key)?;
+/// Read a secret key file, warning if it is accessible to group or others.
+fn read_secret_file(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            eprintln!(
+                "warning: {} has permissions {:04o}; secret key files should be 0600",
+                path.display(),
+                mode & 0o7777
+            );
+        }
+    }
+    Ok(fs::read(path)?)
+}
 
+async fn run_server(args: ServerArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let id = IdentityKeyPair::from_seed_json(&read_secret_file(&args.identity)?)?;
+    let kem = KemKeyPair::from_seed_json(&read_secret_file(&args.kem)?)?;
+    let cert_pem = fs::read(&args.tls_cert)?;
+    let key_pem = read_secret_file(&args.tls_key)?;
+
+    if args.allow_any {
+        eprintln!(
+            "warning: --allow-any lets any ML-DSA identity connect and use gateway egress; \
+             use only for development"
+        );
+    }
     let allowlist = if args.allow_any {
         PeerAllowlist::AllowAny
     } else {
@@ -206,11 +236,25 @@ async fn run_server(args: ServerArgs) -> Result<(), Box<dyn std::error::Error>> 
 
 async fn run_connect(args: ConnectArgs) -> Result<(), Box<dyn std::error::Error>> {
     let suite: CipherSuite = args.suite.into();
-    let id = IdentityKeyPair::from_seed_json(&fs::read(&args.identity)?)?;
-    let tls_policy = match args.ca_cert {
-        Some(path) => TlsCertPolicy::CaRootsPem(fs::read(path)?),
-        None => TlsCertPolicy::InnerPinOnly,
+    let id = IdentityKeyPair::from_seed_json(&read_secret_file(&args.identity)?)?;
+    let tls_policy = if let Some(path) = args.ca_cert {
+        TlsCertPolicy::CaRootsPem(fs::read(path)?)
+    } else {
+        eprintln!(
+            "warning: no --ca-cert given; outer TLS certificate is not verified (the \
+             gateway is still authenticated by its pinned PeerId, but an on-path \
+             attacker can observe or disrupt traffic metadata)"
+        );
+        TlsCertPolicy::InnerPinOnly
     };
+    if let Ok(addr) = args.proxy_listen.parse::<std::net::SocketAddr>()
+        && !addr.ip().is_loopback()
+    {
+        eprintln!(
+            "warning: --proxy-listen {addr} is not loopback; the local proxy has no \
+             authentication and exposes your tunnel to the network"
+        );
+    }
 
     let active = Tunnel::new()
         .connect_https(&args.server, &args.sni, &tls_policy)
