@@ -1,0 +1,14 @@
+[package]
+name = "pqpn-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "I/O-free post-quantum VPN protocol state machine using typestate traits"
+
+[dependencies]
+pqpn-crypto.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/pqpn-crypto",
+    "crates/pqpn-proto",
 ]
 resolver = "3"
 
@@ -12,6 +13,7 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 pqpn-crypto = { path = "crates/pqpn-crypto" }
+pqpn-proto = { path = "crates/pqpn-proto" }
 
 # OpenSSL-backed cryptography (matching kuipa's dependency policy)
 native-ossl = "0.4.0"
