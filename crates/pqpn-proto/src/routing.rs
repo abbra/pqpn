@@ -1,0 +1,744 @@
+//! IPv4/IPv6 CIDR prefixes, longest-prefix-match routing tables, route
+//! advertisement, L3 packet header inspection, split-tunneling, and ACLs.
+
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+use crate::wire::{Reader, Writer};
+
+/// Default VPN tunnel MTU (leaves room for HTTPS/2 + AEAD framing overhead).
+pub const DEFAULT_MTU: u16 = 1380;
+
+/// Validated IPv4 or IPv6 CIDR network prefix (host bits masked to zero).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IpNet {
+    /// IPv4 network prefix (`0..=32`).
+    V4 {
+        /// Masked network address.
+        network: Ipv4Addr,
+        /// Prefix length in bits (`0..=32`).
+        prefix_len: u8,
+    },
+    /// IPv6 network prefix (`0..=128`).
+    V6 {
+        /// Masked network address.
+        network: Ipv6Addr,
+        /// Prefix length in bits (`0..=128`).
+        prefix_len: u8,
+    },
+}
+
+impl IpNet {
+    /// Construct a validated CIDR prefix, masking off any host bits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Malformed`] if `prefix_len` exceeds `32` (IPv4) or
+    /// `128` (IPv6).
+    pub const fn new(addr: IpAddr, prefix_len: u8) -> Result<Self> {
+        match addr {
+            IpAddr::V4(v4) => {
+                if prefix_len > 32 {
+                    return Err(Error::Malformed("IPv4 prefix length"));
+                }
+                let mask = v4_mask(prefix_len);
+                let masked = Ipv4Addr::from_bits(v4.to_bits() & mask);
+                Ok(Self::V4 {
+                    network: masked,
+                    prefix_len,
+                })
+            }
+            IpAddr::V6(v6) => {
+                if prefix_len > 128 {
+                    return Err(Error::Malformed("IPv6 prefix length"));
+                }
+                let mask = v6_mask(prefix_len);
+                let masked = Ipv6Addr::from_bits(v6.to_bits() & mask);
+                Ok(Self::V6 {
+                    network: masked,
+                    prefix_len,
+                })
+            }
+        }
+    }
+
+    /// Construct a host `/32` or `/128` prefix for a single [`IpAddr`].
+    #[must_use]
+    pub const fn host(addr: IpAddr) -> Self {
+        match addr {
+            IpAddr::V4(network) => Self::V4 {
+                network,
+                prefix_len: 32,
+            },
+            IpAddr::V6(network) => Self::V6 {
+                network,
+                prefix_len: 128,
+            },
+        }
+    }
+
+    /// Prefix length in bits.
+    #[must_use]
+    pub const fn prefix_len(self) -> u8 {
+        match self {
+            Self::V4 { prefix_len, .. } | Self::V6 { prefix_len, .. } => prefix_len,
+        }
+    }
+
+    /// Network address with host bits zeroed.
+    #[must_use]
+    pub const fn network(self) -> IpAddr {
+        match self {
+            Self::V4 { network, .. } => IpAddr::V4(network),
+            Self::V6 { network, .. } => IpAddr::V6(network),
+        }
+    }
+
+    /// Returns `true` if `addr` falls within this CIDR prefix.
+    #[must_use]
+    pub const fn contains(self, addr: IpAddr) -> bool {
+        match (self, addr) {
+            (
+                Self::V4 {
+                    network,
+                    prefix_len,
+                },
+                IpAddr::V4(v4),
+            ) => (v4.to_bits() & v4_mask(prefix_len)) == network.to_bits(),
+            (
+                Self::V6 {
+                    network,
+                    prefix_len,
+                },
+                IpAddr::V6(v6),
+            ) => (v6.to_bits() & v6_mask(prefix_len)) == network.to_bits(),
+            _ => false,
+        }
+    }
+
+    fn write_to(&self, w: &mut Writer) {
+        match *self {
+            Self::V4 {
+                network,
+                prefix_len,
+            } => {
+                w.u8(4).u8(prefix_len).fixed(&network.octets());
+            }
+            Self::V6 {
+                network,
+                prefix_len,
+            } => {
+                w.u8(6).u8(prefix_len).fixed(&network.octets());
+            }
+        }
+    }
+
+    fn read_from(r: &mut Reader<'_>) -> Result<Self> {
+        let family = r.u8()?;
+        let prefix_len = r.u8()?;
+        match family {
+            4 => Self::new(IpAddr::V4(Ipv4Addr::from(r.fixed::<4>()?)), prefix_len),
+            6 => Self::new(IpAddr::V6(Ipv6Addr::from(r.fixed::<16>()?)), prefix_len),
+            _ => Err(Error::Malformed("CIDR address family")),
+        }
+    }
+}
+
+const fn v4_mask(prefix_len: u8) -> u32 {
+    if prefix_len == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix_len)
+    }
+}
+
+const fn v6_mask(prefix_len: u8) -> u128 {
+    if prefix_len == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix_len)
+    }
+}
+
+impl fmt::Display for IpNet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::V4 {
+                network,
+                prefix_len,
+            } => write!(f, "{network}/{prefix_len}"),
+            Self::V6 {
+                network,
+                prefix_len,
+            } => write!(f, "{network}/{prefix_len}"),
+        }
+    }
+}
+
+impl fmt::Debug for IpNet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "IpNet({self})")
+    }
+}
+
+impl FromStr for IpNet {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let (addr_str, prefix_str) = s
+            .trim()
+            .split_once('/')
+            .ok_or(Error::Malformed("CIDR missing '/'"))?;
+        let addr: IpAddr = addr_str
+            .parse()
+            .map_err(|_| Error::Malformed("CIDR IP address"))?;
+        let prefix_len: u8 = prefix_str
+            .parse()
+            .map_err(|_| Error::Malformed("CIDR prefix length"))?;
+        Self::new(addr, prefix_len)
+    }
+}
+
+impl Serialize for IpNet {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for IpNet {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+// ── RouteConfig (gateway -> client pushed configuration) ────────────────────
+
+/// Gateway-pushed virtual IP, DNS, MTU, and split-tunnel route advertisement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteConfig {
+    /// Virtual IPv4 address assigned to this peer (if IPv4 is enabled).
+    pub assigned_ipv4: Option<Ipv4Addr>,
+    /// Virtual IPv6 address assigned to this peer (if IPv6 is enabled).
+    pub assigned_ipv6: Option<Ipv6Addr>,
+    /// Gateway-advertised CIDRs to route through the VPN tunnel.
+    pub routes: Vec<IpNet>,
+    /// DNS resolvers pushed by the gateway.
+    pub dns_servers: Vec<IpAddr>,
+    /// Recommended L3 tunnel MTU.
+    pub mtu: u16,
+}
+
+impl Default for RouteConfig {
+    fn default() -> Self {
+        Self {
+            assigned_ipv4: None,
+            assigned_ipv6: None,
+            routes: Vec::new(),
+            dns_servers: Vec::new(),
+            mtu: DEFAULT_MTU,
+        }
+    }
+}
+
+impl RouteConfig {
+    /// Encode to canonical wire bytes for [`FrameKind::RouteConfig`](crate::FrameKind::RouteConfig).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::FrameTooLarge`] if route or DNS counts exceed `u8::MAX`.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut w = Writer::with_capacity(256);
+        w.fixed(&self.mtu.to_be_bytes());
+        match self.assigned_ipv4 {
+            Some(v4) => {
+                w.u8(1).fixed(&v4.octets());
+            }
+            None => {
+                w.u8(0);
+            }
+        }
+        match self.assigned_ipv6 {
+            Some(v6) => {
+                w.u8(1).fixed(&v6.octets());
+            }
+            None => {
+                w.u8(0);
+            }
+        }
+        let n_routes =
+            u8::try_from(self.routes.len()).map_err(|_| Error::FrameTooLarge(self.routes.len()))?;
+        w.u8(n_routes);
+        for net in &self.routes {
+            net.write_to(&mut w);
+        }
+        let n_dns = u8::try_from(self.dns_servers.len())
+            .map_err(|_| Error::FrameTooLarge(self.dns_servers.len()))?;
+        w.u8(n_dns);
+        for dns in &self.dns_servers {
+            match *dns {
+                IpAddr::V4(v4) => {
+                    w.u8(4).fixed(&v4.octets());
+                }
+                IpAddr::V6(v6) => {
+                    w.u8(6).fixed(&v6.octets());
+                }
+            }
+        }
+        Ok(w.finish())
+    }
+
+    /// Decode from canonical wire bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Malformed`] for truncated or invalid encodings.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(bytes, "RouteConfig");
+        let mtu = u16::from_be_bytes(r.fixed::<2>()?);
+        let assigned_ipv4 = match r.u8()? {
+            0 => None,
+            1 => Some(Ipv4Addr::from(r.fixed::<4>()?)),
+            _ => return Err(Error::Malformed("assigned_ipv4 flag")),
+        };
+        let assigned_ipv6 = match r.u8()? {
+            0 => None,
+            1 => Some(Ipv6Addr::from(r.fixed::<16>()?)),
+            _ => return Err(Error::Malformed("assigned_ipv6 flag")),
+        };
+        let n_routes = usize::from(r.u8()?);
+        let mut routes = Vec::with_capacity(n_routes);
+        for _ in 0..n_routes {
+            routes.push(IpNet::read_from(&mut r)?);
+        }
+        let n_dns = usize::from(r.u8()?);
+        let mut dns_servers = Vec::with_capacity(n_dns);
+        for _ in 0..n_dns {
+            match r.u8()? {
+                4 => dns_servers.push(IpAddr::V4(Ipv4Addr::from(r.fixed::<4>()?))),
+                6 => dns_servers.push(IpAddr::V6(Ipv6Addr::from(r.fixed::<16>()?))),
+                _ => return Err(Error::Malformed("DNS address family")),
+            }
+        }
+        r.finish()?;
+        Ok(Self {
+            assigned_ipv4,
+            assigned_ipv6,
+            routes,
+            dns_servers,
+            mtu,
+        })
+    }
+}
+
+// ── Longest-prefix-match RoutingTable ───────────────────────────────────────
+
+/// Longest-prefix-match CIDR routing table for IPv4 and IPv6.
+#[derive(Debug, Clone)]
+pub struct RoutingTable<T> {
+    entries: Vec<(IpNet, T)>,
+}
+
+impl<T> Default for RoutingTable<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> RoutingTable<T> {
+    /// Create an empty routing table.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Insert or replace the route for `net`.
+    pub fn insert(&mut self, net: IpNet, target: T) {
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(n, _)| *n == net) {
+            *existing = target;
+        } else {
+            self.entries.push((net, target));
+        }
+    }
+
+    /// Remove the route for `net`, returning its previous target if present.
+    pub fn remove(&mut self, net: IpNet) -> Option<T> {
+        let pos = self.entries.iter().position(|(n, _)| *n == net)?;
+        Some(self.entries.swap_remove(pos).1)
+    }
+
+    /// Perform longest-prefix-match lookup for `addr`.
+    #[must_use]
+    pub fn lookup(&self, addr: IpAddr) -> Option<(IpNet, &T)> {
+        self.entries
+            .iter()
+            .filter(|(net, _)| net.contains(addr))
+            .max_by_key(|(net, _)| net.prefix_len())
+            .map(|(net, target)| (*net, target))
+    }
+
+    /// Number of installed routes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if the table has no routes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+// ── L3 IPv4/IPv6 packet header inspection ───────────────────────────────────
+
+/// Parsed L3 metadata extracted from a raw IPv4 or IPv6 packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpPacketMeta {
+    /// Source IP address.
+    pub src: IpAddr,
+    /// Destination IP address.
+    pub dst: IpAddr,
+    /// IPv4 protocol or IPv6 next-header number.
+    pub protocol: u8,
+}
+
+/// Bounds-checked parser extracting source/destination IPs from a raw IPv4 or
+/// IPv6 packet without `unsafe`.
+///
+/// # Errors
+///
+/// Returns [`Error::Malformed`] if the packet is truncated, has an invalid
+/// IP version, or declares a length inconsistent with `packet.len()`.
+pub fn inspect_ip_packet(packet: &[u8]) -> Result<IpPacketMeta> {
+    let first = *packet.first().ok_or(Error::Malformed("empty IP packet"))?;
+    match first >> 4 {
+        4 => {
+            if packet.len() < 20 {
+                return Err(Error::Malformed("truncated IPv4 header"));
+            }
+            let ihl = usize::from(first & 0x0f) * 4;
+            let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+            if ihl < 20 || total_len < ihl || total_len > packet.len() {
+                return Err(Error::Malformed("invalid IPv4 header length"));
+            }
+            let src = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
+            let dst = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+            Ok(IpPacketMeta {
+                src: IpAddr::V4(src),
+                dst: IpAddr::V4(dst),
+                protocol: packet[9],
+            })
+        }
+        6 => {
+            if packet.len() < 40 {
+                return Err(Error::Malformed("truncated IPv6 header"));
+            }
+            let payload_len = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+            if 40 + payload_len > packet.len() {
+                return Err(Error::Malformed("invalid IPv6 payload length"));
+            }
+            let src_bytes: [u8; 16] = packet[8..24]
+                .try_into()
+                .map_err(|_| Error::Malformed("IPv6 src"))?;
+            let dst_bytes: [u8; 16] = packet[24..40]
+                .try_into()
+                .map_err(|_| Error::Malformed("IPv6 dst"))?;
+            Ok(IpPacketMeta {
+                src: IpAddr::V6(Ipv6Addr::from(src_bytes)),
+                dst: IpAddr::V6(Ipv6Addr::from(dst_bytes)),
+                protocol: packet[6],
+            })
+        }
+        _ => Err(Error::Malformed("unknown IP version")),
+    }
+}
+
+// ── Gateway Destination ACL & Client Split-Tunneling Policy ─────────────────
+
+/// Access control decision for gateway destinations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteAction {
+    /// Permit traffic to the destination.
+    Allow,
+    /// Reject traffic to the destination.
+    Deny,
+}
+
+/// Client-side split-tunnel decision for a destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitAction {
+    /// Forward through the post-quantum HTTPS/2 tunnel.
+    Tunnel,
+    /// Connect directly, bypassing the VPN tunnel.
+    Direct,
+    /// Block the destination locally.
+    Block,
+}
+
+/// Destination access-control rule evaluated by [`DestinationAcl`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AclRule {
+    /// Target CIDR prefix.
+    pub net: IpNet,
+    /// Optional inclusive TCP/UDP port range.
+    pub port_range: Option<(u16, u16)>,
+    /// Decision when matched.
+    pub action: RouteAction,
+}
+
+/// Gateway destination ACL preventing SSRF and enforcing per-CIDR egress rules.
+#[derive(Debug, Clone)]
+pub struct DestinationAcl {
+    rules: Vec<AclRule>,
+    default_action: RouteAction,
+}
+
+impl DestinationAcl {
+    /// Secure default ACL: blocks loopback (`127.0.0.0/8`, `::1/128`) and
+    /// cloud-metadata / link-local ranges (`169.254.0.0/16`, `fe80::/10`),
+    /// allowing other destinations.
+    #[must_use]
+    pub fn default_secure() -> Self {
+        let deny_nets = [
+            IpNet::V4 {
+                network: Ipv4Addr::new(127, 0, 0, 0),
+                prefix_len: 8,
+            },
+            IpNet::V4 {
+                network: Ipv4Addr::new(169, 254, 0, 0),
+                prefix_len: 16,
+            },
+            IpNet::V6 {
+                network: Ipv6Addr::LOCALHOST,
+                prefix_len: 128,
+            },
+            IpNet::V6 {
+                network: Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0),
+                prefix_len: 10,
+            },
+        ];
+        let rules = deny_nets
+            .into_iter()
+            .map(|net| AclRule {
+                net,
+                port_range: None,
+                action: RouteAction::Deny,
+            })
+            .collect();
+        Self {
+            rules,
+            default_action: RouteAction::Allow,
+        }
+    }
+
+    /// Permissive ACL allowing all destinations (intended for loopback tests).
+    #[must_use]
+    pub const fn allow_all() -> Self {
+        Self {
+            rules: Vec::new(),
+            default_action: RouteAction::Allow,
+        }
+    }
+
+    /// Add an [`AclRule`] to this policy.
+    pub fn add_rule(&mut self, rule: AclRule) {
+        self.rules.push(rule);
+    }
+
+    /// Evaluate the most specific matching rule for `(dst, port)`.
+    #[must_use]
+    pub fn check(&self, dst: IpAddr, port: Option<u16>) -> RouteAction {
+        let best = self
+            .rules
+            .iter()
+            .filter(|r| r.net.contains(dst))
+            .filter(|r| match (r.port_range, port) {
+                (Some((lo, hi)), Some(p)) => p >= lo && p <= hi,
+                (Some(_), None) => false,
+                (None, _) => true,
+            })
+            .max_by_key(|r| (r.net.prefix_len(), u8::from(r.port_range.is_some())));
+        best.map_or(self.default_action, |r| r.action)
+    }
+}
+
+/// Client-side split-tunnel routing policy evaluated by the local proxy.
+#[derive(Debug, Clone)]
+pub struct SplitTunnelPolicy {
+    table: RoutingTable<SplitAction>,
+    default_action: SplitAction,
+}
+
+impl SplitTunnelPolicy {
+    /// Route all traffic through the VPN tunnel by default.
+    #[must_use]
+    pub const fn tunnel_all() -> Self {
+        Self {
+            table: RoutingTable::new(),
+            default_action: SplitAction::Tunnel,
+        }
+    }
+
+    /// Build a split-tunnel policy from gateway-pushed routes and local
+    /// bypass exclusions: pushed routes go via [`SplitAction::Tunnel`],
+    /// excluded routes go [`SplitAction::Direct`], and unspecified traffic
+    /// goes [`SplitAction::Direct`] unless a default route (`0.0.0.0/0` or
+    /// `::/0`) was pushed.
+    #[must_use]
+    pub fn from_routes(pushed_routes: &[IpNet], excluded_routes: &[IpNet]) -> Self {
+        let mut table = RoutingTable::new();
+        for &net in pushed_routes {
+            table.insert(net, SplitAction::Tunnel);
+        }
+        for &net in excluded_routes {
+            table.insert(net, SplitAction::Direct);
+        }
+        let default_action = if pushed_routes.is_empty() {
+            SplitAction::Tunnel
+        } else {
+            SplitAction::Direct
+        };
+        Self {
+            table,
+            default_action,
+        }
+    }
+
+    /// Install an explicit split-tunnel rule for `net`.
+    pub fn add_route(&mut self, net: IpNet, action: SplitAction) {
+        self.table.insert(net, action);
+    }
+
+    /// Decide how to handle `dst` using longest-prefix-match.
+    #[must_use]
+    pub fn decide(&self, dst: IpAddr) -> SplitAction {
+        self.table
+            .lookup(dst)
+            .map_or(self.default_action, |(_, action)| *action)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cidr_longest_prefix_match_and_masking() {
+        let wide: IpNet = "10.0.0.5/8".parse().expect("wide");
+        assert_eq!(wide.to_string(), "10.0.0.0/8");
+        let narrow: IpNet = "10.100.0.0/16".parse().expect("narrow");
+        let host: IpNet = "10.100.0.42/32".parse().expect("host");
+
+        let mut table = RoutingTable::new();
+        table.insert(wide, "wide");
+        table.insert(narrow, "narrow");
+        table.insert(host, "host");
+
+        assert_eq!(
+            table
+                .lookup(IpAddr::V4(Ipv4Addr::new(10, 100, 0, 42)))
+                .map(|(_, v)| *v),
+            Some("host")
+        );
+        assert_eq!(
+            table
+                .lookup(IpAddr::V4(Ipv4Addr::new(10, 100, 1, 5)))
+                .map(|(_, v)| *v),
+            Some("narrow")
+        );
+        assert_eq!(
+            table
+                .lookup(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)))
+                .map(|(_, v)| *v),
+            Some("wide")
+        );
+        assert!(
+            table
+                .lookup(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn route_config_wire_round_trip() {
+        let cfg = RouteConfig {
+            assigned_ipv4: Some(Ipv4Addr::new(10, 100, 0, 2)),
+            assigned_ipv6: Some(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2)),
+            routes: vec![
+                "10.100.0.0/16".parse().expect("v4"),
+                "fd00::/48".parse().expect("v6"),
+            ],
+            dns_servers: vec![IpAddr::V4(Ipv4Addr::new(10, 100, 0, 1))],
+            mtu: 1380,
+        };
+        let wire = cfg.to_bytes().expect("encode");
+        let decoded = RouteConfig::from_bytes(&wire).expect("decode");
+        assert_eq!(decoded, cfg);
+    }
+
+    #[test]
+    fn inspect_ipv4_and_ipv6_packets() {
+        // Minimal 20-byte IPv4 header: src=10.100.0.2, dst=10.100.0.3, proto=17 (UDP)
+        let mut v4 = [0u8; 20];
+        v4[0] = 0x45;
+        v4[2..4].copy_from_slice(&20u16.to_be_bytes());
+        v4[9] = 17;
+        v4[12..16].copy_from_slice(&[10, 100, 0, 2]);
+        v4[16..20].copy_from_slice(&[10, 100, 0, 3]);
+        let meta = inspect_ip_packet(&v4).expect("v4");
+        assert_eq!(meta.src, IpAddr::V4(Ipv4Addr::new(10, 100, 0, 2)));
+        assert_eq!(meta.dst, IpAddr::V4(Ipv4Addr::new(10, 100, 0, 3)));
+        assert_eq!(meta.protocol, 17);
+
+        // Minimal 40-byte IPv6 header
+        let mut v6 = [0u8; 40];
+        v6[0] = 0x60;
+        v6[6] = 6;
+        v6[8..24].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        v6[24..40].copy_from_slice(&Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 9).octets());
+        let meta6 = inspect_ip_packet(&v6).expect("v6");
+        assert_eq!(meta6.src, IpAddr::V6(Ipv6Addr::LOCALHOST));
+        assert_eq!(
+            meta6.dst,
+            IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 9))
+        );
+        assert_eq!(meta6.protocol, 6);
+    }
+
+    #[test]
+    fn default_acl_blocks_ssrf_and_split_tunnel_prefers_specific_rule() {
+        let acl = DestinationAcl::default_secure();
+        assert_eq!(
+            acl.check(IpAddr::V4(Ipv4Addr::LOCALHOST), Some(80)),
+            RouteAction::Deny
+        );
+        assert_eq!(
+            acl.check(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), Some(80)),
+            RouteAction::Deny
+        );
+        assert_eq!(
+            acl.check(IpAddr::V4(Ipv4Addr::new(10, 100, 0, 3)), Some(443)),
+            RouteAction::Allow
+        );
+
+        let policy = SplitTunnelPolicy::from_routes(
+            &["0.0.0.0/0".parse().expect("default")],
+            &["192.168.1.0/24".parse().expect("lan")],
+        );
+        assert_eq!(
+            policy.decide(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50))),
+            SplitAction::Direct
+        );
+        assert_eq!(
+            policy.decide(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
+            SplitAction::Tunnel
+        );
+    }
+}

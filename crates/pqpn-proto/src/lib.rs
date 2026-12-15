@@ -6,6 +6,7 @@
 
 mod error;
 mod frame;
+pub mod routing;
 mod session;
 pub mod state;
 mod wire;
@@ -14,6 +15,10 @@ pub use error::{Error, Result};
 pub use frame::{
     ClientFinish, ClientHello, EncryptedFrame, FRAME_HEADER_LEN, FRAME_MAGIC, FrameKind,
     MAX_FRAME_PAYLOAD, PROTOCOL_VERSION, PlainFrame, ServerHello, SessionId,
+};
+pub use routing::{
+    AclRule, DEFAULT_MTU, DestinationAcl, IpNet, IpPacketMeta, RouteAction, RouteConfig,
+    RoutingTable, SplitAction, SplitTunnelPolicy, inspect_ip_packet,
 };
 pub use session::{PeerAuthorizer, Session};
 pub use state::{

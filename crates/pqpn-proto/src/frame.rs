@@ -296,6 +296,8 @@ pub enum FrameKind {
     RekeyAck = 0x08,
     /// Graceful session teardown.
     Close = 0x09,
+    /// Gateway-pushed virtual IP, DNS, and CIDR route configuration.
+    RouteConfig = 0x0A,
 }
 
 impl FrameKind {
@@ -315,6 +317,7 @@ impl FrameKind {
             0x07 => Ok(Self::RekeyInit),
             0x08 => Ok(Self::RekeyAck),
             0x09 => Ok(Self::Close),
+            0x0A => Ok(Self::RouteConfig),
             _ => Err(Error::Malformed("frame kind")),
         }
     }
