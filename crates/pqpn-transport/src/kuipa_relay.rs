@@ -246,15 +246,9 @@ impl RateLimiter {
                 !q.is_empty()
             });
             if map.len() >= MAX_RATE_LIMIT_BUCKETS {
-                // Evict the least recently active bucket rather than refusing
-                // new clients, so a flood of sources cannot lock everyone out.
-                let stalest = map
-                    .iter()
-                    .min_by_key(|(_, q)| q.back().copied())
-                    .map(|(k, _)| *k);
-                if let Some(key) = stalest {
-                    let _ = map.remove(&key);
-                }
+                // Fail closed: evicting active buckets would hand their
+                // owners a fresh allowance. Expired buckets free up within 60s.
+                return false;
             }
         }
         let q = map.entry(ip).or_default();
@@ -1013,18 +1007,19 @@ mod tests {
     }
 
     #[test]
-    fn rate_limiter_groups_ipv6_by_prefix_and_never_locks_out() {
+    fn rate_limiter_groups_ipv6_by_prefix_and_keeps_quotas_when_full() {
         let rl = RateLimiter::new(1);
         let a: IpAddr = "2001:db8::1".parse().unwrap();
         let b: IpAddr = "2001:db8::2".parse().unwrap();
         assert!(rl.allow(a));
         assert!(!rl.allow(b), "same /64 shares one bucket");
 
-        for i in 0..=MAX_RATE_LIMIT_BUCKETS {
+        for i in 0..MAX_RATE_LIMIT_BUCKETS {
             let ip = IpAddr::V6(((0x2001_0db9_u128 << 96) | ((i as u128) << 64)).into());
             let _ = rl.allow(ip);
         }
         let fresh: IpAddr = "2001:dba::1".parse().unwrap();
-        assert!(rl.allow(fresh), "new clients are still admitted when full");
+        assert!(!rl.allow(fresh), "full table fails closed for new sources");
+        assert!(!rl.allow(a), "existing quota is preserved, not reset");
     }
 }
