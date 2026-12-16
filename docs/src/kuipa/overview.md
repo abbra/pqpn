@@ -9,9 +9,9 @@ restarts:
 ```mermaid
 flowchart LR
     subgraph Lifecycle["Host & User Lifecycle"]
-        A["1. Unenrolled host<br/>(no IPA line of sight)"]
-        B["2. Enrolled IPA host<br/>(ML-DSA-65 host cert)"]
-        C["3. Roaming user<br/>(kuipa-sealed identity)"]
+        A["Unenrolled host<br/>(no IPA line of sight)"]
+        B["Enrolled IPA host<br/>(ML-DSA-65 host cert)"]
+        C["Roaming user<br/>(kuipa-sealed identity)"]
     end
 
     A -->|"kuipa enrollment string<br/>POST /ipa/ku/join/{kid}"| GW["pqpn-server<br/>(Edge / DMZ)"]
