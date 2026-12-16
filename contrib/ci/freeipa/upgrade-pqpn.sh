@@ -22,7 +22,23 @@ for host in $(awk '$1 == "Host" { print $2 }' "$cfg"); do
     ssh -F "$cfg" "$host" 'rpm -qa "pqpn*" "NetworkManager-pqpn*" | sort'
     ssh -F "$cfg" "$host" 'rm -rf /root/pqpn-rpms && mkdir /root/pqpn-rpms'
     scp -F "$cfg" "$rpms"/*.rpm "$host:/root/pqpn-rpms/"
-    ssh -F "$cfg" "$host" 'dnf -y upgrade /root/pqpn-rpms/*.rpm || dnf -y install /root/pqpn-rpms/*.rpm'
+    ssh -F "$cfg" "$host" '
+        set -euo pipefail
+        rpms=()
+        for f in /root/pqpn-rpms/*.rpm; do
+            name="$(rpm -qp --qf "%{NAME}" "$f")"
+            if rpm -q "$name" >/dev/null 2>&1; then
+                rpms+=("$f")
+            fi
+        done
+        (( ${#rpms[@]} > 0 )) || { echo "no matching RPMs to install" >&2; exit 1; }
+        want_evr="$(rpm -qp --qf "%{VERSION}-%{RELEASE}" /root/pqpn-rpms/pqpn-0*.rpm | head -n1)"
+        dnf -y upgrade "${rpms[@]}"
+        have_evr="$(rpm -q --qf "%{VERSION}-%{RELEASE}" pqpn)"
+        if [[ "$have_evr" != "$want_evr" ]]; then
+            dnf -y downgrade "${rpms[@]}"
+        fi
+    '
     ssh -F "$cfg" "$host" 'systemctl daemon-reload'
     have_rel="$(ssh -F "$cfg" "$host" "rpm -q --qf '%{VERSION}-%{RELEASE}\n' pqpn")"
     echo "== $host: after ($have_rel)"

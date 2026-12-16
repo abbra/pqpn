@@ -35,7 +35,7 @@ jobs:
     name: Build pqpn RPMs
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    container: quay.io/fedora/fedora:45
+    container: quay.io/fedora/fedora:rawhide
     steps:
       - name: Enable COPR repositories
         run: |

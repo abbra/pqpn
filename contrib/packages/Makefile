@@ -39,7 +39,7 @@ EXTRA_SOURCES := pqpn-server.service pqpn-server nm-pqpn-service \
 
 GIT_REF ?= HEAD
 
-SNAPDATE   := $(shell git -C "$(REPOROOT)" log -1 --format=%cd --date=format:%Y%m%d%H%M $(GIT_REF) 2>/dev/null)
+SNAPDATE   := $(shell TZ=UTC git -C "$(REPOROOT)" log -1 --format=%cd --date=format-local:%Y%m%d%H%M $(GIT_REF) 2>/dev/null)
 SNAPCOMMIT := $(shell git -C "$(REPOROOT)" rev-parse --short $(GIT_REF) 2>/dev/null)
 RELEASE    := 1.$(SNAPDATE).git$(SNAPCOMMIT)
 FULLCOMMIT := $(shell git -C "$(REPOROOT)" rev-parse $(GIT_REF) 2>/dev/null)
