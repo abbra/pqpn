@@ -1,5 +1,16 @@
 # Testing and FreeIPA CI
 
+## Local CI runner
+
+Run the full local CI pipeline (mirroring `.github/workflows/ci.yml` and
+`.github/workflows/docs.yml`):
+
+```sh
+./contrib/ci/local-ci.sh all
+./contrib/ci/local-ci.sh --list
+./contrib/ci/local-ci.sh build fmt clippy test
+```
+
 ## Unit and integration tests
 
 ```sh
