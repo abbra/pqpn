@@ -321,12 +321,13 @@ job_lint_workflows() {
 
     if [[ $has_actionlint -eq 1 ]]; then
         echo "Using actionlint…"
-        actionlint "${workflows[@]}"
+        actionlint "${workflows[@]}" || return 1
     fi
 
     if [[ $has_yamllint -eq 1 ]]; then
         echo "Using yamllint…"
-        yamllint -d "{extends: relaxed, rules: {line-length: {max: 140}}}" .github/workflows
+        yamllint -d "{extends: relaxed, rules: {line-length: {max: 140}}}" .github/workflows \
+            || return 1
         return 0
     fi
 
@@ -370,7 +371,7 @@ job_clippy() {
     fi
 
     echo "Running Clippy…"
-    cargo clippy "${CARGO_EXTRA_ARGS[@]}" --workspace --lib --bins -- -D warnings
+    cargo clippy "${CARGO_EXTRA_ARGS[@]}" --workspace --lib --bins -- -D warnings || return 1
 
     echo "Checking for zero clippy suppressions in crates/…"
     if grep -rn 'allow(clippy::' crates/; then
@@ -393,12 +394,12 @@ job_nm_plugin() {
     fi
 
     echo "Building GTK3 and GTK4 libnm plugins…"
-    cmake -S nm-plugin -B nm-plugin/build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr
-    cmake --build nm-plugin/build
+    cmake -S nm-plugin -B nm-plugin/build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr || return 1
+    cmake --build nm-plugin/build || return 1
 
     if [[ $has_python3 -eq 1 ]] && python3 -c "import gi; gi.require_version('NM', '1.0')" 2>/dev/null; then
         echo "Running nm-plugin verification tests…"
-        python3 nm-plugin/test_plugin.py -v
+        python3 nm-plugin/test_plugin.py -v || return 1
     else
         warn "python3 PyGObject/NM typelib not available — skipping nm-plugin/test_plugin.py"
     fi
