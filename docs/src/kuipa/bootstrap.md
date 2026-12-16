@@ -47,6 +47,13 @@ sequenceDiagram
 ## 1. Gateway configuration
 
 ```toml
+# /etc/pqpn/server.toml
+tun_ifname = "pqpn-gw0"
+push_routes = ["10.100.0.0/16", "192.168.100.10/32"]
+dns = ["192.168.100.10"]
+client_ca = "/etc/ipa/ca.crt"
+allowed_san_suffixes = [".ipa.test"]
+
 [kuipa]
 ca_cert = "/etc/ipa/ca.crt"
 allow_enrollment_realms = ["IPA.TEST"]
@@ -57,6 +64,9 @@ fresh_unlock_ttl_secs = 120
 [kuipa.servers]
 "master1.ipa.test" = "https://master1.ipa.test"
 ```
+
+Enable IPv4 forwarding and NAT on the gateway for `10.100.0.0/16` exiting
+toward the internal IPA network.
 
 ## 2. Generate the enrollment string on FreeIPA
 
@@ -73,27 +83,37 @@ Enrollment string: ipa-ku1:IPA.TEST:<anchor_thumbprint>:<expiry>:<otp>
 Save it to a mode-`0600` file on the unenrolled host (for example, via
 cloud-init or provisioning automation).
 
-## 3. Bootstrap and finish IPA enrollment
+## 3. Bootstrap and keep running over `pqpn0`
 
-On the unenrolled host (no `--identity` or `--kuipa-enroll-server` needed):
+On the unenrolled host (no `--identity` or `--kuipa-enroll-server` needed),
+use `--tun` so `pqpn0` and the pushed IPA server routes are installed in the
+host network namespace:
 
 ```sh
 pqpn connect \
   --server vpn.ipa.test:8444 \
   --server-peer-id "<GATEWAY_PEER_ID>" \
   --kuipa-enrollment-file /root/enroll.txt \
-  --netns -- ipa-client-install --unattended \
-    --keytab=/etc/krb5.keytab \
-    --server=master1.ipa.test \
-    --domain=ipa.test \
-    --realm=IPA.TEST \
-    --ca-cert-file=/etc/ipa/ca.crt
+  --tun -- sh -c '
+    cp -a /etc/krb5.keytab /root/host.keytab
+    ipa-client-install --unattended \
+      --keytab=/root/host.keytab \
+      --server=master1.ipa.test --domain=ipa.test --realm=IPA.TEST \
+      --ca-cert-file=/etc/ipa/ca.crt --no-ntp
+    rm -f /root/host.keytab
+  '
 ```
+
+> **Note:** copy `/etc/krb5.keytab` to a temporary path before passing
+> `--keytab=` because `ipa-client-install` removes existing keys from
+> `/etc/krb5.keytab` before importing the supplied keytab.
 
 For voucher-based CI or ephemeral host provisioning, pass
 `--kuipa-voucher-file /path/to/voucher.txt` alongside
 `--kuipa-enrollment-file`.
 
-Once `ipa-client-install` finishes (and optionally requests an ML-DSA-65 host
-certificate), subsequent connections use
-[certificate or `kuipa`-sealed authentication](dynamic-admission.md).
+After `ipa-client-install` completes, request an ML-DSA-65 host certificate
+over the tunnel and run `pqpn connect --tun` persistently (for example via
+`pqpn-client.service` or `NetworkManager`) so **SSSD**, Kerberos, `ipa`, and
+SSH to IPA servers continue flowing transparently over `pqpn0`. See
+`contrib/ci/freeipa/test-pqpn-bootstrap.sh` for a complete automated example.

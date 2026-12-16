@@ -20,9 +20,15 @@ running real multi-VM FreeIPA 4.14 + `kuipad` + `pqpn` clusters (with
   `client1` gateway, `client2` vTPM client).
 - `contrib/ci/freeipa/pqpn-ipa-rawhide.yaml` — Fedora Rawhide preset (tests
   `systemd >= 263` `ProtectSystem=strict` hardening).
-- `contrib/ci/freeipa/test-kuipa-relay.sh` — end-to-end test verifying
+- `contrib/ci/freeipa/test-pqpn-kuipa.sh` — end-to-end test verifying
   `kuipa`-sealed client identity relay, `nftables`-enforced no-line-of-sight
   isolation, tunnel establishment, and zero SELinux AVC denials.
+- `contrib/ci/freeipa/test-pqpn-bootstrap.sh` — full zero-line-of-sight
+  bootstrap demo: unenrolls `client2`, blocks all direct traffic to `master1`,
+  bootstraps via `kuipa` enrollment string + `pqpn connect --tun`, runs
+  `ipa-client-install`, requests an ML-DSA-65 host certificate, starts
+  persistent `pqpn-client.service`, and verifies SSSD, `kinit`, `ipa`, and
+  GSSAPI SSH 100% over `pqpn0`.
 
 ### Building the documentation locally
 
