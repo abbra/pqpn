@@ -270,135 +270,158 @@ impl ServerCertVerifier for InnerPinVerifier {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-    use std::process::Command;
+    use std::io;
+    use std::time::Duration;
+
+    use native_ossl::pkey::{KeygenCtx, Pkey, Public};
+    use native_ossl::x509::{X509Builder, X509NameOwned};
+    use rustls::{ClientConnection, ServerConnection};
 
     use super::*;
 
-    fn openssl(dir: &Path, args: &[&str]) {
-        let out = Command::new("openssl")
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .expect("openssl available");
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    /// Fixed verification timestamp (`2031-01-01 00:00:00 UTC`), inside the
+    /// `[2026-12-16, 2036-12-13]` validity window of the static test fixtures.
+    const TEST_VALID_TIME: u64 = 1_924_992_000;
+
+    // Public-only test certificates (P-256, valid 2026-12-16 .. 2036-12-13):
+    // - `TEST_CA_PEM`: CA (`CN=pqpn-test-ca`, `CA:TRUE`)
+    // - `TEST_LEAF_PEM`: end-entity (`SAN=DNS:localhost`, `serverAuth`) signed by `TEST_CA_PEM`
+    // - `TEST_ROGUE_PEM`: untrusted self-signed end-entity (`SAN=DNS:localhost`, `serverAuth`)
+    const TEST_CA_PEM: &[u8] = b"-----BEGIN CERTIFICATE-----\n\
+MIIBcjCCARigAwIBAgIUYCx4dYfgtmBjKJdLlNa8YUcoP4QwCgYIKoZIzj0EAwIw\n\
+FzEVMBMGA1UEAwwMcHFwbi10ZXN0LWNhMB4XDTI2MTIxNjEyMTIyM1oXDTM2MTIx\n\
+MzEyMTIyM1owFzEVMBMGA1UEAwwMcHFwbi10ZXN0LWNhMFkwEwYHKoZIzj0CAQYI\n\
+KoZIzj0DAQcDQgAEd3SM2PYZIKZue0EzeJf6kOnMZ9dN9dD5uUIQlgD2//BM75O/\n\
+x9PKdg6AC+3lyeX+6zTdxcNhqab0Up+iNqO8OqNCMEAwHQYDVR0OBBYEFCBNkk0X\n\
+n1Er24yObygfbsB8EPyZMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEG\n\
+MAoGCCqGSM49BAMCA0gAMEUCIDFuRTCS/akZDkVU2WcemHYyU+lzxX6AKpj+mCWk\n\
+xQNpAiEAwI1e/Lt4WSLXAYW/oOCeK2OX5qstNhlCbjPILxb2HfY=\n\
+-----END CERTIFICATE-----\n";
+
+    const TEST_LEAF_PEM: &[u8] = b"-----BEGIN CERTIFICATE-----\n\
+MIIBdzCCAR6gAwIBAgIUa3cpKf86ypx7I7NfGP01TfSyDNMwCgYIKoZIzj0EAwIw\n\
+FzEVMBMGA1UEAwwMcHFwbi10ZXN0LWNhMB4XDTI2MTIxNjEyMTIyM1oXDTM2MTIx\n\
+MzEyMTIyM1owFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZI\n\
+zj0DAQcDQgAEyHKBU4Jvk6Lv7Yi8xzgHKW6/K+dsrv/5mdoJzdOBIAyZGwXryjqy\n\
+CBHzo+KgsGASXpnnAJcZWFHF9iyvOL3z3qNLMEkwDAYDVR0TAQH/BAIwADAOBgNV\n\
+HQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwFAYDVR0RBA0wC4IJbG9j\n\
+YWxob3N0MAoGCCqGSM49BAMCA0cAMEQCIDW7AG4MFTMe80fcjYZ0UzUorSxxM/LW\n\
+l+LyQ66SP5XDAiBJWSqD7RGCmxDPAhwi5WVJ1kHYCeqcs+Ro2P0kx/oa5Q==\n\
+-----END CERTIFICATE-----\n";
+
+    const TEST_ROGUE_PEM: &[u8] = b"-----BEGIN CERTIFICATE-----\n\
+MIIBhDCCASqgAwIBAgIUHGyLjszPtbSRs+hATjIqd1HS4K4wCgYIKoZIzj0EAwIw\n\
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxNjEyMTIyM1oXDTM2MTIxMzEy\n\
+MTIyM1owFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D\n\
+AQcDQgAEqFKZ1upfRJyjZpbeUpgNl3HnwcCwpsvgElixN/cKkT1XLdIQhfApA9vo\n\
+W12FL1z/eFam9BCh7GkcwJ0tnktDyaNaMFgwHQYDVR0OBBYEFO1AVvkE7Tm7cuE+\n\
+5bRPr98syc71MAwGA1UdEwEB/wQCMAAwEwYDVR0lBAwwCgYIKwYBBQUHAwEwFAYD\n\
+VR0RBA0wC4IJbG9jYWxob3N0MAoGCCqGSM49BAMCA0gAMEUCIQDh9p5Ox6BpqbCV\n\
+y0xtccHJf9D9E/JLAJkS02y6m0/pIgIgY060Fc8e49QNYnKYjWRccRqt350JEAgg\n\
+6zsS8Jw6kLQ=\n\
+-----END CERTIFICATE-----\n";
+
+    fn ephemeral_self_signed_pem() -> (Vec<u8>, Vec<u8>) {
+        let mut kgen = KeygenCtx::new(c"ED25519").expect("ed25519 keygen");
+        let priv_key = kgen.generate().expect("generate key");
+        let pub_key = Pkey::<Public>::from(priv_key.clone());
+        let mut name = X509NameOwned::new().expect("x509 name");
+        name.add_entry_by_txt(c"CN", b"localhost").expect("add CN");
+        let cert = X509Builder::new()
+            .expect("x509 builder")
+            .set_version(2)
+            .expect("v3")
+            .set_serial_number(1)
+            .expect("serial")
+            .set_not_before_offset(-60)
+            .expect("not_before")
+            .set_not_after_offset(3600)
+            .expect("not_after")
+            .set_subject_name(&name)
+            .expect("subject")
+            .set_issuer_name(&name)
+            .expect("issuer")
+            .set_public_key(&pub_key)
+            .expect("pubkey")
+            .sign(&priv_key, None)
+            .expect("sign")
+            .build();
+        (
+            cert.to_pem().expect("cert pem"),
+            priv_key.to_pem().expect("key pem"),
+        )
     }
 
-    fn load(dir: &Path, name: &str) -> X509 {
-        X509::from_pem(&std::fs::read(dir.join(name)).unwrap()).unwrap()
+    fn handshake(
+        client_cfg: Arc<ClientConfig>,
+        server_cfg: Arc<ServerConfig>,
+    ) -> std::result::Result<(), TlsError> {
+        let sni = ServerName::try_from("localhost").expect("sni");
+        let mut client = ClientConnection::new(client_cfg, sni)?;
+        let mut server = ServerConnection::new(server_cfg)?;
+        let mut buf = Vec::new();
+        while client.is_handshaking() || server.is_handshaking() {
+            buf.clear();
+            let _ = client.write_tls(&mut buf);
+            if !buf.is_empty() {
+                let mut rd = io::Cursor::new(buf.as_slice());
+                let _ = server.read_tls(&mut rd);
+                server.process_new_packets()?;
+            }
+            buf.clear();
+            let _ = server.write_tls(&mut buf);
+            if !buf.is_empty() {
+                let mut rd = io::Cursor::new(buf.as_slice());
+                let _ = client.read_tls(&mut rd);
+                client.process_new_packets()?;
+            }
+        }
+        Ok(())
     }
 
     #[test]
-    fn system_roots_config_builds_via_openssl_default_store() {
-        client_config(&TlsCertPolicy::SystemRoots).expect("system store config");
-        http1_client_config(&TlsCertPolicy::SystemRoots).expect("system store config");
-    }
+    fn system_roots_policy_rejects_untrusted_server_cert() {
+        let (cert_pem, key_pem) = ephemeral_self_signed_pem();
+        let h2_server = server_config(&cert_pem, &key_pem).expect("server config");
+        let mut h1_server = (*h2_server).clone();
+        h1_server.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let h1_server = Arc::new(h1_server);
 
-    /// Create `ca.pem`, a `localhost` leaf it issued, and an untrusted self-signed `rogue.pem`.
-    fn generate_pki(dir: &Path) {
-        let ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"];
-        // Trusted CA and a leaf for `localhost` issued by it.
-        openssl(
-            dir,
-            &[
-                &[
-                    "req",
-                    "-x509",
-                    "-nodes",
-                    "-days",
-                    "1",
-                    "-subj",
-                    "/CN=test-ca",
-                    "-addext",
-                    "basicConstraints=critical,CA:TRUE",
-                    "-keyout",
-                    "ca.key",
-                    "-out",
-                    "ca.pem",
-                ][..],
-                &ec,
-            ]
-            .concat(),
+        handshake(
+            client_config(&TlsCertPolicy::InnerPinOnly).expect("inner pin"),
+            Arc::clone(&h2_server),
+        )
+        .expect("InnerPinOnly accepts self-signed cert");
+        assert!(
+            handshake(
+                client_config(&TlsCertPolicy::SystemRoots).expect("system roots h2"),
+                h2_server,
+            )
+            .is_err(),
+            "SystemRoots (h2) must reject untrusted self-signed cert"
         );
-        openssl(
-            dir,
-            &[
-                &[
-                    "req",
-                    "-nodes",
-                    "-subj",
-                    "/CN=localhost",
-                    "-keyout",
-                    "leaf.key",
-                    "-out",
-                    "leaf.csr",
-                ][..],
-                &ec,
-            ]
-            .concat(),
-        );
-        std::fs::write(dir.join("ext"), "subjectAltName=DNS:localhost\n").unwrap();
-        openssl(
-            dir,
-            &[
-                "x509",
-                "-req",
-                "-in",
-                "leaf.csr",
-                "-CA",
-                "ca.pem",
-                "-CAkey",
-                "ca.key",
-                "-CAcreateserial",
-                "-days",
-                "1",
-                "-extfile",
-                "ext",
-                "-out",
-                "leaf.pem",
-            ],
-        );
-        // Self-signed certificate from a CA that is not in the store.
-        openssl(
-            dir,
-            &[
-                &[
-                    "req",
-                    "-x509",
-                    "-nodes",
-                    "-days",
-                    "1",
-                    "-subj",
-                    "/CN=localhost",
-                    "-addext",
-                    "subjectAltName=DNS:localhost",
-                    "-keyout",
-                    "rogue.key",
-                    "-out",
-                    "rogue.pem",
-                ][..],
-                &ec,
-            ]
-            .concat(),
+        assert!(
+            handshake(
+                http1_client_config(&TlsCertPolicy::SystemRoots).expect("system roots h1"),
+                h1_server,
+            )
+            .is_err(),
+            "SystemRoots (http/1.1) must reject untrusted self-signed cert"
         );
     }
 
     #[test]
     fn system_store_verifier_trusts_only_stored_roots_and_names() {
-        let dir = std::env::temp_dir().join(format!("pqpn-tls-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        generate_pki(&dir);
-        let mut store = X509Store::new().unwrap();
-        store.add_cert(&load(&dir, "ca.pem")).unwrap();
-        let verifier = SystemStoreVerifier::from_store(store);
-        let now = UnixTime::now();
-        let name = |n: &'static str| ServerName::try_from(n).unwrap();
+        let ca = X509::from_pem(TEST_CA_PEM).expect("parse CA");
+        let leaf = X509::from_pem(TEST_LEAF_PEM).expect("parse leaf");
+        let rogue = X509::from_pem(TEST_ROGUE_PEM).expect("parse rogue");
 
-        let leaf = load(&dir, "leaf.pem");
+        let mut store = X509Store::new().expect("store");
+        store.add_cert(&ca).expect("add CA");
+        let verifier = SystemStoreVerifier::from_store(store);
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(TEST_VALID_TIME));
+        let name = |n: &'static str| ServerName::try_from(n).expect("server name");
+
         verifier
             .verify_chain(&leaf, &[], Some(&name("localhost")), now)
             .expect("trusted chain");
@@ -414,10 +437,15 @@ mod tests {
         );
         assert!(
             verifier
-                .verify_chain(&load(&dir, "rogue.pem"), &[], Some(&name("localhost")), now)
+                .verify_chain(&rogue, &[], Some(&name("localhost")), now)
                 .is_err(),
             "certificate from an untrusted root must be rejected"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            verifier
+                .verify_chain(&ca, &[], Some(&name("pqpn-test-ca")), now)
+                .is_err(),
+            "CA certificate must be rejected as an end-entity"
+        );
     }
 }
