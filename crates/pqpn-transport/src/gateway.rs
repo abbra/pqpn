@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http::{Method, Response, StatusCode};
 use pqpn_crypto::{ClientCertVerifier, IdentityKeyPair, KemKeyPair, PeerId};
@@ -48,19 +48,56 @@ const PQ_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// is closed, so idle pre-auth connections cannot pin connection slots.
 const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Counts a connection's live streams; decrements on drop.
-struct StreamGuard(Arc<AtomicUsize>);
+/// Stream bookkeeping for one HTTP/2 connection, used to decide when it is idle.
+struct ConnActivity {
+    live: AtomicUsize,
+    /// When the stream count last changed.
+    last_change: std::sync::Mutex<Instant>,
+}
+
+impl ConnActivity {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            live: AtomicUsize::new(0),
+            last_change: std::sync::Mutex::new(Instant::now()),
+        })
+    }
+
+    fn touch(&self) {
+        *self
+            .last_change
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+    }
+
+    /// Time left before the connection counts as idle; `None` while streams are live.
+    fn idle_remaining(&self) -> Option<Duration> {
+        if self.live.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let last = *self
+            .last_change
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(IDLE_CONNECTION_TIMEOUT.saturating_sub(last.elapsed()))
+    }
+}
+
+/// Counts a connection's live streams; the idle clock restarts on every change.
+struct StreamGuard(Arc<ConnActivity>);
 
 impl StreamGuard {
-    fn new(counter: &Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
-        Self(Arc::clone(counter))
+    fn new(activity: &Arc<ConnActivity>) -> Self {
+        activity.live.fetch_add(1, Ordering::AcqRel);
+        activity.touch();
+        Self(Arc::clone(activity))
     }
 }
 
 impl Drop for StreamGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.live.fetch_sub(1, Ordering::AcqRel);
+        self.0.touch();
     }
 }
 
@@ -617,12 +654,15 @@ impl Gateway {
             .await
             .map_err(|_| Error::Protocol("HTTP/2 handshake timed out"))??;
         let unlocked = Arc::new(UnlockedPrincipals::default());
-        let live_streams = Arc::new(AtomicUsize::new(0));
+        let activity = ConnActivity::new();
         loop {
-            let accepted = match timeout(IDLE_CONNECTION_TIMEOUT, conn.accept()).await {
+            // Wait for the next stream; with none live, only until the idle
+            // deadline measured from the last stream start or end.
+            let wait = activity.idle_remaining().unwrap_or(IDLE_CONNECTION_TIMEOUT);
+            let accepted = match timeout(wait, conn.accept()).await {
                 Ok(Some(res)) => res,
                 Ok(None) => break,
-                Err(_) if live_streams.load(Ordering::Acquire) == 0 => {
+                Err(_) if activity.idle_remaining() == Some(Duration::ZERO) => {
                     return Err(Error::Protocol("idle HTTP/2 connection timed out"));
                 }
                 Err(_) => continue,
@@ -633,7 +673,7 @@ impl Gateway {
             {
                 let relay = Arc::clone(relay);
                 let unlocked = Arc::clone(&unlocked);
-                let guard = StreamGuard::new(&live_streams);
+                let guard = StreamGuard::new(&activity);
                 tokio::spawn(async move {
                     let _guard = guard;
                     relay
@@ -652,7 +692,7 @@ impl Gateway {
             let recv_stream = req.into_body();
             let gw = Arc::clone(&self);
             let unlocked = Arc::clone(&unlocked);
-            let guard = StreamGuard::new(&live_streams);
+            let guard = StreamGuard::new(&activity);
             tokio::spawn(async move {
                 let _guard = guard;
                 if let Err(err) = gw
