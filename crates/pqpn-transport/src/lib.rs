@@ -12,7 +12,9 @@ mod tunnel;
 
 pub use dataplane::{PacketDevice, ProxyServer};
 pub use error::{Error, Result};
-pub use gateway::{ClientCertPolicy, Gateway, GatewayConfig, PeerAllowlist, SessionInfo, SessionTable};
+pub use gateway::{
+    ClientCertPolicy, Gateway, GatewayConfig, PeerAllowlist, SessionInfo, SessionTable,
+};
 pub use kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelayConfig};
 pub use router::{IpPool, L3Router, PeerRouteHandle, RouteOutcome};
 pub use tls::TlsCertPolicy;
@@ -489,10 +491,10 @@ mod tests {
 
     #[tokio::test]
     async fn dynamic_peer_reload_and_kuipa_seal_admission() {
-        use std::collections::HashMap;
-        use std::sync::RwLock;
         use http::{Method, StatusCode};
         use pqpn_proto::encode_test_escrow_request;
+        use std::collections::HashMap;
+        use std::sync::RwLock;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
@@ -596,7 +598,8 @@ mod tests {
             .await
             .expect("h2");
         // Wrong seal ID -> still rejected.
-        let wrong_seal = encode_test_escrow_request("alice@IPA.TEST", [0x99; 16], b"ct", Some([1; 32]));
+        let wrong_seal =
+            encode_test_escrow_request("alice@IPA.TEST", [0x99; 16], b"ct", Some([1; 32]));
         let (st, _, _) = conn3
             .relay_kuipa(Method::POST, "ipa1.test", "rec/k1", wrong_seal)
             .await
@@ -612,7 +615,8 @@ mod tests {
                 .is_err()
         );
         // Matching seal + realm + device_id -> dynamically admitted without authorized_peers!
-        let good_seal = encode_test_escrow_request("alice@IPA.TEST", vpn_seal, b"ct", Some([2; 32]));
+        let good_seal =
+            encode_test_escrow_request("alice@IPA.TEST", vpn_seal, b"ct", Some([2; 32]));
         let (st, _, _) = conn3
             .relay_kuipa(Method::POST, "ipa1.test", "rec/k1", good_seal)
             .await

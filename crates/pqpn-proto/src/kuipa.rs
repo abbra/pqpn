@@ -466,11 +466,7 @@ pub fn inspect_enrollment_string(text: &str) -> Result<EnrollmentStringMeta> {
 
 /// Build a synthetic `IPJQ` join request for tests.
 #[must_use]
-pub fn encode_test_join_request(
-    realm: &str,
-    fqdn: &str,
-    auth_type: JoinAuthType,
-) -> Vec<u8> {
+pub fn encode_test_join_request(realm: &str, fqdn: &str, auth_type: JoinAuthType) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&KUIPA_JOIN_REQ_MAGIC);
     out.push(1); // wire format version
@@ -570,8 +566,7 @@ mod tests {
         assert_eq!(meta.fqdn, "client3.ipa.test");
         assert_eq!(meta.auth_type, JoinAuthType::Otp);
 
-        let vreq =
-            encode_test_join_request("IPA.TEST", "ci-1.ipa.test", JoinAuthType::Voucher);
+        let vreq = encode_test_join_request("IPA.TEST", "ci-1.ipa.test", JoinAuthType::Voucher);
         assert_eq!(
             inspect_join_request(&vreq).expect("voucher").auth_type,
             JoinAuthType::Voucher

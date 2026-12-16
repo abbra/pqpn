@@ -576,10 +576,11 @@ impl KuipaRelay {
         {
             return (StatusCode::BAD_REQUEST, None, Vec::new());
         }
-        let prepared = match prepare_relay_request(&method, subpath, query, body_stream, remote_ip).await {
-            Ok(p) => p,
-            Err(status) => return (status, None, Vec::new()),
-        };
+        let prepared =
+            match prepare_relay_request(&method, subpath, query, body_stream, remote_ip).await {
+                Ok(p) => p,
+                Err(status) => return (status, None, Vec::new()),
+            };
 
         let result = timeout(
             self.upstream_timeout,

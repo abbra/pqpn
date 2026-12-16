@@ -267,20 +267,14 @@ impl Rebase for ClientFile {
 
 /// Parse a 16-byte `kuipa` `SealId` encoded as 32 hex digits (dashes ignored).
 pub fn parse_seal_id(raw: &str) -> Result<[u8; 16], CliError> {
-    let hex: String = raw
-        .trim()
-        .chars()
-        .filter(|c| *c != '-')
-        .collect();
+    let hex: String = raw.trim().chars().filter(|c| *c != '-').collect();
     if hex.len() != 32 {
         return Err(format!("invalid kuipa seal_id `{raw}`: expected 32 hex characters").into());
     }
     let mut out = [0u8; 16];
     for (i, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let s = std::str::from_utf8(chunk)
-            .map_err(|_| format!("invalid kuipa seal_id `{raw}`"))?;
-        out[i] = u8::from_str_radix(s, 16)
-            .map_err(|_| format!("invalid kuipa seal_id `{raw}`"))?;
+        let s = std::str::from_utf8(chunk).map_err(|_| format!("invalid kuipa seal_id `{raw}`"))?;
+        out[i] = u8::from_str_radix(s, 16).map_err(|_| format!("invalid kuipa seal_id `{raw}`"))?;
     }
     Ok(out)
 }

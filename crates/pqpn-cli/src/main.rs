@@ -19,9 +19,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use config::{CliError, Report, SuiteArg};
 use kuipa_shim::{KuipaClientOptions, KuipaEnrollmentOptions};
 use pqpn_crypto::{CipherSuite, IdentityKeyPair, KemKeyPair, PeerId, pem_certs_to_der};
-use pqpn_proto::{
-    AclRule, DestinationAcl, IpNet, JoinAuthType, RouteAction, SplitTunnelPolicy,
-};
+use pqpn_proto::{AclRule, DestinationAcl, IpNet, JoinAuthType, RouteAction, SplitTunnelPolicy};
 use pqpn_transport::{
     ClientCertPolicy, Gateway, GatewayConfig, H2Connection, IpPool, KuipaRelayConfig,
     PeerAllowlist, ProxyServer, TlsCertPolicy, Tunnel,
@@ -488,10 +486,9 @@ fn resolve_kuipa_relay(
     );
     let mut allow_enrollment_auth_types = Vec::with_capacity(raw_auth_types.len());
     for a in &raw_auth_types {
-        allow_enrollment_auth_types.push(
-            JoinAuthType::from_name(a)
-                .map_err(|_| format!("invalid kuipa enrollment auth type `{a}` (expected otp, voucher, or kerberos)"))?,
-        );
+        allow_enrollment_auth_types.push(JoinAuthType::from_name(a).map_err(|_| {
+            format!("invalid kuipa enrollment auth type `{a}` (expected otp, voucher, or kerberos)")
+        })?);
     }
     if kuipa_servers.is_empty()
         && !require_fresh
@@ -916,7 +913,10 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
         None => return Err(missing("identity", "--identity", hint)),
     };
 
-    let client_cert = args.client_cert.clone().or_else(|| file.client_cert.clone());
+    let client_cert = args
+        .client_cert
+        .clone()
+        .or_else(|| file.client_cert.clone());
     if let Some(cert) = &client_cert {
         require_file("client_cert", cert)?;
         report.line(
@@ -1105,9 +1105,7 @@ async fn attach_gateway_tun(
             .map_err(|e| format!("cannot configure gateway TUN `{actual_name}`: {e}"))?;
         let dev = pqpn_tun::TunDevice::new(fd)?;
         gateway.attach_egress_device(dev).await;
-        println!(
-            "Gateway L3 egress TUN ready: {actual_name} = {gw_ip}/{prefix_len} (MTU {mtu})"
-        );
+        println!("Gateway L3 egress TUN ready: {actual_name} = {gw_ip}/{prefix_len} (MTU {mtu})");
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
@@ -1119,11 +1117,7 @@ async fn attach_gateway_tun(
 
 /// Reload `allow_peers_file` into the running gateway on `SIGHUP` (e.g.
 /// `systemctl reload pqpn-server.service`) or whenever the file's mtime changes.
-fn spawn_peers_reloader(
-    gateway: Arc<Gateway>,
-    peers_file: PathBuf,
-    static_peers: Vec<PeerId>,
-) {
+fn spawn_peers_reloader(gateway: Arc<Gateway>, peers_file: PathBuf, static_peers: Vec<PeerId>) {
     tokio::spawn(async move {
         let mut last_mtime = fs::metadata(&peers_file).and_then(|m| m.modified()).ok();
         let mut interval = tokio::time::interval(Duration::from_secs(2));
@@ -1238,8 +1232,7 @@ async fn open_session(args: &ConnectSettings, shards: u8) -> Result<Established,
     };
     let client_cert_chain = match &args.client_cert {
         Some(path) => {
-            let pem =
-                fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            let pem = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
             pem_certs_to_der(&pem)?
         }
         None => Vec::new(),
@@ -1456,8 +1449,7 @@ async fn run_host_tun(
         };
     }
 
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => Ok(0),
         _ = sigterm.recv() => Ok(0),

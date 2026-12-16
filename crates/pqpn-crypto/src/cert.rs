@@ -62,10 +62,9 @@ impl VerifiedClientCert {
         let lower_full = p.to_ascii_lowercase();
         let lower_local = local.to_ascii_lowercase();
         self.emails.iter().any(|e| e == &lower_full)
-            || self
-                .subject_cn
-                .as_deref()
-                .is_some_and(|cn| cn.eq_ignore_ascii_case(&lower_local) || cn.eq_ignore_ascii_case(&lower_full))
+            || self.subject_cn.as_deref().is_some_and(|cn| {
+                cn.eq_ignore_ascii_case(&lower_local) || cn.eq_ignore_ascii_case(&lower_full)
+            })
             || self
                 .dns_names
                 .iter()

@@ -801,7 +801,9 @@ mod tests {
         );
         let notices = prompter.seen_notices.lock().unwrap().clone();
         assert!(
-            notices.iter().any(|n| n.contains("Touch your security key")),
+            notices
+                .iter()
+                .any(|n| n.contains("Touch your security key")),
             "expected touch notice, got {notices:?}"
         );
     }

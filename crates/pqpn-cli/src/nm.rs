@@ -129,8 +129,10 @@ impl Plugin {
             .get("kuipa-ask-passkey-pin")
             .is_some_and(|v| matches!(v.trim(), "yes" | "true" | "1"));
         let missing_pw = asks_pw && secrets.get("kuipa-passphrase").is_none_or(String::is_empty);
-        let missing_pin =
-            asks_pin && secrets.get("kuipa-passkey-pin").is_none_or(String::is_empty);
+        let missing_pin = asks_pin
+            && secrets
+                .get("kuipa-passkey-pin")
+                .is_none_or(String::is_empty);
         if missing_pw || missing_pin {
             tracing::debug!(
                 bus = ?self.conn.unique_name(),
@@ -283,7 +285,8 @@ impl KuipaPrompter for NmPrompter {
                 .or_else(|| secrets.values().find(|v| !v.is_empty()))
                 .cloned()
                 .ok_or_else(|| {
-                    format!("NetworkManager returned no value for `{secret_key}` (`{message}`)").into()
+                    format!("NetworkManager returned no value for `{secret_key}` (`{message}`)")
+                        .into()
                 })
         })
     }

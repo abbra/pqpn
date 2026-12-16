@@ -343,11 +343,7 @@ impl ConnectionAuthorizer<'_> {
         }
         if let Some(relay) = self.kuipa_relay
             && (relay.requires_fresh_unlock() || policy.require_kuipa_match)
-            && !relay.check_cert_fresh_unlock(
-                self.unlocked,
-                &verified,
-                policy.require_kuipa_match,
-            )
+            && !relay.check_cert_fresh_unlock(self.unlocked, &verified, policy.require_kuipa_match)
         {
             tracing::warn!(
                 %peer_id,
