@@ -261,6 +261,21 @@ fn adopt_service_ownership(dir: &Path) {
 }
 
 fn self_signed_cert(host: &str, cert: &Path, key: &Path) -> Result<(), CliError> {
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| !b.is_ascii_graphic() || b == b'/' || b == b'\\')
+    {
+        return Err(format!("invalid host name `{host}` for a certificate subject").into());
+    }
+    // Pre-create the key with mode 0600 so openssl never writes it under a
+    // permissive umask; `create_new` also refuses to follow symlinks.
+    if let Err(e) = write_secret_file(key, b"")
+        && e.downcast_ref::<std::io::Error>()
+            .is_none_or(|io| io.kind() != std::io::ErrorKind::AlreadyExists)
+    {
+        return Err(e);
+    }
     let san = if host.parse::<std::net::IpAddr>().is_ok() {
         format!("subjectAltName=IP:{host}")
     } else {
