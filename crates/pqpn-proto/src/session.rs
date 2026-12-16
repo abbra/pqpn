@@ -28,6 +28,13 @@ const CTX_CLIENT_FINISH: &[u8] = b"pqpn/v1/client-finish";
 pub trait PeerAuthorizer {
     /// Return `true` if `peer_id` is authorized to establish a VPN session.
     fn is_authorized(&self, peer_id: PeerId) -> bool;
+
+    /// Authorize a full [`ClientHello`] (including any optional X.509 client
+    /// certificate chain). Defaults to [`Self::is_authorized`].
+    fn authorize_hello(&self, hello: &ClientHello, peer_id: PeerId) -> bool {
+        let _ = hello;
+        self.is_authorized(peer_id)
+    }
 }
 
 impl<F: Fn(PeerId) -> bool> PeerAuthorizer for F {
@@ -219,6 +226,23 @@ impl Session<Client, Init> {
         identity: &IdentityKeyPair,
         pinned_server: PeerId,
     ) -> Result<(Session<Client, HelloSent>, ClientHello)> {
+        self.start_handshake_with_cert(suite, identity, pinned_server, Vec::new())
+    }
+
+    /// Begin a post-quantum handshake presenting an optional DER X.509 client
+    /// certificate chain (leaf first) binding `identity` to a realm CA.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::SuiteMismatch`] if `identity` does not match `suite`,
+    /// or [`Error::Crypto`] on OpenSSL failure.
+    pub fn start_handshake_with_cert(
+        self,
+        suite: CipherSuite,
+        identity: &IdentityKeyPair,
+        pinned_server: PeerId,
+        client_cert_chain: Vec<Vec<u8>>,
+    ) -> Result<(Session<Client, HelloSent>, ClientHello)> {
         if identity.public().alg() != suite.sig() {
             return Err(Error::SuiteMismatch);
         }
@@ -231,6 +255,7 @@ impl Session<Client, Init> {
             client_nonce,
             client_identity_pk: identity.public().as_bytes().to_vec(),
             client_ephemeral_kem_pk: ephemeral_kem.public().as_bytes().to_vec(),
+            client_cert_chain,
         };
         let client_hello_bytes = hello.to_bytes()?;
         Ok((
@@ -364,7 +389,7 @@ impl Session<Server, Init> {
 
         let client_id_pk =
             IdentityPublicKey::from_bytes(suite.sig(), &client_hello.client_identity_pk)?;
-        if !authorizer.is_authorized(client_id_pk.peer_id()) {
+        if !authorizer.authorize_hello(client_hello, client_id_pk.peer_id()) {
             return Err(Error::UnauthorizedPeer(client_id_pk.peer_id()));
         }
 

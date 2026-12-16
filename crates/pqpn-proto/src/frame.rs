@@ -100,6 +100,11 @@ impl<'de> Deserialize<'de> for SessionId {
 
 // ── Handshake wire messages ─────────────────────────────────────────────────
 
+/// Maximum DER size of a single X.509 certificate carried in [`ClientHello`].
+const MAX_CLIENT_CERT_DER_LEN: usize = 32 * 1024;
+/// Maximum number of certificates in [`ClientHello::client_cert_chain`].
+const MAX_CLIENT_CERT_CHAIN_LEN: usize = 8;
+
 /// First handshake message: client to server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientHello {
@@ -111,6 +116,9 @@ pub struct ClientHello {
     pub client_identity_pk: Vec<u8>,
     /// Client's ephemeral ML-KEM encapsulation key bytes.
     pub client_ephemeral_kem_pk: Vec<u8>,
+    /// Optional DER X.509 client certificate chain (leaf first) binding
+    /// `client_identity_pk` to a realm CA such as `FreeIPA`.
+    pub client_cert_chain: Vec<Vec<u8>>,
 }
 
 impl ClientHello {
@@ -118,14 +126,28 @@ impl ClientHello {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::FrameTooLarge`] if a field exceeds `u32::MAX`.
+    /// Returns [`Error::FrameTooLarge`] if a field exceeds wire bounds.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        if self.client_cert_chain.len() > MAX_CLIENT_CERT_CHAIN_LEN {
+            return Err(Error::FrameTooLarge(self.client_cert_chain.len()));
+        }
         let mut w = Writer::with_capacity(4096);
         w.u8(PROTOCOL_VERSION)
             .u8(self.suite.id())
             .fixed(&self.client_nonce)
             .bytes_u32(&self.client_identity_pk)?
             .bytes_u32(&self.client_ephemeral_kem_pk)?;
+        if !self.client_cert_chain.is_empty() {
+            let count = u8::try_from(self.client_cert_chain.len())
+                .map_err(|_| Error::FrameTooLarge(self.client_cert_chain.len()))?;
+            w.u8(count);
+            for der in &self.client_cert_chain {
+                if der.len() > MAX_CLIENT_CERT_DER_LEN {
+                    return Err(Error::FrameTooLarge(der.len()));
+                }
+                w.bytes_u32(der)?;
+            }
+        }
         Ok(w.finish())
     }
 
@@ -144,12 +166,28 @@ impl ClientHello {
         let client_nonce = r.fixed::<32>()?;
         let client_identity_pk = r.bytes_u32(suite.sig().public_key_len())?.to_vec();
         let client_ephemeral_kem_pk = r.bytes_u32(suite.kem().encapsulation_key_len())?.to_vec();
+        let mut client_cert_chain = Vec::new();
+        if r.remaining() > 0 {
+            let count = usize::from(r.u8()?);
+            if count == 0 || count > MAX_CLIENT_CERT_CHAIN_LEN {
+                return Err(Error::Malformed("ClientHello cert chain count"));
+            }
+            client_cert_chain.reserve(count);
+            for _ in 0..count {
+                let der = r.bytes_u32(MAX_CLIENT_CERT_DER_LEN)?.to_vec();
+                if der.is_empty() {
+                    return Err(Error::Malformed("ClientHello empty cert DER"));
+                }
+                client_cert_chain.push(der);
+            }
+        }
         r.finish()?;
         Ok(Self {
             suite,
             client_nonce,
             client_identity_pk,
             client_ephemeral_kem_pk,
+            client_cert_chain,
         })
     }
 }

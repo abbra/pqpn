@@ -53,6 +53,10 @@ impl<'a> Reader<'a> {
         Self { buf, pos: 0, label }
     }
 
+    pub(crate) const fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self
             .pos
