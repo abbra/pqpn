@@ -1,0 +1,5 @@
+#!/bin/sh
+# Wrapper installed to /usr/libexec/pqpn-server so SELinux transitions
+# pqpn-server.service into the confined pqpn_t domain while keeping
+# /usr/bin/pqpn unconfined for interactive CLI use.
+exec /usr/bin/pqpn server "$@"

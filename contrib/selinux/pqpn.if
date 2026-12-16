@@ -1,0 +1,40 @@
+## <summary>PQPN post-quantum HTTPS/2 VPN gateway</summary>
+
+########################################
+## <summary>
+##	Execute pqpn-server in the pqpn domain.
+## </summary>
+## <param name="domain">
+##	<summary>
+##	Domain allowed to transition.
+##	</summary>
+## </param>
+#
+interface(`pqpn_domtrans',`
+	gen_require(`
+		type pqpn_t, pqpn_exec_t;
+	')
+
+	domtrans_pattern($1, pqpn_exec_t, pqpn_t)
+')
+
+########################################
+## <summary>
+##	Read pqpn configuration files under /etc/pqpn.
+## </summary>
+## <param name="domain">
+##	<summary>
+##	Domain allowed access.
+##	</summary>
+## </param>
+#
+interface(`pqpn_read_config',`
+	gen_require(`
+		type pqpn_etc_t;
+	')
+
+	files_search_etc($1)
+	list_dirs_pattern($1, pqpn_etc_t, pqpn_etc_t)
+	read_files_pattern($1, pqpn_etc_t, pqpn_etc_t)
+	read_lnk_files_pattern($1, pqpn_etc_t, pqpn_etc_t)
+')

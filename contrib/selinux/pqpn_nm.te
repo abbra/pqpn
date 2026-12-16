@@ -1,0 +1,111 @@
+policy_module(pqpn_nm, 0.1.0)
+
+########################################
+#
+# Declarations
+#
+
+type pqpn_nm_t;
+type pqpn_nm_exec_t;
+application_domain(pqpn_nm_t, pqpn_nm_exec_t)
+role system_r types pqpn_nm_t;
+
+########################################
+#
+# pqpn_nm_t local policy (NetworkManager VPN plugin helper)
+#
+
+# /usr/libexec/nm-pqpn-service is a shell wrapper exec'ing /usr/bin/pqpn nm service;
+# for kuipa-sealed identities it also invokes /usr/sbin/kuipa (bin_t).
+corecmd_exec_shell(pqpn_nm_t)
+corecmd_exec_bin(pqpn_nm_t)
+
+# Host TUN interface creation and networking
+allow pqpn_nm_t self:capability { net_admin };
+allow pqpn_nm_t self:tun_socket { create_socket_perms relabelfrom relabelto };
+corenet_rw_tun_tap_dev(pqpn_nm_t)
+
+allow pqpn_nm_t self:netlink_route_socket { bind create getattr nlmsg_read read write };
+allow pqpn_nm_t self:tcp_socket create_stream_socket_perms;
+allow pqpn_nm_t self:udp_socket create_socket_perms;
+allow pqpn_nm_t self:unix_dgram_socket create_socket_perms;
+allow pqpn_nm_t self:unix_stream_socket create_stream_socket_perms;
+
+# Connect to any remote PQPN gateway port (8443, 443, or custom) and run the
+# loopback HTTP shim (127.0.0.1:<ephemeral>) for `kuipa seal open`.
+corenet_tcp_bind_generic_node(pqpn_nm_t)
+corenet_tcp_sendrecv_generic_node(pqpn_nm_t)
+corenet_tcp_bind_all_ephemeral_ports(pqpn_nm_t)
+corenet_tcp_connect_all_ports(pqpn_nm_t)
+
+# DNS, TLS trust store, /etc files, temporary files (passphrase/PIN secrets)
+sysnet_dns_name_resolve(pqpn_nm_t)
+sysnet_read_config(pqpn_nm_t)
+miscfiles_read_generic_certs(pqpn_nm_t)
+files_read_etc_files(pqpn_nm_t)
+auth_read_passwd(pqpn_nm_t)
+logging_send_syslog_msg(pqpn_nm_t)
+dev_read_urand(pqpn_nm_t)
+kernel_read_crypto_sysctls(pqpn_nm_t)
+kernel_read_system_state(pqpn_nm_t)
+files_manage_generic_tmp_dirs(pqpn_nm_t)
+files_manage_generic_tmp_files(pqpn_nm_t)
+
+# Read user profile and identity files (~/.config/pqpn/... and ~/...)
+userdom_read_user_home_content_files(pqpn_nm_t)
+
+optional_policy(`
+    gnome_read_home_config(pqpn_nm_t)
+')
+
+# Read /etc/pqpn if pqpn-server's policy module is also installed
+optional_policy(`
+    gen_require(`
+        type pqpn_etc_t;
+    ')
+    list_dirs_pattern(pqpn_nm_t, pqpn_etc_t, pqpn_etc_t)
+    read_files_pattern(pqpn_nm_t, pqpn_etc_t, pqpn_etc_t)
+    read_lnk_files_pattern(pqpn_nm_t, pqpn_etc_t, pqpn_etc_t)
+')
+
+# Optional TPM 2.0 access when `kuipa seal open` uses a TPM-bound seal
+optional_policy(`
+    dev_rw_tpm(pqpn_nm_t)
+')
+
+# Tokio probes /sys/fs/cgroup for CPU/memory quotas
+gen_require(`
+    type cgroup_t;
+    type fs_t;
+')
+allow pqpn_nm_t cgroup_t:dir search;
+allow pqpn_nm_t cgroup_t:file { getattr open read };
+allow pqpn_nm_t fs_t:filesystem getattr;
+
+########################################
+#
+# System D-Bus and NetworkManager integration
+#
+
+optional_policy(`
+    dbus_system_bus_client(pqpn_nm_t)
+    dbus_connect_system_bus(pqpn_nm_t)
+    dbus_acquire_svc_system_dbusd(pqpn_nm_t)
+')
+
+optional_policy(`
+    gen_require(`
+        type NetworkManager_t, NetworkManager_etc_t, NetworkManager_etc_rw_t;
+        class dbus send_msg;
+    ')
+
+    domtrans_pattern(NetworkManager_t, pqpn_nm_exec_t, pqpn_nm_t)
+    allow NetworkManager_t pqpn_nm_t:process { signal sigkill signull };
+    allow pqpn_nm_t NetworkManager_t:fd use;
+    allow pqpn_nm_t NetworkManager_t:fifo_file rw_fifo_file_perms;
+    allow pqpn_nm_t NetworkManager_t:dbus send_msg;
+    allow NetworkManager_t pqpn_nm_t:dbus send_msg;
+
+    read_files_pattern(pqpn_nm_t, NetworkManager_etc_t, NetworkManager_etc_t)
+    read_files_pattern(pqpn_nm_t, NetworkManager_etc_rw_t, NetworkManager_etc_rw_t)
+')

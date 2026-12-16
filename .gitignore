@@ -2,3 +2,10 @@
 /nm-plugin/build
 __pycache__/
 *.pyc
+contrib/selinux/tmp/
+contrib/selinux/*.pp
+contrib/packages/.pqpn*.ref
+contrib/packages/pqpn.spec
+contrib/packages/pqpn-*.tar.gz
+contrib/packages/pqpn-*.src.rpm
+

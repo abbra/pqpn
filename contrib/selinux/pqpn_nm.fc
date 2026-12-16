@@ -1,0 +1,5 @@
+# SELinux file contexts for the NetworkManager-pqpn VPN plugin helper.
+# Install with: semodule -i pqpn_nm.pp
+# Relabel with: restorecon -R /usr/libexec/nm-pqpn-service
+
+/usr/libexec/nm-pqpn-service	--	gen_context(system_u:object_r:pqpn_nm_exec_t,s0)

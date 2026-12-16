@@ -1,0 +1,125 @@
+policy_module(pqpn, 0.1.0)
+
+########################################
+#
+# Declarations
+#
+
+## <desc>
+## <p>
+## Allow the pqpn VPN gateway to open outbound TCP connections to any port
+## (used when clients connect through the gateway's TCP stream proxy).
+## Turn off for gateways that only forward L3 peer-to-peer traffic and
+## kuipa HTTPS/Unix recovery relays.
+## </p>
+## </desc>
+gen_tunable(pqpn_can_network_connect, true)
+
+type pqpn_t;
+type pqpn_exec_t;
+init_daemon_domain(pqpn_t, pqpn_exec_t)
+
+# Configuration and keys under /etc/pqpn
+type pqpn_etc_t;
+files_config_file(pqpn_etc_t)
+
+# Persistent gateway state under /var/lib/pqpn
+type pqpn_var_lib_t;
+files_type(pqpn_var_lib_t)
+
+# Runtime state under /run/pqpn
+type pqpn_var_run_t;
+files_pid_file(pqpn_var_run_t)
+
+# Optional custom TCP port label (semanage port -a -t pqpn_port_t -p tcp <port>)
+type pqpn_port_t;
+corenet_port(pqpn_port_t)
+
+########################################
+#
+# pqpn_t local policy
+#
+
+# /usr/libexec/pqpn-server is a shell wrapper that execs /usr/bin/pqpn server
+corecmd_exec_shell(pqpn_t)
+corecmd_exec_bin(pqpn_t)
+
+# Read /etc/pqpn configuration, identity/KEM keys, TLS certs, peer list
+list_dirs_pattern(pqpn_t, pqpn_etc_t, pqpn_etc_t)
+read_files_pattern(pqpn_t, pqpn_etc_t, pqpn_etc_t)
+read_lnk_files_pattern(pqpn_t, pqpn_etc_t, pqpn_etc_t)
+
+# Manage /var/lib/pqpn and /run/pqpn
+manage_dirs_pattern(pqpn_t, pqpn_var_lib_t, pqpn_var_lib_t)
+manage_files_pattern(pqpn_t, pqpn_var_lib_t, pqpn_var_lib_t)
+
+manage_dirs_pattern(pqpn_t, pqpn_var_run_t, pqpn_var_run_t)
+manage_files_pattern(pqpn_t, pqpn_var_run_t, pqpn_var_run_t)
+manage_sock_files_pattern(pqpn_t, pqpn_var_run_t, pqpn_var_run_t)
+files_pid_filetrans(pqpn_t, pqpn_var_run_t, { dir file sock_file })
+
+# Sockets & networking
+allow pqpn_t self:capability { net_bind_service };
+allow pqpn_t self:netlink_route_socket { bind create getattr nlmsg_read read write };
+allow pqpn_t self:tcp_socket create_stream_socket_perms;
+allow pqpn_t self:udp_socket create_socket_perms;
+allow pqpn_t self:unix_dgram_socket create_socket_perms;
+allow pqpn_t self:unix_stream_socket create_stream_socket_perms;
+
+corenet_tcp_bind_generic_node(pqpn_t)
+corenet_tcp_sendrecv_generic_node(pqpn_t)
+# Default gateway port 8443 (and 443/8080) is http_port_t in Fedora policy.
+corenet_tcp_bind_http_port(pqpn_t)
+allow pqpn_t pqpn_port_t:tcp_socket name_bind;
+
+# Upstream kuipa recovery relay over HTTPS/HTTP
+corenet_tcp_connect_http_port(pqpn_t)
+allow pqpn_t pqpn_port_t:tcp_socket name_connect;
+
+tunable_policy(`pqpn_can_network_connect',`
+    corenet_tcp_connect_all_ports(pqpn_t)
+')
+
+# System configuration, DNS resolution, TLS trust store, OpenSSL/Tokio runtime
+sysnet_dns_name_resolve(pqpn_t)
+sysnet_read_config(pqpn_t)
+miscfiles_read_generic_certs(pqpn_t)
+files_read_etc_files(pqpn_t)
+auth_read_passwd(pqpn_t)
+logging_send_syslog_msg(pqpn_t)
+dev_read_urand(pqpn_t)
+kernel_read_crypto_sysctls(pqpn_t)
+kernel_read_system_state(pqpn_t)
+
+# Tokio probes /sys/fs/cgroup for CPU/memory quotas
+gen_require(`
+    type cgroup_t;
+    type fs_t;
+')
+allow pqpn_t cgroup_t:dir search;
+allow pqpn_t cgroup_t:file { getattr open read };
+allow pqpn_t fs_t:filesystem getattr;
+
+########################################
+#
+# FreeIPA / kuipa integration (optional)
+#
+
+# Connect to co-located kuipad over its Unix socket (/run/ipa/kuipad.sock)
+optional_policy(`
+    gen_require(`
+        type ipa_var_run_t, kuipad_t;
+    ')
+    allow pqpn_t ipa_var_run_t:dir search;
+    allow pqpn_t ipa_var_run_t:sock_file write;
+    allow pqpn_t kuipad_t:unix_stream_socket connectto;
+')
+
+# Read TLS or gateway identity keys unsealed by kuipa-unseal into /run/ipa/kuipa
+optional_policy(`
+    gen_require(`
+        type kuipa_run_t;
+    ')
+    allow pqpn_t kuipa_run_t:dir search;
+    allow pqpn_t kuipa_run_t:file { getattr lock open read };
+')

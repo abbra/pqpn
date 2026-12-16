@@ -1,0 +1,19 @@
+## <summary>NetworkManager VPN plugin helper for PQPN</summary>
+
+########################################
+## <summary>
+##	Execute nm-pqpn-service in the pqpn_nm domain.
+## </summary>
+## <param name="domain">
+##	<summary>
+##	Domain allowed to transition.
+##	</summary>
+## </param>
+#
+interface(`pqpn_nm_domtrans',`
+	gen_require(`
+		type pqpn_nm_t, pqpn_nm_exec_t;
+	')
+
+	domtrans_pattern($1, pqpn_nm_exec_t, pqpn_nm_t)
+')

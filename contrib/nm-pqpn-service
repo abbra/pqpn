@@ -1,0 +1,4 @@
+#!/bin/sh
+# Wrapper installed to /usr/libexec/nm-pqpn-service so SELinux transitions
+# NetworkManager's VPN plugin helper into the confined pqpn_nm_t domain.
+exec /usr/bin/pqpn nm service "$@"

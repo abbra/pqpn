@@ -1,0 +1,8 @@
+# SELinux file contexts for the pqpn VPN gateway daemon.
+# Install with: semodule -i pqpn.pp
+# Relabel with: restorecon -R /usr/libexec/pqpn-server /etc/pqpn /var/lib/pqpn /run/pqpn
+
+/usr/libexec/pqpn-server	--	gen_context(system_u:object_r:pqpn_exec_t,s0)
+/etc/pqpn(/.*)?				gen_context(system_u:object_r:pqpn_etc_t,s0)
+/var/lib/pqpn(/.*)?			gen_context(system_u:object_r:pqpn_var_lib_t,s0)
+/run/pqpn(/.*)?				gen_context(system_u:object_r:pqpn_var_run_t,s0)

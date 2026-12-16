@@ -1,0 +1,4 @@
+# Runtime, state and configuration directories for pqpn-server.
+d /etc/pqpn     0750 root pqpn -
+d /var/lib/pqpn 0750 pqpn pqpn -
+d /run/pqpn     0755 pqpn pqpn -

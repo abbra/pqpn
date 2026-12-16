@@ -1,0 +1,37 @@
+# Example configuration for pqpn-server.service (/etc/pqpn/server.toml).
+#
+# Quick bootstrap (run as root, then chown/chgrp to root:pqpn):
+#   pqpn init server --dir /etc/pqpn --hostname vpn.ipa.test --listen 0.0.0.0:8443
+#   chgrp -R pqpn /etc/pqpn
+#   chmod 0750 /etc/pqpn
+#   chmod 0640 /etc/pqpn/server.toml /etc/pqpn/identity.json /etc/pqpn/kem.json /etc/pqpn/tls.key
+#   systemctl enable --now pqpn-server.service
+
+listen = "0.0.0.0:8443"
+
+identity = "/etc/pqpn/identity.json"
+kem = "/etc/pqpn/kem.json"
+tls_cert = "/etc/pqpn/tls.crt"
+tls_key = "/etc/pqpn/tls.key"
+
+allow_peers_file = "/etc/pqpn/authorized_peers"
+
+# Virtual IPv4 pool handed out to connected clients.
+subnet = "10.100.0.0/24"
+push_routes = ["10.100.0.0/24"]
+mtu = 1400
+
+# Optional: FreeIPA / kuipa pre-authentication recovery relay.
+# Allows roaming clients whose identity.json is sealed with `kuipa seal file`
+# to unlock their identity key through this gateway before the VPN tunnel is up.
+#
+# [kuipa]
+# ca_cert = "/etc/ipa/ca.crt"
+# require_fresh_unlock = true
+# rate_limit_per_min = 30
+# fresh_unlock_ttl_secs = 60
+#
+# [kuipa.servers]
+# "master1.ipa.test" = "https://master1.ipa.test"
+# # Or, when running co-located on a FreeIPA server:
+# # "master1.ipa.test" = "unix:/run/ipa/kuipad.sock"
