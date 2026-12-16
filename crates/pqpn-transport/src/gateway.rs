@@ -282,6 +282,22 @@ impl PeerAuthorizer for ConnectionAuthorizer<'_> {
             return true;
         }
 
+        // 4. Dynamic kuipa bootstrap enrollment admission (same-connection
+        //    fresh 200 OK `POST /ipa/ku/join/{kid}` matching
+        //    allow_enrollment_realms / allow_enrollment_suffixes).
+        if let Some(relay) = self.kuipa_relay
+            && let Some(rec) = relay.matching_enrollment(self.unlocked)
+        {
+            tracing::info!(
+                %peer_id,
+                realm = %rec.realm,
+                fqdn = %rec.fqdn,
+                auth_type = rec.auth_type.as_str(),
+                "client authorized dynamically via kuipa host enrollment"
+            );
+            return true;
+        }
+
         false
     }
 }

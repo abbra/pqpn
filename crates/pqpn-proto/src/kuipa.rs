@@ -20,11 +20,92 @@ pub const KUIPA_SEALED_FILE_MAGIC: [u8; 4] = *b"IPUF";
 pub const KUIPA_OFFLINE_FILE_MAGIC: [u8; 4] = *b"IPUS";
 /// Magic header of a `kuipa` escrow recovery request (`EscrowRequest`).
 pub const KUIPA_ESCROW_REQ_MAGIC: [u8; 4] = *b"IPEQ";
+/// Magic header of a `kuipa` host join request (`IPJQ`).
+pub const KUIPA_JOIN_REQ_MAGIC: [u8; 4] = *b"IPJQ";
 
-/// Maximum byte size of a relayed `EscrowRequest` accepted by `pqpn server`.
+/// Maximum byte size of a relayed `kuipa` request accepted by `pqpn server`.
 pub const MAX_KUIPA_REQUEST_LEN: usize = 65_536;
 const MAX_PRINCIPAL_LEN: usize = 256;
 const MAX_SERVER_NAME_LEN: usize = 255;
+
+/// Authenticator type carried in a `kuipa` join request (`IPJQ`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum JoinAuthType {
+    /// Host one-time password checked by `FreeIPA` LDAP (`--ldap-otp`).
+    Otp = 1,
+    /// Kerberos GSS-API authenticator.
+    Kerberos = 2,
+    /// Post-quantum ML-DSA enrollment voucher (`ipa-ku-voucher1:...`).
+    Voucher = 3,
+}
+
+impl JoinAuthType {
+    /// Parse from the 1-byte wire tag.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Malformed`] for unknown values.
+    pub fn from_wire(v: u8) -> Result<Self> {
+        match v {
+            1 => Ok(Self::Otp),
+            2 => Ok(Self::Kerberos),
+            3 => Ok(Self::Voucher),
+            _ => Err(Error::Malformed("kuipa join auth_type")),
+        }
+    }
+
+    /// Lowercase configuration name (`otp`, `kerberos`, `voucher`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Otp => "otp",
+            Self::Kerberos => "kerberos",
+            Self::Voucher => "voucher",
+        }
+    }
+
+    /// Parse a case-insensitive configuration name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Malformed`] for unknown names.
+    pub fn from_name(name: &str) -> Result<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "otp" => Ok(Self::Otp),
+            "kerberos" | "krb5" => Ok(Self::Kerberos),
+            "voucher" => Ok(Self::Voucher),
+            _ => Err(Error::Malformed("kuipa join auth_type name")),
+        }
+    }
+}
+
+/// Parsed metadata from a `kuipa` host join request (`POST /ipa/ku/join/{kid}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinRequestMeta {
+    /// Target Kerberos realm (e.g. `IPA.TEST`).
+    pub realm: String,
+    /// Enrolling host FQDN (e.g. `client3.ipa.test`).
+    pub fqdn: String,
+    /// Authenticator type (`Otp`, `Kerberos`, or `Voucher`).
+    pub auth_type: JoinAuthType,
+}
+
+/// Public metadata parsed from a `kuipa` enrollment string (`ipa-ku1:...` or
+/// `ipa-ku2:...`). The secret (if present) is never stored here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrollmentStringMeta {
+    /// Target Kerberos realm.
+    pub realm: String,
+    /// Pinned realm anchor thumbprint.
+    pub anchor: String,
+    /// Expiry timestamp in Unix seconds.
+    pub exp: u64,
+    /// `true` for `ipa-ku2:` strings that pin a vouch head `(size, root)`.
+    pub has_head: bool,
+    /// `true` when an OTP / bundle secret is present in the string.
+    pub has_secret: bool,
+}
 
 /// Parsed metadata from a `kuipa` sealed file (`IPUF` or `IPUS`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,6 +355,138 @@ pub fn encode_test_sealed_file(
     out
 }
 
+/// Validate and inspect a `kuipa` host join request (`IPJQ`).
+///
+/// Verifies the structural framing (`magic`, `alg`, `kid`, `realm`, `fqdn`,
+/// `auth_type`, `enctypes`, `ciphertext`, `ephemeral_key`, `sealed`) with no
+/// trailing garbage. The secret payload remains ML-KEM encrypted end-to-end.
+///
+/// # Errors
+///
+/// Returns [`Error::Malformed`] or [`Error::FrameTooLarge`] if `bytes` is not
+/// a valid `IPJQ` request.
+pub fn inspect_join_request(bytes: &[u8]) -> Result<JoinRequestMeta> {
+    if bytes.len() > MAX_KUIPA_REQUEST_LEN {
+        return Err(Error::FrameTooLarge(bytes.len()));
+    }
+    let mut r = Reader::new(bytes, "kuipa join request");
+    let magic = r.fixed::<4>()?;
+    if magic != KUIPA_JOIN_REQ_MAGIC {
+        return Err(Error::Malformed("kuipa join request magic"));
+    }
+    let version = r.u8()?;
+    if version != 1 {
+        return Err(Error::UnsupportedVersion(version));
+    }
+    let _alg = r.u8()?;
+    let _kid = r.fixed::<32>()?;
+    let realm = read_utf8(&mut r, MAX_PRINCIPAL_LEN)?;
+    if !is_plausible_principal(realm) {
+        return Err(Error::Malformed("kuipa join request realm"));
+    }
+    let fqdn = read_utf8(&mut r, MAX_SERVER_NAME_LEN)?;
+    if !is_plausible_principal(fqdn) {
+        return Err(Error::Malformed("kuipa join request fqdn"));
+    }
+    let auth_type = JoinAuthType::from_wire(r.u8()?)?;
+    let enctype_count = usize::from(r.u8()?);
+    for _ in 0..enctype_count {
+        let _enctype = r.fixed::<4>()?;
+    }
+    let _ciphertext = r.bytes_u32(bytes.len())?;
+    let _ephemeral_key = r.bytes_u32(bytes.len())?;
+    let _sealed = r.bytes_u32(bytes.len())?;
+    r.finish()?;
+    Ok(JoinRequestMeta {
+        realm: realm.to_owned(),
+        fqdn: fqdn.to_owned(),
+        auth_type,
+    })
+}
+
+/// Parse public metadata from a `kuipa` enrollment string:
+/// `ipa-ku1:<REALM>:<anchor>:<exp>[:<secret>]` or
+/// `ipa-ku2:<REALM>:<anchor>:<exp>:<size>:<root>[:<secret>]`.
+///
+/// # Errors
+///
+/// Returns [`Error::Malformed`] if the string does not match the `kuipa`
+/// enrollment string syntax.
+pub fn inspect_enrollment_string(text: &str) -> Result<EnrollmentStringMeta> {
+    let trimmed = text.trim();
+    let (prefix, rest) = trimmed
+        .split_once(':')
+        .ok_or(Error::Malformed("kuipa enrollment string"))?;
+    let has_head = match prefix {
+        "ipa-ku1" => false,
+        "ipa-ku2" => true,
+        _ => return Err(Error::Malformed("kuipa enrollment string prefix")),
+    };
+    let mut fields = rest.splitn(if has_head { 6 } else { 4 }, ':');
+    let realm = fields
+        .next()
+        .filter(|r| !r.is_empty() && is_plausible_principal(r))
+        .ok_or(Error::Malformed("kuipa enrollment string realm"))?;
+    let anchor = fields
+        .next()
+        .filter(|a| !a.is_empty() && is_safe_segment(a))
+        .ok_or(Error::Malformed("kuipa enrollment string anchor"))?;
+    let exp = fields
+        .next()
+        .filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|e| e.parse::<u64>().ok())
+        .ok_or(Error::Malformed("kuipa enrollment string expiry"))?;
+    if has_head {
+        let size = fields
+            .next()
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|s| *s > 0)
+            .ok_or(Error::Malformed("kuipa enrollment string head size"))?;
+        let _ = size;
+        let root = fields
+            .next()
+            .filter(|r| !r.is_empty())
+            .ok_or(Error::Malformed("kuipa enrollment string head root"))?;
+        let _ = root;
+    }
+    let has_secret = match fields.next() {
+        None => false,
+        Some("") => return Err(Error::Malformed("kuipa enrollment string empty secret")),
+        Some(_) => true,
+    };
+    Ok(EnrollmentStringMeta {
+        realm: realm.to_owned(),
+        anchor: anchor.to_owned(),
+        exp,
+        has_head,
+        has_secret,
+    })
+}
+
+/// Build a synthetic `IPJQ` join request for tests.
+#[must_use]
+pub fn encode_test_join_request(
+    realm: &str,
+    fqdn: &str,
+    auth_type: JoinAuthType,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&KUIPA_JOIN_REQ_MAGIC);
+    out.push(1); // wire format version
+    out.push(1); // ML-KEM-768
+    out.extend_from_slice(&[0x33u8; 32]); // kid
+    push_bytes(&mut out, realm.as_bytes());
+    push_bytes(&mut out, fqdn.as_bytes());
+    out.push(auth_type as u8);
+    out.push(1); // 1 enctype
+    out.extend_from_slice(&18i32.to_be_bytes());
+    push_bytes(&mut out, b"kem-ciphertext");
+    push_bytes(&mut out, b"ephemeral-key");
+    push_bytes(&mut out, b"sealed-body");
+    out
+}
+
 fn push_bytes(out: &mut Vec<u8>, data: &[u8]) {
     let len = u32::try_from(data.len()).expect("test buffer fits in u32");
     out.extend_from_slice(&len.to_be_bytes());
@@ -347,5 +560,41 @@ mod tests {
         assert!(off.offline);
         assert_eq!(off.principal, "bob@CORP.EXAMPLE");
         assert!(off.servers.is_empty());
+    }
+
+    #[test]
+    fn join_request_and_enrollment_string_parse() {
+        let req = encode_test_join_request("IPA.TEST", "client3.ipa.test", JoinAuthType::Otp);
+        let meta = inspect_join_request(&req).expect("otp join");
+        assert_eq!(meta.realm, "IPA.TEST");
+        assert_eq!(meta.fqdn, "client3.ipa.test");
+        assert_eq!(meta.auth_type, JoinAuthType::Otp);
+
+        let vreq =
+            encode_test_join_request("IPA.TEST", "ci-1.ipa.test", JoinAuthType::Voucher);
+        assert_eq!(
+            inspect_join_request(&vreq).expect("voucher").auth_type,
+            JoinAuthType::Voucher
+        );
+
+        let mut bad = req;
+        bad.push(0);
+        assert!(inspect_join_request(&bad).is_err());
+
+        let s1 = inspect_enrollment_string("ipa-ku1:IPA.TEST:abcd1234:1893456000:s3cr:et\n")
+            .expect("v1 with secret");
+        assert_eq!(s1.realm, "IPA.TEST");
+        assert_eq!(s1.anchor, "abcd1234");
+        assert_eq!(s1.exp, 1_893_456_000);
+        assert!(!s1.has_head);
+        assert!(s1.has_secret);
+
+        let s2 = inspect_enrollment_string("ipa-ku2:IPA.TEST:abcd1234:1893456000:5:rootb64")
+            .expect("v2 without secret");
+        assert!(s2.has_head);
+        assert!(!s2.has_secret);
+
+        assert!(inspect_enrollment_string("ipa-ku1:IPA.TEST:abcd1234:1893456000:").is_err());
+        assert!(inspect_enrollment_string("not-a-string").is_err());
     }
 }

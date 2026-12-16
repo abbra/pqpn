@@ -27,7 +27,8 @@ use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
 use pqpn_crypto::{PeerId, VerifiedClientCert};
 use pqpn_proto::{
-    EscrowRequestMeta, MAX_KUIPA_REQUEST_LEN, inspect_escrow_request, is_safe_segment,
+    EscrowRequestMeta, JoinAuthType, JoinRequestMeta, MAX_KUIPA_REQUEST_LEN,
+    inspect_escrow_request, inspect_join_request, is_safe_segment,
 };
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -83,6 +84,16 @@ pub struct KuipaRelayConfig {
     /// Minimum `IPEQ` wire version accepted for dynamic admission (`1` = device
     /// / ticket, `2` = approval release, `3` = passkey; default `1`).
     pub min_ipeq_version: u8,
+    /// Allow dynamic bootstrap admission for unenrolled hosts that complete a
+    /// `200 OK` `POST /ipa/ku/join/{kid}` through this connection for one of
+    /// these Kerberos realms (e.g. `"IPA.TEST"`). Empty by default (disabled).
+    pub allow_enrollment_realms: Vec<String>,
+    /// Optional DNS suffix filter for dynamic enrollment admission (e.g.
+    /// `".ipa.test"`). Empty allows any FQDN within `allow_enrollment_realms`.
+    pub allow_enrollment_suffixes: Vec<String>,
+    /// Allowed `IPJQ` authenticator types for dynamic enrollment admission
+    /// (default `[Otp, Voucher]`).
+    pub allow_enrollment_auth_types: Vec<JoinAuthType>,
 }
 
 impl Default for KuipaRelayConfig {
@@ -99,6 +110,9 @@ impl Default for KuipaRelayConfig {
             allow_realms: Vec::new(),
             require_device: true,
             min_ipeq_version: 1,
+            allow_enrollment_realms: Vec::new(),
+            allow_enrollment_suffixes: Vec::new(),
+            allow_enrollment_auth_types: vec![JoinAuthType::Otp, JoinAuthType::Voucher],
         }
     }
 }
@@ -113,11 +127,21 @@ pub(crate) struct UnlockedRecord {
     pub(crate) at: Instant,
 }
 
+/// Verified metadata from a `200 OK` `kuipa` host join on an HTTPS/2 connection.
+#[derive(Debug, Clone)]
+pub(crate) struct EnrolledRecord {
+    pub(crate) realm: String,
+    pub(crate) fqdn: String,
+    pub(crate) auth_type: JoinAuthType,
+    pub(crate) at: Instant,
+}
+
 /// Per-HTTPS/2-connection record of principals that recently completed a
-/// `200 OK` `kuipa` recovery through this connection.
+/// `200 OK` `kuipa` recovery or host enrollment through this connection.
 #[derive(Debug, Default)]
 pub(crate) struct UnlockedPrincipals {
     entries: Mutex<Vec<UnlockedRecord>>,
+    enrollments: Mutex<Vec<EnrolledRecord>>,
 }
 
 impl UnlockedPrincipals {
@@ -134,6 +158,18 @@ impl UnlockedPrincipals {
         }
     }
 
+    pub(crate) fn record_enrollment(&self, meta: JoinRequestMeta) {
+        if let Ok(mut list) = self.enrollments.lock() {
+            list.retain(|r| !(r.realm == meta.realm && r.fqdn == meta.fqdn));
+            list.push(EnrolledRecord {
+                realm: meta.realm,
+                fqdn: meta.fqdn,
+                auth_type: meta.auth_type,
+                at: Instant::now(),
+            });
+        }
+    }
+
     pub(crate) fn is_fresh(&self, principal: &str, ttl: Duration) -> bool {
         self.entries.lock().is_ok_and(|list| {
             list.iter()
@@ -143,6 +179,19 @@ impl UnlockedPrincipals {
 
     pub(crate) fn fresh_records(&self, ttl: Duration) -> Vec<UnlockedRecord> {
         self.entries
+            .lock()
+            .ok()
+            .map(|list| {
+                list.iter()
+                    .filter(|r| r.at.elapsed() <= ttl)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn fresh_enrollments(&self, ttl: Duration) -> Vec<EnrolledRecord> {
+        self.enrollments
             .lock()
             .ok()
             .map(|list| {
@@ -309,6 +358,9 @@ pub(crate) struct KuipaRelay {
     allow_realms: Vec<String>,
     require_device: bool,
     min_ipeq_version: u8,
+    allow_enrollment_realms: Vec<String>,
+    allow_enrollment_suffixes: Vec<String>,
+    allow_enrollment_auth_types: Vec<JoinAuthType>,
 }
 
 impl KuipaRelay {
@@ -325,6 +377,11 @@ impl KuipaRelay {
             Some(pem) => TlsCertPolicy::CaRootsPem(pem),
             None => TlsCertPolicy::InnerPinOnly,
         };
+        let allow_enrollment_auth_types = if cfg.allow_enrollment_auth_types.is_empty() {
+            vec![JoinAuthType::Otp, JoinAuthType::Voucher]
+        } else {
+            cfg.allow_enrollment_auth_types
+        };
         Ok(Self {
             servers,
             tls_policy,
@@ -337,6 +394,9 @@ impl KuipaRelay {
             allow_realms: cfg.allow_realms,
             require_device: cfg.require_device,
             min_ipeq_version: cfg.min_ipeq_version.max(1),
+            allow_enrollment_realms: cfg.allow_enrollment_realms,
+            allow_enrollment_suffixes: cfg.allow_enrollment_suffixes,
+            allow_enrollment_auth_types,
         })
     }
 
@@ -405,6 +465,30 @@ impl KuipaRelay {
             .find(|rec| self.record_matches_policy(rec))
     }
 
+    /// Return a fresh enrollment record satisfying dynamic bootstrap admission
+    /// (`allow_enrollment_realms` / `allow_enrollment_suffixes` /
+    /// `allow_enrollment_auth_types`), if configured.
+    pub(crate) fn matching_enrollment(
+        &self,
+        unlocked: &UnlockedPrincipals,
+    ) -> Option<EnrolledRecord> {
+        if self.allow_enrollment_realms.is_empty() {
+            return None;
+        }
+        unlocked
+            .fresh_enrollments(self.fresh_unlock_ttl)
+            .into_iter()
+            .find(|rec| {
+                self.allow_enrollment_realms.iter().any(|r| r == &rec.realm)
+                    && self.allow_enrollment_auth_types.contains(&rec.auth_type)
+                    && (self.allow_enrollment_suffixes.is_empty()
+                        || self
+                            .allow_enrollment_suffixes
+                            .iter()
+                            .any(|s| matches_fqdn_suffix(&rec.fqdn, s)))
+            })
+    }
+
     /// Check whether a fresh unlock on this connection satisfies relay policy
     /// (and optionally matches `cert` when `require_match` is `true`).
     pub(crate) fn check_cert_fresh_unlock(
@@ -460,36 +544,41 @@ impl KuipaRelay {
         let Some(rest) = parts.uri.path().strip_prefix(KUIPA_RELAY_PREFIX) else {
             return (StatusCode::NOT_FOUND, None, Vec::new());
         };
+        if parts.method == Method::GET && rest == "servers" {
+            let mut names: Vec<&str> = self.servers.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            let body = names.join("\n").into_bytes();
+            return (
+                StatusCode::OK,
+                Some("text/plain; charset=utf-8".to_owned()),
+                body,
+            );
+        }
         let Some((server_name, subpath)) = rest.split_once('/') else {
             return (StatusCode::NOT_FOUND, None, Vec::new());
         };
-        let Some(upstream) = self.servers.get(server_name) else {
+        let upstream = if let Some(u) = self.servers.get(server_name) {
+            u
+        } else if server_name == "_default" && self.servers.len() == 1 {
+            let Some(u) = self.servers.values().next() else {
+                return (StatusCode::NOT_FOUND, None, Vec::new());
+            };
+            u
+        } else {
             tracing::warn!(%remote_ip, server = %server_name, "kuipa relay rejected unknown server");
             return (StatusCode::NOT_FOUND, None, Vec::new());
         };
 
-        // Strict endpoint allowlist: only `POST rec/{kid}` and `GET adv`.
         let method = parts.method;
-        let (upstream_subpath, req_body, escrow_meta) = if method == Method::POST
-            && let Some(kid) = subpath.strip_prefix("rec/")
-            && is_safe_segment(kid)
+        let query = parts.uri.query();
+        if let Some(q) = query
+            && !is_safe_query(q)
         {
-            let body = match read_bounded_body(body_stream, MAX_KUIPA_REQUEST_LEN).await {
-                Ok(b) => b,
-                Err(status) => return (status, None, Vec::new()),
-            };
-            let meta = match inspect_escrow_request(&body) {
-                Ok(m) => m,
-                Err(err) => {
-                    tracing::warn!(%remote_ip, error = %err, "rejected malformed kuipa EscrowRequest");
-                    return (StatusCode::BAD_REQUEST, None, Vec::new());
-                }
-            };
-            (format!("/rec/{kid}"), body, Some(meta))
-        } else if method == Method::GET && subpath == "adv" {
-            ("/adv".to_owned(), Vec::new(), None)
-        } else {
-            return (StatusCode::FORBIDDEN, None, Vec::new());
+            return (StatusCode::BAD_REQUEST, None, Vec::new());
+        }
+        let prepared = match prepare_relay_request(&method, subpath, query, body_stream, remote_ip).await {
+            Ok(p) => p,
+            Err(status) => return (status, None, Vec::new()),
         };
 
         let result = timeout(
@@ -498,26 +587,37 @@ impl KuipaRelay {
                 upstream,
                 &self.tls_policy,
                 &method,
-                &upstream_subpath,
-                &req_body,
+                &prepared.upstream_subpath,
+                &prepared.body,
             ),
         )
         .await;
 
         match result {
             Ok(Ok((status, content_type, body))) => {
-                if status == StatusCode::OK
-                    && let Some(meta) = escrow_meta
-                {
-                    tracing::info!(
-                        %remote_ip,
-                        server = %server_name,
-                        principal = %meta.principal,
-                        ipeq_version = meta.version,
-                        has_device = meta.device_id.is_some(),
-                        "kuipa seal recovery succeeded via gateway relay"
-                    );
-                    unlocked.record(meta);
+                if status == StatusCode::OK {
+                    if let Some(meta) = prepared.escrow_meta {
+                        tracing::info!(
+                            %remote_ip,
+                            server = %server_name,
+                            principal = %meta.principal,
+                            ipeq_version = meta.version,
+                            has_device = meta.device_id.is_some(),
+                            "kuipa seal recovery succeeded via gateway relay"
+                        );
+                        unlocked.record(meta);
+                    }
+                    if let Some(meta) = prepared.join_meta {
+                        tracing::info!(
+                            %remote_ip,
+                            server = %server_name,
+                            realm = %meta.realm,
+                            fqdn = %meta.fqdn,
+                            auth_type = meta.auth_type.as_str(),
+                            "kuipa host enrollment succeeded via gateway relay"
+                        );
+                        unlocked.record_enrollment(meta);
+                    }
                 }
                 (status, content_type, body)
             }
@@ -531,6 +631,99 @@ impl KuipaRelay {
             }
         }
     }
+}
+
+struct PreparedRelayRequest {
+    upstream_subpath: String,
+    body: Vec<u8>,
+    escrow_meta: Option<EscrowRequestMeta>,
+    join_meta: Option<JoinRequestMeta>,
+}
+
+async fn prepare_relay_request(
+    method: &Method,
+    subpath: &str,
+    query: Option<&str>,
+    body_stream: h2::RecvStream,
+    remote_ip: IpAddr,
+) -> std::result::Result<PreparedRelayRequest, StatusCode> {
+    if *method == Method::POST
+        && let Some(kid) = subpath.strip_prefix("rec/")
+        && is_safe_segment(kid)
+    {
+        let body = read_bounded_body(body_stream, MAX_KUIPA_REQUEST_LEN).await?;
+        let meta = inspect_escrow_request(&body).map_err(|err| {
+            tracing::warn!(%remote_ip, error = %err, "rejected malformed kuipa EscrowRequest");
+            StatusCode::BAD_REQUEST
+        })?;
+        return Ok(PreparedRelayRequest {
+            upstream_subpath: format!("/rec/{kid}"),
+            body,
+            escrow_meta: Some(meta),
+            join_meta: None,
+        });
+    }
+    if *method == Method::POST
+        && let Some(kid) = subpath.strip_prefix("join/")
+        && is_safe_segment(kid)
+    {
+        let body = read_bounded_body(body_stream, MAX_KUIPA_REQUEST_LEN).await?;
+        let meta = inspect_join_request(&body).map_err(|err| {
+            tracing::warn!(%remote_ip, error = %err, "rejected malformed kuipa JoinRequest");
+            StatusCode::BAD_REQUEST
+        })?;
+        return Ok(PreparedRelayRequest {
+            upstream_subpath: format!("/join/{kid}"),
+            body,
+            escrow_meta: None,
+            join_meta: Some(meta),
+        });
+    }
+    if *method == Method::GET && is_allowed_get_subpath(subpath) {
+        let upstream_subpath = match query {
+            Some(q) if !q.is_empty() => format!("/{subpath}?{q}"),
+            _ => format!("/{subpath}"),
+        };
+        return Ok(PreparedRelayRequest {
+            upstream_subpath,
+            body: Vec::new(),
+            escrow_meta: None,
+            join_meta: None,
+        });
+    }
+    Err(StatusCode::FORBIDDEN)
+}
+
+fn matches_fqdn_suffix(fqdn: &str, suffix: &str) -> bool {
+    let f = fqdn.to_ascii_lowercase();
+    let s = suffix.to_ascii_lowercase();
+    if s.starts_with('.') {
+        f.ends_with(&s) && f.len() > s.len()
+    } else {
+        f == s || f.ends_with(&format!(".{s}"))
+    }
+}
+
+fn is_safe_query(q: &str) -> bool {
+    q.len() <= 1024
+        && q.bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'"' | b'\''))
+}
+
+fn is_allowed_get_subpath(subpath: &str) -> bool {
+    if subpath == "adv" || subpath == "anchor-log" {
+        return true;
+    }
+    if let Some(anchor) = subpath.strip_prefix("claim-log/") {
+        return is_safe_segment(anchor);
+    }
+    if let Some(rest) = subpath.strip_prefix("tlog/")
+        && let Some((id, action)) = rest.split_once('/')
+    {
+        return is_safe_segment(id)
+            && matches!(action, "head" | "proof" | "consistency" | "leaves");
+    }
+    false
 }
 
 async fn read_bounded_body(

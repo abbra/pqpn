@@ -630,4 +630,121 @@ mod tests {
         t3.abort();
         kuipad_task.abort();
     }
+
+    #[tokio::test]
+    async fn kuipa_enrollment_bootstrap_admission() {
+        use http::{Method, StatusCode};
+        use pqpn_proto::{JoinAuthType, encode_test_join_request};
+        use std::collections::{HashMap, HashSet};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let suite = CipherSuite::default();
+        let gw_id = IdentityKeyPair::generate(suite.sig()).expect("gw id");
+        let gw_kem = KemKeyPair::generate(suite.kem()).expect("gw kem");
+        let unenrolled_id = IdentityKeyPair::generate(suite.sig()).expect("ephemeral client");
+
+        // Mock kuipad returning 200 OK for /ipa/ku/adv and /ipa/ku/join/...
+        let kuipad_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let kuipad_addr = kuipad_listener.local_addr().expect("addr");
+        let kuipad_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = kuipad_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let mut servers = HashMap::new();
+        servers.insert("ipa1.test".to_owned(), format!("http://{kuipad_addr}"));
+        let gw = Arc::new(
+            Gateway::try_with_config(
+                gw_id,
+                gw_kem,
+                PeerAllowlist::AllowSet(HashSet::new()),
+                GatewayConfig {
+                    kuipa_relay: Some(KuipaRelayConfig {
+                        servers,
+                        allow_enrollment_realms: vec!["IPA.TEST".to_owned()],
+                        allow_enrollment_suffixes: vec![".ipa.test".to_owned()],
+                        ..KuipaRelayConfig::default()
+                    }),
+                    ..GatewayConfig::default()
+                },
+            )
+            .expect("gw"),
+        );
+        let gw_peer_id = gw.peer_id();
+
+        let (c, s) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn({
+            let gw = Arc::clone(&gw);
+            async move { gw.serve_h2_io(s).await }
+        });
+        let conn = H2Connection::connect_over_io(c, "gw.test")
+            .await
+            .expect("h2");
+
+        // 1. Before enrollment: rejected.
+        assert!(
+            conn.open_tunnel()
+                .await
+                .expect("open")
+                .handshake(suite, &unenrolled_id, gw_peer_id)
+                .await
+                .is_err()
+        );
+
+        // 2. Advertisement with query string works through `_default` alias.
+        let (st, _, _) = conn
+            .relay_kuipa(Method::GET, "_default", "adv?anchor=abc123", Vec::new())
+            .await
+            .expect("adv");
+        assert_eq!(st, StatusCode::OK);
+
+        // 3. Wrong FQDN suffix does not admit.
+        let bad_fqdn = encode_test_join_request("IPA.TEST", "rogue.other.test", JoinAuthType::Otp);
+        let (st, _, _) = conn
+            .relay_kuipa(Method::POST, "_default", "join/k1", bad_fqdn)
+            .await
+            .expect("join bad");
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            conn.open_tunnel()
+                .await
+                .expect("open")
+                .handshake(suite, &unenrolled_id, gw_peer_id)
+                .await
+                .is_err()
+        );
+
+        // 4. Matching realm + suffix + OTP admits on the same H2 connection!
+        let good = encode_test_join_request("IPA.TEST", "client3.ipa.test", JoinAuthType::Otp);
+        let (st, _, _) = conn
+            .relay_kuipa(Method::POST, "_default", "join/k1", good)
+            .await
+            .expect("join good");
+        assert_eq!(st, StatusCode::OK);
+        let active = conn
+            .open_tunnel()
+            .await
+            .expect("open")
+            .handshake(suite, &unenrolled_id, gw_peer_id)
+            .await
+            .expect("admitted via kuipa enrollment");
+        assert_eq!(active.peer_id(), gw_peer_id);
+
+        srv.abort();
+        kuipad_task.abort();
+    }
 }

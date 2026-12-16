@@ -244,10 +244,14 @@ impl H2Connection {
     ) -> Result<(StatusCode, Option<String>, Vec<u8>)> {
         let mut send_req = self.send_req.clone().ready().await?;
         let clean_sub = subpath.trim_start_matches('/');
-        let uri: Uri = format!(
-            "https://{}{KUIPA_RELAY_PREFIX}{server}/{clean_sub}",
-            self.authority
-        )
+        let uri: Uri = if clean_sub.is_empty() {
+            format!("https://{}{KUIPA_RELAY_PREFIX}{server}", self.authority)
+        } else {
+            format!(
+                "https://{}{KUIPA_RELAY_PREFIX}{server}/{clean_sub}",
+                self.authority
+            )
+        }
         .parse()
         .map_err(|_| Error::Protocol("invalid kuipa relay URI"))?;
         let mut req_builder = Request::builder().method(method).uri(uri);
