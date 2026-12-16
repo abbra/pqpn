@@ -59,7 +59,9 @@ pub struct KuipaRelayConfig {
     /// servers. When `None`, upstream certificates are verified against the
     /// system trust store as resolved by OpenSSL.
     pub ca_cert_pem: Option<Vec<u8>>,
-    /// Per-client-IP request limit per 60-second sliding window (default `30`).
+    /// Per-client request limit per 60-second sliding window (default `30`).
+    /// IPv4 clients are counted per address; IPv6 clients share one limit per
+    /// /64 prefix.
     pub max_requests_per_min: u32,
     /// How long a `200 OK` recovery on an HTTPS/2 connection satisfies
     /// fresh-unlock authorization on that same connection (default `60s`).
@@ -205,7 +207,8 @@ impl UnlockedPrincipals {
     }
 }
 
-/// Sliding-window per-IP rate limiter for unauthenticated relay traffic.
+/// Sliding-window rate limiter for unauthenticated relay traffic, keyed per
+/// IPv4 address and per IPv6 /64 prefix (see [`RateLimiter::bucket_key`]).
 struct RateLimiter {
     max_per_min: usize,
     buckets: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
@@ -1044,6 +1047,11 @@ mod tests {
             let ip = IpAddr::V6(((0x2001_0db9_u128 << 96) | ((i as u128) << 64)).into());
             let _ = rl.allow(ip);
         }
+        assert_eq!(
+            rl.buckets.lock().unwrap().len(),
+            MAX_RATE_LIMIT_BUCKETS,
+            "loop must fill the table with distinct /64 buckets"
+        );
         let fresh: IpAddr = "2001:dba::1".parse().unwrap();
         assert!(!rl.allow(fresh), "full table fails closed for new sources");
         assert!(!rl.allow(a), "existing quota is preserved, not reset");
