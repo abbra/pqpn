@@ -50,14 +50,16 @@ const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Stream bookkeeping for one HTTP/2 connection, used to decide when it is idle.
 struct ConnActivity {
+    idle_timeout: Duration,
     live: AtomicUsize,
     /// When the stream count last changed.
     last_change: std::sync::Mutex<Instant>,
 }
 
 impl ConnActivity {
-    fn new() -> Arc<Self> {
+    fn new(idle_timeout: Duration) -> Arc<Self> {
         Arc::new(Self {
+            idle_timeout,
             live: AtomicUsize::new(0),
             last_change: std::sync::Mutex::new(Instant::now()),
         })
@@ -79,7 +81,7 @@ impl ConnActivity {
             .last_change
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some(IDLE_CONNECTION_TIMEOUT.saturating_sub(last.elapsed()))
+        Some(self.idle_timeout.saturating_sub(last.elapsed()))
     }
 }
 
@@ -654,10 +656,11 @@ impl Gateway {
             .await
             .map_err(|_| Error::Protocol("HTTP/2 handshake timed out"))??;
         let unlocked = Arc::new(UnlockedPrincipals::default());
-        let activity = ConnActivity::new();
+        let activity = ConnActivity::new(IDLE_CONNECTION_TIMEOUT);
         loop {
             // Wait for the next stream; with none live, only until the idle
             // deadline measured from the last stream start or end.
+            // Accepted-and-rejected requests (404s) never touch the clock.
             let wait = activity.idle_remaining().unwrap_or(IDLE_CONNECTION_TIMEOUT);
             let accepted = match timeout(wait, conn.accept()).await {
                 Ok(Some(res)) => res,
@@ -1198,5 +1201,35 @@ async fn send_tcp_close(
     };
     if let Ok(wire) = close_wire {
         let _ = out_tx.send(wire).await;
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    #[test]
+    fn idle_clock_only_moves_on_stream_start_and_end() {
+        let idle = Duration::from_millis(200);
+        let activity = ConnActivity::new(idle);
+        std::thread::sleep(Duration::from_millis(120));
+        // Requests answered without a stream (e.g. 404) do not reset the clock.
+        let early = activity.idle_remaining().unwrap();
+        assert!(early < Duration::from_millis(100), "{early:?}");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(activity.idle_remaining(), Some(Duration::ZERO));
+
+        let guard = StreamGuard::new(&activity);
+        assert_eq!(
+            activity.idle_remaining(),
+            None,
+            "never idle with a live stream"
+        );
+        drop(guard);
+        let after = activity.idle_remaining().unwrap();
+        assert!(
+            after > Duration::from_millis(150),
+            "clock restarts when the stream ends: {after:?}"
+        );
     }
 }
