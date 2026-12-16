@@ -82,6 +82,7 @@ $(TARBALL): $(TARBALL_REF)
 	    --prefix=$(NAME)-$(VERSION)/ \
 	    $(GIT_REF) \
 	| gzip -9 > $@
+	chmod 0644 $@
 
 vendor: $(VENDOR_TARBALL)
 
@@ -116,6 +117,7 @@ $(SPEC_OUT): $(SPEC_IN) $(TARBALL_REF)
 	    -e "s/^%global snapcommit[[:space:]].*/%global snapcommit  $(SNAPCOMMIT)/" \
 	    -e "s/^Version:[[:space:]].*/Version:        $(VERSION)/" \
 	    "$(SPEC_IN)" > "$@"
+	chmod 0644 "$@"
 
 spec: $(SPEC_OUT)
 .INTERMEDIATE: $(SPEC_OUT)
@@ -127,9 +129,11 @@ $(SRPM): $(SPEC_OUT) $(TARBALL) $(VENDOR_TARBALL) $(SYSTEM_CRATES) \
 	@echo "==> Building SRPM $@"
 	cp -f $(addprefix "$(REPOROOT)/contrib/",$(EXTRA_SOURCES)) .
 	rpmbuild -bs \
+	    --define "_topdir    $(CURDIR)" \
 	    --define "_sourcedir $(CURDIR)" \
 	    --define "_specdir   $(CURDIR)" \
 	    --define "_srcrpmdir $(CURDIR)" \
+	    --define "_tmppath   /tmp" \
 	    "$(SPEC_OUT)"
 	rm -f $(EXTRA_SOURCES)
 	@echo "==> To skip tests:          rpmbuild -bs --without check ..."
