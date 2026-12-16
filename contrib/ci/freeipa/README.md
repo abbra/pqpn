@@ -18,18 +18,18 @@ against a real FreeIPA + `kuipad` deployment under `SELinux=enforcing`.
 
 ```sh
 # 1. Boot the Fedora 45 VMs with abbra/pqc + abbra/pqpn enabled:
-freeipa-env up contrib/ci/freeipa/pqpn-ipa.yaml --workdir /tmp/pqpn-ipa
+freeipa-env up contrib/ci/freeipa/pqpn-ipa.yaml --workdir ~/tmp/pqpn-ipa
 
 # 2. (Optional) Build RPMs from the local checkout and upgrade all VMs:
-contrib/ci/freeipa/build-rpms.sh /tmp/pqpn-rpms
-contrib/ci/freeipa/upgrade-pqpn.sh /tmp/pqpn-ipa /tmp/pqpn-rpms
+contrib/ci/freeipa/build-rpms.sh ~/tmp/pqpn-rpms
+contrib/ci/freeipa/upgrade-pqpn.sh ~/tmp/pqpn-ipa ~/tmp/pqpn-rpms
 
 # 3. Install FreeIPA + kuipad on master1 and enroll client1/client2:
-freeipa-env run contrib/ci/freeipa/pqpn-ipa.yaml --workdir /tmp/pqpn-ipa
+freeipa-env run contrib/ci/freeipa/pqpn-ipa.yaml --workdir ~/tmp/pqpn-ipa
 
 # 4. Run the pqpn + kuipa seal relay + SELinux enforcing end-to-end test:
-contrib/ci/freeipa/test-pqpn-kuipa.sh /tmp/pqpn-ipa
+contrib/ci/freeipa/test-pqpn-kuipa.sh ~/tmp/pqpn-ipa
 
 # 5. Collect logs and tear down the VMs:
-freeipa-env down contrib/ci/freeipa/pqpn-ipa.yaml --workdir /tmp/pqpn-ipa
+freeipa-env down contrib/ci/freeipa/pqpn-ipa.yaml --workdir ~/tmp/pqpn-ipa
 ```

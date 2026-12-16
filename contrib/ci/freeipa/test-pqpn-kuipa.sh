@@ -15,26 +15,33 @@ workdir="${1:?usage: $0 WORKDIR}"
 cfg="$workdir/inner/ssh_config"
 [[ -r $cfg ]] || { echo "no $cfg: has freeipa-env up run?" >&2; exit 1; }
 
+MASTER_HOST="${MASTER_HOST:-master1.ipa.test}"
+GW_HOST="${GW_HOST:-client1.ipa.test}"
+CLIENT_HOST="${CLIENT_HOST:-client2.ipa.test}"
+
 ssh_host() {
     local host="$1"; shift
     ssh -F "$cfg" -o BatchMode=yes "$host" "$@"
 }
 
-echo "==> 1. Verifying SELinux enforcing mode and kuipad on master1"
-for h in master1 client1 client2; do
+# Record the VM wall-clock start time so ausearch only inspects this run.
+test_start="$(ssh_host "$GW_HOST" 'date +%H:%M:%S')"
+
+echo "==> 1. Verifying SELinux enforcing mode and kuipad on $MASTER_HOST"
+for h in "$MASTER_HOST" "$GW_HOST" "$CLIENT_HOST"; do
     mode="$(ssh_host "$h" 'getenforce')"
     echo "    $h: SELinux=$mode"
     [[ "$mode" == "Enforcing" ]] || { echo "ERROR: $h is not in Enforcing mode" >&2; exit 1; }
 done
-ssh_host master1 'systemctl is-active kuipad.socket kuipad.service >/dev/null || systemctl is-active kuipad.socket >/dev/null'
-master_fqdn="$(ssh_host master1 'hostname -f')"
-gw_fqdn="$(ssh_host client1 'hostname -f')"
-gw_ip="$(ssh_host client1 "hostname -I | awk '{print \$1}'")"
-master_ip="$(ssh_host master1 "hostname -I | awk '{print \$1}'")"
+ssh_host "$MASTER_HOST" 'systemctl is-active kuipad.socket kuipad.service >/dev/null || systemctl is-active kuipad.socket >/dev/null'
+master_fqdn="$(ssh_host "$MASTER_HOST" 'hostname -f')"
+gw_fqdn="$(ssh_host "$GW_HOST" 'hostname -f')"
+gw_ip="$(ssh_host "$GW_HOST" "getent ahostsv4 \"$gw_fqdn\" | awk '{print \$1; exit}'")"
+master_ip="$(ssh_host "$MASTER_HOST" "getent ahostsv4 \"$master_fqdn\" | awk '{print \$1; exit}'")"
 echo "    master=$master_fqdn ($master_ip)  gateway=$gw_fqdn ($gw_ip)"
 
-echo "==> 2. Bootstrapping pqpn-server on client1 with [kuipa] relay -> https://$master_fqdn"
-ssh_host client1 bash -s "$gw_fqdn" "$master_fqdn" <<'EOF'
+echo "==> 2. Bootstrapping pqpn-server on $GW_HOST with [kuipa] relay -> https://$master_fqdn"
+ssh_host "$GW_HOST" bash -s "$gw_fqdn" "$master_fqdn" <<'EOF'
 set -euo pipefail
 gw_fqdn="$1"
 master_fqdn="$2"
@@ -56,7 +63,7 @@ TOML
 
 chgrp -R pqpn /etc/pqpn
 chmod 0750 /etc/pqpn
-chmod 0640 /etc/pqpn/server.toml /etc/pqpn/identity.json /etc/pqpn/kem.json /etc/pqpn/tls.key
+chmod 0640 /etc/pqpn/server.toml /etc/pqpn/identity.json /etc/pqpn/kem.json /etc/pqpn/key.pem
 restorecon -Rv /etc/pqpn /var/lib/pqpn /run/pqpn /usr/libexec/pqpn-server
 
 # Open firewall port if firewalld is active
@@ -69,15 +76,15 @@ sleep 1
 systemctl is-active pqpn-server.service
 EOF
 
-gw_ctx="$(ssh_host client1 "ps -eZ | awk '/pqpn/ {print \$1}' | head -n1")"
+gw_ctx="$(ssh_host "$GW_HOST" "ps -eZ | awk '/pqpn/ {print \$1}' | head -n1")"
 echo "    pqpn-server SELinux context: $gw_ctx"
 [[ "$gw_ctx" == *":pqpn_t:"* ]] || { echo "ERROR: pqpn-server not running in pqpn_t ($gw_ctx)" >&2; exit 1; }
 
-gw_peer_id="$(ssh_host client1 'pqpn peer-id --identity /etc/pqpn/identity.json')"
+gw_peer_id="$(ssh_host "$GW_HOST" 'pqpn peer-id --identity /etc/pqpn/identity.json')"
 echo "    gateway peer_id=$gw_peer_id"
 
-echo "==> 3. Creating client identity on client2 and sealing it with kuipa against $master_fqdn"
-client_peer_id="$(ssh_host client2 bash -s "$master_fqdn" <<'EOF'
+echo "==> 3. Creating client identity on $CLIENT_HOST and sealing it with kuipa against $master_fqdn"
+client_peer_id="$(ssh_host "$CLIENT_HOST" bash -s "$master_fqdn" <<'EOF'
 set -euo pipefail
 master_fqdn="$1"
 work=/root/pqpn-kuipa-test
@@ -87,32 +94,31 @@ pqpn keygen --dir "$work" >/dev/null
 peer_id="$(pqpn peer-id --identity "$work/identity.json")"
 
 # Create a passphrase-protected kuipa seal bound to the FreeIPA realm.
+echo Secret123 | kinit admin >/dev/null
 printf 'pqpn-ci-test-passphrase\n' > "$work/pass.txt"
 chmod 0600 "$work/pass.txt"
-kuipa seal file \
-    --server "https://${master_fqdn}" \
-    --ca-cert /etc/ipa/ca.crt \
-    --passphrase-file "$work/pass.txt" \
-    "$work/identity.json" \
-    "$work/identity.json.sealed" >/dev/null
+seal_name="pqpn-vpn-$$"
+kuipa seal create --require device "$seal_name" >/dev/null
+kuipa seal device add --passphrase-file "$work/pass.txt" "$seal_name" >/dev/null
+kuipa seal file --out "$work/identity.json.sealed" "$seal_name" "$work/identity.json" >/dev/null
 rm -f "$work/identity.json"
 echo "$peer_id"
 EOF
 )"
 echo "    client2 peer_id=$client_peer_id"
 
-echo "==> 4. Authorizing client2 on client1 and restarting pqpn-server"
-ssh_host client1 bash -s "$client_peer_id" <<'EOF'
+echo "==> 4. Authorizing $CLIENT_HOST on $GW_HOST and restarting pqpn-server"
+ssh_host "$GW_HOST" bash -s "$client_peer_id" <<'EOF'
 set -euo pipefail
-pqpn authorize "$1" --name client2 --config /etc/pqpn/server.toml
+pqpn authorize "$1" --name client2 --principal admin@IPA.TEST --config /etc/pqpn/server.toml
 chgrp pqpn /etc/pqpn/authorized_peers
 chmod 0640 /etc/pqpn/authorized_peers
 restorecon -v /etc/pqpn/authorized_peers >/dev/null
 systemctl restart pqpn-server.service
 EOF
 
-echo "==> 5. Blocking direct client2 -> master1:443 and connecting via pqpn gateway relay"
-ssh_host client2 bash -s "$master_ip" "$gw_ip" "$gw_fqdn" "$gw_peer_id" <<'EOF'
+echo "==> 5. Blocking direct $CLIENT_HOST -> $MASTER_HOST:443 and connecting via pqpn gateway relay"
+ssh_host "$CLIENT_HOST" bash -s "$master_ip" "$gw_ip" "$gw_fqdn" "$gw_peer_id" <<'EOF'
 set -euo pipefail
 master_ip="$1"
 gw_ip="$2"
@@ -127,7 +133,7 @@ nft add rule inet pqpn_roam_test output ip daddr "$master_ip" tcp dport 443 reje
 trap 'nft delete table inet pqpn_roam_test 2>/dev/null || true' EXIT
 
 # Prove direct kuipa unlock fails while roaming:
-if kuipa seal open --passphrase-file "$work/pass.txt" "$work/identity.json.sealed" >/dev/null 2>&1; then
+if kuipa seal open --out /dev/null --passphrase-file "$work/pass.txt" "$work/identity.json.sealed" >/dev/null 2>&1; then
     echo "ERROR: direct kuipa seal open unexpectedly succeeded while master1:443 was blocked" >&2
     exit 1
 fi
@@ -144,8 +150,8 @@ EOF
 
 echo "==> 6. Checking for SELinux AVC denials across all VMs"
 avc_fail=0
-for h in master1 client1 client2; do
-    avcs="$(ssh_host "$h" 'ausearch -m avc,user_avc -ts recent 2>/dev/null | grep -E "pqpn_t|pqpn_nm_t|pqpn_exec_t|pqpn_nm_exec_t" || true')"
+for h in "$MASTER_HOST" "$GW_HOST" "$CLIENT_HOST"; do
+    avcs="$(ssh_host "$h" "ausearch -m avc,user_avc -ts $test_start </dev/null 2>/dev/null | grep -E 'pqpn_t|pqpn_nm_t|pqpn_exec_t|pqpn_nm_exec_t' || true")"
     if [[ -n "$avcs" ]]; then
         echo "ERROR: SELinux AVC denials on $h:" >&2
         echo "$avcs" >&2
