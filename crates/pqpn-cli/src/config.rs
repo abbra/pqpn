@@ -213,6 +213,9 @@ pub struct ClientFile {
     pub kuipa_passkey_pin_file: Option<PathBuf>,
     /// Optional approval request ID forwarded to `kuipa seal open --request`.
     pub kuipa_request: Option<String>,
+    /// Host keytab to authenticate `kuipa seal open` with (the host is a member
+    /// of a shared seal), instead of the user's ticket.
+    pub kuipa_host_keytab: Option<PathBuf>,
     /// Optional `kuipa` enrollment string file for bootstrapping an unenrolled host.
     pub kuipa_enrollment_file: Option<PathBuf>,
     /// Optional allowlisted IPA server name on the gateway for enrollment bootstrap.
@@ -262,6 +265,7 @@ impl Rebase for ClientFile {
         rebase_opt(&mut self.ca_cert, base);
         rebase_opt(&mut self.kuipa_passphrase_file, base);
         rebase_opt(&mut self.kuipa_passkey_pin_file, base);
+        rebase_opt(&mut self.kuipa_host_keytab, base);
     }
 }
 
@@ -473,6 +477,18 @@ mod tests {
         assert_eq!(
             resolve_path(Path::new("/abs/key.pem"), base),
             Path::new("/abs/key.pem")
+        );
+    }
+
+    #[test]
+    fn client_profile_accepts_host_keytab_and_rebases_it() {
+        let mut file: ClientFile =
+            toml::from_str("server = \"vpn.example:8444\"\nkuipa_host_keytab = \"krb5.keytab\"\n")
+                .expect("kuipa_host_keytab is a known client key");
+        file.rebase(Path::new("/etc/pqpn"));
+        assert_eq!(
+            file.kuipa_host_keytab.as_deref(),
+            Some(Path::new("/etc/pqpn/krb5.keytab"))
         );
     }
 
