@@ -267,7 +267,8 @@ struct ConnectArgs {
     /// ML-DSA enrollment voucher file (`ipa-ku-voucher1:...`) for bootstrap enrollment.
     #[arg(long)]
     kuipa_voucher_file: Option<PathBuf>,
-    /// PEM CA bundle for outer TLS verification (default: trust the inner ML-DSA pin only).
+    /// PEM CA bundle for outer TLS verification (default: the system trust store,
+    /// falling back to the inner ML-DSA pin alone with a warning).
     #[arg(long)]
     ca_cert: Option<PathBuf>,
     /// Local bind address of the SOCKS5 / HTTP CONNECT proxy [default: 127.0.0.1:1080].
@@ -937,7 +938,7 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
     } else {
         report.line(
             "ca_cert",
-            "(none: outer TLS not verified, inner pin only)",
+            "(none: verified against the system trust store when possible)",
             "default",
         );
     }
@@ -1196,17 +1197,37 @@ struct Established {
     route: pqpn_proto::RouteConfig,
 }
 
-fn tls_policy_for(args: &ConnectSettings) -> Result<TlsCertPolicy, CliError> {
-    Ok(if let Some(path) = &args.ca_cert {
-        TlsCertPolicy::CaRootsPem(fs::read(path)?)
-    } else {
-        eprintln!(
-            "warning: no ca_cert/--ca-cert given; outer TLS certificate is not verified (the \
-             gateway is still authenticated by its pinned PeerId, but an on-path \
-             attacker can observe or disrupt traffic metadata)"
-        );
-        TlsCertPolicy::InnerPinOnly
-    })
+/// Open the primary HTTPS/2 connection and return the TLS policy it used, so
+/// shard connections reuse it.
+///
+/// With `ca_cert`, only that CA is trusted. Without it the gateway's
+/// certificate is first verified against the system trust store (through
+/// OpenSSL), which needs no warning. A certificate that does not verify, such
+/// as the self-signed one `pqpn init server` makes, falls back to relying on
+/// the gateway's pinned `PeerId` alone, with a warning.
+async fn connect_primary(
+    args: &ConnectSettings,
+) -> Result<(H2Connection, TlsCertPolicy), CliError> {
+    if let Some(path) = &args.ca_cert {
+        let policy = TlsCertPolicy::CaRootsPem(fs::read(path)?);
+        let h2 = H2Connection::connect_https(&args.server, &args.sni, &policy).await?;
+        return Ok((h2, policy));
+    }
+    match H2Connection::connect_https(&args.server, &args.sni, &TlsCertPolicy::SystemRoots).await {
+        Ok(h2) => Ok((h2, TlsCertPolicy::SystemRoots)),
+        Err(err) if err.is_tls_failure() => {
+            eprintln!(
+                "warning: the gateway's TLS certificate does not verify against the system \
+                 trust store ({err}); continuing because the gateway is authenticated by its \
+                 pinned PeerId, but an on-path attacker can observe or disrupt traffic \
+                 metadata. Set ca_cert / --ca-cert to verify it."
+            );
+            let policy = TlsCertPolicy::InnerPinOnly;
+            let h2 = H2Connection::connect_https(&args.server, &args.sni, &policy).await?;
+            Ok((h2, policy))
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Connect, authenticate, receive the gateway's configuration and attach
@@ -1214,12 +1235,10 @@ fn tls_policy_for(args: &ConnectSettings) -> Result<TlsCertPolicy, CliError> {
 /// `NetworkManager` service.
 async fn open_session(args: &ConnectSettings, shards: u8) -> Result<Established, CliError> {
     let suite: CipherSuite = args.suite.into();
-    let tls_policy = tls_policy_for(args)?;
-
     // Open the primary HTTPS/2 connection first so kuipa enrollment bootstrap
     // or kuipa-sealed identity unlock runs over the gateway's pre-auth relay
     // on the *exact same* connection (enabling same-connection admission).
-    let h2 = H2Connection::connect_https(&args.server, &args.sni, &tls_policy).await?;
+    let (h2, tls_policy) = connect_primary(args).await?;
     if let Some(enroll) = &args.kuipa_enroll {
         kuipa_shim::enroll_via_gateway(&h2, enroll).await?;
     }
