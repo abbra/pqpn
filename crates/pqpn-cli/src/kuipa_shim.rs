@@ -319,7 +319,14 @@ pub fn is_sealed_identity(path: &Path) -> bool {
 /// A private Kerberos credential cache holding this host's ticket, removed on
 /// drop. The ticket comes from the host keytab (`kinit -k`), so a shared seal
 /// can name hosts as members without any user being logged in.
-struct HostTicket(PathBuf);
+///
+/// The cache lives in a private `0700` directory so a local user cannot
+/// pre-create a predictable path in a shared temp location and redirect
+/// `kinit`'s ticket write to an attacker-readable file.
+struct HostTicket {
+    dir: PathBuf,
+    cc: PathBuf,
+}
 
 impl HostTicket {
     fn obtain(keytab: &Path) -> Result<Self, CliError> {
@@ -328,7 +335,10 @@ impl HostTicket {
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .filter(|d| !d.is_empty())
             .map_or_else(std::env::temp_dir, PathBuf::from);
-        let guard = Self(base.join(format!("pqpn-kuipa-cc-{}-{n}", std::process::id())));
+        let dir = base.join(format!("pqpn-kuipa-cc-{}-{n}", std::process::id()));
+        private_dir(&dir)?;
+        let cc = dir.join("krb5cc");
+        let guard = Self { dir, cc };
         let out = Command::new("kinit")
             .arg("-k")
             .arg("-t")
@@ -350,18 +360,44 @@ impl HostTicket {
 
     /// The `KRB5CCNAME` value.
     fn name(&self) -> String {
-        format!("FILE:{}", self.0.display())
+        format!("FILE:{}", self.cc.display())
     }
 }
 
 impl Drop for HostTicket {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(&self.cc);
+        let _ = fs::remove_dir(&self.dir);
     }
 }
 
+/// Create a private `0700` directory so a shared, world-writable temp location
+/// cannot be raced by another local user (symlink pre-creation or early reads
+/// of the secret it will hold).
+fn private_dir(path: &Path) -> Result<(), CliError> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
+        .map_err(|e| format!("cannot create private directory {}: {e}", path.display()).into())
+}
+
 /// Temporary `0600` secret file that wipes and deletes itself on drop.
-struct TempSecretFile(PathBuf);
+///
+/// The file lives in a private `0700` directory the root service creates, so a
+/// local user cannot pre-create a predictable path in a shared temp location
+/// and redirect the ownership change or an early read. When an `owner` is
+/// given, the directory and the file are handed to that user through their open
+/// descriptors (`fchown`), so the dropped-privilege child can still traverse
+/// the directory and read the secret.
+struct TempSecretFile {
+    dir: PathBuf,
+    path: PathBuf,
+}
 
 impl TempSecretFile {
     fn create(secret: &str, owner: Option<&RunAs>) -> Result<Self, CliError> {
@@ -370,7 +406,9 @@ impl TempSecretFile {
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .filter(|d| !d.is_empty())
             .map_or_else(std::env::temp_dir, PathBuf::from);
-        let path = base.join(format!("pqpn-kuipa-pw-{}-{n}", std::process::id()));
+        let dir = base.join(format!("pqpn-kuipa-pw-{}-{n}", std::process::id()));
+        private_dir(&dir)?;
+        let path = dir.join("secret");
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -382,22 +420,30 @@ impl TempSecretFile {
         file.write_all(secret.as_bytes())?;
         file.write_all(b"\n")?;
         file.flush()?;
-        let guard = Self(path);
         if let Some(r) = owner {
-            // The child runs as that user and must be able to read it.
-            std::os::unix::fs::chown(&guard.0, Some(r.uid), Some(r.gid))?;
+            // The child runs as that user and must be able to traverse the
+            // directory and read the secret. Change ownership through the open
+            // descriptors, not the replaceable paths.
+            #[cfg(unix)]
+            {
+                use std::os::unix::io::AsRawFd;
+                let dir_file = fs::File::open(&dir)?;
+                fchown(dir_file.as_raw_fd(), r.uid, r.gid)?;
+                fchown(file.as_raw_fd(), r.uid, r.gid)?;
+            }
         }
-        Ok(guard)
+        Ok(Self { dir, path })
     }
 }
 
 impl Drop for TempSecretFile {
     fn drop(&mut self) {
-        if let Ok(meta) = fs::metadata(&self.0) {
+        if let Ok(meta) = fs::metadata(&self.path) {
             let zeros = vec![0u8; usize::try_from(meta.len()).unwrap_or(0).min(4096)];
-            let _ = fs::write(&self.0, &zeros);
+            let _ = fs::write(&self.path, &zeros);
         }
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_dir(&self.dir);
     }
 }
 
@@ -438,6 +484,20 @@ async fn start_unlock_shim(
         h2.clone(),
     ));
     Ok((Some(task), Some(endpoints)))
+}
+
+/// Change the ownership of an open file descriptor. Unlike a path-based
+/// `chown`, this cannot be redirected by swapping the path for a symlink.
+#[cfg(unix)]
+fn fchown(fd: std::os::unix::io::RawFd, uid: u32, gid: u32) -> Result<(), CliError> {
+    // SAFETY: `fchown` has no preconditions beyond a valid fd and user/group ids.
+    let rc = unsafe { libc::fchown(fd, uid, gid) };
+    if rc != 0 {
+        return Err(format!("fchown failed: {}", std::io::Error::last_os_error()).into());
+    }
+    Ok(())
+}
+
 /// The host's ticket when `opts` asks for one.
 async fn host_ticket_for(opts: &KuipaClientOptions) -> Result<Option<HostTicket>, CliError> {
     let Some(keytab) = opts.host_keytab.clone() else {
@@ -448,10 +508,44 @@ async fn host_ticket_for(opts: &KuipaClientOptions) -> Result<Option<HostTicket>
             "kuipa_host_keytab needs a root-owned identity: the host keytab is not a user's".into(),
         );
     }
+    // The keytab must be root-owned: a profile editor could otherwise point
+    // `kuipa_host_keytab` at a keytab they control and mint the host-shared
+    // seal's client identity. `require_file` only checks existence.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::metadata(&keytab)
+            .map_err(|e| format!("cannot stat host keytab {}: {e}", keytab.display()))?;
+        if meta.uid() != 0 {
+            return Err(format!("host keytab {} must be owned by root", keytab.display()).into());
+        }
+    }
     let ticket = tokio::task::spawn_blocking(move || HostTicket::obtain(&keytab))
         .await
         .map_err(|e| format!("kinit task failed: {e}"))??;
     Ok(Some(ticket))
+}
+
+/// Stage the secret the `kuipa` child will read. A configured file is copied
+/// into a private temp file the child can read (even when the original is
+/// root-readable only); an inline secret is written to a fresh private file.
+/// When `owner` is set, the temp file is owned by that user so the
+/// dropped-privilege child can read it.
+fn stage_secret(
+    label: &str,
+    configured: Option<&Path>,
+    inline: Option<&str>,
+    owner: Option<&RunAs>,
+) -> Result<Option<TempSecretFile>, CliError> {
+    match (configured, inline) {
+        (Some(path), _) => {
+            let text = fs::read_to_string(path)
+                .map_err(|e| format!("cannot read {label} file {}: {e}", path.display()))?;
+            TempSecretFile::create(&text, owner).map(Some)
+        }
+        (None, Some(secret)) => TempSecretFile::create(secret, owner).map(Some),
+        (None, None) => Ok(None),
+    }
 }
 
 /// Unlock a `kuipa`-sealed `identity.json.sealed` through the gateway's
@@ -509,7 +603,6 @@ pub async fn unlock_sealed_identity(
     if let Some(run_as) = &opts.run_as {
         run_as.apply(&mut cmd);
     }
-    let host_ticket = host_ticket_for(opts).await?;
     if let Some(ticket) = &host_ticket {
         cmd.env("KRB5CCNAME", ticket.name());
     }

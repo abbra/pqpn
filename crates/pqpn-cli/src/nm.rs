@@ -880,6 +880,9 @@ fn vpn_data_for_profile(profile: &str, inline: bool) -> Result<Vec<(String, Stri
     if let Some(ca) = settings.ca_cert {
         pairs.push(("ca-cert".to_owned(), ca.display().to_string()));
     }
+    if let Some(keytab) = settings.kuipa.host_keytab.as_deref() {
+        pairs.push(("kuipa-host-keytab".to_owned(), keytab.display().to_string()));
+    }
     if settings.suite == SuiteArg::Cat5 {
         pairs.push(("suite".to_owned(), "1024".to_owned()));
     }
