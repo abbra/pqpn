@@ -448,4 +448,39 @@ y0xtccHJf9D9E/JLAJkS02y6m0/pIgIgY060Fc8e49QNYnKYjWRccRqt350JEAgg\n\
             "CA certificate must be rejected as an end-entity"
         );
     }
+
+    #[tokio::test]
+    async fn connect_https_flags_certificate_failures_but_not_network_ones() {
+        use crate::tunnel::H2Connection;
+        use tokio::net::TcpListener;
+
+        let (cert_pem, key_pem) = ephemeral_self_signed_pem();
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_config(&cert_pem, &key_pem).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ = acceptor.accept(tcp).await;
+        });
+
+        let err = H2Connection::connect_https(&addr, "localhost", &TlsCertPolicy::SystemRoots)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            err.is_tls_failure(),
+            "untrusted cert is a TLS failure: {err}"
+        );
+        server.await.unwrap();
+
+        // Nothing listens any more: a network error, not a TLS one.
+        let err = H2Connection::connect_https(&addr, "localhost", &TlsCertPolicy::SystemRoots)
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            !err.is_tls_failure(),
+            "refused connection is not TLS: {err}"
+        );
+    }
 }

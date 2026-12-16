@@ -27,6 +27,21 @@ pub enum Error {
     Closed,
 }
 
+impl Error {
+    /// Whether this error came from the TLS layer (a failed handshake or
+    /// certificate verification) rather than from the network or HTTP/2.
+    #[must_use]
+    pub fn is_tls_failure(&self) -> bool {
+        match self {
+            Self::Tls(_) => true,
+            Self::Io(err) => err
+                .get_ref()
+                .is_some_and(<dyn std::error::Error + Send + Sync>::is::<rustls::Error>),
+            _ => false,
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

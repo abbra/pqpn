@@ -62,7 +62,7 @@ commands, `--check` validation, and `NetworkManager` sync.
 | `sni` | TLS SNI / HTTP/2 authority. |
 | `server-peer-id` | Pinned gateway ML-DSA `PeerId`. |
 | `identity` | Path to client `identity.json`, PKCS#8 PEM key, or `.sealed` file. |
-| `ca-cert` | Optional PEM CA bundle for outer TLS verification. |
+| `ca-cert` | Optional PEM CA bundle for outer TLS verification (default: the system trust store). |
 | `suite` | `768` (default) or `1024`. |
 | `shards` | Parallel tunnel connections (`1`–`16`, default `1`). |
 | `routes` | Comma-separated extra IPv4 CIDRs. |
