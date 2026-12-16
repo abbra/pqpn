@@ -53,6 +53,12 @@ kernel_read_system_state(pqpn_nm_t)
 files_manage_generic_tmp_dirs(pqpn_nm_t)
 files_manage_generic_tmp_files(pqpn_nm_t)
 
+# `kuipa seal open` prompts (passphrase, PIN, touch notices) are driven
+# through a pseudo-terminal the service allocates itself (openpty).
+term_use_ptmx(pqpn_nm_t)
+term_use_generic_ptys(pqpn_nm_t)
+term_setattr_generic_ptys(pqpn_nm_t)
+
 # Read user profile and identity files (~/.config/pqpn/... and ~/...)
 userdom_read_user_home_content_files(pqpn_nm_t)
 
