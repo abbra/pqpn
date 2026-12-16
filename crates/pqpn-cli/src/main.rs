@@ -787,6 +787,7 @@ fn resolve_client_kuipa(
             server,
             hostname,
             voucher_file,
+            prompter: None,
         })
     } else {
         None
@@ -797,7 +798,9 @@ fn resolve_client_kuipa(
             passphrase_file,
             passphrase_secret: None,
             passkey_pin_file,
+            passkey_pin_secret: None,
             request,
+            prompter: None,
         },
         enroll,
     ))

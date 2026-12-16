@@ -23,20 +23,23 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
 use pqpn_proto::IpNet;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 use zbus::fdo;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedValue, Value};
 
 use crate::config::SuiteArg;
+use crate::kuipa_shim::KuipaPrompter;
 use crate::{CliError, ConnectArgs, ConnectSettings, Established, open_session, resolve_connect};
 
 /// Object path every `NetworkManager` VPN plugin exports.
@@ -74,7 +77,9 @@ impl Drop for AbortOnDrop {
 #[derive(Default)]
 struct Inner {
     state: u32,
+    interactive: bool,
     task: Option<tokio::task::JoinHandle<()>>,
+    pending_secret: Option<oneshot::Sender<HashMap<String, String>>>,
 }
 
 struct Plugin {
@@ -92,7 +97,7 @@ impl Plugin {
 #[zbus::interface(name = "org.freedesktop.NetworkManager.VPN.Plugin")]
 impl Plugin {
     async fn connect(&self, connection: Connection) -> fdo::Result<()> {
-        self.start(connection).await
+        self.start(connection, false).await
     }
 
     async fn connect_interactive(
@@ -105,43 +110,53 @@ impl Plugin {
             detail_keys = ?details.into_keys().collect::<Vec<_>>(),
             "ConnectInteractive called"
         );
-        self.start(connection).await
+        self.start(connection, true).await
     }
 
-    /// Ask `NetworkManager` for `"vpn"` secrets only when `kuipa-ask-passphrase`
-    /// is enabled in `vpn.data` and `kuipa-passphrase` is not already supplied.
+    /// Ask `NetworkManager` for `"vpn"` secrets when `kuipa-ask-passphrase` or
+    /// `kuipa-ask-passkey-pin` is enabled in `vpn.data` and the requested
+    /// secret is not already supplied.
     fn need_secrets(&self, mut connection: Connection) -> String {
         let Some(vpn) = connection.remove("vpn") else {
             return String::new();
         };
         let data = vpn_string_map(&vpn, "data").unwrap_or_default();
-        let asks = data
+        let secrets = vpn_string_map(&vpn, "secrets").unwrap_or_default();
+        let asks_pw = data
             .get("kuipa-ask-passphrase")
             .is_some_and(|v| matches!(v.trim(), "yes" | "true" | "1"));
-        if !asks {
-            return String::new();
-        }
-        let secrets = vpn_string_map(&vpn, "secrets").unwrap_or_default();
-        if secrets
-            .get("kuipa-passphrase")
-            .is_some_and(|s| !s.is_empty())
-        {
-            String::new()
-        } else {
+        let asks_pin = data
+            .get("kuipa-ask-passkey-pin")
+            .is_some_and(|v| matches!(v.trim(), "yes" | "true" | "1"));
+        let missing_pw = asks_pw && secrets.get("kuipa-passphrase").is_none_or(String::is_empty);
+        let missing_pin =
+            asks_pin && secrets.get("kuipa-passkey-pin").is_none_or(String::is_empty);
+        if missing_pw || missing_pin {
             tracing::debug!(
                 bus = ?self.conn.unique_name(),
-                "requesting kuipa-passphrase secret from NetworkManager"
+                missing_pw,
+                missing_pin,
+                "requesting kuipa secret(s) from NetworkManager"
             );
             "vpn".to_owned()
+        } else {
+            String::new()
         }
     }
 
-    fn new_secrets(&self, connection: Connection) {
+    async fn new_secrets(&self, mut connection: Connection) {
+        let secrets = connection
+            .remove("vpn")
+            .and_then(|vpn| vpn_string_map(&vpn, "secrets").ok())
+            .unwrap_or_default();
         tracing::debug!(
             bus = ?self.conn.unique_name(),
-            sections = ?connection.into_keys().collect::<Vec<_>>(),
+            secret_keys = ?secrets.keys().collect::<Vec<_>>(),
             "received NewSecrets from NetworkManager"
         );
+        if let Some(tx) = self.inner.lock().await.pending_secret.take() {
+            let _ = tx.send(secrets);
+        }
     }
 
     async fn disconnect(&self) -> fdo::Result<()> {
@@ -213,6 +228,76 @@ impl Plugin {
 
     #[zbus(signal)]
     async fn failure(emitter: &SignalEmitter<'_>, reason: u32) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn secrets_required(
+        emitter: &SignalEmitter<'_>,
+        message: &str,
+        secrets: Vec<&str>,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn banner(emitter: &SignalEmitter<'_>, banner: &str) -> zbus::Result<()>;
+}
+
+/// Interactive `kuipa` prompter backed by `NetworkManager`'s `SecretsRequired`
+/// / `NewSecrets` / `Banner` D-Bus protocol.
+struct NmPrompter {
+    conn: zbus::Connection,
+    shared: Arc<Mutex<Inner>>,
+}
+
+impl KuipaPrompter for NmPrompter {
+    fn prompt_secret<'a>(
+        &'a self,
+        message: &'a str,
+        secret_key: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, CliError>> + Send + 'a>> {
+        Box::pin(async move {
+            let rx = {
+                let mut guard = self.shared.lock().await;
+                if !guard.interactive {
+                    return Err(format!(
+                        "kuipa requires interactive input (`{message}`) but NetworkManager did not call ConnectInteractive"
+                    )
+                    .into());
+                }
+                let (tx, rx) = oneshot::channel();
+                guard.pending_secret = Some(tx);
+                rx
+            };
+            let emitter = SignalEmitter::new(&self.conn, PLUGIN_PATH)
+                .map_err(|e| format!("cannot create NM signal emitter: {e}"))?;
+            Plugin::secrets_required(&emitter, message, vec![secret_key])
+                .await
+                .map_err(|e| format!("failed to emit NM SecretsRequired: {e}"))?;
+
+            let secrets = tokio::time::timeout(Duration::from_secs(120), rx)
+                .await
+                .map_err(|_| format!("timed out waiting for user secret (`{message}`)"))?
+                .map_err(|_| "NetworkManager cancelled interactive secret prompt")?;
+
+            secrets
+                .get(secret_key)
+                .filter(|v| !v.is_empty())
+                .or_else(|| secrets.values().find(|v| !v.is_empty()))
+                .cloned()
+                .ok_or_else(|| {
+                    format!("NetworkManager returned no value for `{secret_key}` (`{message}`)").into()
+                })
+        })
+    }
+
+    fn notify(&self, message: &str) {
+        tracing::info!(notice = %message, "kuipa interactive notice");
+        let conn = self.conn.clone();
+        let msg = message.to_owned();
+        tokio::spawn(async move {
+            if let Ok(emitter) = SignalEmitter::new(&conn, PLUGIN_PATH) {
+                let _ = Plugin::banner(&emitter, &msg).await;
+            }
+        });
+    }
 }
 
 impl Plugin {
@@ -226,17 +311,27 @@ impl Plugin {
 
     /// Validate the request synchronously (so `NetworkManager` gets an
     /// immediate error for bad settings), then run the tunnel in the background.
-    async fn start(&self, connection: Connection) -> fdo::Result<()> {
+    async fn start(&self, connection: Connection, interactive: bool) -> fdo::Result<()> {
         let mut inner = self.inner.lock().await;
         if inner.task.is_some() {
             return Err(fdo::Error::Failed("a connection is already active".into()));
         }
-        let settings = settings_from_connection(&connection)
+        let mut settings = settings_from_connection(&connection)
             .map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
         inner.state = state::STARTING;
+        inner.interactive = interactive;
+        inner.pending_secret = None;
         let shared = Arc::clone(&self.inner);
         let conn = self.conn.clone();
         let persist = self.persist;
+        let prompter: Arc<dyn KuipaPrompter> = Arc::new(NmPrompter {
+            conn: conn.clone(),
+            shared: Arc::clone(&shared),
+        });
+        settings.kuipa.prompter = Some(Arc::clone(&prompter));
+        if let Some(enroll) = settings.kuipa_enroll.as_mut() {
+            enroll.prompter = Some(prompter);
+        }
         inner.task = Some(tokio::spawn(async move {
             let emitter = match SignalEmitter::new(&conn, PLUGIN_PATH) {
                 Ok(e) => e,
@@ -393,6 +488,7 @@ fn connect_argv(data: &HashMap<String, String>) -> Result<Vec<OsString>, CliErro
                 | "kuipa-passkey-pin-file"
                 | "kuipa-request"
                 | "kuipa-ask-passphrase"
+                | "kuipa-ask-passkey-pin"
                 | "service-type"
                 | "connection-type"
         ) {
@@ -458,6 +554,9 @@ fn settings_from_connection(connection: &Connection) -> Result<ConnectSettings, 
     let (mut settings, _report) = resolve_connect(parsed.args)?;
     if let Some(pw) = secrets.get("kuipa-passphrase").filter(|s| !s.is_empty()) {
         settings.kuipa.passphrase_secret = Some(pw.clone());
+    }
+    if let Some(pin) = secrets.get("kuipa-passkey-pin").filter(|s| !s.is_empty()) {
+        settings.kuipa.passkey_pin_secret = Some(pin.clone());
     }
     Ok(settings)
 }
@@ -529,7 +628,7 @@ async fn serve(args: ServiceArgs) -> zbus::Result<()> {
     let conn = builder.name(args.bus_name.as_str())?.build().await?;
     let shared = Arc::new(Mutex::new(Inner {
         state: state::INIT,
-        task: None,
+        ..Inner::default()
     }));
     let plugin = Plugin {
         inner: Arc::clone(&shared),

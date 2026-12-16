@@ -67,4 +67,20 @@ commands, `--check` validation, and `NetworkManager` sync.
 | `shards` | Parallel tunnel connections (`1`–`16`, default `1`). |
 | `routes` | Comma-separated extra IPv4 CIDRs. |
 | `kuipa-bin`, `kuipa-passphrase-file`, `kuipa-passkey-pin-file`, `kuipa-request` | `kuipa seal open` options. |
-| `kuipa-ask-passphrase` | Set `yes` to prompt via `NetworkManager` secrets (`vpn.secrets`). |
+| `kuipa-ask-passphrase`, `kuipa-ask-passkey-pin` | Set `yes` to pre-request `kuipa-passphrase` / `kuipa-passkey-pin` via `NetworkManager` `NeedSecrets`. |
+
+## Interactive `kuipa` prompts on the desktop
+
+When `NetworkManager` activates a connection interactively (GNOME Shell, KDE
+Plasma, or `nmcli --ask connection up`), `nm-pqpn-service` attaches `kuipa` to
+a no-echo POSIX PTY and bridges prompts directly to the desktop secret agent:
+
+- Credential prompts (`Passphrase:`, `Passkey PIN:`, KDC OTP / RADIUS / IdP
+  challenges) emit `org.freedesktop.NetworkManager.VPN.Plugin.SecretsRequired`
+  and wait for `NewSecrets`, writing the answer to the PTY and wiping it
+  immediately.
+- Physical interaction and status notices (such as `"Touch your security key"`
+  or approval wait messages) are forwarded via the `Banner` D-Bus signal.
+- In CLI mode (`pqpn connect`), `stdin` and `stderr` remain attached to the
+  user's terminal whenever a TTY is present so secondary prompts always reach
+  the terminal.

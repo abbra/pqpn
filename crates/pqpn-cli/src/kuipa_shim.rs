@@ -16,10 +16,13 @@
 //! 4. Parse the decrypted `identity.json` straight from memory into an
 //!    [`IdentityKeyPair`] and wipe the temporary byte buffer immediately.
 
+use std::fmt;
 use std::fs;
-use std::io::Write as _;
+use std::future::Future;
+use std::io::{IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::pin::Pin;
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -32,8 +35,26 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::config::CliError;
 
+/// Interactive callback used when `kuipa` runs without a controlling terminal
+/// (for example inside `nm-pqpn-service` for GNOME / KDE / `nmcli --ask`).
+pub trait KuipaPrompter: Send + Sync {
+    /// Request a secret or factor response from the user (passphrase, FIDO2
+    /// passkey PIN, KDC OTP / RADIUS / `IdP` challenge).
+    fn prompt_secret<'a>(
+        &'a self,
+        message: &'a str,
+        secret_key: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, CliError>> + Send + 'a>>;
+
+    /// Deliver a non-blocking status or physical-interaction notice (such as
+    /// `"Touch your security key"` or `"Waiting for approval"`).
+    fn notify(&self, message: &str) {
+        tracing::info!(notice = %message, "kuipa status");
+    }
+}
+
 /// Options controlling how `pqpn connect` invokes the `kuipa` binary.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct KuipaClientOptions {
     /// Path or name of the `kuipa` CLI binary (default `"kuipa"`).
     pub bin: String,
@@ -44,14 +65,33 @@ pub struct KuipaClientOptions {
     pub passphrase_secret: Option<String>,
     /// Optional `--passkey-pin-file` forwarded to `kuipa seal open`.
     pub passkey_pin_file: Option<PathBuf>,
+    /// Optional in-memory FIDO2 passkey PIN (e.g. from `NetworkManager`
+    /// `vpn.secrets`); written to a `0600` temporary file and wiped on drop.
+    pub passkey_pin_secret: Option<String>,
     /// Optional `--request <ID>` for approval-gated seals.
     pub request: Option<String>,
+    /// Optional interactive prompter for headless/GUI environments (`nm-pqpn-service`).
+    pub prompter: Option<Arc<dyn KuipaPrompter>>,
+}
+
+impl fmt::Debug for KuipaClientOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KuipaClientOptions")
+            .field("bin", &self.bin)
+            .field("passphrase_file", &self.passphrase_file)
+            .field("has_passphrase_secret", &self.passphrase_secret.is_some())
+            .field("passkey_pin_file", &self.passkey_pin_file)
+            .field("has_passkey_pin_secret", &self.passkey_pin_secret.is_some())
+            .field("request", &self.request)
+            .field("has_prompter", &self.prompter.is_some())
+            .finish()
+    }
 }
 
 /// Options controlling how `pqpn connect` bootstraps an unenrolled IPA host
 /// using a `kuipa` enrollment string (`ipa-ku1:` / `ipa-ku2:`) over the
 /// gateway's pre-authentication relay.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct KuipaEnrollmentOptions {
     /// Path or name of the `kuipa` CLI binary (default `"kuipa"`).
     pub bin: String,
@@ -65,6 +105,21 @@ pub struct KuipaEnrollmentOptions {
     /// Optional ML-DSA enrollment voucher file (`--voucher-file`); when unset,
     /// `--ldap-otp` is used with the secret embedded in the enrollment string.
     pub voucher_file: Option<PathBuf>,
+    /// Optional interactive prompter for headless/GUI environments.
+    pub prompter: Option<Arc<dyn KuipaPrompter>>,
+}
+
+impl fmt::Debug for KuipaEnrollmentOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KuipaEnrollmentOptions")
+            .field("bin", &self.bin)
+            .field("enrollment_file", &self.enrollment_file)
+            .field("server", &self.server)
+            .field("hostname", &self.hostname)
+            .field("voucher_file", &self.voucher_file)
+            .field("has_prompter", &self.prompter.is_some())
+            .finish()
+    }
 }
 
 /// Returns `true` if `path` looks like a `kuipa`-sealed file (`.sealed` suffix
@@ -173,65 +228,61 @@ pub async fn unlock_sealed_identity(
         .passphrase_file
         .clone()
         .or_else(|| temp_pw.as_ref().map(|t| t.0.clone()));
+    let temp_pin = match (&opts.passkey_pin_file, &opts.passkey_pin_secret) {
+        (None, Some(secret)) => Some(TempSecretFile::create(secret)?),
+        _ => None,
+    };
+    let pin_file = opts
+        .passkey_pin_file
+        .clone()
+        .or_else(|| temp_pin.as_ref().map(|t| t.0.clone()));
     let bin = if opts.bin.is_empty() {
         "kuipa".to_owned()
     } else {
         opts.bin.clone()
     };
-    let sealed_owned = sealed_path.to_path_buf();
-    let pin_file = opts.passkey_pin_file.clone();
-    let request = opts.request.clone();
 
-    let output = tokio::task::spawn_blocking(move || {
-        let mut cmd = Command::new(&bin);
-        cmd.args(["seal", "open"])
-            .arg(&sealed_owned)
-            .args(["--out", "-"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-        if let Some(pw) = &pw_file {
-            cmd.arg("--passphrase-file").arg(pw);
-            cmd.stdin(Stdio::null());
-        } else {
-            cmd.stdin(Stdio::inherit());
-        }
-        if let Some(pin) = &pin_file {
-            cmd.arg("--passkey-pin-file").arg(pin);
-        }
-        if let Some(req) = &request {
-            cmd.arg("--request").arg(req);
-        }
-        if let Some(ep) = &endpoints_env {
-            cmd.env("KUIPA_ENDPOINTS", ep);
-            // Never let ambient HTTP_PROXY hijack the local loopback shim.
-            cmd.env("NO_PROXY", "127.0.0.1,localhost");
-            cmd.env("no_proxy", "127.0.0.1,localhost");
-        }
-        cmd.output()
-            .map_err(|e| format!("failed to run `{bin} seal open`: {e}"))
-    })
-    .await
-    .map_err(|e| format!("kuipa task failed: {e}"))?;
+    let mut cmd = Command::new(&bin);
+    cmd.args(["seal", "open"])
+        .arg(sealed_path)
+        .args(["--out", "-"]);
+    if let Some(pw) = &pw_file {
+        cmd.arg("--passphrase-file").arg(pw);
+    }
+    if let Some(pin) = &pin_file {
+        cmd.arg("--passkey-pin-file").arg(pin);
+    }
+    if let Some(req) = &opts.request {
+        cmd.arg("--request").arg(req);
+    }
+    if let Some(ep) = &endpoints_env {
+        cmd.env("KUIPA_ENDPOINTS", ep);
+        // Never let ambient HTTP_PROXY hijack the local loopback shim.
+        cmd.env("NO_PROXY", "127.0.0.1,localhost");
+        cmd.env("no_proxy", "127.0.0.1,localhost");
+    }
+
+    let result = run_kuipa_cmd(cmd, true, opts.prompter.as_deref()).await;
 
     if let Some(task) = shim_task {
         task.abort();
     }
     drop(temp_pw);
+    drop(temp_pin);
 
-    let mut out = output?;
-    if !out.status.success() {
-        out.stdout.fill(0);
+    let (status, mut stdout) = result?;
+    if !status.success() {
+        stdout.fill(0);
         return Err(format!(
-            "kuipa seal open failed (exit {}) — check passphrase, passkey, or gateway kuipa relay",
-            out.status
+            "kuipa seal open failed (exit {status}) — check passphrase, passkey, or gateway kuipa relay"
         )
         .into());
     }
 
-    let parsed = IdentityKeyPair::from_key_bytes(&out.stdout)
+    let parsed = IdentityKeyPair::from_key_bytes(&stdout)
         .map_err(|e| format!("unlocked kuipa file is not a valid pqpn identity.json: {e}"));
     // Wipe plaintext seed bytes from the temporary Vec before returning.
-    out.stdout.fill(0);
+    stdout.fill(0);
     Ok(parsed?)
 }
 
@@ -320,41 +371,29 @@ pub async fn enroll_via_gateway(
     } else {
         opts.bin.clone()
     };
-    let enrollment_file = opts.enrollment_file.clone();
-    let hostname = opts.hostname.clone();
-    let voucher_file = opts.voucher_file.clone();
+    let mut cmd = Command::new(&bin);
+    cmd.arg("enroll");
+    for srv in &server_list {
+        cmd.args(["--server", srv]);
+    }
+    cmd.arg("--enrollment-file").arg(&opts.enrollment_file);
+    if let Some(host) = &opts.hostname {
+        cmd.args(["--hostname", host]);
+    }
+    if let Some(voucher) = &opts.voucher_file {
+        cmd.arg("--voucher-file").arg(voucher);
+    } else {
+        cmd.arg("--ldap-otp");
+    }
+    cmd.env("KUIPA_ENDPOINTS", &endpoints_env);
+    cmd.env("NO_PROXY", "127.0.0.1,localhost");
+    cmd.env("no_proxy", "127.0.0.1,localhost");
 
-    let status = tokio::task::spawn_blocking(move || {
-        let mut cmd = Command::new(&bin);
-        cmd.arg("enroll");
-        for srv in &server_list {
-            cmd.args(["--server", srv]);
-        }
-        cmd.arg("--enrollment-file")
-            .arg(&enrollment_file)
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-        if let Some(host) = &hostname {
-            cmd.args(["--hostname", host]);
-        }
-        if let Some(voucher) = &voucher_file {
-            cmd.arg("--voucher-file").arg(voucher);
-        } else {
-            cmd.arg("--ldap-otp");
-        }
-        cmd.env("KUIPA_ENDPOINTS", &endpoints_env);
-        cmd.env("NO_PROXY", "127.0.0.1,localhost");
-        cmd.env("no_proxy", "127.0.0.1,localhost");
-        cmd.status()
-            .map_err(|e| format!("failed to run `{bin} enroll`: {e}"))
-    })
-    .await
-    .map_err(|e| format!("kuipa enroll task failed: {e}"))?;
+    let result = run_kuipa_cmd(cmd, false, opts.prompter.as_deref()).await;
 
     shim_task.abort();
 
-    let status = status?;
+    let (status, _) = result?;
     if !status.success() {
         return Err(format!(
             "kuipa enroll failed (exit {status}) — check enrollment string, hostname, or gateway kuipa relay"
@@ -362,6 +401,186 @@ pub async fn enroll_via_gateway(
         .into());
     }
     Ok(())
+}
+
+/// Map a `kuipa` prompt string (e.g. `"Passkey PIN"`, `"Passphrase"`) to the
+/// corresponding `NetworkManager` `vpn.secrets` key.
+#[must_use]
+pub fn classify_prompt_key(prompt: &str) -> &'static str {
+    let lower = prompt.to_ascii_lowercase();
+    if lower.contains("pin") {
+        "kuipa-passkey-pin"
+    } else if lower.contains("passphrase") {
+        "kuipa-passphrase"
+    } else if lower.contains("password") {
+        "kuipa-password"
+    } else {
+        "kuipa-response"
+    }
+}
+
+/// Run a `kuipa` command, either attached directly to the user's terminal
+/// (when `prompter` is `None`) or attached to a POSIX PTY driven by `prompter`
+/// (for `nm-pqpn-service` / headless GUI environments).
+async fn run_kuipa_cmd(
+    mut cmd: Command,
+    capture_stdout: bool,
+    prompter: Option<&dyn KuipaPrompter>,
+) -> Result<(ExitStatus, Vec<u8>), CliError> {
+    #[cfg(target_os = "linux")]
+    if let Some(prompter) = prompter {
+        return run_kuipa_cmd_pty(cmd, capture_stdout, prompter).await;
+    }
+    let _ = prompter;
+    if std::io::stdin().is_terminal() {
+        cmd.stdin(Stdio::inherit());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stderr(Stdio::inherit());
+    if capture_stdout {
+        cmd.stdout(Stdio::piped());
+    } else {
+        cmd.stdout(Stdio::inherit());
+    }
+    tokio::task::spawn_blocking(move || {
+        let out = cmd
+            .output()
+            .map_err(|e| format!("failed to run kuipa: {e}"))?;
+        Ok::<_, CliError>((out.status, out.stdout))
+    })
+    .await
+    .map_err(|e| format!("kuipa task failed: {e}"))?
+}
+
+#[cfg(target_os = "linux")]
+async fn run_kuipa_cmd_pty(
+    mut cmd: Command,
+    capture_stdout: bool,
+    prompter: &dyn KuipaPrompter,
+) -> Result<(ExitStatus, Vec<u8>), CliError> {
+    use std::io::Read as _;
+
+    let pty = pqpn_tun::open_pty().map_err(|e| format!("cannot open PTY for kuipa: {e}"))?;
+    let slave_in = fs::File::from(pty.slave);
+    let slave_err = slave_in
+        .try_clone()
+        .map_err(|e| format!("cannot clone PTY slave: {e}"))?;
+    cmd.stdin(Stdio::from(slave_in))
+        .stderr(Stdio::from(slave_err));
+    if capture_stdout {
+        cmd.stdout(Stdio::piped());
+    } else {
+        cmd.stdout(Stdio::null());
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn kuipa: {e}"))?;
+    // Parent closes its copy of the slave fds (moved into `cmd`, dropped on spawn)
+    // so reading `master` receives EOF/EIO when `kuipa` exits.
+    drop(cmd);
+
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        tokio::task::spawn_blocking(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let master_read = fs::File::from(pty.master);
+    let mut master_write = master_read
+        .try_clone()
+        .map_err(|e| format!("cannot clone PTY master: {e}"))?;
+
+    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let reader_task = tokio::task::spawn_blocking(move || {
+        let mut f = master_read;
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = f.read(&mut buf) {
+            if n == 0 || chunk_tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
+    if let Err(err) = drive_pty_prompts(chunk_rx, &mut master_write, prompter).await {
+        let _ = child.kill();
+        reader_task.abort();
+        return Err(err);
+    }
+
+    let _ = reader_task.await;
+    let status = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .map_err(|e| format!("kuipa wait failed: {e}"))?
+        .map_err(|e| format!("kuipa wait error: {e}"))?;
+    let stdout = match stdout_handle {
+        Some(h) => h.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Ok((status, stdout))
+}
+
+#[cfg(target_os = "linux")]
+async fn drive_pty_prompts(
+    mut chunk_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    master_write: &mut fs::File,
+    prompter: &dyn KuipaPrompter,
+) -> Result<(), CliError> {
+    use std::time::Duration;
+
+    let mut pending = String::new();
+    loop {
+        let next = if pending.trim().ends_with(':') {
+            match tokio::time::timeout(Duration::from_millis(40), chunk_rx.recv()).await {
+                Ok(Some(bytes)) => Some(bytes),
+                Ok(None) => None,
+                Err(_) => {
+                    let prompt_text = pending.trim().trim_end_matches(':').trim().to_owned();
+                    pending.clear();
+                    let key = classify_prompt_key(&prompt_text);
+                    let answer = prompter.prompt_secret(&prompt_text, key).await?;
+                    let mut line = Vec::with_capacity(answer.len() + 1);
+                    line.extend_from_slice(answer.as_bytes());
+                    line.push(b'\n');
+                    let write_res = master_write.write_all(&line);
+                    line.fill(0);
+                    drop(unsafe_free_wipe(answer));
+                    if write_res.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            chunk_rx.recv().await
+        };
+
+        let Some(bytes) = next else {
+            break;
+        };
+        pending.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(nl) = pending.find('\n') {
+            let line = pending[..nl].trim().to_owned();
+            pending.drain(..=nl);
+            if !line.is_empty() {
+                prompter.notify(&line);
+            }
+        }
+    }
+    if !pending.trim().is_empty() {
+        prompter.notify(pending.trim());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn unsafe_free_wipe(s: String) -> Vec<u8> {
+    let mut b = s.into_bytes();
+    b.fill(0);
+    b
 }
 
 async fn run_loopback_shim(listener: TcpListener, servers: Arc<Vec<String>>, h2: H2Connection) {
@@ -517,5 +736,73 @@ mod tests {
         );
         assert_eq!(parse_shim_target("/s/9/ipa/ku/adv", &srvs), None);
         assert_eq!(parse_shim_target("/ipa/ku/adv", &srvs), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn interactive_pty_prompter_answers_kuipa_prompts() {
+        use std::sync::Mutex;
+
+        struct MockPrompter {
+            seen_prompts: Mutex<Vec<(String, String)>>,
+            seen_notices: Mutex<Vec<String>>,
+        }
+
+        impl KuipaPrompter for MockPrompter {
+            fn prompt_secret<'a>(
+                &'a self,
+                message: &'a str,
+                secret_key: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<String, CliError>> + Send + 'a>> {
+                self.seen_prompts
+                    .lock()
+                    .unwrap()
+                    .push((message.to_owned(), secret_key.to_owned()));
+                let reply = match secret_key {
+                    "kuipa-passphrase" => "my-passphrase",
+                    "kuipa-passkey-pin" => "123456",
+                    _ => "otp-999",
+                }
+                .to_owned();
+                Box::pin(async move { Ok(reply) })
+            }
+
+            fn notify(&self, message: &str) {
+                self.seen_notices.lock().unwrap().push(message.to_owned());
+            }
+        }
+
+        let prompter = MockPrompter {
+            seen_prompts: Mutex::new(Vec::new()),
+            seen_notices: Mutex::new(Vec::new()),
+        };
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf 'Passphrase: ' >&2; read p; \
+             printf 'Passkey PIN: ' >&2; read pin; \
+             printf 'Touch your security key\\n' >&2; \
+             printf '%s|%s' \"$p\" \"$pin\"",
+        ]);
+
+        let (status, stdout) = run_kuipa_cmd(cmd, true, Some(&prompter))
+            .await
+            .expect("pty run");
+        assert!(status.success());
+        assert_eq!(stdout, b"my-passphrase|123456");
+
+        let prompts = prompter.seen_prompts.lock().unwrap().clone();
+        assert_eq!(
+            prompts,
+            vec![
+                ("Passphrase".to_owned(), "kuipa-passphrase".to_owned()),
+                ("Passkey PIN".to_owned(), "kuipa-passkey-pin".to_owned()),
+            ]
+        );
+        let notices = prompter.seen_notices.lock().unwrap().clone();
+        assert!(
+            notices.iter().any(|n| n.contains("Touch your security key")),
+            "expected touch notice, got {notices:?}"
+        );
     }
 }
