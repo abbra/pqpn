@@ -383,6 +383,7 @@ fn connect_argv(data: &HashMap<String, String>) -> Result<Vec<OsString>, CliErro
                 | "sni"
                 | "server-peer-id"
                 | "identity"
+                | "client-cert"
                 | "ca-cert"
                 | "suite"
                 | "shards"
@@ -410,6 +411,7 @@ fn connect_argv(data: &HashMap<String, String>) -> Result<Vec<OsString>, CliErro
     flag("--sni", data.get("sni"));
     flag("--server-peer-id", data.get("server-peer-id"));
     flag("--identity", data.get("identity"));
+    flag("--client-cert", data.get("client-cert"));
     flag("--ca-cert", data.get("ca-cert"));
     flag("--suite", data.get("suite"));
     flag("--shards", data.get("shards"));
@@ -725,6 +727,9 @@ fn vpn_data_for_profile(profile: &str, inline: bool) -> Result<Vec<(String, Stri
     if let Some(identity) = settings.identity {
         pairs.push(("identity".to_owned(), identity.display().to_string()));
     }
+    if let Some(cert) = settings.client_cert {
+        pairs.push(("client-cert".to_owned(), cert.display().to_string()));
+    }
     if let Some(ca) = settings.ca_cert {
         pairs.push(("ca-cert".to_owned(), ca.display().to_string()));
     }
@@ -983,7 +988,7 @@ mod tests {
         assert_eq!(s.iter().filter(|a| *a == "--route").count(), 2);
         let parsed = ArgvParser::try_parse_from(argv).unwrap();
         assert_eq!(parsed.args.routes.len(), 2);
-        assert!(parsed.args.proxy);
+        assert!(parsed.args.mode.proxy);
     }
 
     #[test]

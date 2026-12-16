@@ -153,6 +153,10 @@ pub struct ServerFile {
     pub deny_cidrs: Vec<IpNet>,
     /// Egress destinations to allow despite the anti-SSRF defaults.
     pub allow_cidrs: Vec<IpNet>,
+    /// Optional egress TUN interface name on Linux (e.g. `"pqpn-gw0"`) so L3
+    /// packets destined outside the virtual peer table are forwarded through
+    /// the gateway kernel (requires `CAP_NET_ADMIN`).
+    pub tun_ifname: Option<String>,
     /// Optional pre-auth `kuipa` recovery relay configuration.
     pub kuipa: Option<KuipaServerFile>,
     /// Optional PEM CA bundle (e.g. `/etc/ipa/ca.crt`) for zero-restart
@@ -193,6 +197,8 @@ pub struct ClientFile {
     pub exclude_routes: Vec<IpNet>,
     /// Use the rootless L3 namespace mode instead of the proxy.
     pub netns: bool,
+    /// Use a host-wide TUN interface (requires root / `CAP_NET_ADMIN`).
+    pub tun: bool,
     /// Parallel tunnel connections (`netns` mode).
     pub shards: Option<u8>,
     /// TUN interface name (`netns` mode).

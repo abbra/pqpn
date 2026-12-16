@@ -59,9 +59,11 @@ manage_files_pattern(pqpn_t, pqpn_var_run_t, pqpn_var_run_t)
 manage_sock_files_pattern(pqpn_t, pqpn_var_run_t, pqpn_var_run_t)
 files_pid_filetrans(pqpn_t, pqpn_var_run_t, { dir file sock_file })
 
-# Sockets & networking
-allow pqpn_t self:capability { net_bind_service };
-allow pqpn_t self:netlink_route_socket { bind create getattr nlmsg_read read write };
+# Sockets & networking (including optional gateway L3 egress TUN device)
+allow pqpn_t self:capability { net_admin net_bind_service };
+allow pqpn_t self:netlink_route_socket { bind create getattr nlmsg_read nlmsg_write read write };
+allow pqpn_t self:tun_socket create_socket_perms;
+corenet_rw_tun_tap_dev(pqpn_t)
 allow pqpn_t self:tcp_socket create_stream_socket_perms;
 allow pqpn_t self:udp_socket create_socket_perms;
 allow pqpn_t self:unix_dgram_socket create_socket_perms;

@@ -144,6 +144,10 @@ struct ServerArgs {
     /// CIDR destinations to allow on gateway egress (overrides default denies).
     #[arg(long = "allow-cidr")]
     allow_cidrs: Vec<IpNet>,
+    /// Optional Linux L3 egress TUN interface (e.g. `pqpn-gw0`) to forward
+    /// client traffic for non-peer destinations through the gateway kernel.
+    #[arg(long)]
+    tun_ifname: Option<String>,
     #[command(flatten)]
     kuipa: KuipaServerArgs,
     #[command(flatten)]
@@ -280,22 +284,40 @@ struct ConnectArgs {
     /// CIDRs that bypass the tunnel (proxy mode only).
     #[arg(long = "exclude-route")]
     exclude_routes: Vec<IpNet>,
-    /// Parallel tunnel connections (1-16) for multi-flow throughput (`--netns` mode).
+    /// Parallel tunnel connections (1-16) for multi-flow throughput (`--netns` / `--tun` mode).
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=16))]
     shards: Option<u8>,
-    /// Rootless full L3 mode: run COMMAND in a private user+network namespace whose
-    /// routes go through the tunnel, so any program works unmodified. No root needed.
-    #[arg(long)]
-    netns: bool,
-    /// Force proxy mode even if the profile sets `netns = true`.
-    #[arg(long, conflicts_with = "netns")]
-    proxy: bool,
-    /// TUN interface name inside the namespace [default: pqpn0].
+    #[command(flatten)]
+    mode: ConnectModeArgs,
+    /// TUN interface name (`--netns` / `--tun` mode) [default: pqpn0].
     #[arg(long)]
     ifname: Option<String>,
-    /// Command to run inside the namespace (after `--`) [default: your $SHELL].
+    /// Command to run (`--netns` default `$SHELL`; optional in `--tun` mode).
     #[arg(last = true)]
     command: Vec<OsString>,
+}
+
+/// Mutually-exclusive dataplane mode flags for `pqpn connect`.
+#[derive(Debug, clap::Args)]
+struct ConnectModeArgs {
+    /// Rootless full L3 mode: run COMMAND in a private user+network namespace whose
+    /// routes go through the tunnel, so any program works unmodified. No root needed.
+    #[arg(long, conflicts_with = "tun")]
+    netns: bool,
+    /// Host-wide L3 TUN mode: create `pqpn0` and install routes in the host network
+    /// namespace (requires root / `CAP_NET_ADMIN`).
+    #[arg(long, conflicts_with = "proxy")]
+    tun: bool,
+    /// Force proxy mode even if the profile sets `netns = true` or `tun = true`.
+    #[arg(long, conflicts_with = "netns")]
+    proxy: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DataplaneMode {
+    Proxy,
+    Netns,
+    Tun,
 }
 
 /// Fully resolved gateway settings.
@@ -315,6 +337,7 @@ struct ServerSettings {
     mtu: u16,
     deny_cidrs: Vec<IpNet>,
     allow_cidrs: Vec<IpNet>,
+    tun_ifname: Option<String>,
     kuipa_relay: Option<KuipaRelayConfig>,
     client_cert: Option<ClientCertPolicy>,
 }
@@ -332,7 +355,7 @@ struct ConnectSettings {
     routes: Vec<IpNet>,
     exclude_routes: Vec<IpNet>,
     shards: u8,
-    netns: bool,
+    mode: DataplaneMode,
     ifname: String,
     command: Vec<OsString>,
     kuipa: KuipaClientOptions,
@@ -623,6 +646,15 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
     report.line("push_routes", format!("{push_routes:?}"), "config+flag");
     report.line("dns", format!("{dns_servers:?}"), "config+flag");
 
+    let (tun_ifname, tun_origin) = match (args.tun_ifname.as_ref(), file.tun_ifname.as_ref()) {
+        (Some(n), _) => (Some(n.clone()), "flag"),
+        (None, Some(n)) => (Some(n.clone()), "config"),
+        (None, None) => (None, ""),
+    };
+    if let Some(ref ifname) = tun_ifname {
+        report.line("tun_ifname", ifname, tun_origin);
+    }
+
     let kuipa_relay = resolve_kuipa_relay(
         &args.kuipa,
         file.kuipa.unwrap_or_default(),
@@ -647,6 +679,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             mtu,
             deny_cidrs,
             allow_cidrs,
+            tun_ifname,
             kuipa_relay,
             client_cert,
         },
@@ -763,7 +796,7 @@ fn resolve_client_kuipa(
 }
 
 struct ClientMode {
-    netns: bool,
+    dataplane: DataplaneMode,
     proxy_listen: String,
     ifname: String,
     shards: u8,
@@ -780,15 +813,28 @@ fn resolve_client_mode(
         Some("127.0.0.1:1080".to_owned()),
     )
     .unwrap();
-    let netns = !args.proxy && (args.netns || file.netns);
+    let dataplane = if args.mode.proxy {
+        DataplaneMode::Proxy
+    } else if args.mode.tun {
+        DataplaneMode::Tun
+    } else if args.mode.netns {
+        DataplaneMode::Netns
+    } else if file.tun {
+        DataplaneMode::Tun
+    } else if file.netns {
+        DataplaneMode::Netns
+    } else {
+        DataplaneMode::Proxy
+    };
+    let mode_label = match dataplane {
+        DataplaneMode::Proxy => "proxy (SOCKS5/CONNECT)",
+        DataplaneMode::Netns => "netns (rootless L3)",
+        DataplaneMode::Tun => "tun (host-wide L3)",
+    };
     report.line(
         "mode",
-        if netns {
-            "netns (rootless L3)"
-        } else {
-            "proxy (SOCKS5/CONNECT)"
-        },
-        if args.netns || args.proxy {
+        mode_label,
+        if args.mode.netns || args.mode.tun || args.mode.proxy {
             "flag"
         } else {
             "config"
@@ -800,20 +846,20 @@ fn resolve_client_mode(
         Some("pqpn0".to_owned()),
     )
     .unwrap();
-    if netns {
-        report.line("ifname", &ifname, ifname_origin);
-    } else {
+    if dataplane == DataplaneMode::Proxy {
         report.line("proxy_listen", &proxy_listen, o);
+    } else {
+        report.line("ifname", &ifname, ifname_origin);
     }
     let (shards, o) = pick(args.shards, file.shards, Some(1)).unwrap();
     if !(1..=16).contains(&shards) {
         return Err(format!("shards {shards} out of range (1-16)").into());
     }
-    if netns {
+    if dataplane != DataplaneMode::Proxy {
         report.line("shards", shards, o);
     }
     Ok(ClientMode {
-        netns,
+        dataplane,
         proxy_listen,
         ifname,
         shards,
@@ -915,7 +961,7 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
             routes: config::merge_lists(&file.routes, &args.routes),
             exclude_routes: config::merge_lists(&file.exclude_routes, &args.exclude_routes),
             shards: mode.shards,
-            netns: mode.netns,
+            mode: mode.dataplane,
             ifname: mode.ifname,
             command,
             kuipa,
@@ -997,6 +1043,30 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
     };
 
     let gateway = Arc::new(Gateway::try_with_config(id, kem, allowlist, gw_cfg)?);
+    if let Some(ref ifname) = args.tun_ifname {
+        #[cfg(target_os = "linux")]
+        {
+            let IpNet::V4 { prefix_len, .. } = args.subnet else {
+                return Err("--tun-ifname requires an IPv4 subnet".into());
+            };
+            let (fd, actual_name) = pqpn_tun::open_tun(ifname)
+                .map_err(|e| format!("cannot open gateway TUN `{ifname}`: {e}"))?;
+            let gw_ip = gateway.router().gateway_ip();
+            pqpn_tun::configure_tun_v4(&actual_name, gw_ip, prefix_len, args.mtu, &[])
+                .map_err(|e| format!("cannot configure gateway TUN `{actual_name}`: {e}"))?;
+            let dev = pqpn_tun::TunDevice::new(fd)?;
+            gateway.attach_egress_device(dev).await;
+            println!(
+                "Gateway L3 egress TUN ready: {actual_name} = {gw_ip}/{prefix_len} (MTU {})",
+                args.mtu
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = ifname;
+            return Err("--tun-ifname is only supported on Linux".into());
+        }
+    }
     if !args.allow_any
         && let Some(peers_file) = args.allow_peers_file
     {
@@ -1174,18 +1244,29 @@ async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
         );
     }
 
-    let Established { mux, route } =
-        open_session(&args, if args.netns { args.shards } else { 1 }).await?;
+    let shards = if args.mode == DataplaneMode::Proxy {
+        1
+    } else {
+        args.shards
+    };
+    let Established { mux, route } = open_session(&args, shards).await?;
     let mut pushed = route.routes.clone();
     pushed.extend(&args.routes);
     #[cfg(not(target_os = "linux"))]
-    if args.netns {
-        return Err("--netns is only supported on Linux".into());
+    if args.mode != DataplaneMode::Proxy {
+        return Err("--netns and --tun are only supported on Linux".into());
     }
     #[cfg(target_os = "linux")]
-    if args.netns {
-        let code = run_netns(mux, &route, &pushed, &args).await?;
-        std::process::exit(code);
+    match args.mode {
+        DataplaneMode::Netns => {
+            let code = run_netns(mux, &route, &pushed, &args).await?;
+            std::process::exit(code);
+        }
+        DataplaneMode::Tun => {
+            let code = run_host_tun(mux, &route, &pushed, &args).await?;
+            std::process::exit(code);
+        }
+        DataplaneMode::Proxy => {}
     }
     let policy = if pushed.is_empty() && args.exclude_routes.is_empty() {
         SplitTunnelPolicy::tunnel_all()
@@ -1271,6 +1352,76 @@ async fn run_netns(
         }
         _ = bridge => {
             eprintln!("error: tunnel to the gateway closed; terminating command");
+            Ok(1)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// Host-wide L3 TUN mode: create `pqpn0` and install gateway routes in the host
+/// network namespace (requires root / `CAP_NET_ADMIN`). If `args.command` is
+/// given, runs it and exits with its status; otherwise stays up until signaled.
+async fn run_host_tun(
+    mux: pqpn_transport::TunnelMux,
+    route: &pqpn_proto::RouteConfig,
+    routes: &[IpNet],
+    args: &ConnectSettings,
+) -> Result<i32, CliError> {
+    use std::os::unix::process::ExitStatusExt;
+
+    let addr = route
+        .assigned_ipv4
+        .ok_or("gateway did not assign an IPv4 address; --tun needs one")?;
+    let mut v4 = Vec::new();
+    for net in routes {
+        if let IpNet::V4 {
+            network,
+            prefix_len,
+        } = *net
+        {
+            v4.push((network, prefix_len));
+        } else {
+            eprintln!("warning: skipping IPv6 route {net} (not supported with --tun yet)");
+        }
+    }
+    let (fd, actual_name) = pqpn_tun::open_tun(&args.ifname)
+        .map_err(|e| format!("cannot open TUN `{}`: {e}", args.ifname))?;
+    pqpn_tun::configure_tun_v4(&actual_name, addr, 32, route.mtu, &v4)
+        .map_err(|e| format!("cannot configure TUN `{actual_name}`: {e}"))?;
+    let device = pqpn_tun::TunDevice::new(fd)?;
+    println!(
+        "Host TUN ready: {actual_name} = {addr}/32, {} route(s) via the tunnel (MTU {})",
+        v4.len(),
+        route.mtu
+    );
+    let bridge = mux.bridge_packet_device(Arc::new(device)).await?;
+
+    if !args.command.is_empty() {
+        let mut child = std::process::Command::new(&args.command[0])
+            .args(&args.command[1..])
+            .spawn()
+            .map_err(|e| format!("failed to spawn {}: {e}", args.command[0].display()))?;
+        let wait = tokio::task::spawn_blocking(move || child.wait());
+        tokio::pin!(wait);
+        return tokio::select! {
+            res = &mut wait => {
+                let status = res??;
+                Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+            }
+            _ = bridge => {
+                eprintln!("error: tunnel to the gateway closed; terminating command");
+                Ok(1)
+            }
+        };
+    }
+
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => Ok(0),
+        _ = sigterm.recv() => Ok(0),
+        _ = bridge => {
+            eprintln!("error: tunnel to the gateway closed");
             Ok(1)
         }
     }
