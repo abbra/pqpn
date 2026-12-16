@@ -500,8 +500,6 @@ mod tests {
 
     #[tokio::test]
     async fn dynamic_peer_reload_and_kuipa_seal_admission() {
-        use http::{Method, StatusCode};
-        use pqpn_proto::encode_test_escrow_request;
         use std::collections::HashMap;
         use std::sync::RwLock;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -512,7 +510,6 @@ mod tests {
         let client_id = IdentityKeyPair::generate(suite.sig()).expect("cli id");
         let dynamic_client_id = IdentityKeyPair::generate(suite.sig()).expect("dyn cli id");
 
-        // Minimal mock kuipad returning 200 OK for POST /ipa/ku/rec/*.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -553,12 +550,22 @@ mod tests {
             )
             .expect("gw"),
         );
-        let gw_peer_id = gw.peer_id();
 
-        // 1. Live reload: client_id rejected before reload, accepted after reload_peers().
+        assert_dynamic_peer_reload(&gw, suite, &client_id).await;
+        assert_kuipa_seal_admission(&gw, suite, &dynamic_client_id, vpn_seal).await;
+        kuipad_task.abort();
+    }
+
+    async fn assert_dynamic_peer_reload(
+        gw: &Arc<Gateway>,
+        suite: CipherSuite,
+        client_id: &IdentityKeyPair,
+    ) {
+        use std::collections::HashMap;
+
         let (c1, s1) = tokio::io::duplex(64 * 1024);
         let t1 = tokio::spawn({
-            let gw = Arc::clone(&gw);
+            let gw = Arc::clone(gw);
             async move { gw.serve_h2_io(s1).await }
         });
         let conn1 = H2Connection::connect_over_io(c1, "gw.test")
@@ -569,7 +576,7 @@ mod tests {
                 .open_tunnel()
                 .await
                 .expect("open")
-                .handshake(suite, &client_id, gw_peer_id)
+                .handshake(suite, client_id, gw.peer_id())
                 .await
                 .is_err()
         );
@@ -581,7 +588,7 @@ mod tests {
 
         let (c2, s2) = tokio::io::duplex(64 * 1024);
         let t2 = tokio::spawn({
-            let gw = Arc::clone(&gw);
+            let gw = Arc::clone(gw);
             async move { gw.serve_h2_io(s2).await }
         });
         let conn2 = H2Connection::connect_over_io(c2, "gw.test")
@@ -591,57 +598,63 @@ mod tests {
             .open_tunnel()
             .await
             .expect("open")
-            .handshake(suite, &client_id, gw_peer_id)
+            .handshake(suite, client_id, gw.peer_id())
             .await
             .expect("accepted after live reload");
-        assert_eq!(active.peer_id(), gw_peer_id);
+        assert_eq!(active.peer_id(), gw.peer_id());
         t2.abort();
+    }
 
-        // 2. Dynamic kuipa seal admission: wrong seal rejected, matching seal+realm+device admitted.
-        let (c3, s3) = tokio::io::duplex(64 * 1024);
-        let t3 = tokio::spawn({
-            let gw = Arc::clone(&gw);
-            async move { gw.serve_h2_io(s3).await }
+    async fn assert_kuipa_seal_admission(
+        gw: &Arc<Gateway>,
+        suite: CipherSuite,
+        dynamic_client_id: &IdentityKeyPair,
+        vpn_seal: [u8; 16],
+    ) {
+        use http::{Method, StatusCode};
+        use pqpn_proto::encode_test_escrow_request;
+
+        let (c, s) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn({
+            let gw = Arc::clone(gw);
+            async move { gw.serve_h2_io(s).await }
         });
-        let conn3 = H2Connection::connect_over_io(c3, "gw.test")
+        let conn = H2Connection::connect_over_io(c, "gw.test")
             .await
             .expect("h2");
-        // Wrong seal ID -> still rejected.
+
         let wrong_seal =
             encode_test_escrow_request("alice@IPA.TEST", [0x99; 16], b"ct", Some([1; 32]));
-        let (st, _, _) = conn3
+        let (st, _, _) = conn
             .relay_kuipa(Method::POST, "ipa1.test", "rec/k1", wrong_seal)
             .await
             .expect("relay");
         assert_eq!(st, StatusCode::OK);
         assert!(
-            conn3
-                .open_tunnel()
+            conn.open_tunnel()
                 .await
                 .expect("open")
-                .handshake(suite, &dynamic_client_id, gw_peer_id)
+                .handshake(suite, dynamic_client_id, gw.peer_id())
                 .await
                 .is_err()
         );
-        // Matching seal + realm + device_id -> dynamically admitted without authorized_peers!
+
         let good_seal =
             encode_test_escrow_request("alice@IPA.TEST", vpn_seal, b"ct", Some([2; 32]));
-        let (st, _, _) = conn3
+        let (st, _, _) = conn
             .relay_kuipa(Method::POST, "ipa1.test", "rec/k1", good_seal)
             .await
             .expect("relay");
         assert_eq!(st, StatusCode::OK);
-        let dyn_active = conn3
+        let dyn_active = conn
             .open_tunnel()
             .await
             .expect("open")
-            .handshake(suite, &dynamic_client_id, gw_peer_id)
+            .handshake(suite, dynamic_client_id, gw.peer_id())
             .await
             .expect("admitted via matching kuipa seal + realm + device");
-        assert_eq!(dyn_active.peer_id(), gw_peer_id);
-
-        t3.abort();
-        kuipad_task.abort();
+        assert_eq!(dyn_active.peer_id(), gw.peer_id());
+        server.abort();
     }
 
     #[tokio::test]
