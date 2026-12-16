@@ -867,12 +867,19 @@ impl Gateway {
     }
 
     async fn route_ip(&self, assigned_ip: Ipv4Addr, session_id: SessionId, packet: Vec<u8>) {
+        let noise = is_link_noise(&packet);
         let outcome = self.router.route_packet(assigned_ip, packet).await;
         if matches!(
             outcome,
             RouteOutcome::SpoofedSource | RouteOutcome::DeniedByAcl
         ) {
-            tracing::warn!(%session_id, %assigned_ip, ?outcome, "dropped L3 packet");
+            if noise {
+                // Interface bring-up chatter (IPv6 ND/MLD, `0.0.0.0` probes)
+                // is dropped by design; it is not an attack worth a warning.
+                tracing::debug!(%session_id, %assigned_ip, ?outcome, "dropped link-local L3 packet");
+            } else {
+                tracing::warn!(%session_id, %assigned_ip, ?outcome, "dropped L3 packet");
+            }
         }
     }
 
@@ -1184,6 +1191,16 @@ async fn run_outbound_tcp(
     }
 }
 
+/// Packets a freshly brought-up interface emits on its own: any IPv6 (the
+/// tunnel carries IPv4 only) or IPv4 from the unspecified address.
+fn is_link_noise(packet: &[u8]) -> bool {
+    match packet.first().map(|b| b >> 4) {
+        Some(6) => true,
+        Some(4) => packet.get(12..16).is_some_and(|src| src == [0, 0, 0, 0]),
+        _ => false,
+    }
+}
+
 async fn send_tcp_close(
     session: &SharedServerSession,
     stream_id: u32,
@@ -1206,6 +1223,18 @@ async fn send_tcp_close(
 
 #[cfg(test)]
 mod idle_tests {
+    #[test]
+    fn link_noise_is_ipv6_or_unspecified_ipv4_only() {
+        let mut v4 = vec![0u8; 20];
+        v4[0] = 0x45;
+        v4[12..16].copy_from_slice(&[10, 100, 0, 4]);
+        assert!(!super::is_link_noise(&v4));
+        v4[12..16].copy_from_slice(&[0, 0, 0, 0]);
+        assert!(super::is_link_noise(&v4));
+        assert!(super::is_link_noise(&[0x60, 0, 0, 0]));
+        assert!(!super::is_link_noise(&[]));
+    }
+
     use super::*;
 
     #[test]
