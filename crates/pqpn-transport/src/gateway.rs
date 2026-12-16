@@ -184,6 +184,10 @@ pub struct GatewayConfig {
     /// Optional X.509 client certificate policy for zero-restart CA-based
     /// authorization (e.g. `FreeIPA` ML-DSA-65 host/user certificates).
     pub client_cert: Option<ClientCertPolicy>,
+    /// Optional per-peer routed subnets (site-to-site / legacy subnet gateway
+    /// mode): packets sourced from these CIDRs are accepted from the peer and
+    /// return traffic for them is routed back to that peer.
+    pub peer_routes: HashMap<PeerId, Vec<IpNet>>,
 }
 
 impl Default for GatewayConfig {
@@ -197,6 +201,7 @@ impl Default for GatewayConfig {
             acl: DestinationAcl::default_secure(),
             kuipa_relay: None,
             client_cert: None,
+            peer_routes: HashMap::new(),
         }
     }
 }
@@ -219,6 +224,7 @@ pub struct Gateway {
     mtu: u16,
     kuipa_relay: Option<Arc<KuipaRelay>>,
     client_cert: Option<Arc<ActiveClientCertPolicy>>,
+    peer_routes: std::sync::RwLock<HashMap<PeerId, Vec<IpNet>>>,
 }
 
 struct ConnectionAuthorizer<'a> {
@@ -423,6 +429,7 @@ impl Gateway {
             mtu: config.mtu,
             kuipa_relay,
             client_cert,
+            peer_routes: std::sync::RwLock::new(config.peer_routes),
         })
     }
 
@@ -437,6 +444,14 @@ impl Gateway {
         }
         if let Some(relay) = &self.kuipa_relay {
             relay.update_peer_principals(peer_principals);
+        }
+    }
+
+    /// Replace the per-peer routed subnet map in place (used by `SIGHUP` and
+    /// file-watch reloads of `authorized_peers`).
+    pub fn reload_peer_routes(&self, routes: HashMap<PeerId, Vec<IpNet>>) {
+        if let Ok(mut guard) = self.peer_routes.write() {
+            *guard = routes;
         }
     }
 
@@ -675,9 +690,15 @@ impl Gateway {
         let session_id = established.session_id();
         let peer_id = established.peer_id();
         let (l3_tx, l3_rx) = mpsc::channel::<Vec<u8>>(1024);
+        let routed_subnets = self
+            .peer_routes
+            .read()
+            .ok()
+            .and_then(|map| map.get(&peer_id).cloned())
+            .unwrap_or_default();
         let assigned_ip = self
             .router
-            .register_peer(session_id, peer_id, l3_tx.clone())
+            .register_peer_with_subnets(session_id, peer_id, l3_tx.clone(), routed_subnets.clone())
             .await
             .ok_or(Error::Protocol("virtual IP pool exhausted"))?;
 

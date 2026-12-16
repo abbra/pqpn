@@ -344,10 +344,13 @@ pub struct AuthorizedPeerEntry {
     /// Optional IPA principal binding (`principal=alice@CORP.EXAMPLE`) enforced
     /// when `kuipa` fresh-unlock binding is enabled on the gateway.
     pub principal: Option<String>,
+    /// Optional client-side routed subnets (`routes=192.168.50.0/24,...`) for
+    /// bidirectional site-to-site / legacy host protection without NAT.
+    pub routes: Vec<IpNet>,
 }
 
 /// Read an authorized-peers file: one peer ID per line, optional
-/// `principal=<IPA_PRINCIPAL>` token, and `#` comments.
+/// `principal=<IPA_PRINCIPAL>` and `routes=<CIDR,...>` tokens, and `#` comments.
 pub fn read_peers_file_entries(path: &Path) -> Result<Vec<AuthorizedPeerEntry>, CliError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read allow_peers_file {}: {e}", path.display()))?;
@@ -361,17 +364,29 @@ pub fn read_peers_file_entries(path: &Path) -> Result<Vec<AuthorizedPeerEntry>, 
         let origin = format!("{}:{}", path.display(), n + 1);
         let peer_id = parse_peer(first, &origin)?;
         let mut principal = None;
+        let mut routes = Vec::new();
         for tok in tokens {
             if let Some(p) = tok.strip_prefix("principal=") {
                 if !pqpn_proto::is_plausible_principal(p) {
                     return Err(format!("{origin}: invalid principal `{p}`").into());
                 }
                 principal = Some(p.to_owned());
+            } else if let Some(rlist) = tok.strip_prefix("routes=") {
+                for raw in rlist.split(',').filter(|s| !s.is_empty()) {
+                    let net: IpNet = raw
+                        .parse()
+                        .map_err(|e| format!("{origin}: invalid route CIDR `{raw}`: {e}"))?;
+                    routes.push(net);
+                }
             } else {
                 return Err(format!("{origin}: unknown peer attribute `{tok}`").into());
             }
         }
-        out.push(AuthorizedPeerEntry { peer_id, principal });
+        out.push(AuthorizedPeerEntry {
+            peer_id,
+            principal,
+            routes,
+        });
     }
     Ok(out)
 }

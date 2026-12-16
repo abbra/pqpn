@@ -338,6 +338,7 @@ struct ServerSettings {
     deny_cidrs: Vec<IpNet>,
     allow_cidrs: Vec<IpNet>,
     tun_ifname: Option<String>,
+    peer_routes: HashMap<PeerId, Vec<IpNet>>,
     kuipa_relay: Option<KuipaRelayConfig>,
     client_cert: Option<ClientCertPolicy>,
 }
@@ -389,6 +390,7 @@ struct ResolvedPeers {
     static_allow_peers: Vec<PeerId>,
     allow_peers_file: Option<PathBuf>,
     peer_principals: HashMap<PeerId, String>,
+    peer_routes: HashMap<PeerId, Vec<IpNet>>,
     allow_any: bool,
 }
 
@@ -400,6 +402,7 @@ fn resolve_server_peers(
 ) -> Result<ResolvedPeers, CliError> {
     let mut static_peers = Vec::new();
     let mut peer_principals: HashMap<PeerId, String> = HashMap::new();
+    let mut peer_routes: HashMap<PeerId, Vec<IpNet>> = HashMap::new();
     for text in &file.allow_peers {
         static_peers.push(config::parse_peer(text, "allow_peers")?);
     }
@@ -414,6 +417,9 @@ fn resolve_server_peers(
             allow_peers.push(entry.peer_id);
             if let Some(principal) = entry.principal {
                 peer_principals.insert(entry.peer_id, principal);
+            }
+            if !entry.routes.is_empty() {
+                peer_routes.insert(entry.peer_id, entry.routes);
             }
         }
     }
@@ -439,6 +445,7 @@ fn resolve_server_peers(
         static_allow_peers,
         allow_peers_file: peers_file,
         peer_principals,
+        peer_routes,
         allow_any,
     })
 }
@@ -680,6 +687,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             deny_cidrs,
             allow_cidrs,
             tun_ifname,
+            peer_routes: peers.peer_routes,
             kuipa_relay,
             client_cert,
         },
@@ -1040,32 +1048,12 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         mtu: args.mtu,
         kuipa_relay: args.kuipa_relay,
         client_cert: args.client_cert,
+        peer_routes: args.peer_routes.clone(),
     };
 
     let gateway = Arc::new(Gateway::try_with_config(id, kem, allowlist, gw_cfg)?);
     if let Some(ref ifname) = args.tun_ifname {
-        #[cfg(target_os = "linux")]
-        {
-            let IpNet::V4 { prefix_len, .. } = args.subnet else {
-                return Err("--tun-ifname requires an IPv4 subnet".into());
-            };
-            let (fd, actual_name) = pqpn_tun::open_tun(ifname)
-                .map_err(|e| format!("cannot open gateway TUN `{ifname}`: {e}"))?;
-            let gw_ip = gateway.router().gateway_ip();
-            pqpn_tun::configure_tun_v4(&actual_name, gw_ip, prefix_len, args.mtu, &[])
-                .map_err(|e| format!("cannot configure gateway TUN `{actual_name}`: {e}"))?;
-            let dev = pqpn_tun::TunDevice::new(fd)?;
-            gateway.attach_egress_device(dev).await;
-            println!(
-                "Gateway L3 egress TUN ready: {actual_name} = {gw_ip}/{prefix_len} (MTU {})",
-                args.mtu
-            );
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = ifname;
-            return Err("--tun-ifname is only supported on Linux".into());
-        }
+        attach_gateway_tun(&gateway, ifname, args.subnet, args.mtu, &args.peer_routes).await?;
     }
     if !args.allow_any
         && let Some(peers_file) = args.allow_peers_file
@@ -1081,6 +1069,49 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         .serve_https(&args.listen, &cert_pem, &key_pem)
         .await?;
     Ok(())
+}
+
+async fn attach_gateway_tun(
+    gateway: &Gateway,
+    ifname: &str,
+    subnet: IpNet,
+    mtu: u16,
+    peer_routes: &HashMap<PeerId, Vec<IpNet>>,
+) -> Result<(), CliError> {
+    #[cfg(target_os = "linux")]
+    {
+        let IpNet::V4 { prefix_len, .. } = subnet else {
+            return Err("--tun-ifname requires an IPv4 subnet".into());
+        };
+        let (fd, actual_name) = pqpn_tun::open_tun(ifname)
+            .map_err(|e| format!("cannot open gateway TUN `{ifname}`: {e}"))?;
+        let gw_ip = gateway.router().gateway_ip();
+        let mut tun_routes = Vec::new();
+        for nets in peer_routes.values() {
+            for net in nets {
+                if let IpNet::V4 {
+                    network,
+                    prefix_len: plen,
+                } = *net
+                {
+                    tun_routes.push((network, plen));
+                }
+            }
+        }
+        pqpn_tun::configure_tun_v4(&actual_name, gw_ip, prefix_len, mtu, &tun_routes)
+            .map_err(|e| format!("cannot configure gateway TUN `{actual_name}`: {e}"))?;
+        let dev = pqpn_tun::TunDevice::new(fd)?;
+        gateway.attach_egress_device(dev).await;
+        println!(
+            "Gateway L3 egress TUN ready: {actual_name} = {gw_ip}/{prefix_len} (MTU {mtu})"
+        );
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (gateway, ifname, subnet, mtu, peer_routes);
+        Err("--tun-ifname is only supported on Linux".into())
+    }
 }
 
 /// Reload `allow_peers_file` into the running gateway on `SIGHUP` (e.g.
@@ -1127,19 +1158,26 @@ fn spawn_peers_reloader(
                 Ok(entries) => {
                     let mut peers: HashSet<PeerId> = static_peers.iter().copied().collect();
                     let mut principals = HashMap::new();
+                    let mut routes = HashMap::new();
                     for e in entries {
                         peers.insert(e.peer_id);
                         if let Some(p) = e.principal {
                             principals.insert(e.peer_id, p);
                         }
+                        if !e.routes.is_empty() {
+                            routes.insert(e.peer_id, e.routes);
+                        }
                     }
                     let count = peers.len();
                     let bound = principals.len();
+                    let subnet_peers = routes.len();
                     gateway.reload_peers(peers, principals);
+                    gateway.reload_peer_routes(routes);
                     tracing::info!(
                         path = %peers_file.display(),
                         peers = count,
                         bound_principals = bound,
+                        routed_peers = subnet_peers,
                         "reloaded authorized peers"
                     );
                 }

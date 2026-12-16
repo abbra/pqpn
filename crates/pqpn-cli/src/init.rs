@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use pqpn_crypto::{CipherSuite, IdentityKeyPair, KemKeyPair, PeerId};
+use pqpn_proto::IpNet;
 
 use crate::config::{self, CliError, SuiteArg};
 
@@ -429,6 +430,10 @@ pub struct AuthorizeArgs {
     /// fresh-unlock binding on this peer.
     #[arg(long)]
     principal: Option<String>,
+    /// Client-side subnet(s) routed behind this peer (site-to-site / legacy
+    /// host gateway mode; repeatable, e.g. `--route 192.168.50.0/24`).
+    #[arg(long = "route")]
+    routes: Vec<IpNet>,
     /// Server config whose `allow_peers_file` receives the entry.
     #[arg(short, long, conflicts_with = "file")]
     config: Option<PathBuf>,
@@ -482,6 +487,10 @@ pub fn authorize(args: &AuthorizeArgs) -> Result<(), CliError> {
     if let Some(p) = &args.principal {
         let _ = write!(line, "  principal={p}");
     }
+    if !args.routes.is_empty() {
+        let joined: Vec<String> = args.routes.iter().map(ToString::to_string).collect();
+        let _ = write!(line, "  routes={}", joined.join(","));
+    }
     if let Some(n) = &args.name {
         let _ = write!(line, "  # {}", n.replace('\n', " "));
     }
@@ -507,6 +516,7 @@ mod tests {
             peer_id: id,
             name: Some("laptop".into()),
             principal: Some("alice@CORP.EXAMPLE".into()),
+            routes: vec!["192.168.50.0/24".parse().unwrap()],
             config: None,
             file: Some(file.clone()),
         };
@@ -516,7 +526,9 @@ mod tests {
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(text.contains("# laptop"));
         assert!(text.contains("principal=alice@CORP.EXAMPLE"));
+        assert!(text.contains("routes=192.168.50.0/24"));
         let entries = config::read_peers_file_entries(&file).unwrap();
+        assert_eq!(entries[0].routes, args.routes);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].peer_id, id);
         assert_eq!(entries[0].principal.as_deref(), Some("alice@CORP.EXAMPLE"));

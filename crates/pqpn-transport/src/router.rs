@@ -139,6 +139,10 @@ pub struct PeerRouteHandle {
     /// packets are spread over `packet_tx` and these by [`flow_hash`], so each
     /// flow stays on one connection while flows proceed in parallel.
     pub shards: Arc<Vec<mpsc::Sender<Vec<u8>>>>,
+    /// Additional client-side subnets routed through this peer (site-to-site /
+    /// legacy subnet gateway mode). Source IPs inside these CIDRs are accepted
+    /// from this peer and return traffic for them is forwarded back to it.
+    pub routed_subnets: Vec<IpNet>,
 }
 
 impl PeerRouteHandle {
@@ -233,6 +237,25 @@ impl L3Router {
         peer_id: PeerId,
         packet_tx: mpsc::Sender<Vec<u8>>,
     ) -> Option<Ipv4Addr> {
+        self.register_peer_with_subnets(session_id, peer_id, packet_tx, Vec::new())
+            .await
+    }
+
+    /// Allocate a virtual IP for a newly authenticated peer, install its `/32`
+    /// host route, and additionally install each CIDR in `routed_subnets`
+    /// (enabling bidirectional site-to-site routing for legacy hosts behind
+    /// this peer without NAT).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal session-map mutex is poisoned.
+    pub async fn register_peer_with_subnets(
+        &self,
+        session_id: SessionId,
+        peer_id: PeerId,
+        packet_tx: mpsc::Sender<Vec<u8>>,
+        routed_subnets: Vec<IpNet>,
+    ) -> Option<Ipv4Addr> {
         let assigned_ip = self.pool.allocate()?;
         let handle = PeerRouteHandle {
             session_id,
@@ -240,9 +263,13 @@ impl L3Router {
             assigned_ip,
             packet_tx,
             shards: Arc::new(Vec::new()),
+            routed_subnets: routed_subnets.clone(),
         };
         let mut table = self.table.write().await;
-        table.insert(IpNet::host(IpAddr::V4(assigned_ip)), handle);
+        table.insert(IpNet::host(IpAddr::V4(assigned_ip)), handle.clone());
+        for net in routed_subnets {
+            table.insert(net, handle.clone());
+        }
         self.by_session
             .lock()
             .expect("by_session lock poisoned")
@@ -278,7 +305,13 @@ impl L3Router {
             shards.push(tx);
             handle.shards = Arc::new(shards);
         }
-        table.insert(net, handle);
+        let subnets = handle.routed_subnets.clone();
+        table.insert(net, handle.clone());
+        if ok {
+            for sub in subnets {
+                table.insert(sub, handle.clone());
+            }
+        }
         ok.then_some(ip)
     }
 
@@ -294,11 +327,16 @@ impl L3Router {
                 .cloned()
                 .collect();
             handle.shards = Arc::new(shards);
-            table.insert(net, handle);
+            let subnets = handle.routed_subnets.clone();
+            table.insert(net, handle.clone());
+            for sub in subnets {
+                table.insert(sub, handle.clone());
+            }
         }
     }
 
-    /// Remove a disconnecting peer's route and release its virtual IP.
+    /// Remove a disconnecting peer's route (and any routed subnets) and release
+    /// its virtual IP.
     ///
     /// # Panics
     ///
@@ -306,7 +344,11 @@ impl L3Router {
     pub async fn unregister_peer(&self, assigned_ip: Ipv4Addr) {
         {
             let mut table = self.table.write().await;
-            let _ = table.remove(IpNet::host(IpAddr::V4(assigned_ip)));
+            if let Some(handle) = table.remove(IpNet::host(IpAddr::V4(assigned_ip))) {
+                for sub in handle.routed_subnets {
+                    let _ = table.remove(sub);
+                }
+            }
         }
         self.by_session
             .lock()
@@ -315,12 +357,21 @@ impl L3Router {
         self.pool.release(assigned_ip);
     }
 
-    /// Validate and forward a plaintext L3 IP packet originating from `sender_ip`.
+    /// Validate and forward a plaintext L3 IP packet originating from `sender_ip`
+    /// (or from one of that peer's registered `routed_subnets`).
     pub async fn route_packet(&self, sender_ip: Ipv4Addr, raw_packet: Vec<u8>) -> RouteOutcome {
         let Ok(meta) = inspect_ip_packet(&raw_packet) else {
             return RouteOutcome::Malformed;
         };
-        if meta.src != IpAddr::V4(sender_ip) {
+        let src_ok = if meta.src == IpAddr::V4(sender_ip) {
+            true
+        } else {
+            let table = self.table.read().await;
+            table
+                .lookup(IpAddr::V4(sender_ip))
+                .is_some_and(|(_, h)| h.routed_subnets.iter().any(|net| net.contains(meta.src)))
+        };
+        if !src_ok {
             return RouteOutcome::SpoofedSource;
         }
         if self.acl.check(meta.dst, None) == RouteAction::Deny {
@@ -471,5 +522,50 @@ mod tests {
         }
         let (s, _r) = mpsc::channel(8);
         assert!(r.attach_shard(sid(1), pid(1), s).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn site_to_site_routed_subnets_and_anti_spoofing() {
+        let r = router();
+        let (egress_tx, mut egress_rx) = mpsc::channel(8);
+        r.set_egress(egress_tx).await;
+
+        let legacy_net: IpNet = "192.168.50.0/24".parse().expect("cidr");
+        let (gw_tx, mut gw_rx) = mpsc::channel(8);
+        let gw_ip = r
+            .register_peer_with_subnets(sid(1), pid(1), gw_tx, vec![legacy_net])
+            .await
+            .expect("register");
+
+        // Packet sourced from a legacy RHEL 7/8 host behind peer 1 passes anti-spoofing
+        // and exits through the gateway egress TUN toward master1 (192.168.100.10).
+        let rhel7_ip = Ipv4Addr::new(192, 168, 50, 10);
+        let ipa_ip = Ipv4Addr::new(192, 168, 100, 10);
+        assert_eq!(
+            r.route_packet(gw_ip, tcp4(rhel7_ip, ipa_ip, 50000)).await,
+            RouteOutcome::DeliveredToEgress
+        );
+        assert!(egress_rx.try_recv().is_ok());
+
+        // Spoofed source outside peer 1's assigned IP and routed_subnets is still blocked.
+        let spoof_ip = Ipv4Addr::new(192, 168, 99, 10);
+        assert_eq!(
+            r.route_packet(gw_ip, tcp4(spoof_ip, ipa_ip, 50001)).await,
+            RouteOutcome::SpoofedSource
+        );
+
+        // Return packet from master1 destined for 192.168.50.10 routes back to peer 1!
+        assert_eq!(
+            r.deliver_from_egress(tcp4(ipa_ip, rhel7_ip, 389)).await,
+            RouteOutcome::DeliveredToPeer(sid(1))
+        );
+        assert!(gw_rx.try_recv().is_ok());
+
+        // After peer disconnects, the subnet route is removed too.
+        r.unregister_peer(gw_ip).await;
+        assert_eq!(
+            r.deliver_from_egress(tcp4(ipa_ip, rhel7_ip, 389)).await,
+            RouteOutcome::NoRoute
+        );
     }
 }
