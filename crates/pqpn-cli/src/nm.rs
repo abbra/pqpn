@@ -721,11 +721,10 @@ fn vpn_data_for_profile(profile: &str, inline: bool) -> Result<Vec<(String, Stri
             "server-peer-id".to_owned(),
             settings.server_peer_id.to_string(),
         ),
-        (
-            "identity".to_owned(),
-            settings.identity.display().to_string(),
-        ),
     ];
+    if let Some(identity) = settings.identity {
+        pairs.push(("identity".to_owned(), identity.display().to_string()));
+    }
     if let Some(ca) = settings.ca_cert {
         pairs.push(("ca-cert".to_owned(), ca.display().to_string()));
     }

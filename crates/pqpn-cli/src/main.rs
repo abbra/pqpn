@@ -17,9 +17,11 @@ use std::time::Duration;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use config::{CliError, Report, SuiteArg};
-use kuipa_shim::KuipaClientOptions;
+use kuipa_shim::{KuipaClientOptions, KuipaEnrollmentOptions};
 use pqpn_crypto::{CipherSuite, IdentityKeyPair, KemKeyPair, PeerId, pem_certs_to_der};
-use pqpn_proto::{AclRule, DestinationAcl, IpNet, RouteAction, SplitTunnelPolicy};
+use pqpn_proto::{
+    AclRule, DestinationAcl, IpNet, JoinAuthType, RouteAction, SplitTunnelPolicy,
+};
 use pqpn_transport::{
     ClientCertPolicy, Gateway, GatewayConfig, H2Connection, IpPool, KuipaRelayConfig,
     PeerAllowlist, ProxyServer, TlsCertPolicy, Tunnel,
@@ -182,6 +184,17 @@ struct KuipaServerArgs {
     /// Minimum `IPEQ` version for dynamic admission (`1`, `2` = approval, `3` = passkey).
     #[arg(long = "kuipa-min-version")]
     min_version: Option<u8>,
+    /// Allow dynamic bootstrap admission for unenrolled hosts completing
+    /// `POST /ipa/ku/join/{kid}` in this realm (e.g. `IPA.TEST`; repeatable).
+    #[arg(long = "kuipa-allow-enrollment-realm")]
+    allow_enrollment_realms: Vec<String>,
+    /// Allowed FQDN suffix for dynamic enrollment admission (e.g. `.ipa.test`; repeatable).
+    #[arg(long = "kuipa-allow-enrollment-suffix")]
+    allow_enrollment_suffixes: Vec<String>,
+    /// Allowed `IPJQ` authenticator type for dynamic enrollment admission
+    /// (`otp`, `voucher`, `kerberos`; repeatable).
+    #[arg(long = "kuipa-allow-enrollment-auth")]
+    allow_enrollment_auth_types: Vec<String>,
 }
 
 /// X.509 ML-DSA client certificate authorization flags for `pqpn server`.
@@ -238,6 +251,20 @@ struct ConnectArgs {
     /// Approved release request ID forwarded to `kuipa seal open --request`.
     #[arg(long)]
     kuipa_request: Option<String>,
+    /// Bootstrap an unenrolled IPA host using a `kuipa` enrollment string file
+    /// (`ipa-ku1:...` or `ipa-ku2:...`) relayed over the gateway.
+    #[arg(long)]
+    kuipa_enrollment_file: Option<PathBuf>,
+    /// Allowlisted IPA server name on the gateway for enrollment bootstrap
+    /// (optional when the gateway configures a single `kuipad`).
+    #[arg(long)]
+    kuipa_enroll_server: Option<String>,
+    /// Override host FQDN passed to `kuipa enroll --hostname`.
+    #[arg(long)]
+    kuipa_enroll_hostname: Option<String>,
+    /// ML-DSA enrollment voucher file (`ipa-ku-voucher1:...`) for bootstrap enrollment.
+    #[arg(long)]
+    kuipa_voucher_file: Option<PathBuf>,
     /// PEM CA bundle for outer TLS verification (default: trust the inner ML-DSA pin only).
     #[arg(long)]
     ca_cert: Option<PathBuf>,
@@ -297,7 +324,7 @@ struct ConnectSettings {
     server: String,
     sni: String,
     server_peer_id: PeerId,
-    identity: PathBuf,
+    identity: Option<PathBuf>,
     client_cert: Option<PathBuf>,
     ca_cert: Option<PathBuf>,
     proxy_listen: String,
@@ -309,6 +336,7 @@ struct ConnectSettings {
     ifname: String,
     command: Vec<OsString>,
     kuipa: KuipaClientOptions,
+    kuipa_enroll: Option<KuipaEnrollmentOptions>,
 }
 
 /// Pick `flag > config > default`, remembering the origin for `--check`.
@@ -416,11 +444,31 @@ fn resolve_kuipa_relay(
         allow_seals.push(config::parse_seal_id(s)?);
     }
     let allow_realms = config::merge_lists(&kuipa_file.allow_realms, &args.allow_realms);
+    let allow_enrollment_realms = config::merge_lists(
+        &kuipa_file.allow_enrollment_realms,
+        &args.allow_enrollment_realms,
+    );
+    let allow_enrollment_suffixes = config::merge_lists(
+        &kuipa_file.allow_enrollment_suffixes,
+        &args.allow_enrollment_suffixes,
+    );
+    let raw_auth_types = config::merge_lists(
+        &kuipa_file.allow_enrollment_auth_types,
+        &args.allow_enrollment_auth_types,
+    );
+    let mut allow_enrollment_auth_types = Vec::with_capacity(raw_auth_types.len());
+    for a in &raw_auth_types {
+        allow_enrollment_auth_types.push(
+            JoinAuthType::from_name(a)
+                .map_err(|_| format!("invalid kuipa enrollment auth type `{a}` (expected otp, voucher, or kerberos)"))?,
+        );
+    }
     if kuipa_servers.is_empty()
         && !require_fresh
         && peer_principals.is_empty()
         && allow_seals.is_empty()
         && allow_realms.is_empty()
+        && allow_enrollment_realms.is_empty()
     {
         return Ok(None);
     }
@@ -444,11 +492,12 @@ fn resolve_kuipa_relay(
     report.line(
         "kuipa_relay",
         format!(
-            "{} server(s), fresh_unlock={require_fresh}, bound_peers={}, allow_seals={}, allow_realms={}",
+            "{} server(s), fresh_unlock={require_fresh}, bound_peers={}, allow_seals={}, allow_realms={}, allow_enrollment_realms={}",
             kuipa_servers.len(),
             peer_principals.len(),
             allow_seals.len(),
-            allow_realms.len()
+            allow_realms.len(),
+            allow_enrollment_realms.len()
         ),
         "config+flag",
     );
@@ -463,6 +512,9 @@ fn resolve_kuipa_relay(
         allow_realms,
         require_device,
         min_ipeq_version,
+        allow_enrollment_realms,
+        allow_enrollment_suffixes,
+        allow_enrollment_auth_types,
         ..KuipaRelayConfig::default()
     }))
 }
@@ -557,8 +609,11 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
     let has_dynamic_auth = client_cert.is_some()
         || !args.kuipa.allow_seals.is_empty()
         || !args.kuipa.allow_realms.is_empty()
+        || !args.kuipa.allow_enrollment_realms.is_empty()
         || file.kuipa.as_ref().is_some_and(|k| {
-            !k.allow_seals.is_empty() || !k.allow_realms.is_empty()
+            !k.allow_seals.is_empty()
+                || !k.allow_realms.is_empty()
+                || !k.allow_enrollment_realms.is_empty()
         });
     let peers = resolve_server_peers(args, &file, has_dynamic_auth, &mut report)?;
     let push_routes = config::merge_lists(&file.push_routes, &args.push_routes);
@@ -625,9 +680,9 @@ fn load_client_profile(args: &ConnectArgs) -> Result<(config::ClientFile, String
 fn resolve_client_kuipa(
     args: &ConnectArgs,
     file: &config::ClientFile,
-    identity: &Path,
+    identity: Option<&Path>,
     report: &mut Report,
-) -> Result<KuipaClientOptions, CliError> {
+) -> Result<(KuipaClientOptions, Option<KuipaEnrollmentOptions>), CliError> {
     let passphrase_file = args
         .kuipa_passphrase_file
         .clone()
@@ -652,16 +707,59 @@ fn resolve_client_kuipa(
         .kuipa_request
         .clone()
         .or_else(|| file.kuipa_request.clone());
-    if kuipa_shim::is_sealed_identity(identity) {
+    if identity.is_some_and(kuipa_shim::is_sealed_identity) {
         report.line("kuipa_seal", "enabled (unlock via gateway relay)", "auto");
     }
-    Ok(KuipaClientOptions {
-        bin,
-        passphrase_file,
-        passphrase_secret: None,
-        passkey_pin_file,
-        request,
-    })
+    let enrollment_file = args
+        .kuipa_enrollment_file
+        .clone()
+        .or_else(|| file.kuipa_enrollment_file.clone());
+    let enroll = if let Some(ef) = enrollment_file {
+        require_file("kuipa_enrollment_file", &ef)?;
+        let voucher_file = args
+            .kuipa_voucher_file
+            .clone()
+            .or_else(|| file.kuipa_voucher_file.clone());
+        if let Some(vf) = &voucher_file {
+            require_file("kuipa_voucher_file", vf)?;
+        }
+        let server = args
+            .kuipa_enroll_server
+            .clone()
+            .or_else(|| file.kuipa_enroll_server.clone());
+        let hostname = args
+            .kuipa_enroll_hostname
+            .clone()
+            .or_else(|| file.kuipa_enroll_hostname.clone());
+        report.line(
+            "kuipa_enrollment",
+            ef.display(),
+            if args.kuipa_enrollment_file.is_some() {
+                "flag"
+            } else {
+                "config"
+            },
+        );
+        Some(KuipaEnrollmentOptions {
+            bin: bin.clone(),
+            enrollment_file: ef,
+            server,
+            hostname,
+            voucher_file,
+        })
+    } else {
+        None
+    };
+    Ok((
+        KuipaClientOptions {
+            bin,
+            passphrase_file,
+            passphrase_secret: None,
+            passkey_pin_file,
+            request,
+        },
+        enroll,
+    ))
 }
 
 struct ClientMode {
@@ -746,10 +844,20 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
     let server_peer_id = config::parse_peer(&peer_text, "server_peer_id")?;
     report.line("server_peer_id", server_peer_id, o);
 
-    let (identity, o) = pick(args.identity.clone(), file.identity.clone(), None)
-        .ok_or_else(|| missing("identity", "--identity", hint))?;
-    require_file("identity", &identity)?;
-    report.line("identity", identity.display(), o);
+    let has_enrollment =
+        args.kuipa_enrollment_file.is_some() || file.kuipa_enrollment_file.is_some();
+    let identity = match pick(args.identity.clone(), file.identity.clone(), None) {
+        Some((p, o)) => {
+            require_file("identity", &p)?;
+            report.line("identity", p.display(), o);
+            Some(p)
+        }
+        None if has_enrollment => {
+            report.line("identity", "(ephemeral in-memory bootstrap key)", "auto");
+            None
+        }
+        None => return Err(missing("identity", "--identity", hint)),
+    };
 
     let client_cert = args.client_cert.clone().or_else(|| file.client_cert.clone());
     if let Some(cert) = &client_cert {
@@ -786,7 +894,8 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
         }
     };
     let mode = resolve_client_mode(&args, &file, &mut report)?;
-    let kuipa = resolve_client_kuipa(&args, &file, &identity, &mut report)?;
+    let (kuipa, kuipa_enroll) =
+        resolve_client_kuipa(&args, &file, identity.as_deref(), &mut report)?;
     let command: Vec<OsString> = if args.command.is_empty() {
         file.command.iter().map(OsString::from).collect()
     } else {
@@ -810,6 +919,7 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
             ifname: mode.ifname,
             command,
             kuipa,
+            kuipa_enroll,
         },
         report,
     ))
@@ -1001,14 +1111,19 @@ async fn open_session(args: &ConnectSettings, shards: u8) -> Result<Established,
     let suite: CipherSuite = args.suite.into();
     let tls_policy = tls_policy_for(args)?;
 
-    // Open the primary HTTPS/2 connection first so a kuipa-sealed identity can
-    // be unlocked over the gateway's pre-auth relay on the *exact same*
-    // connection (satisfying fresh-unlock binding if enabled on the gateway).
+    // Open the primary HTTPS/2 connection first so kuipa enrollment bootstrap
+    // or kuipa-sealed identity unlock runs over the gateway's pre-auth relay
+    // on the *exact same* connection (enabling same-connection admission).
     let h2 = H2Connection::connect_https(&args.server, &args.sni, &tls_policy).await?;
-    let id = if kuipa_shim::is_sealed_identity(&args.identity) {
-        kuipa_shim::unlock_sealed_identity(&h2, &args.identity, &args.kuipa).await?
-    } else {
-        IdentityKeyPair::from_key_bytes(&read_secret_file(&args.identity)?)?
+    if let Some(enroll) = &args.kuipa_enroll {
+        kuipa_shim::enroll_via_gateway(&h2, enroll).await?;
+    }
+    let id = match &args.identity {
+        Some(path) if kuipa_shim::is_sealed_identity(path) => {
+            kuipa_shim::unlock_sealed_identity(&h2, path, &args.kuipa).await?
+        }
+        Some(path) => IdentityKeyPair::from_key_bytes(&read_secret_file(path)?)?,
+        None => IdentityKeyPair::generate(suite.sig())?,
     };
     let client_cert_chain = match &args.client_cert {
         Some(path) => {

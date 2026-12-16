@@ -109,6 +109,16 @@ pub struct KuipaServerFile {
     /// Minimum `IPEQ` version for dynamic admission (`1` = device/ticket,
     /// `2` = approval release, `3` = passkey; default `1`).
     pub min_ipeq_version: Option<u8>,
+    /// Allow dynamic bootstrap admission for unenrolled hosts that complete a
+    /// `200 OK` `POST /ipa/ku/join/{kid}` through this connection for one of
+    /// these Kerberos realms (e.g. `["IPA.TEST"]`). Empty by default.
+    pub allow_enrollment_realms: Vec<String>,
+    /// Optional DNS suffix filter for dynamic enrollment admission (e.g.
+    /// `[".ipa.test"]`).
+    pub allow_enrollment_suffixes: Vec<String>,
+    /// Allowed `IPJQ` authenticator types for dynamic enrollment admission
+    /// (`["otp", "voucher"]` by default).
+    pub allow_enrollment_auth_types: Vec<String>,
 }
 
 /// Contents of `server.toml`. Unknown keys are rejected to catch typos.
@@ -197,6 +207,14 @@ pub struct ClientFile {
     pub kuipa_passkey_pin_file: Option<PathBuf>,
     /// Optional approval request ID forwarded to `kuipa seal open --request`.
     pub kuipa_request: Option<String>,
+    /// Optional `kuipa` enrollment string file for bootstrapping an unenrolled host.
+    pub kuipa_enrollment_file: Option<PathBuf>,
+    /// Optional allowlisted IPA server name on the gateway for enrollment bootstrap.
+    pub kuipa_enroll_server: Option<String>,
+    /// Optional host FQDN override for `kuipa enroll --hostname`.
+    pub kuipa_enroll_hostname: Option<String>,
+    /// Optional `kuipa` enrollment voucher file (`ipa-ku-voucher1:...`).
+    pub kuipa_voucher_file: Option<PathBuf>,
 }
 
 /// Rebase file-relative paths of a config against the file's directory.
@@ -233,6 +251,8 @@ impl Rebase for ClientFile {
     fn rebase(&mut self, base: &Path) {
         rebase_opt(&mut self.identity, base);
         rebase_opt(&mut self.client_cert, base);
+        rebase_opt(&mut self.kuipa_enrollment_file, base);
+        rebase_opt(&mut self.kuipa_voucher_file, base);
         rebase_opt(&mut self.ca_cert, base);
         rebase_opt(&mut self.kuipa_passphrase_file, base);
         rebase_opt(&mut self.kuipa_passkey_pin_file, base);

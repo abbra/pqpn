@@ -40,6 +40,11 @@ mtu = 1400
 # # allow_realms = ["IPA.TEST"]
 # # require_device = true
 # # min_ipeq_version = 1
+# # Bootstrap admission for unenrolled IPA hosts using a kuipa enrollment string
+# # (relays GET /ipa/ku/adv and POST /ipa/ku/join/{kid} before admitting tunnel):
+# # allow_enrollment_realms = ["IPA.TEST"]
+# # allow_enrollment_suffixes = [".ipa.test"]
+# # allow_enrollment_auth_types = ["otp", "voucher"]
 #
 # [kuipa.servers]
 # "master1.ipa.test" = "https://master1.ipa.test"
