@@ -97,7 +97,10 @@ impl IpPool {
     /// Panics if the internal pool mutex is poisoned.
     #[must_use]
     pub fn allocate(&self) -> Option<Ipv4Addr> {
-        let mut guard = self.state.lock().expect("ip pool lock poisoned");
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let total = self.last_host.saturating_sub(self.first_host) + 1;
         for _ in 0..total {
             let candidate = guard.next;
@@ -119,7 +122,10 @@ impl IpPool {
     ///
     /// Panics if the internal pool mutex is poisoned.
     pub fn release(&self, ip: Ipv4Addr) {
-        let mut guard = self.state.lock().expect("ip pool lock poisoned");
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = guard.in_use.remove(&ip.to_bits());
     }
 }
@@ -272,7 +278,7 @@ impl L3Router {
         }
         self.by_session
             .lock()
-            .expect("by_session lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(session_id, assigned_ip);
         Some(assigned_ip)
     }
@@ -294,7 +300,7 @@ impl L3Router {
         let ip = *self
             .by_session
             .lock()
-            .expect("by_session lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&primary)?;
         let net = IpNet::host(IpAddr::V4(ip));
         let mut table = self.table.write().await;
@@ -352,7 +358,7 @@ impl L3Router {
         }
         self.by_session
             .lock()
-            .expect("by_session lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, ip| *ip != assigned_ip);
         self.pool.release(assigned_ip);
     }
