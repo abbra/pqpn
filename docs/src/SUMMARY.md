@@ -23,6 +23,7 @@
 - [Overview](kuipa/overview.md)
 - [Sealed client identities](kuipa/sealed-identities.md)
 - [Certificate and dynamic admission](kuipa/dynamic-admission.md)
+- [Fleet admission with a shared host seal](kuipa/host-seal.md)
 - [Bootstrapping unenrolled hosts](kuipa/bootstrap.md)
 
 # Scenarios
