@@ -162,6 +162,8 @@ pub const MAX_SHARDS: usize = 15;
 pub enum RouteOutcome {
     /// Delivered to another connected peer's session.
     DeliveredToPeer(SessionId),
+    /// Delivered to the gateway's L3 egress TUN interface.
+    DeliveredToEgress,
     /// Packet header was malformed.
     Malformed,
     /// Packet source IP did not match the sender's assigned virtual IP.
@@ -179,6 +181,7 @@ pub struct L3Router {
     acl: DestinationAcl,
     table: RwLock<RoutingTable<PeerRouteHandle>>,
     by_session: Mutex<HashMap<SessionId, Ipv4Addr>>,
+    egress_tx: RwLock<Option<mpsc::Sender<Vec<u8>>>>,
 }
 
 impl L3Router {
@@ -190,7 +193,14 @@ impl L3Router {
             acl,
             table: RwLock::new(RoutingTable::new()),
             by_session: Mutex::new(HashMap::new()),
+            egress_tx: RwLock::new(None),
         }
+    }
+
+    /// Attach an L3 egress packet sink (such as a gateway TUN interface) for
+    /// packets destined outside the connected-peer table.
+    pub async fn set_egress(&self, tx: mpsc::Sender<Vec<u8>>) {
+        *self.egress_tx.write().await = Some(tx);
     }
 
     /// The virtual IP pool's CIDR subnet.
@@ -324,6 +334,35 @@ impl L3Router {
                 .map(|(_, h)| (h.session_id, h.sender_for(&raw_packet).clone()))
         };
 
+        if let Some((dst_session, tx)) = target {
+            if tx.try_send(raw_packet).is_ok() {
+                RouteOutcome::DeliveredToPeer(dst_session)
+            } else {
+                RouteOutcome::NoRoute
+            }
+        } else if let Some(tx) = self.egress_tx.read().await.as_ref() {
+            if tx.try_send(raw_packet).is_ok() {
+                RouteOutcome::DeliveredToEgress
+            } else {
+                RouteOutcome::NoRoute
+            }
+        } else {
+            RouteOutcome::NoRoute
+        }
+    }
+
+    /// Deliver an inbound L3 packet from the gateway's egress TUN interface to
+    /// the destination peer whose assigned virtual IP matches `meta.dst`.
+    pub async fn deliver_from_egress(&self, raw_packet: Vec<u8>) -> RouteOutcome {
+        let Ok(meta) = inspect_ip_packet(&raw_packet) else {
+            return RouteOutcome::Malformed;
+        };
+        let target = {
+            let table = self.table.read().await;
+            table
+                .lookup(meta.dst)
+                .map(|(_, h)| (h.session_id, h.sender_for(&raw_packet).clone()))
+        };
         if let Some((dst_session, tx)) = target {
             if tx.try_send(raw_packet).is_ok() {
                 RouteOutcome::DeliveredToPeer(dst_session)

@@ -19,6 +19,7 @@ use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
+use crate::dataplane::PacketDevice;
 use crate::error::{Error, Result};
 use crate::framing::{H2FrameReader, H2FrameWriter};
 use crate::kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelay, KuipaRelayConfig, UnlockedPrincipals};
@@ -455,6 +456,41 @@ impl Gateway {
     #[must_use]
     pub fn router(&self) -> &Arc<L3Router> {
         &self.router
+    }
+
+    /// Attach a host-side L3 egress packet device (such as a gateway TUN
+    /// interface) so packets destined outside the connected-peer table are
+    /// handed to the gateway kernel and reply packets are routed back to peers.
+    pub async fn attach_egress_device<D: PacketDevice + 'static>(&self, device: D) {
+        let dev = Arc::new(device);
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(2048);
+        self.router.set_egress(tx).await;
+
+        let dev_w = Arc::clone(&dev);
+        tokio::spawn(async move {
+            while let Some(pkt) = rx.recv().await {
+                if let Err(err) = dev_w.write_packet(&pkt).await {
+                    tracing::debug!(error = %err, "gateway egress TUN write failed");
+                }
+            }
+        });
+
+        let router = Arc::clone(&self.router);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65_536];
+            loop {
+                match dev.read_packet(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let _ = router.deliver_from_egress(buf[..n].to_vec()).await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "gateway egress TUN read failed");
+                        break;
+                    }
+                }
+            }
+        });
     }
 
     /// Bind and serve HTTPS/2 VPN connections using OpenSSL-backed TLS 1.3.

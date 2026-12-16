@@ -34,3 +34,36 @@ mod tun;
 
 pub use netns::{HELPER_ARG, NetnsChild, NetnsSpec, helper_main, spawn_netns};
 pub use tun::{TunDevice, open_tun};
+
+/// Configure an already-opened TUN interface in the current network namespace:
+/// assign `addr/prefix`, bring the link up with `mtu`, and install each
+/// `(network, prefix_len)` route via the interface (ignoring `EEXIST`).
+///
+/// # Errors
+///
+/// Returns an [`std::io::Error`] if netlink setup fails (for example, lacking
+/// `CAP_NET_ADMIN`).
+pub fn configure_tun_v4(
+    ifname: &str,
+    addr: std::net::Ipv4Addr,
+    prefix: u8,
+    mtu: u16,
+    routes: &[(std::net::Ipv4Addr, u8)],
+) -> std::io::Result<()> {
+    let ifindex = netlink::if_index(ifname)?;
+    let mut nl = netlink::Netlink::open()?;
+    if let Err(err) = nl.addr_add(ifindex, addr, prefix)
+        && err.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(err);
+    }
+    nl.link_up(ifindex, Some(u32::from(mtu)))?;
+    for &(net, plen) in routes {
+        if let Err(err) = nl.route_add_dev(ifindex, net, plen)
+            && err.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
