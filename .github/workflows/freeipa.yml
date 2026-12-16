@@ -128,8 +128,7 @@ jobs:
         run: ./contrib/ci/freeipa/upgrade-pqpn.sh "$WORK/env" pqpn-rpms
 
       - name: Install FreeIPA and kuipad on the VMs
-        run: |
-          "$RUNNER_TEMP/ci-freeipa/env/freeipa-env" run "$PRESET" --workdir "$WORK/env"
+        run: ./contrib/ci/freeipa/install-realm.sh "$WORK/env"
 
       - name: Demo 1 - kuipa seal relay and SELinux enforcing
         run: ./contrib/ci/freeipa/test-pqpn-kuipa.sh "$WORK/env"
