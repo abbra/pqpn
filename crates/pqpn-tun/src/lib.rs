@@ -27,12 +27,14 @@
 #![cfg(target_os = "linux")]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod creds;
 mod fdpass;
 mod netlink;
 mod netns;
 mod pty;
 mod tun;
 
+pub use creds::{effective_uid, run_as};
 pub use netns::{HELPER_ARG, NetnsChild, NetnsSpec, helper_main, spawn_netns};
 pub use pty::{Pty, open_pty};
 pub use tun::{TunDevice, open_tun};

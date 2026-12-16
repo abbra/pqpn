@@ -28,7 +28,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use http::Method;
 use pqpn_crypto::IdentityKeyPair;
-use pqpn_proto::{MAX_KUIPA_REQUEST_LEN, inspect_enrollment_string, inspect_sealed_file};
+use pqpn_proto::{
+    MAX_KUIPA_REQUEST_LEN, SealedFileMeta, inspect_enrollment_string, inspect_sealed_file,
+};
 use pqpn_transport::H2Connection;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -53,6 +55,159 @@ pub trait KuipaPrompter: Send + Sync {
     }
 }
 
+/// A user to run `kuipa` as, when the service itself is root.
+///
+/// `nm-pqpn-service` runs as root, but the device key and user-scoped TPM
+/// credential of a `kuipa`-sealed identity are the owning user's: `kuipa` must
+/// see that user's home and runtime directory, not root's.
+#[derive(Clone, Debug)]
+pub struct RunAs {
+    uid: u32,
+    gid: u32,
+    name: String,
+    home: PathBuf,
+}
+
+impl RunAs {
+    /// The user `kuipa` should run as for the sealed identity at `path`: its
+    /// owner, when this process is root and the owner is not.
+    ///
+    /// `permitted` lists the users the connection is restricted to (`NetworkManager`'s
+    /// `connection.permissions`); when it is not empty the owner must be one of them,
+    /// so a connection of one user cannot unlock another user's identity.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the owner is not a permitted user or cannot be looked up.
+    #[cfg(target_os = "linux")]
+    pub fn for_identity(path: &Path, permitted: &[String]) -> Result<Option<Self>, CliError> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        if pqpn_tun::effective_uid() != 0 {
+            return Ok(None);
+        }
+        let uid = fs::metadata(path)
+            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+            .uid();
+        if uid == 0 {
+            return Ok(None);
+        }
+        let (name, gid, home) =
+            lookup_user(uid).ok_or_else(|| format!("no passwd entry for uid {uid}"))?;
+        if !permitted.is_empty() && !permitted.contains(&name) {
+            return Err(format!(
+                "{} belongs to {name}, who may not use this connection",
+                path.display()
+            )
+            .into());
+        }
+        Ok(Some(Self {
+            uid,
+            gid,
+            name,
+            home,
+        }))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn apply(&self, cmd: &mut Command) {
+        let runtime = PathBuf::from(format!("/run/user/{}", self.uid));
+        pqpn_tun::run_as(cmd, self.uid, self.gid);
+        cmd.env("HOME", &self.home)
+            .env("USER", &self.name)
+            .env("LOGNAME", &self.name)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("KUIPA_USER_DIR")
+            .env_remove("KUIPA_RUNTIME_DIR");
+        let bus = runtime.join("bus");
+        if bus.exists() {
+            cmd.env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}", bus.display()),
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn apply(&self, _cmd: &mut Command) {}
+}
+
+/// `(name, gid, home)` of `uid`, from `/etc/passwd`, else `getent passwd`
+/// (for users that come from SSSD).
+#[cfg(target_os = "linux")]
+fn lookup_user(uid: u32) -> Option<(String, u32, PathBuf)> {
+    fn parse(text: &str, uid: u32) -> Option<(String, u32, PathBuf)> {
+        text.lines().find_map(|line| {
+            let f: Vec<&str> = line.split(':').collect();
+            (f.len() >= 6 && f[2].parse() == Ok(uid))
+                .then(|| Some((f[0].to_owned(), f[3].parse().ok()?, PathBuf::from(f[5]))))
+                .flatten()
+        })
+    }
+
+    // SAFETY: successful getpwuid_r initialized entry and returned non-null strings.
+    let entry = unsafe { entry.assume_init() };
+    // SAFETY: NSS supplies NUL-terminated strings for a successful passwd entry.
+    let name = unsafe { CStr::from_ptr(entry.pw_name) }
+        .to_string_lossy()
+        .into_owned();
+    // SAFETY: NSS supplies NUL-terminated strings for a successful passwd entry.
+    let home = unsafe { CStr::from_ptr(entry.pw_dir) };
+    Some((
+        name,
+        entry.pw_gid,
+        PathBuf::from(std::ffi::OsString::from_vec(home.to_bytes().to_vec())),
+    ))
+}
+
+/// Supplementary group IDs for `name`, resolved through the system's NSS configuration.
+#[cfg(target_os = "linux")]
+fn lookup_groups(name: &str, primary_gid: u32) -> Vec<u32> {
+    use std::ffi::CString;
+
+    let Ok(name) = CString::new(name) else {
+        return Vec::new();
+    };
+    let mut groups = vec![0; 16];
+    loop {
+        let Ok(mut count) = libc::c_int::try_from(groups.len()) else {
+            return Vec::new();
+        };
+        // SAFETY: name is NUL-terminated; groups points to `count` writable gid slots.
+        let status = unsafe {
+            libc::getgrouplist(
+                name.as_ptr(),
+                primary_gid,
+                groups.as_mut_ptr(),
+                &raw mut count,
+            )
+        };
+        if status >= 0 {
+            let Ok(count) = usize::try_from(count) else {
+                return Vec::new();
+            };
+            groups.truncate(count);
+            return groups;
+        }
+        let Ok(required) = usize::try_from(count) else {
+            return Vec::new();
+        };
+        if required <= groups.len() {
+            return Vec::new();
+        }
+        groups.resize(required, 0);
+    }
+    let out = Command::new("getent")
+        .args(["passwd", &uid.to_string()])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| parse(&String::from_utf8_lossy(&out.stdout), uid))
+        .flatten()
+}
+
 /// Options controlling how `pqpn connect` invokes the `kuipa` binary.
 #[derive(Clone, Default)]
 pub struct KuipaClientOptions {
@@ -72,6 +227,8 @@ pub struct KuipaClientOptions {
     pub request: Option<String>,
     /// Optional interactive prompter for headless/GUI environments (`nm-pqpn-service`).
     pub prompter: Option<Arc<dyn KuipaPrompter>>,
+    /// Run `kuipa` as this user instead of as ourselves (root service only).
+    pub run_as: Option<RunAs>,
 }
 
 impl fmt::Debug for KuipaClientOptions {
@@ -84,6 +241,7 @@ impl fmt::Debug for KuipaClientOptions {
             .field("has_passkey_pin_secret", &self.passkey_pin_secret.is_some())
             .field("request", &self.request)
             .field("has_prompter", &self.prompter.is_some())
+            .field("run_as", &self.run_as.as_ref().map(|r| &r.name))
             .finish()
     }
 }
@@ -144,7 +302,7 @@ pub fn is_sealed_identity(path: &Path) -> bool {
 struct TempSecretFile(PathBuf);
 
 impl TempSecretFile {
-    fn create(secret: &str) -> Result<Self, CliError> {
+    fn create(secret: &str, owner: Option<&RunAs>) -> Result<Self, CliError> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let base = std::env::var_os("XDG_RUNTIME_DIR")
@@ -162,7 +320,12 @@ impl TempSecretFile {
         file.write_all(secret.as_bytes())?;
         file.write_all(b"\n")?;
         file.flush()?;
-        Ok(Self(path))
+        let guard = Self(path);
+        if let Some(r) = owner {
+            // The child runs as that user and must be able to read it.
+            std::os::unix::fs::chown(&guard.0, Some(r.uid), Some(r.gid))?;
+        }
+        Ok(guard)
     }
 }
 
@@ -176,6 +339,45 @@ impl Drop for TempSecretFile {
     }
 }
 
+fn inspect_sealed_identity(path: &Path) -> Result<SealedFileMeta, CliError> {
+    let raw = fs::read(path)
+        .map_err(|e| format!("cannot read sealed identity {}: {e}", path.display()))?;
+    let meta = inspect_sealed_file(&raw)
+        .map_err(|e| format!("{} is not a valid kuipa sealed file: {e}", path.display()))?;
+    tracing::info!(
+        principal = %meta.principal,
+        offline = meta.offline,
+        servers = ?meta.servers,
+        "unlocking kuipa-sealed client identity"
+    );
+    Ok(meta)
+}
+
+async fn start_unlock_shim(
+    h2: &H2Connection,
+    meta: SealedFileMeta,
+) -> Result<(Option<tokio::task::JoinHandle<()>>, Option<String>), CliError> {
+    if meta.offline || meta.servers.is_empty() {
+        return Ok((None, None));
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let endpoints = meta
+        .servers
+        .iter()
+        .enumerate()
+        .map(|(i, srv)| format!("{srv}=http://127.0.0.1:{port}/s/{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let task = tokio::spawn(run_loopback_shim(
+        listener,
+        Arc::new(meta.servers),
+        h2.clone(),
+    ));
+    Ok((Some(task), Some(endpoints)))
+}
+
 /// Unlock a `kuipa`-sealed `identity.json.sealed` through the gateway's
 /// pre-authentication HTTPS/2 relay and parse it into an [`IdentityKeyPair`]
 /// without writing the plaintext key to disk.
@@ -184,65 +386,38 @@ pub async fn unlock_sealed_identity(
     sealed_path: &Path,
     opts: &KuipaClientOptions,
 ) -> Result<IdentityKeyPair, CliError> {
-    let raw = fs::read(sealed_path)
-        .map_err(|e| format!("cannot read sealed identity {}: {e}", sealed_path.display()))?;
-    let meta = inspect_sealed_file(&raw).map_err(|e| {
-        format!(
-            "{} is not a valid kuipa sealed file: {e}",
-            sealed_path.display()
-        )
-    })?;
-    tracing::info!(
-        principal = %meta.principal,
-        offline = meta.offline,
-        servers = ?meta.servers,
-        "unlocking kuipa-sealed client identity"
-    );
+    let meta = inspect_sealed_identity(sealed_path)?;
 
-    // Start the ephemeral loopback relay only for online (`IPUF`) sealed files.
-    let (shim_task, endpoints_env) = if !meta.offline && !meta.servers.is_empty() {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let port = listener.local_addr()?.port();
-        let endpoints: Vec<String> = meta
-            .servers
-            .iter()
-            .enumerate()
-            .map(|(i, srv)| format!("{srv}=http://127.0.0.1:{port}/s/{i}"))
-            .collect();
-        let env_val = endpoints.join(",");
-        let servers = Arc::new(meta.servers);
-        let h2_clone = h2.clone();
-        let task = tokio::spawn(async move {
-            run_loopback_shim(listener, servers, h2_clone).await;
-        });
-        (Some(task), Some(env_val))
+    // Stage both secrets so the dropped-privilege child can read them.
+    let temp_pw = stage_secret(
+        "passphrase",
+        opts.passphrase_file.as_deref(),
+        opts.passphrase_secret.as_deref(),
+        opts.run_as.as_ref(),
+    )?;
+    let temp_pin = stage_secret(
+        "passkey PIN",
+        opts.passkey_pin_file.as_deref(),
+        opts.passkey_pin_secret.as_deref(),
+        opts.run_as.as_ref(),
+    )?;
+    let pw_file = temp_pw.as_ref().map(|t| t.path.clone());
+    let pin_file = temp_pin.as_ref().map(|t| t.path.clone());
+
+    // Offline seals need neither a gateway relay nor a Kerberos ticket.
+    let host_ticket = if meta.offline {
+        None
     } else {
-        (None, None)
+        host_ticket_for(opts).await?
     };
+    let (shim_task, endpoints_env) = start_unlock_shim(h2, meta).await?;
 
-    let temp_pw = match (&opts.passphrase_file, &opts.passphrase_secret) {
-        (None, Some(secret)) => Some(TempSecretFile::create(secret)?),
-        _ => None,
-    };
-    let pw_file = opts
-        .passphrase_file
-        .clone()
-        .or_else(|| temp_pw.as_ref().map(|t| t.0.clone()));
-    let temp_pin = match (&opts.passkey_pin_file, &opts.passkey_pin_secret) {
-        (None, Some(secret)) => Some(TempSecretFile::create(secret)?),
-        _ => None,
-    };
-    let pin_file = opts
-        .passkey_pin_file
-        .clone()
-        .or_else(|| temp_pin.as_ref().map(|t| t.0.clone()));
     let bin = if opts.bin.is_empty() {
         "kuipa".to_owned()
     } else {
         opts.bin.clone()
     };
-
-    let mut cmd = Command::new(&bin);
+    let mut cmd = Command::new(bin);
     cmd.args(["seal", "open"])
         .arg(sealed_path)
         .args(["--out", "-"]);
@@ -255,6 +430,9 @@ pub async fn unlock_sealed_identity(
     if let Some(req) = &opts.request {
         cmd.arg("--request").arg(req);
     }
+    if let Some(r) = &opts.run_as {
+        r.apply(&mut cmd);
+    }
     if let Some(ep) = &endpoints_env {
         cmd.env("KUIPA_ENDPOINTS", ep);
         // Never let ambient HTTP_PROXY hijack the local loopback shim.
@@ -263,7 +441,6 @@ pub async fn unlock_sealed_identity(
     }
 
     let result = run_kuipa_cmd(cmd, true, opts.prompter.as_deref()).await;
-
     if let Some(task) = shim_task {
         task.abort();
     }
@@ -281,7 +458,7 @@ pub async fn unlock_sealed_identity(
 
     let parsed = IdentityKeyPair::from_key_bytes(&stdout)
         .map_err(|e| format!("unlocked kuipa file is not a valid pqpn identity.json: {e}"));
-    // Wipe plaintext seed bytes from the temporary Vec before returning.
+    // Wipe plaintext seed bytes before returning.
     stdout.fill(0);
     Ok(parsed?)
 }

@@ -561,7 +561,32 @@ fn settings_from_connection(connection: &Connection) -> Result<ConnectSettings, 
     if let Some(pin) = secrets.get("kuipa-passkey-pin").filter(|s| !s.is_empty()) {
         settings.kuipa.passkey_pin_secret = Some(pin.clone());
     }
+    // This service is root; a sealed identity is its owner's, so `kuipa`
+    // runs as the owner (within the connection's permitted users).
+    if let Some(identity) = settings
+        .identity
+        .as_deref()
+        .filter(|p| crate::kuipa_shim::is_sealed_identity(p))
+    {
+        settings.kuipa.run_as =
+            crate::kuipa_shim::RunAs::for_identity(identity, &permitted_users(connection))?;
+    }
     Ok(settings)
+}
+
+/// Users named by `connection.permissions` (`user:NAME:`), empty when the
+/// connection is available system-wide.
+fn permitted_users(connection: &Connection) -> Vec<String> {
+    connection
+        .get("connection")
+        .and_then(|c| c.get("permissions"))
+        .and_then(|v| v.try_clone().ok())
+        .and_then(|v| Vec::<String>::try_from(v).ok())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|p| p.strip_prefix("user:"))
+        .map(|rest| rest.split(':').next().unwrap_or_default().to_owned())
+        .collect()
 }
 
 /// Parsed service command line.
