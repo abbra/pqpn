@@ -102,6 +102,19 @@ optional_policy(`
     dontaudit pqpn_nm_t realmd_var_lib_t:file { create write unlink };
 ')
 
+# `systemd-creds --user` (the TPM device key) talks to systemd's credentials
+# varlink socket under /run/systemd.
+init_stream_connect(pqpn_nm_t)
+
+# kuipa looks for a user keytab under /var/kerberos/krb5/user; searching the
+# directories is enough, the keytabs themselves are not read.
+optional_policy(`
+    gen_require(`
+        type krb5_keytab_t;
+    ')
+    allow pqpn_nm_t krb5_keytab_t:dir search_dir_perms;
+')
+
 # Tokio probes /sys/fs/cgroup for CPU/memory quotas
 gen_require(`
     type cgroup_t;
