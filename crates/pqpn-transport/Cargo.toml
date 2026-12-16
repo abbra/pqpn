@@ -9,6 +9,7 @@ description = "Async HTTPS/2 transport, typestate Tunnel, scalable Gateway, and 
 [dependencies]
 pqpn-crypto.workspace = true
 pqpn-proto.workspace = true
+native-ossl.workspace = true
 rustls.workspace = true
 rustls-native-ossl.workspace = true
 rustls-pki-types.workspace = true

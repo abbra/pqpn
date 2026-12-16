@@ -30,6 +30,7 @@ use pqpn_proto::{
     EscrowRequestMeta, JoinAuthType, JoinRequestMeta, MAX_KUIPA_REQUEST_LEN,
     inspect_escrow_request, inspect_join_request, is_safe_segment,
 };
+use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -55,8 +56,8 @@ pub struct KuipaRelayConfig {
     /// `unix:/run/kuipad/kuipad.sock`).
     pub servers: HashMap<String, String>,
     /// Optional PEM CA bundle for verifying upstream `https://` `kuipad`
-    /// servers. When `None`, upstream TLS uses inner-protocol trust (matching
-    /// `kuipa` §10.3).
+    /// servers. When `None`, upstream certificates are verified against the
+    /// system trust store as resolved by OpenSSL.
     pub ca_cert_pem: Option<Vec<u8>>,
     /// Per-client-IP request limit per 60-second sliding window (default `30`).
     pub max_requests_per_min: u32,
@@ -218,7 +219,6 @@ impl RateLimiter {
         }
     }
 
-    fn allow(&self, ip: IpAddr) -> bool {
     /// Collapse an address to its rate-limit bucket key: IPv6 clients are
     /// grouped by /64 because a single subscriber controls that whole prefix.
     fn bucket_key(ip: IpAddr) -> IpAddr {
@@ -231,8 +231,9 @@ impl RateLimiter {
         }
     }
 
-        let now = Instant::now();
+    fn allow(&self, ip: IpAddr) -> bool {
         let ip = Self::bucket_key(ip);
+        let now = Instant::now();
         let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
         let Ok(mut map) = self.buckets.lock() else {
             return false;
@@ -369,7 +370,8 @@ fn split_host_port(authority: &str, default_port: u16) -> Result<(String, u16)> 
 /// Active pre-auth `kuipa` relay held by [`Gateway`](crate::Gateway).
 pub(crate) struct KuipaRelay {
     servers: HashMap<String, UpstreamTarget>,
-    tls_policy: TlsCertPolicy,
+    /// Pre-built TLS client configuration, present when any upstream is `https://`.
+    https_config: Option<Arc<ClientConfig>>,
     limiter: RateLimiter,
     upstream_timeout: Duration,
     fresh_unlock_ttl: Duration,
@@ -394,9 +396,16 @@ impl KuipaRelay {
             }
             servers.insert(name, UpstreamTarget::parse(&url)?);
         }
-        let tls_policy = match cfg.ca_cert_pem {
-            Some(pem) => TlsCertPolicy::CaRootsPem(pem),
-            None => TlsCertPolicy::InnerPinOnly,
+        let needs_tls = servers
+            .values()
+            .any(|u| matches!(u, UpstreamTarget::Https { .. }));
+        let https_config = if needs_tls {
+            let policy = cfg
+                .ca_cert_pem
+                .map_or(TlsCertPolicy::SystemRoots, TlsCertPolicy::CaRootsPem);
+            Some(http1_client_config(&policy)?)
+        } else {
+            None
         };
         let allow_enrollment_auth_types = if cfg.allow_enrollment_auth_types.is_empty() {
             vec![JoinAuthType::Otp, JoinAuthType::Voucher]
@@ -405,7 +414,7 @@ impl KuipaRelay {
         };
         Ok(Self {
             servers,
-            tls_policy,
+            https_config,
             limiter: RateLimiter::new(cfg.max_requests_per_min),
             upstream_timeout: cfg.upstream_timeout,
             fresh_unlock_ttl: cfg.fresh_unlock_ttl,
@@ -607,7 +616,7 @@ impl KuipaRelay {
             self.upstream_timeout,
             forward_http1(
                 upstream,
-                &self.tls_policy,
+                self.https_config.as_ref(),
                 &method,
                 &prepared.upstream_subpath,
                 &prepared.body,
@@ -779,7 +788,7 @@ async fn send_all_h2(send: &mut h2::SendStream<Bytes>, mut remaining: Bytes) -> 
 
 async fn forward_http1(
     upstream: &UpstreamTarget,
-    tls_policy: &TlsCertPolicy,
+    https_config: Option<&Arc<ClientConfig>>,
     method: &Method,
     subpath: &str,
     body: &[u8],
@@ -801,8 +810,8 @@ async fn forward_http1(
             base_path,
         } => {
             let tcp = TcpStream::connect((host.as_str(), *port)).await?;
-            let cfg = http1_client_config(tls_policy)?;
-            let connector = TlsConnector::from(cfg);
+            let cfg = https_config.ok_or(Error::Protocol("missing upstream TLS configuration"))?;
+            let connector = TlsConnector::from(Arc::clone(cfg));
             let sni = ServerName::try_from(host.clone())
                 .map_err(|_| Error::Protocol("invalid upstream kuipad TLS SNI"))?;
             let mut io = connector.connect(sni, tcp).await?;
@@ -1002,7 +1011,6 @@ mod tests {
         assert!(rl.allow(ip));
         assert!(!rl.allow(ip));
     }
-}
 
     #[test]
     fn rate_limiter_groups_ipv6_by_prefix_and_never_locks_out() {
@@ -1019,3 +1027,4 @@ mod tests {
         let fresh: IpAddr = "2001:dba::1".parse().unwrap();
         assert!(rl.allow(fresh), "new clients are still admitted when full");
     }
+}

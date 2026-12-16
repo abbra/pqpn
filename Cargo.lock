@@ -846,6 +846,7 @@ dependencies = [
  "criterion",
  "h2",
  "http",
+ "native-ossl",
  "pqpn-crypto",
  "pqpn-proto",
  "rustls",
