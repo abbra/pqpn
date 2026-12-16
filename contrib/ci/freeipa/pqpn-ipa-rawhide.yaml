@@ -1,0 +1,40 @@
+# FreeIPA master (with kuipad) + PQPN VPN gateway + roaming client on qemu VMs
+# (Fedora Rawhide, SELinux enforcing) for testing against the latest systemd,
+# SELinux policy, and OpenSSL.
+#
+# Usage with ci-freeipa's `freeipa-env`:
+#   freeipa-env up contrib/ci/freeipa/pqpn-ipa-rawhide.yaml --workdir ~/tmp/pqpn-ipa-rawhide
+#   contrib/ci/freeipa/test-pqpn-kuipa.sh ~/tmp/pqpn-ipa-rawhide
+#   freeipa-env down contrib/ci/freeipa/pqpn-ipa-rawhide.yaml --workdir ~/tmp/pqpn-ipa-rawhide
+name: pqpn-ipa-rawhide
+domain: ipa.test
+provider: nested
+inner: external
+hosts:
+  - {role: master, name: master1}
+  - {role: client, name: client1}
+  - {role: client, name: client2}
+resources:
+  master: {memory: 2500m, memory-swap: 5000m}
+  client: {memory: 2048m, memory-swap: 4000m}
+run:
+  mode: integration
+  tests:
+    - test_integration/test_kuipa_realm.py::TestKuipaRealm::test_install
+vm:
+  backend: qemu
+  image: containerdisk:ghcr.io/freeipa/ci-freeipa-vm-images/fedora-rawhide:latest
+  cpus: 4
+  disk: 40G
+  selinux: enforcing
+  copr:
+    - abbra/pqc
+    - abbra/pqpn
+  vms:
+    - {name: client2, tpm: true}
+  guest_packages:
+    - ipa-distro
+    - ipacta
+    - pqpn
+    - pqpn-server
+    - NetworkManager-pqpn
