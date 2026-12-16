@@ -44,6 +44,26 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Deadline for the PQPN handshake once an HTTP/2 tunnel stream is open.
 const PQ_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum time an HTTP/2 connection may sit with no open stream before it
+/// is closed, so idle pre-auth connections cannot pin connection slots.
+const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Counts a connection's live streams; decrements on drop.
+struct StreamGuard(Arc<AtomicUsize>);
+
+impl StreamGuard {
+    fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Maximum concurrent HTTP/2 streams per connection.
 const MAX_H2_STREAMS: u32 = 32;
 
@@ -597,14 +617,25 @@ impl Gateway {
             .await
             .map_err(|_| Error::Protocol("HTTP/2 handshake timed out"))??;
         let unlocked = Arc::new(UnlockedPrincipals::default());
-        while let Some(res) = conn.accept().await {
-            let (req, mut respond) = res?;
+        let live_streams = Arc::new(AtomicUsize::new(0));
+        loop {
+            let accepted = match timeout(IDLE_CONNECTION_TIMEOUT, conn.accept()).await {
+                Ok(Some(res)) => res,
+                Ok(None) => break,
+                Err(_) if live_streams.load(Ordering::Acquire) == 0 => {
+                    return Err(Error::Protocol("idle HTTP/2 connection timed out"));
+                }
+                Err(_) => continue,
+            };
+            let (req, mut respond) = accepted?;
             if req.uri().path().starts_with(KUIPA_RELAY_PREFIX)
                 && let Some(relay) = &self.kuipa_relay
             {
                 let relay = Arc::clone(relay);
                 let unlocked = Arc::clone(&unlocked);
+                let guard = StreamGuard::new(&live_streams);
                 tokio::spawn(async move {
+                    let _guard = guard;
                     relay
                         .handle_h2_request(req, respond, remote_ip, unlocked)
                         .await;
@@ -621,7 +652,9 @@ impl Gateway {
             let recv_stream = req.into_body();
             let gw = Arc::clone(&self);
             let unlocked = Arc::clone(&unlocked);
+            let guard = StreamGuard::new(&live_streams);
             tokio::spawn(async move {
+                let _guard = guard;
                 if let Err(err) = gw
                     .handle_tunnel_stream(recv_stream, send_stream, unlocked)
                     .await
