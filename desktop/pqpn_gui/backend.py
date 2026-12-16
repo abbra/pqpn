@@ -61,15 +61,25 @@ class ClientProfile:
     sni: str = ""
     server_peer_id: str = ""
     identity: str = ""
+    client_cert: str = ""
     ca_cert: str = ""
     suite: str = "768"
     proxy_listen: str = "127.0.0.1:1080"
     routes: list[str] = field(default_factory=list)
     exclude_routes: list[str] = field(default_factory=list)
     netns: bool = False
+    tun: bool = False
     shards: int = 1
     ifname: str = "pqpn0"
     command: list[str] = field(default_factory=list)
+    kuipa_bin: str = ""
+    kuipa_passphrase_file: str = ""
+    kuipa_passkey_pin_file: str = ""
+    kuipa_request: str = ""
+    kuipa_enrollment_file: str = ""
+    kuipa_enroll_server: str = ""
+    kuipa_enroll_hostname: str = ""
+    kuipa_voucher_file: str = ""
 
     @classmethod
     def new_default(cls, name: str, base_dir: Path | None = None) -> "ClientProfile":
@@ -92,15 +102,25 @@ class ClientProfile:
             sni=str(data.get("sni", "")),
             server_peer_id=str(data.get("server_peer_id", "")),
             identity=str(data.get("identity", "")),
+            client_cert=str(data.get("client_cert", "")),
             ca_cert=str(data.get("ca_cert", "")),
             suite=suite,
             proxy_listen=str(data.get("proxy_listen", "127.0.0.1:1080")),
             routes=[str(r) for r in data.get("routes", [])],
             exclude_routes=[str(r) for r in data.get("exclude_routes", [])],
             netns=bool(data.get("netns", False)),
+            tun=bool(data.get("tun", False)),
             shards=int(data.get("shards", 1)),
             ifname=str(data.get("ifname", "pqpn0")),
             command=[str(c) for c in data.get("command", [])],
+            kuipa_bin=str(data.get("kuipa_bin", "")),
+            kuipa_passphrase_file=str(data.get("kuipa_passphrase_file", "")),
+            kuipa_passkey_pin_file=str(data.get("kuipa_passkey_pin_file", "")),
+            kuipa_request=str(data.get("kuipa_request", "")),
+            kuipa_enrollment_file=str(data.get("kuipa_enrollment_file", "")),
+            kuipa_enroll_server=str(data.get("kuipa_enroll_server", "")),
+            kuipa_enroll_hostname=str(data.get("kuipa_enroll_hostname", "")),
+            kuipa_voucher_file=str(data.get("kuipa_voucher_file", "")),
         )
 
     def resolved_identity(self) -> Path | None:
@@ -127,8 +147,12 @@ class ClientProfile:
             errors.append("Gateway Peer ID is required.")
         elif not _HEX64_RE.match(pid):
             errors.append("Gateway Peer ID must be a 64-character hex SHA-256 digest.")
-        if not self.identity.strip():
-            errors.append("Client identity key path (`identity.json`) is required.")
+        if not self.identity.strip() and not self.kuipa_enrollment_file.strip():
+            errors.append(
+                "Client identity key path (or a kuipa enrollment file) is required."
+            )
+        if self.netns and self.tun:
+            errors.append("Rootless `--netns` and host-wide `--tun` cannot both be enabled.")
         if self.suite not in ("768", "1024"):
             errors.append("Cipher suite must be `768` or `1024`.")
         if not (1 <= self.shards <= 16):
@@ -148,8 +172,11 @@ class ClientProfile:
             "",
             f"server = {_toml_quote(self.server.strip())}",
             f"server_peer_id = {_toml_quote(self.server_peer_id.strip())}",
-            f"identity = {_toml_quote(self.identity.strip())}",
         ]
+        if self.identity.strip():
+            lines.append(f"identity = {_toml_quote(self.identity.strip())}")
+        if self.client_cert.strip():
+            lines.append(f"client_cert = {_toml_quote(self.client_cert.strip())}")
         if self.sni.strip():
             lines.append(f"sni = {_toml_quote(self.sni.strip())}")
         if self.ca_cert.strip():
@@ -160,6 +187,8 @@ class ClientProfile:
         if self.proxy_listen.strip() and self.proxy_listen.strip() != "127.0.0.1:1080":
             lines.append(f"proxy_listen = {_toml_quote(self.proxy_listen.strip())}")
         lines.append(f"netns = {'true' if self.netns else 'false'}")
+        if self.tun:
+            lines.append("tun = true")
         if self.shards != 1:
             lines.append(f"shards = {self.shards}")
         if self.ifname.strip() and self.ifname.strip() != "pqpn0":
@@ -173,6 +202,18 @@ class ClientProfile:
         if self.exclude_routes:
             items = ", ".join(_toml_quote(r) for r in self.exclude_routes)
             lines.append(f"exclude_routes = [{items}]")
+        for key, val in (
+            ("kuipa_bin", self.kuipa_bin),
+            ("kuipa_passphrase_file", self.kuipa_passphrase_file),
+            ("kuipa_passkey_pin_file", self.kuipa_passkey_pin_file),
+            ("kuipa_request", self.kuipa_request),
+            ("kuipa_enrollment_file", self.kuipa_enrollment_file),
+            ("kuipa_enroll_server", self.kuipa_enroll_server),
+            ("kuipa_enroll_hostname", self.kuipa_enroll_hostname),
+            ("kuipa_voucher_file", self.kuipa_voucher_file),
+        ):
+            if val.strip():
+                lines.append(f"{key} = {_toml_quote(val.strip())}")
         lines.append("")
         return "\n".join(lines)
 

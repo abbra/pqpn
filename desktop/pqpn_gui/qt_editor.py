@@ -120,8 +120,14 @@ class PqpnQtWindow(QMainWindow):
         copy_btn.clicked.connect(self._on_copy_authorize)
         peer_row.addWidget(copy_btn)
 
+        self._client_cert = QLineEdit()
+        self._client_cert.setPlaceholderText("Optional ML-DSA X.509 certificate PEM")
         id_form.addRow("Cipher Suite:", self._suite)
         id_form.addRow("Identity Key:", id_row_w)
+        id_form.addRow(
+            "Client Certificate:",
+            self._with_browse(self._client_cert, "Select Client Certificate PEM"),
+        )
         id_form.addRow("Client Peer ID:", peer_w)
         conn_layout.addWidget(id_box)
         conn_layout.addStretch(1)
@@ -137,15 +143,63 @@ class PqpnQtWindow(QMainWindow):
         self._shards = QSpinBox()
         self._shards.setRange(1, 16)
         self._netns = QCheckBox("Use rootless L3 network namespace (--netns) by default in CLI")
+        self._tun = QCheckBox("Use host-wide L3 TUN interface (--tun, requires root)")
         self._ifname = QLineEdit()
         self._proxy = QLineEdit()
         route_form.addRow("Extra Tunneled Routes:", self._routes)
         route_form.addRow("Excluded Routes:", self._exclude)
         route_form.addRow("Parallel Shards (1–16):", self._shards)
         route_form.addRow("", self._netns)
+        route_form.addRow("", self._tun)
         route_form.addRow("TUN Interface Name:", self._ifname)
         route_form.addRow("Local Proxy Listen:", self._proxy)
         tabs.addTab(route_tab, "Routing & Mode")
+
+        # Tab 3: FreeIPA & kuipa
+        kuipa_tab = QWidget()
+        kuipa_layout = QVBoxLayout(kuipa_tab)
+        seal_box = QGroupBox("kuipa Sealed Identity (kuipa seal open)")
+        seal_form = QFormLayout(seal_box)
+        self._kuipa_bin = QLineEdit()
+        self._kuipa_bin.setPlaceholderText("kuipa")
+        self._kuipa_pw = QLineEdit()
+        self._kuipa_pin = QLineEdit()
+        self._kuipa_req = QLineEdit()
+        self._kuipa_req.setPlaceholderText("Optional approval request ID")
+        seal_form.addRow("kuipa Binary:", self._kuipa_bin)
+        seal_form.addRow(
+            "Passphrase File:",
+            self._with_browse(self._kuipa_pw, "Select kuipa Passphrase File"),
+        )
+        seal_form.addRow(
+            "Passkey PIN File:",
+            self._with_browse(self._kuipa_pin, "Select kuipa Passkey PIN File"),
+        )
+        seal_form.addRow("Approval Request ID:", self._kuipa_req)
+        kuipa_layout.addWidget(seal_box)
+
+        enroll_box = QGroupBox("Unenrolled Host Bootstrap (kuipa enroll)")
+        enroll_form = QFormLayout(enroll_box)
+        self._kuipa_enroll_file = QLineEdit()
+        self._kuipa_enroll_file.setPlaceholderText("Path to ipa-ku1 / ipa-ku2 enrollment string file")
+        self._kuipa_enroll_srv = QLineEdit()
+        self._kuipa_enroll_srv.setPlaceholderText("Optional (auto-discovered from gateway)")
+        self._kuipa_enroll_host = QLineEdit()
+        self._kuipa_enroll_host.setPlaceholderText("Optional host FQDN override")
+        self._kuipa_voucher = QLineEdit()
+        enroll_form.addRow(
+            "Enrollment String File:",
+            self._with_browse(self._kuipa_enroll_file, "Select kuipa Enrollment String File"),
+        )
+        enroll_form.addRow("IPA Server Name:", self._kuipa_enroll_srv)
+        enroll_form.addRow("Hostname Override:", self._kuipa_enroll_host)
+        enroll_form.addRow(
+            "Voucher File:",
+            self._with_browse(self._kuipa_voucher, "Select kuipa Enrollment Voucher File"),
+        )
+        kuipa_layout.addWidget(enroll_box)
+        kuipa_layout.addStretch(1)
+        tabs.addTab(kuipa_tab, "FreeIPA & kuipa")
 
         # Tab 3: NetworkManager
         nm_tab = QWidget()
@@ -243,12 +297,22 @@ class PqpnQtWindow(QMainWindow):
         self._ca_cert.setText(prof.ca_cert)
         self._suite.setCurrentIndex(1 if prof.suite == "1024" else 0)
         self._identity.setText(prof.identity)
+        self._client_cert.setText(prof.client_cert)
         self._routes.setText(", ".join(prof.routes))
         self._exclude.setText(", ".join(prof.exclude_routes))
         self._shards.setValue(max(1, min(16, prof.shards)))
         self._netns.setChecked(prof.netns)
+        self._tun.setChecked(prof.tun)
         self._ifname.setText(prof.ifname or "pqpn0")
         self._proxy.setText(prof.proxy_listen or "127.0.0.1:1080")
+        self._kuipa_bin.setText(prof.kuipa_bin)
+        self._kuipa_pw.setText(prof.kuipa_passphrase_file)
+        self._kuipa_pin.setText(prof.kuipa_passkey_pin_file)
+        self._kuipa_req.setText(prof.kuipa_request)
+        self._kuipa_enroll_file.setText(prof.kuipa_enrollment_file)
+        self._kuipa_enroll_srv.setText(prof.kuipa_enroll_server)
+        self._kuipa_enroll_host.setText(prof.kuipa_enroll_hostname)
+        self._kuipa_voucher.setText(prof.kuipa_voucher_file)
         self._loading = False
         self._refresh_client_peer_id()
         self._refresh_nm_status()
@@ -263,12 +327,22 @@ class PqpnQtWindow(QMainWindow):
         prof.ca_cert = self._ca_cert.text().strip()
         prof.suite = str(self._suite.currentData() or "768")
         prof.identity = self._identity.text().strip()
+        prof.client_cert = self._client_cert.text().strip()
         prof.routes = backend.parse_csv(self._routes.text())
         prof.exclude_routes = backend.parse_csv(self._exclude.text())
         prof.shards = int(self._shards.value())
         prof.netns = self._netns.isChecked()
+        prof.tun = self._tun.isChecked()
         prof.ifname = self._ifname.text().strip() or "pqpn0"
         prof.proxy_listen = self._proxy.text().strip() or "127.0.0.1:1080"
+        prof.kuipa_bin = self._kuipa_bin.text().strip()
+        prof.kuipa_passphrase_file = self._kuipa_pw.text().strip()
+        prof.kuipa_passkey_pin_file = self._kuipa_pin.text().strip()
+        prof.kuipa_request = self._kuipa_req.text().strip()
+        prof.kuipa_enrollment_file = self._kuipa_enroll_file.text().strip()
+        prof.kuipa_enroll_server = self._kuipa_enroll_srv.text().strip()
+        prof.kuipa_enroll_hostname = self._kuipa_enroll_host.text().strip()
+        prof.kuipa_voucher_file = self._kuipa_voucher.text().strip()
         return prof
 
     def _refresh_client_peer_id(self) -> None:

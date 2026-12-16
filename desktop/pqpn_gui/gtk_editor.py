@@ -105,20 +105,30 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
                 ]
             )
         )
-        self._identity_row = Adw.EntryRow(title="Identity Key (identity.json)")
+        self._identity_row = Adw.EntryRow(title="Identity Key (identity.json / PKCS#8 PEM / .sealed)")
         self._identity_row.connect("changed", lambda *_: self._refresh_client_peer_id())
 
         id_browse = Gtk.Button(icon_name="document-open-symbolic", valign=Gtk.Align.CENTER)
         id_browse.add_css_class("flat")
-        id_browse.set_tooltip_text("Browse identity.json")
+        id_browse.set_tooltip_text("Browse identity key")
         id_browse.connect(
-            "clicked", lambda *_: self._pick_file("Select identity.json", self._identity_row)
+            "clicked", lambda *_: self._pick_file("Select identity key", self._identity_row)
         )
         id_gen = Gtk.Button(label="Generate", valign=Gtk.Align.CENTER)
         id_gen.set_tooltip_text("Generate new post-quantum keys for this profile")
         id_gen.connect("clicked", self._on_generate_keys)
         self._identity_row.add_suffix(id_browse)
         self._identity_row.add_suffix(id_gen)
+
+        self._client_cert_row = Adw.EntryRow(title="Client Certificate Chain (PEM, optional)")
+        cert_browse = Gtk.Button(icon_name="document-open-symbolic", valign=Gtk.Align.CENTER)
+        cert_browse.add_css_class("flat")
+        cert_browse.set_tooltip_text("Browse ML-DSA client certificate PEM")
+        cert_browse.connect(
+            "clicked",
+            lambda *_: self._pick_file("Select client certificate PEM", self._client_cert_row),
+        )
+        self._client_cert_row.add_suffix(cert_browse)
 
         self._client_peer_row = Adw.ActionRow(
             title="Client Peer ID",
@@ -131,7 +141,12 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         copy_btn.connect("clicked", self._on_copy_authorize)
         self._client_peer_row.add_suffix(copy_btn)
 
-        for r in (self._suite_row, self._identity_row, self._client_peer_row):
+        for r in (
+            self._suite_row,
+            self._identity_row,
+            self._client_cert_row,
+            self._client_peer_row,
+        ):
             id_group.add(r)
         prefs.add(id_group)
 
@@ -149,7 +164,11 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             title="Rootless L3 Namespace Mode (--netns)",
             subtitle="Default for CLI `pqpn connect`; NetworkManager always uses a host TUN",
         )
-        self._ifname_row = Adw.EntryRow(title="TUN Interface Name (--netns)")
+        self._tun_row = Adw.SwitchRow(
+            title="Host-wide L3 TUN Mode (--tun)",
+            subtitle="Install pqpn0 and routes in the host network namespace (requires root)",
+        )
+        self._ifname_row = Adw.EntryRow(title="TUN Interface Name (--netns / --tun)")
         self._proxy_row = Adw.EntryRow(title="Local SOCKS5 / CONNECT Proxy Address")
 
         for r in (
@@ -157,11 +176,42 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             self._exclude_row,
             self._shards_row,
             self._netns_row,
+            self._tun_row,
             self._ifname_row,
             self._proxy_row,
         ):
             route_group.add(r)
         prefs.add(route_group)
+
+        # Group 3b: FreeIPA & kuipa integration
+        kuipa_group = Adw.PreferencesGroup(
+            title="FreeIPA &amp; kuipa",
+            description="Sealed identity unlock (`kuipa seal`) and unenrolled host bootstrap (`kuipa enroll`).",
+        )
+        self._kuipa_bin_row = Adw.EntryRow(title="kuipa Binary (optional, default: kuipa)")
+        self._kuipa_pw_row = Adw.EntryRow(title="kuipa Passphrase File (optional)")
+        self._add_browse(self._kuipa_pw_row, "Select kuipa passphrase file")
+        self._kuipa_pin_row = Adw.EntryRow(title="kuipa Passkey PIN File (optional)")
+        self._add_browse(self._kuipa_pin_row, "Select kuipa passkey PIN file")
+        self._kuipa_req_row = Adw.EntryRow(title="kuipa Approval Request ID (optional)")
+        self._kuipa_enroll_file_row = Adw.EntryRow(title="Enrollment String File (ipa-ku1 / ipa-ku2)")
+        self._add_browse(self._kuipa_enroll_file_row, "Select kuipa enrollment string file")
+        self._kuipa_enroll_srv_row = Adw.EntryRow(title="Enrollment IPA Server (optional, auto-discovered)")
+        self._kuipa_enroll_host_row = Adw.EntryRow(title="Enrollment Hostname Override (optional)")
+        self._kuipa_voucher_row = Adw.EntryRow(title="Enrollment Voucher File (optional)")
+        self._add_browse(self._kuipa_voucher_row, "Select kuipa enrollment voucher file")
+        for r in (
+            self._kuipa_bin_row,
+            self._kuipa_pw_row,
+            self._kuipa_pin_row,
+            self._kuipa_req_row,
+            self._kuipa_enroll_file_row,
+            self._kuipa_enroll_srv_row,
+            self._kuipa_enroll_host_row,
+            self._kuipa_voucher_row,
+        ):
+            kuipa_group.add(r)
+        prefs.add(kuipa_group)
 
         # Group 4: NetworkManager integration
         nm_group = Adw.PreferencesGroup(
@@ -251,12 +301,22 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._ca_row.set_text(prof.ca_cert)
         self._suite_row.set_selected(1 if prof.suite == "1024" else 0)
         self._identity_row.set_text(prof.identity)
+        self._client_cert_row.set_text(prof.client_cert)
         self._routes_row.set_text(", ".join(prof.routes))
         self._exclude_row.set_text(", ".join(prof.exclude_routes))
         self._shards_row.set_value(max(1, min(16, prof.shards)))
         self._netns_row.set_active(prof.netns)
+        self._tun_row.set_active(prof.tun)
         self._ifname_row.set_text(prof.ifname or "pqpn0")
         self._proxy_row.set_text(prof.proxy_listen or "127.0.0.1:1080")
+        self._kuipa_bin_row.set_text(prof.kuipa_bin)
+        self._kuipa_pw_row.set_text(prof.kuipa_passphrase_file)
+        self._kuipa_pin_row.set_text(prof.kuipa_passkey_pin_file)
+        self._kuipa_req_row.set_text(prof.kuipa_request)
+        self._kuipa_enroll_file_row.set_text(prof.kuipa_enrollment_file)
+        self._kuipa_enroll_srv_row.set_text(prof.kuipa_enroll_server)
+        self._kuipa_enroll_host_row.set_text(prof.kuipa_enroll_hostname)
+        self._kuipa_voucher_row.set_text(prof.kuipa_voucher_file)
         self._loading = False
         self._refresh_client_peer_id()
         self._refresh_nm_status()
@@ -271,12 +331,22 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         prof.ca_cert = self._ca_row.get_text().strip()
         prof.suite = "1024" if self._suite_row.get_selected() == 1 else "768"
         prof.identity = self._identity_row.get_text().strip()
+        prof.client_cert = self._client_cert_row.get_text().strip()
         prof.routes = backend.parse_csv(self._routes_row.get_text())
         prof.exclude_routes = backend.parse_csv(self._exclude_row.get_text())
         prof.shards = int(self._shards_row.get_value())
         prof.netns = self._netns_row.get_active()
+        prof.tun = self._tun_row.get_active()
         prof.ifname = self._ifname_row.get_text().strip() or "pqpn0"
         prof.proxy_listen = self._proxy_row.get_text().strip() or "127.0.0.1:1080"
+        prof.kuipa_bin = self._kuipa_bin_row.get_text().strip()
+        prof.kuipa_passphrase_file = self._kuipa_pw_row.get_text().strip()
+        prof.kuipa_passkey_pin_file = self._kuipa_pin_row.get_text().strip()
+        prof.kuipa_request = self._kuipa_req_row.get_text().strip()
+        prof.kuipa_enrollment_file = self._kuipa_enroll_file_row.get_text().strip()
+        prof.kuipa_enroll_server = self._kuipa_enroll_srv_row.get_text().strip()
+        prof.kuipa_enroll_hostname = self._kuipa_enroll_host_row.get_text().strip()
+        prof.kuipa_voucher_file = self._kuipa_voucher_row.get_text().strip()
         return prof
 
     def _refresh_client_peer_id(self) -> None:
@@ -305,6 +375,13 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._nm_status_row.set_subtitle(labels.get(status, status))
         self._nm_toggle_btn.set_label("Disconnect" if self._nm_active else "Connect")
         self._nm_toggle_btn.set_sensitive(status in ("active", "inactive"))
+
+    def _add_browse(self, row: Adw.EntryRow, title: str) -> None:
+        btn = Gtk.Button(icon_name="document-open-symbolic", valign=Gtk.Align.CENTER)
+        btn.add_css_class("flat")
+        btn.set_tooltip_text(title)
+        btn.connect("clicked", lambda *_: self._pick_file(title, row))
+        row.add_suffix(btn)
 
     def _pick_file(self, title: str, row: Adw.EntryRow) -> None:
         dialog = Gtk.FileDialog(title=title)
