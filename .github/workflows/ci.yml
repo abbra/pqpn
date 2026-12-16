@@ -75,14 +75,20 @@ jobs:
     container: quay.io/fedora/fedora:45
     steps:
       - name: Install dependencies
-        run: dnf install -y tar gzip nodejs /usr/bin/npm /usr/bin/node
+        run: dnf install -y tar gzip cargo nodejs /usr/bin/npm /usr/bin/node
       - uses: actions/checkout@v7
+      - name: Restore cargo registry cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/registry
+          key: cargo-registry-v1-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-registry-v1-
       - name: Reject RustCrypto and ring/BoringSSL primitives
         run: |
-          forbidden='^(name = "(ring|aws-lc-rs|aes|aes-gcm|chacha20poly1305'
-          forbidden+='|ml-kem|ml-dsa|sha2|hkdf|p256|p384|ed25519-dalek|x25519-dalek)")$'
-          if grep -E "$forbidden" Cargo.lock; then
-              echo "::error::Forbidden non-OpenSSL crypto crate found in Cargo.lock"
+          forbidden='^(ring|aws-lc-rs|aes|aes-gcm|chacha20poly1305'
+          forbidden+='|ml-kem|ml-dsa|sha2|hkdf|p256|p384|ed25519-dalek|x25519-dalek) '
+          if cargo tree --workspace --locked --prefix none --format '{p}' | grep -E "$forbidden"; then
+              echo "::error::Forbidden non-OpenSSL crypto crate found in active dependency graph"
               exit 1
           fi
           echo "OK: all cryptography comes from OpenSSL (native-ossl)"
