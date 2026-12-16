@@ -54,6 +54,16 @@ allow_enrollment_auth_types = ["otp", "voucher"]
 "master1.ipa.test" = "https://master1.ipa.test"
 ```
 
+`kuipa.ca_cert` verifies the TLS certificates of `https://` upstreams. When it
+is omitted, they are verified against the system trust store as resolved by
+OpenSSL (a bundle file or a hashed CA directory), and the connection fails if
+the certificate does not validate. Set `ca_cert` for upstreams that use a
+private CA such as the FreeIPA CA.
+
+`rate_limit_per_min` applies per client address; IPv6 clients share one limit
+per /64 prefix. The gateway also closes HTTP/2 connections that stay idle with
+no open stream for 30 seconds.
+
 ## Client profile (`client.toml`, `<name>.toml`)
 
 ```toml

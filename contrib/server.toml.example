@@ -30,6 +30,7 @@ mtu = 1400
 # to unlock their identity key through this gateway before the VPN tunnel is up.
 #
 # [kuipa]
+# # CA for https:// kuipad upstreams; defaults to the system trust store.
 # ca_cert = "/etc/ipa/ca.crt"
 # require_fresh_unlock = true
 # rate_limit_per_min = 30
