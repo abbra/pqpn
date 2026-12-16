@@ -20,13 +20,15 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
-use pqpn_crypto::PeerId;
-use pqpn_proto::{MAX_KUIPA_REQUEST_LEN, inspect_escrow_request, is_safe_segment};
+use pqpn_crypto::{PeerId, VerifiedClientCert};
+use pqpn_proto::{
+    EscrowRequestMeta, MAX_KUIPA_REQUEST_LEN, inspect_escrow_request, is_safe_segment,
+};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -68,6 +70,19 @@ pub struct KuipaRelayConfig {
     /// Optional `PeerId → IPA principal` bindings enforced when a peer has a
     /// binding (or for all peers when `require_fresh_unlock` is `true`).
     pub peer_principals: HashMap<PeerId, String>,
+    /// Allow dynamic admission (without a static `authorized_peers` entry) when
+    /// a fresh `200 OK` unlock on this connection matches one of these 16-byte
+    /// `kuipa` `SealId`s.
+    pub allow_seals: Vec<[u8; 16]>,
+    /// Allow dynamic admission when a fresh `200 OK` unlock on this connection
+    /// has a principal whose `@REALM` matches one of these realms (e.g. `"IPA.TEST"`).
+    pub allow_realms: Vec<String>,
+    /// Require that a dynamic `kuipa` unlock carry a registered 32-byte
+    /// `device_id` in its `IPEQ` request (default `true`).
+    pub require_device: bool,
+    /// Minimum `IPEQ` wire version accepted for dynamic admission (`1` = device
+    /// / ticket, `2` = approval release, `3` = passkey; default `1`).
+    pub min_ipeq_version: u8,
 }
 
 impl Default for KuipaRelayConfig {
@@ -80,30 +95,63 @@ impl Default for KuipaRelayConfig {
             upstream_timeout: Duration::from_secs(15),
             require_fresh_unlock: false,
             peer_principals: HashMap::new(),
+            allow_seals: Vec::new(),
+            allow_realms: Vec::new(),
+            require_device: true,
+            min_ipeq_version: 1,
         }
     }
+}
+
+/// Verified metadata from a `200 OK` `kuipa` recovery on an HTTPS/2 connection.
+#[derive(Debug, Clone)]
+pub(crate) struct UnlockedRecord {
+    pub(crate) principal: String,
+    pub(crate) seal_id: [u8; 16],
+    pub(crate) device_id: Option<[u8; 32]>,
+    pub(crate) version: u8,
+    pub(crate) at: Instant,
 }
 
 /// Per-HTTPS/2-connection record of principals that recently completed a
 /// `200 OK` `kuipa` recovery through this connection.
 #[derive(Debug, Default)]
 pub(crate) struct UnlockedPrincipals {
-    entries: Mutex<HashMap<String, Instant>>,
+    entries: Mutex<Vec<UnlockedRecord>>,
 }
 
 impl UnlockedPrincipals {
-    pub(crate) fn record(&self, principal: String) {
-        if let Ok(mut map) = self.entries.lock() {
-            map.insert(principal, Instant::now());
+    pub(crate) fn record(&self, meta: EscrowRequestMeta) {
+        if let Ok(mut list) = self.entries.lock() {
+            list.retain(|r| !(r.principal == meta.principal && r.seal_id == meta.seal_id));
+            list.push(UnlockedRecord {
+                principal: meta.principal,
+                seal_id: meta.seal_id,
+                device_id: meta.device_id,
+                version: meta.version,
+                at: Instant::now(),
+            });
         }
     }
 
     pub(crate) fn is_fresh(&self, principal: &str, ttl: Duration) -> bool {
+        self.entries.lock().is_ok_and(|list| {
+            list.iter()
+                .any(|r| r.principal == principal && r.at.elapsed() <= ttl)
+        })
+    }
+
+    pub(crate) fn fresh_records(&self, ttl: Duration) -> Vec<UnlockedRecord> {
         self.entries
             .lock()
             .ok()
-            .and_then(|map| map.get(principal).copied())
-            .is_some_and(|when| when.elapsed() <= ttl)
+            .map(|list| {
+                list.iter()
+                    .filter(|r| r.at.elapsed() <= ttl)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -256,7 +304,11 @@ pub(crate) struct KuipaRelay {
     upstream_timeout: Duration,
     fresh_unlock_ttl: Duration,
     require_fresh_unlock: bool,
-    peer_principals: HashMap<PeerId, String>,
+    peer_principals: RwLock<HashMap<PeerId, String>>,
+    allow_seals: Vec<[u8; 16]>,
+    allow_realms: Vec<String>,
+    require_device: bool,
+    min_ipeq_version: u8,
 }
 
 impl KuipaRelay {
@@ -280,8 +332,25 @@ impl KuipaRelay {
             upstream_timeout: cfg.upstream_timeout,
             fresh_unlock_ttl: cfg.fresh_unlock_ttl,
             require_fresh_unlock: cfg.require_fresh_unlock,
-            peer_principals: cfg.peer_principals,
+            peer_principals: RwLock::new(cfg.peer_principals),
+            allow_seals: cfg.allow_seals,
+            allow_realms: cfg.allow_realms,
+            require_device: cfg.require_device,
+            min_ipeq_version: cfg.min_ipeq_version.max(1),
         })
+    }
+
+    /// Replace the `PeerId → IPA principal` bindings (used during live
+    /// `authorized_peers` reload).
+    pub(crate) fn update_peer_principals(&self, bindings: HashMap<PeerId, String>) {
+        if let Ok(mut guard) = self.peer_principals.write() {
+            *guard = bindings;
+        }
+    }
+
+    /// Whether `require_fresh_unlock` is enabled on this relay.
+    pub(crate) const fn requires_fresh_unlock(&self) -> bool {
+        self.require_fresh_unlock
     }
 
     /// Check whether `peer_id` satisfies this gateway's fresh-unlock policy on
@@ -291,10 +360,66 @@ impl KuipaRelay {
         peer_id: PeerId,
         unlocked: &UnlockedPrincipals,
     ) -> bool {
-        match self.peer_principals.get(&peer_id) {
-            Some(principal) => unlocked.is_fresh(principal, self.fresh_unlock_ttl),
+        let bound = self
+            .peer_principals
+            .read()
+            .ok()
+            .and_then(|map| map.get(&peer_id).cloned());
+        match bound {
+            Some(principal) => unlocked.is_fresh(&principal, self.fresh_unlock_ttl),
             None => !self.require_fresh_unlock,
         }
+    }
+
+    fn record_matches_policy(&self, rec: &UnlockedRecord) -> bool {
+        if self.require_device && rec.device_id.is_none() {
+            return false;
+        }
+        if rec.version < self.min_ipeq_version {
+            return false;
+        }
+        if !self.allow_seals.is_empty() && !self.allow_seals.contains(&rec.seal_id) {
+            return false;
+        }
+        if !self.allow_realms.is_empty() {
+            let realm = rec.principal.split_once('@').map_or("", |(_, r)| r);
+            if !self.allow_realms.iter().any(|r| r == realm) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Return a fresh unlock record satisfying dynamic admission (`allow_seals`
+    /// and/or `allow_realms`), if dynamic admission is configured.
+    pub(crate) fn matching_dynamic_unlock(
+        &self,
+        unlocked: &UnlockedPrincipals,
+    ) -> Option<UnlockedRecord> {
+        if self.allow_seals.is_empty() && self.allow_realms.is_empty() {
+            return None;
+        }
+        unlocked
+            .fresh_records(self.fresh_unlock_ttl)
+            .into_iter()
+            .find(|rec| self.record_matches_policy(rec))
+    }
+
+    /// Check whether a fresh unlock on this connection satisfies relay policy
+    /// (and optionally matches `cert` when `require_match` is `true`).
+    pub(crate) fn check_cert_fresh_unlock(
+        &self,
+        unlocked: &UnlockedPrincipals,
+        cert: &VerifiedClientCert,
+        require_match: bool,
+    ) -> bool {
+        unlocked
+            .fresh_records(self.fresh_unlock_ttl)
+            .iter()
+            .any(|rec| {
+                self.record_matches_policy(rec)
+                    && (!require_match || cert.matches_principal(&rec.principal))
+            })
     }
 
     /// Handle one HTTP/2 stream targeting `/pqpn/v1/kuipa/...`.
@@ -345,7 +470,7 @@ impl KuipaRelay {
 
         // Strict endpoint allowlist: only `POST rec/{kid}` and `GET adv`.
         let method = parts.method;
-        let (upstream_subpath, req_body, principal) = if method == Method::POST
+        let (upstream_subpath, req_body, escrow_meta) = if method == Method::POST
             && let Some(kid) = subpath.strip_prefix("rec/")
             && is_safe_segment(kid)
         {
@@ -360,7 +485,7 @@ impl KuipaRelay {
                     return (StatusCode::BAD_REQUEST, None, Vec::new());
                 }
             };
-            (format!("/rec/{kid}"), body, Some(meta.principal))
+            (format!("/rec/{kid}"), body, Some(meta))
         } else if method == Method::GET && subpath == "adv" {
             ("/adv".to_owned(), Vec::new(), None)
         } else {
@@ -382,15 +507,17 @@ impl KuipaRelay {
         match result {
             Ok(Ok((status, content_type, body))) => {
                 if status == StatusCode::OK
-                    && let Some(principal) = principal
+                    && let Some(meta) = escrow_meta
                 {
                     tracing::info!(
                         %remote_ip,
                         server = %server_name,
-                        %principal,
+                        principal = %meta.principal,
+                        ipeq_version = meta.version,
+                        has_device = meta.device_id.is_some(),
                         "kuipa seal recovery succeeded via gateway relay"
                     );
-                    unlocked.record(principal);
+                    unlocked.record(meta);
                 }
                 (status, content_type, body)
             }

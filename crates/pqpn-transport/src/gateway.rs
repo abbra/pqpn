@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use http::{Method, Response, StatusCode};
-use pqpn_crypto::{IdentityKeyPair, KemKeyPair, PeerId};
+use pqpn_crypto::{ClientCertVerifier, IdentityKeyPair, KemKeyPair, PeerId};
 use pqpn_proto::{
     ClientFinish, ClientHello, DEFAULT_MTU, DestinationAcl, FrameKind, IpNet, PeerAuthorizer,
     PlainFrame, RouteAction, RouteConfig, Session, SessionId, pack_ip_batch, unpack_ip_batch,
@@ -71,8 +71,10 @@ struct TunnelSessionCtx {
 /// Peer authorization policy for the gateway.
 #[derive(Debug, Clone)]
 pub enum PeerAllowlist {
-    /// Only peers whose ML-DSA [`PeerId`] is in this set may connect.
+    /// Only peers whose ML-DSA [`PeerId`] is in this static set may connect.
     AllowSet(HashSet<PeerId>),
+    /// Live-reloadable peer allowlist updated in-place via [`Gateway::reload_peers`].
+    Dynamic(Arc<std::sync::RwLock<HashSet<PeerId>>>),
     /// Allow any cryptographically valid ML-DSA peer (intended for lab/dev use).
     AllowAny,
 }
@@ -81,9 +83,23 @@ impl PeerAuthorizer for PeerAllowlist {
     fn is_authorized(&self, peer_id: PeerId) -> bool {
         match self {
             Self::AllowSet(set) => set.contains(&peer_id),
+            Self::Dynamic(lock) => lock.read().is_ok_and(|set| set.contains(&peer_id)),
             Self::AllowAny => true,
         }
     }
+}
+
+/// X.509 client certificate authorization policy (e.g. `FreeIPA` ML-DSA-65 CA).
+#[derive(Debug, Clone)]
+pub struct ClientCertPolicy {
+    /// PEM bundle of trusted CA certificates (e.g. `/etc/ipa/ca.crt`).
+    pub ca_pem: Vec<u8>,
+    /// Optional DNS SAN / CN suffix filters (e.g. `[".ipa.test"]`). When empty,
+    /// any valid non-expired leaf certificate signed by `ca_pem` is accepted.
+    pub allowed_san_suffixes: Vec<String>,
+    /// When `kuipa` fresh-unlock is required, also assert that the unlocked
+    /// Kerberos principal matches the verified certificate's SAN/CN.
+    pub require_kuipa_match: bool,
 }
 
 /// Metadata tracked per active session in the sharded [`SessionTable`].
@@ -164,6 +180,9 @@ pub struct GatewayConfig {
     pub acl: DestinationAcl,
     /// Optional pre-authentication `kuipa` recovery relay configuration.
     pub kuipa_relay: Option<KuipaRelayConfig>,
+    /// Optional X.509 client certificate policy for zero-restart CA-based
+    /// authorization (e.g. `FreeIPA` ML-DSA-65 host/user certificates).
+    pub client_cert: Option<ClientCertPolicy>,
 }
 
 impl Default for GatewayConfig {
@@ -176,8 +195,15 @@ impl Default for GatewayConfig {
             mtu: DEFAULT_MTU,
             acl: DestinationAcl::default_secure(),
             kuipa_relay: None,
+            client_cert: None,
         }
     }
+}
+
+struct ActiveClientCertPolicy {
+    verifier: ClientCertVerifier,
+    allowed_san_suffixes: Vec<String>,
+    require_kuipa_match: bool,
 }
 
 /// Scalable HTTPS/2 post-quantum VPN gateway.
@@ -191,11 +217,13 @@ pub struct Gateway {
     dns_servers: Vec<IpAddr>,
     mtu: u16,
     kuipa_relay: Option<Arc<KuipaRelay>>,
+    client_cert: Option<Arc<ActiveClientCertPolicy>>,
 }
 
 struct ConnectionAuthorizer<'a> {
     allowlist: &'a PeerAllowlist,
     kuipa_relay: Option<&'a KuipaRelay>,
+    client_cert: Option<&'a ActiveClientCertPolicy>,
     unlocked: &'a UnlockedPrincipals,
 }
 
@@ -213,6 +241,104 @@ impl PeerAuthorizer for ConnectionAuthorizer<'_> {
             );
             return false;
         }
+        true
+    }
+
+    fn authorize_hello(&self, hello: &ClientHello, peer_id: PeerId) -> bool {
+        // 1. Static or live-reloaded PeerId allowlist (with optional kuipa
+        //    principal fresh-unlock binding).
+        if self.allowlist.is_authorized(peer_id) {
+            if let Some(relay) = self.kuipa_relay
+                && !relay.check_fresh_unlock(peer_id, self.unlocked)
+            {
+                tracing::warn!(
+                    %peer_id,
+                    "rejected peer: fresh kuipa seal unlock required on this connection"
+                );
+                return false;
+            }
+            return true;
+        }
+
+        // 2. FreeIPA / CA-signed ML-DSA X.509 client certificate chain.
+        if !hello.client_cert_chain.is_empty()
+            && let Some(policy) = self.client_cert
+        {
+            return self.authorize_via_cert(policy, hello, peer_id);
+        }
+
+        // 3. Dynamic kuipa seal / realm admission (same-connection fresh 200 OK
+        //    unlock matching allow_seals / allow_realms / require_device / min_ipeq_version).
+        if let Some(relay) = self.kuipa_relay
+            && let Some(rec) = relay.matching_dynamic_unlock(self.unlocked)
+        {
+            tracing::info!(
+                %peer_id,
+                principal = %rec.principal,
+                ipeq_version = rec.version,
+                has_device = rec.device_id.is_some(),
+                "client authorized dynamically via kuipa seal unlock"
+            );
+            return true;
+        }
+
+        false
+    }
+}
+
+impl ConnectionAuthorizer<'_> {
+    fn authorize_via_cert(
+        &self,
+        policy: &ActiveClientCertPolicy,
+        hello: &ClientHello,
+        peer_id: PeerId,
+    ) -> bool {
+        let verified = match policy.verifier.verify_chain(
+            hello.suite.sig(),
+            &hello.client_identity_pk,
+            &hello.client_cert_chain,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!(%peer_id, error = %err, "client certificate verification failed");
+                return false;
+            }
+        };
+        let san_ok = policy.allowed_san_suffixes.is_empty()
+            || policy
+                .allowed_san_suffixes
+                .iter()
+                .any(|s| verified.matches_san_suffix(s));
+        if !san_ok {
+            tracing::warn!(
+                %peer_id,
+                cn = ?verified.subject_cn,
+                dns = ?verified.dns_names,
+                "rejected client certificate: SAN/CN does not match allowed_san_suffixes"
+            );
+            return false;
+        }
+        if let Some(relay) = self.kuipa_relay
+            && (relay.requires_fresh_unlock() || policy.require_kuipa_match)
+            && !relay.check_cert_fresh_unlock(
+                self.unlocked,
+                &verified,
+                policy.require_kuipa_match,
+            )
+        {
+            tracing::warn!(
+                %peer_id,
+                cn = ?verified.subject_cn,
+                "rejected client certificate: matching fresh kuipa unlock required"
+            );
+            return false;
+        }
+        tracing::info!(
+            %peer_id,
+            cn = ?verified.subject_cn,
+            dns = ?verified.dns_names,
+            "client authorized via CA-signed ML-DSA certificate"
+        );
         true
     }
 }
@@ -259,6 +385,15 @@ impl Gateway {
             .map(KuipaRelay::new)
             .transpose()?
             .map(Arc::new);
+        let client_cert = match config.client_cert {
+            Some(c) => Some(Arc::new(ActiveClientCertPolicy {
+                verifier: ClientCertVerifier::from_ca_pem(&c.ca_pem)
+                    .map_err(|_| Error::Protocol("invalid client_ca PEM"))?,
+                allowed_san_suffixes: c.allowed_san_suffixes,
+                require_kuipa_match: c.require_kuipa_match,
+            })),
+            None => None,
+        };
         let router = Arc::new(L3Router::new(config.subnet, config.acl));
         Ok(Self {
             identity: Arc::new(identity),
@@ -270,7 +405,22 @@ impl Gateway {
             dns_servers: config.dns_servers,
             mtu: config.mtu,
             kuipa_relay,
+            client_cert,
         })
+    }
+
+    /// Replace the dynamic peer allowlist and `kuipa` principal bindings in
+    /// place without dropping active tunnels (used by `SIGHUP` and file-watch
+    /// reloads).
+    pub fn reload_peers(&self, peers: HashSet<PeerId>, peer_principals: HashMap<PeerId, String>) {
+        if let PeerAllowlist::Dynamic(lock) = self.allowlist.as_ref()
+            && let Ok(mut guard) = lock.write()
+        {
+            *guard = peers;
+        }
+        if let Some(relay) = &self.kuipa_relay {
+            relay.update_peer_principals(peer_principals);
+        }
     }
 
     /// Gateway's ML-DSA [`PeerId`] that clients pin.
@@ -436,6 +586,7 @@ impl Gateway {
         let authorizer = ConnectionAuthorizer {
             allowlist: self.allowlist.as_ref(),
             kuipa_relay: self.kuipa_relay.as_deref(),
+            client_cert: self.client_cert.as_deref(),
             unlocked,
         };
         let (awaiting, server_hello) = Session::new_server().accept_client_hello(

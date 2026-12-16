@@ -12,7 +12,7 @@ mod tunnel;
 
 pub use dataplane::{PacketDevice, ProxyServer};
 pub use error::{Error, Result};
-pub use gateway::{Gateway, GatewayConfig, PeerAllowlist, SessionInfo, SessionTable};
+pub use gateway::{ClientCertPolicy, Gateway, GatewayConfig, PeerAllowlist, SessionInfo, SessionTable};
 pub use kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelayConfig};
 pub use router::{IpPool, L3Router, PeerRouteHandle, RouteOutcome};
 pub use tls::TlsCertPolicy;
@@ -484,6 +484,150 @@ mod tests {
         assert_eq!(active.peer_id(), gw_peer_id);
 
         t2.abort();
+        kuipad_task.abort();
+    }
+
+    #[tokio::test]
+    async fn dynamic_peer_reload_and_kuipa_seal_admission() {
+        use std::collections::HashMap;
+        use std::sync::RwLock;
+        use http::{Method, StatusCode};
+        use pqpn_proto::encode_test_escrow_request;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let gw_id = IdentityKeyPair::generate(suite.sig()).expect("gw id");
+        let gw_kem = KemKeyPair::generate(suite.kem()).expect("gw kem");
+        let client_id = IdentityKeyPair::generate(suite.sig()).expect("cli id");
+        let dynamic_client_id = IdentityKeyPair::generate(suite.sig()).expect("dyn cli id");
+
+        // Minimal mock kuipad returning 200 OK for POST /ipa/ku/rec/*.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let kuipad_addr = listener.local_addr().expect("addr");
+        let kuipad_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let vpn_seal = [0x42u8; 16];
+        let mut servers = HashMap::new();
+        servers.insert("ipa1.test".to_owned(), format!("http://{kuipad_addr}"));
+        let dyn_peers = Arc::new(RwLock::new(HashSet::new()));
+        let gw = Arc::new(
+            Gateway::try_with_config(
+                gw_id,
+                gw_kem,
+                PeerAllowlist::Dynamic(Arc::clone(&dyn_peers)),
+                GatewayConfig {
+                    kuipa_relay: Some(KuipaRelayConfig {
+                        servers,
+                        allow_seals: vec![vpn_seal],
+                        allow_realms: vec!["IPA.TEST".to_owned()],
+                        require_device: true,
+                        ..KuipaRelayConfig::default()
+                    }),
+                    ..GatewayConfig::default()
+                },
+            )
+            .expect("gw"),
+        );
+        let gw_peer_id = gw.peer_id();
+
+        // 1. Live reload: client_id rejected before reload, accepted after reload_peers().
+        let (c1, s1) = tokio::io::duplex(64 * 1024);
+        let t1 = tokio::spawn({
+            let gw = Arc::clone(&gw);
+            async move { gw.serve_h2_io(s1).await }
+        });
+        let conn1 = H2Connection::connect_over_io(c1, "gw.test")
+            .await
+            .expect("h2");
+        assert!(
+            conn1
+                .open_tunnel()
+                .await
+                .expect("open")
+                .handshake(suite, &client_id, gw_peer_id)
+                .await
+                .is_err()
+        );
+        t1.abort();
+
+        let mut next = HashSet::new();
+        next.insert(client_id.peer_id());
+        gw.reload_peers(next, HashMap::new());
+
+        let (c2, s2) = tokio::io::duplex(64 * 1024);
+        let t2 = tokio::spawn({
+            let gw = Arc::clone(&gw);
+            async move { gw.serve_h2_io(s2).await }
+        });
+        let conn2 = H2Connection::connect_over_io(c2, "gw.test")
+            .await
+            .expect("h2");
+        let active = conn2
+            .open_tunnel()
+            .await
+            .expect("open")
+            .handshake(suite, &client_id, gw_peer_id)
+            .await
+            .expect("accepted after live reload");
+        assert_eq!(active.peer_id(), gw_peer_id);
+        t2.abort();
+
+        // 2. Dynamic kuipa seal admission: wrong seal rejected, matching seal+realm+device admitted.
+        let (c3, s3) = tokio::io::duplex(64 * 1024);
+        let t3 = tokio::spawn({
+            let gw = Arc::clone(&gw);
+            async move { gw.serve_h2_io(s3).await }
+        });
+        let conn3 = H2Connection::connect_over_io(c3, "gw.test")
+            .await
+            .expect("h2");
+        // Wrong seal ID -> still rejected.
+        let wrong_seal = encode_test_escrow_request("alice@IPA.TEST", [0x99; 16], b"ct", Some([1; 32]));
+        let (st, _, _) = conn3
+            .relay_kuipa(Method::POST, "ipa1.test", "rec/k1", wrong_seal)
+            .await
+            .expect("relay");
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            conn3
+                .open_tunnel()
+                .await
+                .expect("open")
+                .handshake(suite, &dynamic_client_id, gw_peer_id)
+                .await
+                .is_err()
+        );
+        // Matching seal + realm + device_id -> dynamically admitted without authorized_peers!
+        let good_seal = encode_test_escrow_request("alice@IPA.TEST", vpn_seal, b"ct", Some([2; 32]));
+        let (st, _, _) = conn3
+            .relay_kuipa(Method::POST, "ipa1.test", "rec/k1", good_seal)
+            .await
+            .expect("relay");
+        assert_eq!(st, StatusCode::OK);
+        let dyn_active = conn3
+            .open_tunnel()
+            .await
+            .expect("open")
+            .handshake(suite, &dynamic_client_id, gw_peer_id)
+            .await
+            .expect("admitted via matching kuipa seal + realm + device");
+        assert_eq!(dyn_active.peer_id(), gw_peer_id);
+
+        t3.abort();
         kuipad_task.abort();
     }
 }

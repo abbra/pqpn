@@ -386,13 +386,34 @@ impl Tunnel<H2Ready> {
     ///
     /// Returns [`Error::Proto`], [`Error::H2`], or [`Error::Protocol`].
     pub async fn handshake(
-        mut self,
+        self,
         suite: CipherSuite,
         identity: &IdentityKeyPair,
         pinned_server: PeerId,
     ) -> Result<Tunnel<Active>> {
-        let (hello_sent, client_hello) =
-            Session::new_client().start_handshake(suite, identity, pinned_server)?;
+        self.handshake_with_cert(suite, identity, pinned_server, Vec::new())
+            .await
+    }
+
+    /// Execute the mutual post-quantum handshake presenting an optional DER
+    /// X.509 client certificate chain (leaf first) for CA-based authorization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Proto`], [`Error::H2`], or [`Error::Protocol`].
+    pub async fn handshake_with_cert(
+        mut self,
+        suite: CipherSuite,
+        identity: &IdentityKeyPair,
+        pinned_server: PeerId,
+        client_cert_chain: Vec<Vec<u8>>,
+    ) -> Result<Tunnel<Active>> {
+        let (hello_sent, client_hello) = Session::new_client().start_handshake_with_cert(
+            suite,
+            identity,
+            pinned_server,
+            client_cert_chain,
+        )?;
         let hello_bytes = client_hello.to_bytes()?;
         self.state.writer.write_message(&hello_bytes).await?;
 
