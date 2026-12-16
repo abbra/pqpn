@@ -24,6 +24,10 @@ corecmd_exec_bin(pqpn_nm_t)
 # root-run service read the activating user's profile and identity files
 # under a private ~/.config (mode 0700/0600) without write access.
 allow pqpn_nm_t self:capability { net_admin dac_read_search };
+# kuipa runs as the identity's owner, so that user's device key and
+# user-scoped TPM credential are reachable: the service drops to that uid.
+allow pqpn_nm_t self:capability { setuid setgid };
+auth_use_nsswitch(pqpn_nm_t)
 allow pqpn_nm_t self:tun_socket { create_socket_perms relabelfrom relabelto };
 corenet_rw_tun_tap_dev(pqpn_nm_t)
 
