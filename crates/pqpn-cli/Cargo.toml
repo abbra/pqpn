@@ -11,6 +11,7 @@ name = "pqpn"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 pqpn-crypto.workspace = true
 pqpn-proto.workspace = true
 pqpn-transport.workspace = true
@@ -27,5 +28,13 @@ clap_complete.workspace = true
 pqpn-tun.workspace = true
 zbus.workspace = true
 
-[lints]
-workspace = true
+# This crate wraps raw Linux syscalls (e.g. `fchown` on temp identity files),
+# so it cannot inherit the workspace-wide `unsafe_code = "forbid"`; every
+# `unsafe` block carries a `SAFETY:` justification and all other workspace
+# lints still apply.
+[lints.rust]
+unsafe_code = "allow"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
