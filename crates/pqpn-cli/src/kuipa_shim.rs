@@ -92,8 +92,19 @@ impl RunAs {
         if uid == 0 {
             return Ok(None);
         }
-        let (name, gid, home) =
-            lookup_user(uid).ok_or_else(|| format!("no passwd entry for uid {uid}"))?;
+        let (name, gid, home, groups) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || {
+                lookup_user(uid).map(|(name, gid, home)| {
+                    let groups = lookup_groups(&name, gid);
+                    (name, gid, home, groups)
+                })
+            }),
+        )
+        .await
+        .map_err(|_| "timed out looking up the sealed identity's owner (NSS/SSSD slow?)")?
+        .map_err(|e| format!("user lookup failed: {e}"))?
+        .ok_or_else(|| format!("no passwd entry for uid {uid}"))?;
         if !permitted.is_empty() && !permitted.contains(&name) {
             return Err(format!(
                 "{} belongs to {name}, who may not use this connection",
@@ -130,13 +141,23 @@ impl RunAs {
 /// (for users that come from SSSD).
 #[cfg(target_os = "linux")]
 fn lookup_user(uid: u32) -> Option<(String, u32, PathBuf)> {
-    fn parse(text: &str, uid: u32) -> Option<(String, u32, PathBuf)> {
-        text.lines().find_map(|line| {
-            let f: Vec<&str> = line.split(':').collect();
-            (f.len() >= 6 && f[2].parse() == Ok(uid))
-                .then(|| Some((f[0].to_owned(), f[3].parse().ok()?, PathBuf::from(f[5]))))
-                .flatten()
-        })
+    use std::{ffi::CStr, mem::MaybeUninit, os::unix::ffi::OsStringExt};
+
+    let mut buffer = vec![0_u8; 16 * 1024];
+    let mut entry = MaybeUninit::<libc::passwd>::uninit();
+    let mut result = std::ptr::null_mut();
+    // SAFETY: `entry`, `result`, and `buffer` are writable for the duration of the call.
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid,
+            entry.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &raw mut result,
+        )
+    };
+    if status != 0 || result.is_null() {
+        return None;
     }
 
     // SAFETY: successful getpwuid_r initialized entry and returned non-null strings.
@@ -191,14 +212,6 @@ fn lookup_groups(name: &str, primary_gid: u32) -> Vec<u32> {
         }
         groups.resize(required, 0);
     }
-    let out = Command::new("getent")
-        .args(["passwd", &uid.to_string()])
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| parse(&String::from_utf8_lossy(&out.stdout), uid))
-        .flatten()
 }
 
 /// Options controlling how `pqpn connect` invokes the `kuipa` binary.
@@ -959,6 +972,22 @@ async fn write_http1(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lookup_user_resolves_current_uid_through_nss() {
+        // SAFETY: getuid has no preconditions or pointer arguments.
+        let uid = unsafe { libc::getuid() };
+        let (name, _, _) = lookup_user(uid).expect("current uid should resolve through NSS");
+        assert_ne!(name, "");
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lookup_groups_resolves_current_user_through_nss() {
+        // SAFETY: getuid has no preconditions or pointer arguments.
+        let uid = unsafe { libc::getuid() };
+        let (name, gid, _) = lookup_user(uid).expect("current uid should resolve through NSS");
+        assert!(lookup_groups(&name, gid).contains(&gid));
+    }
 
     #[test]
     fn shim_target_parsing() {
