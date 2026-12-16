@@ -796,6 +796,24 @@ fn nm_install(args: &NmInstallArgs) -> Result<(), CliError> {
         program_path.display(),
         program.display()
     );
+    // GNOME Settings and nm-connection-editor list a VPN type only when the
+    // libnm plugin named in the .name file loads, which this command does not
+    // install: it comes from the NetworkManager-pqpn packages or nm-plugin/.
+    let editor_installed = ["usr/lib64/NetworkManager", "usr/lib/NetworkManager"]
+        .iter()
+        .any(|dir| {
+            args.root
+                .join(dir)
+                .join("libnm-vpn-plugin-pqpn.so")
+                .exists()
+        });
+    if !editor_installed {
+        println!(
+            "\nnote: libnm-vpn-plugin-pqpn.so is not installed, so GNOME Settings and \
+             nm-connection-editor will not list PQPN yet. Install NetworkManager-pqpn and \
+             NetworkManager-pqpn-gnome, or build and install nm-plugin/ (see the docs)."
+        );
+    }
     println!("\nReload D-Bus and NetworkManager to pick up the plugin:");
     println!("  sudo systemctl reload dbus && sudo systemctl restart NetworkManager");
     println!("Then import a profile:  pqpn nm add [profile]");
