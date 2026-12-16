@@ -268,14 +268,6 @@ fn self_signed_cert(host: &str, cert: &Path, key: &Path) -> Result<(), CliError>
     {
         return Err(format!("invalid host name `{host}` for a certificate subject").into());
     }
-    // Pre-create the key with mode 0600 so openssl never writes it under a
-    // permissive umask; `create_new` also refuses to follow symlinks.
-    if let Err(e) = write_secret_file(key, b"")
-        && e.downcast_ref::<std::io::Error>()
-            .is_none_or(|io| io.kind() != std::io::ErrorKind::AlreadyExists)
-    {
-        return Err(e);
-    }
     let san = if host.parse::<std::net::IpAddr>().is_ok() {
         format!("subjectAltName=IP:{host}")
     } else {
@@ -299,10 +291,10 @@ fn self_signed_cert(host: &str, cert: &Path, key: &Path) -> Result<(), CliError>
             "-addext",
             &san,
         ])
-        .arg("-keyout")
-        .arg(key)
-        .arg("-out")
-        .arg(cert)
+        // Both PEM blocks go to stdout so openssl never opens a path we chose:
+        // a pre-existing file or symlink at `key`/`cert` cannot be followed or
+        // overwritten. We write the files ourselves with `create_new`.
+        .args(["-keyout", "/dev/stdout", "-out", "/dev/stdout"])
         .output()
         .map_err(|e| format!("`openssl` not found ({e}); install it or use --no-cert"))?;
     if !out.status.success() {
@@ -312,11 +304,45 @@ fn self_signed_cert(host: &str, cert: &Path, key: &Path) -> Result<(), CliError>
         )
         .into());
     }
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(key, fs::Permissions::from_mode(0o600))?;
+    let pem = String::from_utf8(out.stdout).map_err(|_| "openssl produced non-UTF-8 output")?;
+    let (cert_pem, key_pem) = split_cert_and_key(&pem)?;
+
+    write_text(cert, &cert_pem, false)?;
+    if let Err(e) = write_secret_file(key, key_pem.as_bytes()) {
+        let _ = fs::remove_file(cert);
+        return Err(format!("cannot create {}: {e}", key.display()).into());
     }
     Ok(())
+}
+
+/// Split concatenated PEM output into the certificate and private-key blocks.
+fn split_cert_and_key(pem: &str) -> Result<(String, String), CliError> {
+    let mut cert = String::new();
+    let mut key = String::new();
+    let mut rest = pem;
+    while let Some(start) = rest.find("-----BEGIN ") {
+        let tail = &rest[start..];
+        let Some(end_marker) = tail.find("-----END ") else {
+            break;
+        };
+        let after = &tail[end_marker..];
+        let line_end = after.find('\n').map_or(after.len(), |i| i + 1);
+        let block = &tail[..end_marker + line_end];
+        let label = block
+            .strip_prefix("-----BEGIN ")
+            .and_then(|b| b.split_once("-----"))
+            .map_or("", |(l, _)| l);
+        if label == "CERTIFICATE" {
+            cert.push_str(block);
+        } else if label.ends_with("PRIVATE KEY") {
+            key.push_str(block);
+        }
+        rest = &tail[end_marker + line_end..];
+    }
+    if cert.is_empty() || key.is_empty() {
+        return Err("openssl output lacked a certificate or private key".into());
+    }
+    Ok((cert, key))
 }
 
 /// Arguments of `pqpn init client`.
@@ -520,6 +546,34 @@ pub fn authorize(args: &AuthorizeArgs) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_pem_separates_key_and_certificate() {
+        let pem = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n\
+                   -----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n";
+        let (cert, key) = split_cert_and_key(pem).unwrap();
+        assert!(cert.contains("BBBB") && !cert.contains("AAAA"));
+        assert!(key.contains("AAAA") && !key.contains("BBBB"));
+        assert!(
+            split_cert_and_key("-----BEGIN CERTIFICATE-----\nB\n-----END CERTIFICATE-----\n")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn self_signed_cert_never_follows_existing_key_path() {
+        let dir = std::env::temp_dir().join(format!("pqpn-ss-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        fs::write(&victim, "keep").unwrap();
+        let key = dir.join("key.pem");
+        std::os::unix::fs::symlink(&victim, &key).unwrap();
+        let res = self_signed_cert("localhost", &dir.join("cert.pem"), &key);
+        assert!(res.is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        assert!(!dir.join("cert.pem").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn authorize_appends_once_and_is_readable() {
