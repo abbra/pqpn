@@ -232,6 +232,11 @@ import_from_file(NMVpnEditorPlugin *plugin, const char *path, GError **error)
             g_autofree char *resolved = resolve_relative(raw, base_dir);
             if (resolved)
                 nm_setting_vpn_add_data_item(s_vpn, NM_PQPN_KEY_IDENTITY, resolved);
+        } else if (g_strcmp0(key, "client_cert") == 0) {
+            g_autofree char *raw = unquote_toml_scalar(val);
+            g_autofree char *resolved = resolve_relative(raw, base_dir);
+            if (resolved)
+                nm_setting_vpn_add_data_item(s_vpn, NM_PQPN_KEY_CLIENT_CERT, resolved);
         } else if (g_strcmp0(key, "ca_cert") == 0) {
             g_autofree char *raw = unquote_toml_scalar(val);
             g_autofree char *resolved = resolve_relative(raw, base_dir);
@@ -249,6 +254,24 @@ import_from_file(NMVpnEditorPlugin *plugin, const char *path, GError **error)
             g_autofree char *v = parse_toml_string_list(val);
             if (v && *v)
                 nm_setting_vpn_add_data_item(s_vpn, NM_PQPN_KEY_ROUTES, v);
+        } else if (g_strcmp0(key, "kuipa_bin") == 0) {
+            g_autofree char *v = unquote_toml_scalar(val);
+            if (*v)
+                nm_setting_vpn_add_data_item(s_vpn, NM_PQPN_KEY_KUIPA_BIN, v);
+        } else if (g_strcmp0(key, "kuipa_passphrase_file") == 0) {
+            g_autofree char *raw = unquote_toml_scalar(val);
+            g_autofree char *resolved = resolve_relative(raw, base_dir);
+            if (resolved)
+                nm_setting_vpn_add_data_item(s_vpn, NM_PQPN_KEY_KUIPA_PASSPHRASE_FILE, resolved);
+        } else if (g_strcmp0(key, "kuipa_passkey_pin_file") == 0) {
+            g_autofree char *raw = unquote_toml_scalar(val);
+            g_autofree char *resolved = resolve_relative(raw, base_dir);
+            if (resolved)
+                nm_setting_vpn_add_data_item(s_vpn, NM_PQPN_KEY_KUIPA_PASSKEY_PIN_FILE, resolved);
+        } else if (g_strcmp0(key, "kuipa_request") == 0) {
+            g_autofree char *v = unquote_toml_scalar(val);
+            if (*v)
+                nm_setting_vpn_add_data_item(s_vpn, NM_PQPN_KEY_KUIPA_REQUEST, v);
         }
     }
 
@@ -288,6 +311,8 @@ export_to_file(NMVpnEditorPlugin *plugin,
         g_string_append_printf(out, "server_peer_id = \"%s\"\n", v);
     if ((v = nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_IDENTITY)) && *v)
         g_string_append_printf(out, "identity = \"%s\"\n", v);
+    if ((v = nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_CLIENT_CERT)) && *v)
+        g_string_append_printf(out, "client_cert = \"%s\"\n", v);
     if ((v = nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_SNI)) && *v)
         g_string_append_printf(out, "sni = \"%s\"\n", v);
     if ((v = nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_CA_CERT)) && *v)
@@ -311,6 +336,14 @@ export_to_file(NMVpnEditorPlugin *plugin,
         }
         g_string_append(out, "]\n");
     }
+    if ((v = nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_KUIPA_BIN)) && *v)
+        g_string_append_printf(out, "kuipa_bin = \"%s\"\n", v);
+    if ((v = nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_KUIPA_PASSPHRASE_FILE)) && *v)
+        g_string_append_printf(out, "kuipa_passphrase_file = \"%s\"\n", v);
+    if ((v = nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_KUIPA_PASSKEY_PIN_FILE)) && *v)
+        g_string_append_printf(out, "kuipa_passkey_pin_file = \"%s\"\n", v);
+    if ((v = nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_KUIPA_REQUEST)) && *v)
+        g_string_append_printf(out, "kuipa_request = \"%s\"\n", v);
 
     gboolean ok = g_file_set_contents(path, out->str, (gssize)out->len, error);
     g_string_free(out, TRUE);

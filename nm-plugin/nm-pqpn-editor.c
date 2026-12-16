@@ -27,11 +27,18 @@ struct _PqpnEditor {
     GtkWidget *gateway_entry;
     GtkWidget *peer_id_entry;
     GtkWidget *identity_entry;
+    GtkWidget *client_cert_entry;
     GtkWidget *sni_entry;
     GtkWidget *ca_cert_entry;
     GtkWidget *suite_combo;
     GtkWidget *shards_spin;
     GtkWidget *routes_entry;
+    GtkWidget *kuipa_bin_entry;
+    GtkWidget *kuipa_passphrase_file_entry;
+    GtkWidget *kuipa_passkey_pin_file_entry;
+    GtkWidget *kuipa_request_entry;
+    GtkWidget *kuipa_ask_passphrase_check;
+    GtkWidget *kuipa_ask_passkey_pin_check;
 };
 
 static void pqpn_editor_iface_init(NMVpnEditorInterface *iface);
@@ -102,6 +109,36 @@ suite_combo_get(GtkWidget *w)
 #else
     return gtk_combo_box_get_active(GTK_COMBO_BOX(w)) == 1 ? "1024" : "768";
 #endif
+}
+
+static gboolean
+check_get_active(GtkWidget *w)
+{
+#ifdef PQPN_GTK4
+    return gtk_check_button_get_active(GTK_CHECK_BUTTON(w));
+#else
+    return gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(w));
+#endif
+}
+
+static void
+check_set_active(GtkWidget *w, gboolean active)
+{
+#ifdef PQPN_GTK4
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(w), active);
+#else
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w), active);
+#endif
+}
+
+static gboolean
+is_truthy(const char *val)
+{
+    if (!val)
+        return FALSE;
+    return g_strcmp0(val, "yes") == 0 ||
+           g_strcmp0(val, "true") == 0 ||
+           g_strcmp0(val, "1") == 0;
 }
 
 /* ── Validation & change notification ──────────────────────────────────── */
@@ -192,6 +229,25 @@ make_entry(PqpnEditor *self, const char *placeholder)
     return e;
 }
 
+static GtkWidget *
+make_check(PqpnEditor *self, const char *label)
+{
+    GtkWidget *c = gtk_check_button_new_with_label(label);
+    g_signal_connect(c, "toggled", G_CALLBACK(stuff_changed_cb), self);
+    return c;
+}
+
+static void
+add_section_header(GtkGrid *grid, int row, const char *title)
+{
+    GtkWidget *label = gtk_label_new(NULL);
+    g_autofree char *markup = g_markup_printf_escaped("<b>%s</b>", title);
+    gtk_label_set_markup(GTK_LABEL(label), markup);
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(label, 8);
+    gtk_grid_attach(grid, label, 0, row, 2, 1);
+}
+
 static void
 set_or_skip(NMSettingVpn *s_vpn, const char *key, const char *val)
 {
@@ -225,6 +281,7 @@ update_connection(NMVpnEditor *iface, NMConnection *connection, GError **error)
     set_or_skip(s_vpn, NM_PQPN_KEY_GATEWAY, entry_get_text(self->gateway_entry));
     set_or_skip(s_vpn, NM_PQPN_KEY_SERVER_PEER_ID, entry_get_text(self->peer_id_entry));
     set_or_skip(s_vpn, NM_PQPN_KEY_IDENTITY, entry_get_text(self->identity_entry));
+    set_or_skip(s_vpn, NM_PQPN_KEY_CLIENT_CERT, entry_get_text(self->client_cert_entry));
     set_or_skip(s_vpn, NM_PQPN_KEY_SNI, entry_get_text(self->sni_entry));
     set_or_skip(s_vpn, NM_PQPN_KEY_CA_CERT, entry_get_text(self->ca_cert_entry));
 
@@ -239,6 +296,14 @@ update_connection(NMVpnEditor *iface, NMConnection *connection, GError **error)
     }
 
     set_or_skip(s_vpn, NM_PQPN_KEY_ROUTES, entry_get_text(self->routes_entry));
+    set_or_skip(s_vpn, NM_PQPN_KEY_KUIPA_BIN, entry_get_text(self->kuipa_bin_entry));
+    set_or_skip(s_vpn, NM_PQPN_KEY_KUIPA_PASSPHRASE_FILE, entry_get_text(self->kuipa_passphrase_file_entry));
+    set_or_skip(s_vpn, NM_PQPN_KEY_KUIPA_PASSKEY_PIN_FILE, entry_get_text(self->kuipa_passkey_pin_file_entry));
+    set_or_skip(s_vpn, NM_PQPN_KEY_KUIPA_REQUEST, entry_get_text(self->kuipa_request_entry));
+    if (check_get_active(self->kuipa_ask_passphrase_check))
+        nm_setting_vpn_add_data_item(s_vpn, NM_PQPN_KEY_KUIPA_ASK_PASSPHRASE, "yes");
+    if (check_get_active(self->kuipa_ask_passkey_pin_check))
+        nm_setting_vpn_add_data_item(s_vpn, NM_PQPN_KEY_KUIPA_ASK_PASSKEY_PIN, "yes");
 
     nm_connection_add_setting(connection, NM_SETTING(s_vpn));
     return TRUE;
@@ -286,12 +351,19 @@ init_ui(PqpnEditor *self, NMConnection *connection)
     self->gateway_entry = make_entry(self, "vpn.example.com:8444");
     self->peer_id_entry = make_entry(self, "64-hex SHA-256 gateway PeerId");
     self->identity_entry = make_entry(self, "/home/user/.config/pqpn/client/identity.json");
+    self->client_cert_entry = make_entry(self, "optional ML-DSA X.509 client certificate chain PEM");
     self->sni_entry = make_entry(self, "optional (defaults to gateway host)");
     self->ca_cert_entry = make_entry(self, "optional PEM CA bundle");
     self->suite_combo = make_suite_combo();
     self->shards_spin = gtk_spin_button_new_with_range(1, 16, 1);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(self->shards_spin), 1);
     self->routes_entry = make_entry(self, "10.100.0.0/16, 192.168.50.0/24 (optional)");
+    self->kuipa_bin_entry = make_entry(self, "kuipa (optional binary override)");
+    self->kuipa_passphrase_file_entry = make_entry(self, "optional passphrase file for sealed identity");
+    self->kuipa_passkey_pin_file_entry = make_entry(self, "optional FIDO2 passkey PIN file");
+    self->kuipa_request_entry = make_entry(self, "optional kuipa seal request label");
+    self->kuipa_ask_passphrase_check = make_check(self, "Prompt for kuipa passphrase on connect");
+    self->kuipa_ask_passkey_pin_check = make_check(self, "Prompt for FIDO2 passkey PIN on connect");
 
 #ifdef PQPN_GTK4
     g_signal_connect(self->suite_combo, "notify::selected", G_CALLBACK(dropdown_changed_cb), self);
@@ -305,11 +377,20 @@ init_ui(PqpnEditor *self, NMConnection *connection)
     add_row(GTK_GRID(grid), row++, "Gateway (host:port):", self->gateway_entry);
     add_row(GTK_GRID(grid), row++, "Gateway Peer ID:", self->peer_id_entry);
     add_row(GTK_GRID(grid), row++, "Identity Key:", self->identity_entry);
+    add_row(GTK_GRID(grid), row++, "Client Certificate:", self->client_cert_entry);
     add_row(GTK_GRID(grid), row++, "TLS SNI:", self->sni_entry);
     add_row(GTK_GRID(grid), row++, "CA Certificate:", self->ca_cert_entry);
     add_row(GTK_GRID(grid), row++, "Cipher Suite:", self->suite_combo);
     add_row(GTK_GRID(grid), row++, "Parallel Shards:", self->shards_spin);
     add_row(GTK_GRID(grid), row++, "Extra Routes:", self->routes_entry);
+
+    add_section_header(GTK_GRID(grid), row++, "FreeIPA & kuipa");
+    add_row(GTK_GRID(grid), row++, "kuipa Binary:", self->kuipa_bin_entry);
+    add_row(GTK_GRID(grid), row++, "Passphrase File:", self->kuipa_passphrase_file_entry);
+    add_row(GTK_GRID(grid), row++, "Passkey PIN File:", self->kuipa_passkey_pin_file_entry);
+    add_row(GTK_GRID(grid), row++, "Seal Request:", self->kuipa_request_entry);
+    gtk_grid_attach(GTK_GRID(grid), self->kuipa_ask_passphrase_check, 1, row++, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), self->kuipa_ask_passkey_pin_check, 1, row++, 1, 1);
 
     /* Populate existing settings if editing an existing connection. */
     NMSettingVpn *s_vpn = connection ? nm_connection_get_setting_vpn(connection) : NULL;
@@ -318,6 +399,7 @@ init_ui(PqpnEditor *self, NMConnection *connection)
         entry_set_text(self->gateway_entry, nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_GATEWAY));
         entry_set_text(self->peer_id_entry, nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_SERVER_PEER_ID));
         entry_set_text(self->identity_entry, nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_IDENTITY));
+        entry_set_text(self->client_cert_entry, nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_CLIENT_CERT));
         entry_set_text(self->sni_entry, nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_SNI));
         entry_set_text(self->ca_cert_entry, nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_CA_CERT));
         suite_combo_set(self->suite_combo, nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_SUITE));
@@ -328,6 +410,14 @@ init_ui(PqpnEditor *self, NMConnection *connection)
                 gtk_spin_button_set_value(GTK_SPIN_BUTTON(self->shards_spin), n);
         }
         entry_set_text(self->routes_entry, nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_ROUTES));
+        entry_set_text(self->kuipa_bin_entry, nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_KUIPA_BIN));
+        entry_set_text(self->kuipa_passphrase_file_entry, nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_KUIPA_PASSPHRASE_FILE));
+        entry_set_text(self->kuipa_passkey_pin_file_entry, nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_KUIPA_PASSKEY_PIN_FILE));
+        entry_set_text(self->kuipa_request_entry, nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_KUIPA_REQUEST));
+        check_set_active(self->kuipa_ask_passphrase_check,
+                         is_truthy(nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_KUIPA_ASK_PASSPHRASE)));
+        check_set_active(self->kuipa_ask_passkey_pin_check,
+                         is_truthy(nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_KUIPA_ASK_PASSKEY_PIN)));
     }
 
 #ifndef PQPN_GTK4

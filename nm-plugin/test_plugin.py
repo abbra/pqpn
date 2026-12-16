@@ -42,14 +42,19 @@ class NmPluginTests(unittest.TestCase):
             src = tmp_dir / "office.toml"
             src.write_text(
                 f"""# PQPN client profile
-server = "vpn.example.test:8443"
+server = "vpn.example.test:8444"
 sni = "vpn.example.test"
 server_peer_id = "{peer_id}"
 identity = "office/identity.json"
+client_cert = "office/client.pem"
 ca_cert = "ca.pem"
 suite = 1024
 shards = 4
 routes = ["10.100.0.0/16", "192.168.50.0/24"]
+kuipa_bin = "/usr/bin/kuipa"
+kuipa_passphrase_file = "office/pass.txt"
+kuipa_passkey_pin_file = "office/pin.txt"
+kuipa_request = "pqpn:vpn.example.test"
 """,
                 encoding="utf-8",
             )
@@ -63,11 +68,14 @@ routes = ["10.100.0.0/16", "192.168.50.0/24"]
             self.assertEqual(
                 s_vpn.get_service_type(), "org.freedesktop.NetworkManager.pqpn"
             )
-            self.assertEqual(s_vpn.get_data_item("gateway"), "vpn.example.test:8443")
+            self.assertEqual(s_vpn.get_data_item("gateway"), "vpn.example.test:8444")
             self.assertEqual(s_vpn.get_data_item("sni"), "vpn.example.test")
             self.assertEqual(s_vpn.get_data_item("server-peer-id"), peer_id)
             self.assertEqual(
                 s_vpn.get_data_item("identity"), str(tmp_dir / "office/identity.json")
+            )
+            self.assertEqual(
+                s_vpn.get_data_item("client-cert"), str(tmp_dir / "office/client.pem")
             )
             self.assertEqual(s_vpn.get_data_item("ca-cert"), str(tmp_dir / "ca.pem"))
             self.assertEqual(s_vpn.get_data_item("suite"), "1024")
@@ -75,16 +83,37 @@ routes = ["10.100.0.0/16", "192.168.50.0/24"]
             self.assertEqual(
                 s_vpn.get_data_item("routes"), "10.100.0.0/16,192.168.50.0/24"
             )
+            self.assertEqual(s_vpn.get_data_item("kuipa-bin"), "/usr/bin/kuipa")
+            self.assertEqual(
+                s_vpn.get_data_item("kuipa-passphrase-file"),
+                str(tmp_dir / "office/pass.txt"),
+            )
+            self.assertEqual(
+                s_vpn.get_data_item("kuipa-passkey-pin-file"),
+                str(tmp_dir / "office/pin.txt"),
+            )
+            self.assertEqual(
+                s_vpn.get_data_item("kuipa-request"), "pqpn:vpn.example.test"
+            )
 
             # Export back to TOML and parse with stdlib tomllib.
             dst = tmp_dir / "exported.toml"
             self.assertTrue(self.plugin.export(str(dst), con))
             parsed = tomllib.loads(dst.read_text(encoding="utf-8"))
-            self.assertEqual(parsed["server"], "vpn.example.test:8443")
+            self.assertEqual(parsed["server"], "vpn.example.test:8444")
             self.assertEqual(parsed["server_peer_id"], peer_id)
+            self.assertEqual(parsed["client_cert"], str(tmp_dir / "office/client.pem"))
             self.assertEqual(parsed["suite"], 1024)
             self.assertEqual(parsed["shards"], 4)
             self.assertEqual(parsed["routes"], ["10.100.0.0/16", "192.168.50.0/24"])
+            self.assertEqual(parsed["kuipa_bin"], "/usr/bin/kuipa")
+            self.assertEqual(
+                parsed["kuipa_passphrase_file"], str(tmp_dir / "office/pass.txt")
+            )
+            self.assertEqual(
+                parsed["kuipa_passkey_pin_file"], str(tmp_dir / "office/pin.txt")
+            )
+            self.assertEqual(parsed["kuipa_request"], "pqpn:vpn.example.test")
 
             # Suggested filename matches connection id.
             self.assertEqual(self.plugin.get_suggested_filename(con), "pqpn-office.toml")
@@ -100,15 +129,16 @@ routes = ["10.100.0.0/16", "192.168.50.0/24"]
 def test_editor_widget_gtk(version: str) -> None:
     """Instantiate the real GTK4 or GTK3 NMVpnEditor widget and update a connection."""
     gi.require_version("Gtk", version)
-    from gi.repository import Gtk
+    gi.require_version("Gdk", version)
+    from gi.repository import Gdk, Gtk
 
     if version == "4.0":
-        if not Gtk.init_check():
+        if not Gtk.init_check() or Gdk.Display.get_default() is None:
             print(f"SKIP GTK {version} widget test (no display)")
             return
     else:
         ok, _ = Gtk.init_check(sys.argv)
-        if not ok:
+        if not ok or Gdk.Display.get_default() is None:
             print(f"SKIP GTK {version} widget test (no display)")
             return
 
@@ -123,11 +153,18 @@ def test_editor_widget_gtk(version: str) -> None:
 
     s_vpn = NM.SettingVpn.new()
     s_vpn.set_property("service-type", "org.freedesktop.NetworkManager.pqpn")
-    s_vpn.add_data_item("gateway", "vpn.example.test:8443")
+    s_vpn.add_data_item("gateway", "vpn.example.test:8444")
     s_vpn.add_data_item("server-peer-id", "cd" * 32)
     s_vpn.add_data_item("identity", "/tmp/identity.json")
+    s_vpn.add_data_item("client-cert", "/tmp/client.pem")
     s_vpn.add_data_item("shards", "4")
     s_vpn.add_data_item("suite", "1024")
+    s_vpn.add_data_item("kuipa-bin", "/usr/bin/kuipa")
+    s_vpn.add_data_item("kuipa-passphrase-file", "/tmp/pass.txt")
+    s_vpn.add_data_item("kuipa-passkey-pin-file", "/tmp/pin.txt")
+    s_vpn.add_data_item("kuipa-request", "pqpn:test")
+    s_vpn.add_data_item("kuipa-ask-passphrase", "yes")
+    s_vpn.add_data_item("kuipa-ask-passkey-pin", "yes")
     con.add_setting(s_vpn)
 
     editor = plugin.get_editor(con)
@@ -139,11 +176,18 @@ def test_editor_widget_gtk(version: str) -> None:
     out_con = NM.SimpleConnection.new()
     assert editor.update_connection(out_con)
     out_vpn = out_con.get_setting_vpn()
-    assert out_vpn.get_data_item("gateway") == "vpn.example.test:8443"
+    assert out_vpn.get_data_item("gateway") == "vpn.example.test:8444"
     assert out_vpn.get_data_item("server-peer-id") == "cd" * 32
     assert out_vpn.get_data_item("identity") == "/tmp/identity.json"
+    assert out_vpn.get_data_item("client-cert") == "/tmp/client.pem"
     assert out_vpn.get_data_item("shards") == "4"
     assert out_vpn.get_data_item("suite") == "1024"
+    assert out_vpn.get_data_item("kuipa-bin") == "/usr/bin/kuipa"
+    assert out_vpn.get_data_item("kuipa-passphrase-file") == "/tmp/pass.txt"
+    assert out_vpn.get_data_item("kuipa-passkey-pin-file") == "/tmp/pin.txt"
+    assert out_vpn.get_data_item("kuipa-request") == "pqpn:test"
+    assert out_vpn.get_data_item("kuipa-ask-passphrase") == "yes"
+    assert out_vpn.get_data_item("kuipa-ask-passkey-pin") == "yes"
     print(f"GTK {version} NMVpnEditor widget + update_connection OK")
 
 
