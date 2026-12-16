@@ -120,13 +120,6 @@ impl RunAs {
             .env_remove("XDG_DATA_HOME")
             .env_remove("KUIPA_USER_DIR")
             .env_remove("KUIPA_RUNTIME_DIR");
-        let bus = runtime.join("bus");
-        if bus.exists() {
-            cmd.env(
-                "DBUS_SESSION_BUS_ADDRESS",
-                format!("unix:path={}", bus.display()),
-            );
-        }
     }
 
     #[cfg(not(target_os = "linux"))]
