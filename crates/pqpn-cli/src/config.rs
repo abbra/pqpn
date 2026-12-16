@@ -97,6 +97,18 @@ pub struct KuipaServerFile {
     pub rate_limit_per_min: Option<u32>,
     /// Validity window in seconds for a fresh unlock on a connection (default `60`).
     pub fresh_unlock_ttl_secs: Option<u64>,
+    /// Allow dynamic admission without `authorized_peers` for fresh `200 OK`
+    /// unlocks belonging to these 16-byte `kuipa` `SealId`s (32 hex chars or UUID).
+    pub allow_seals: Vec<String>,
+    /// Allow dynamic admission for fresh `200 OK` unlocks whose principal
+    /// belongs to one of these Kerberos realms (e.g. `["IPA.TEST"]`).
+    pub allow_realms: Vec<String>,
+    /// Require a registered `kuipa` `device_id` in `IPEQ` for dynamic admission
+    /// (default `true`).
+    pub require_device: Option<bool>,
+    /// Minimum `IPEQ` version for dynamic admission (`1` = device/ticket,
+    /// `2` = approval release, `3` = passkey; default `1`).
+    pub min_ipeq_version: Option<u8>,
 }
 
 /// Contents of `server.toml`. Unknown keys are rejected to catch typos.
@@ -133,6 +145,15 @@ pub struct ServerFile {
     pub allow_cidrs: Vec<IpNet>,
     /// Optional pre-auth `kuipa` recovery relay configuration.
     pub kuipa: Option<KuipaServerFile>,
+    /// Optional PEM CA bundle (e.g. `/etc/ipa/ca.crt`) for zero-restart
+    /// ML-DSA X.509 client certificate authorization.
+    pub client_ca: Option<PathBuf>,
+    /// Optional DNS SAN / CN suffix allowlist for `client_ca` certificates
+    /// (e.g. `[".ipa.test"]`).
+    pub allowed_san_suffixes: Vec<String>,
+    /// When `kuipa` fresh unlock is enabled alongside `client_ca`, require the
+    /// unlocked Kerberos principal to match the certificate's SAN/CN.
+    pub require_cert_kuipa_match: bool,
 }
 
 /// Contents of a client profile (`client.toml`, `<name>.toml`).
@@ -145,8 +166,10 @@ pub struct ClientFile {
     pub sni: Option<String>,
     /// Pinned gateway peer ID.
     pub server_peer_id: Option<String>,
-    /// Client ML-DSA identity key file.
+    /// Client ML-DSA identity key file (JSON seed or PKCS#8 PEM).
     pub identity: Option<PathBuf>,
+    /// Optional PEM X.509 client certificate chain (e.g. `FreeIPA` ML-DSA-65 cert).
+    pub client_cert: Option<PathBuf>,
     /// CA bundle verifying the gateway's TLS certificate.
     pub ca_cert: Option<PathBuf>,
     /// `"768"` or `"1024"`.
@@ -196,6 +219,7 @@ impl Rebase for ServerFile {
             &mut self.tls_cert,
             &mut self.tls_key,
             &mut self.allow_peers_file,
+            &mut self.client_ca,
         ] {
             rebase_opt(p, base);
         }
@@ -208,10 +232,31 @@ impl Rebase for ServerFile {
 impl Rebase for ClientFile {
     fn rebase(&mut self, base: &Path) {
         rebase_opt(&mut self.identity, base);
+        rebase_opt(&mut self.client_cert, base);
         rebase_opt(&mut self.ca_cert, base);
         rebase_opt(&mut self.kuipa_passphrase_file, base);
         rebase_opt(&mut self.kuipa_passkey_pin_file, base);
     }
+}
+
+/// Parse a 16-byte `kuipa` `SealId` encoded as 32 hex digits (dashes ignored).
+pub fn parse_seal_id(raw: &str) -> Result<[u8; 16], CliError> {
+    let hex: String = raw
+        .trim()
+        .chars()
+        .filter(|c| *c != '-')
+        .collect();
+    if hex.len() != 32 {
+        return Err(format!("invalid kuipa seal_id `{raw}`: expected 32 hex characters").into());
+    }
+    let mut out = [0u8; 16];
+    for (i, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let s = std::str::from_utf8(chunk)
+            .map_err(|_| format!("invalid kuipa seal_id `{raw}`"))?;
+        out[i] = u8::from_str_radix(s, 16)
+            .map_err(|_| format!("invalid kuipa seal_id `{raw}`"))?;
+    }
+    Ok(out)
 }
 
 /// Parse and rebase a config file.

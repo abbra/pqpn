@@ -18,11 +18,11 @@ use std::time::Duration;
 use clap::{CommandFactory, Parser, Subcommand};
 use config::{CliError, Report, SuiteArg};
 use kuipa_shim::KuipaClientOptions;
-use pqpn_crypto::{CipherSuite, IdentityKeyPair, KemKeyPair, PeerId};
+use pqpn_crypto::{CipherSuite, IdentityKeyPair, KemKeyPair, PeerId, pem_certs_to_der};
 use pqpn_proto::{AclRule, DestinationAcl, IpNet, RouteAction, SplitTunnelPolicy};
 use pqpn_transport::{
-    Gateway, GatewayConfig, H2Connection, IpPool, KuipaRelayConfig, PeerAllowlist, ProxyServer,
-    TlsCertPolicy, Tunnel,
+    ClientCertPolicy, Gateway, GatewayConfig, H2Connection, IpPool, KuipaRelayConfig,
+    PeerAllowlist, ProxyServer, TlsCertPolicy, Tunnel,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -142,23 +142,61 @@ struct ServerArgs {
     /// CIDR destinations to allow on gateway egress (overrides default denies).
     #[arg(long = "allow-cidr")]
     allow_cidrs: Vec<IpNet>,
+    #[command(flatten)]
+    kuipa: KuipaServerArgs,
+    #[command(flatten)]
+    client_cert: ClientCertArgs,
+}
+
+/// `kuipa` relay and dynamic admission CLI flags for `pqpn server`.
+#[derive(Debug, clap::Args)]
+struct KuipaServerArgs {
     /// Allowlisted `kuipa` server relay entry (`NAME=URL`, e.g.
     /// `ipa1.corp.example=https://ipa1.corp.example/ipa/ku/` or `unix:/run/kuipad/kuipad.sock`).
     #[arg(long = "kuipa-server", value_name = "NAME=URL")]
-    kuipa_servers: Vec<String>,
+    servers: Vec<String>,
     /// Optional PEM CA bundle for verifying upstream `https://` `kuipad` servers.
-    #[arg(long)]
-    kuipa_ca_cert: Option<PathBuf>,
+    #[arg(long = "kuipa-ca-cert")]
+    ca_cert: Option<PathBuf>,
     /// Require a fresh `200 OK` `kuipa` seal recovery on the same HTTPS/2
     /// connection before admitting a peer to `/pqpn/v1/tunnel`.
-    #[arg(long)]
-    kuipa_require_fresh_unlock: bool,
+    #[arg(long = "kuipa-require-fresh-unlock")]
+    require_fresh_unlock: bool,
     /// Per-client-IP request limit per minute for the `kuipa` relay [default: 30].
-    #[arg(long)]
-    kuipa_rate_limit: Option<u32>,
+    #[arg(long = "kuipa-rate-limit")]
+    rate_limit: Option<u32>,
     /// Validity window in seconds for a fresh `kuipa` unlock [default: 60].
+    #[arg(long = "kuipa-fresh-ttl")]
+    fresh_ttl: Option<u64>,
+    /// Allow dynamic admission for fresh `kuipa` unlocks matching this 16-byte
+    /// `SealId` (32 hex chars or UUID; repeatable).
+    #[arg(long = "kuipa-allow-seal")]
+    allow_seals: Vec<String>,
+    /// Allow dynamic admission for fresh `kuipa` unlocks whose principal
+    /// belongs to this Kerberos realm (e.g. `IPA.TEST`; repeatable).
+    #[arg(long = "kuipa-allow-realm")]
+    allow_realms: Vec<String>,
+    /// Do not require a registered `device_id` in `IPEQ` for dynamic admission.
+    #[arg(long = "kuipa-no-require-device")]
+    no_require_device: bool,
+    /// Minimum `IPEQ` version for dynamic admission (`1`, `2` = approval, `3` = passkey).
+    #[arg(long = "kuipa-min-version")]
+    min_version: Option<u8>,
+}
+
+/// X.509 ML-DSA client certificate authorization flags for `pqpn server`.
+#[derive(Debug, clap::Args)]
+struct ClientCertArgs {
+    /// PEM CA bundle (e.g. `/etc/ipa/ca.crt`) for automatic ML-DSA X.509 client
+    /// certificate authorization.
     #[arg(long)]
-    kuipa_fresh_ttl: Option<u64>,
+    client_ca: Option<PathBuf>,
+    /// Allowed DNS SAN / CN suffix for `--client-ca` certs (e.g. `.ipa.test`; repeatable).
+    #[arg(long = "allow-san-suffix")]
+    allowed_san_suffixes: Vec<String>,
+    /// Require the `kuipa`-unlocked principal to match the verified client certificate.
+    #[arg(long)]
+    require_cert_kuipa_match: bool,
 }
 
 /// Client options. Anything not given here is read from the profile
@@ -182,9 +220,12 @@ struct ConnectArgs {
     /// Pinned gateway ML-DSA `PeerId`.
     #[arg(long)]
     server_peer_id: Option<PeerId>,
-    /// Path to client ML-DSA `identity.json` (or `kuipa`-sealed `identity.json.sealed`).
+    /// Path to client ML-DSA `identity.json` (or PKCS#8 PEM key, or `.sealed`).
     #[arg(long)]
     identity: Option<PathBuf>,
+    /// Optional PEM X.509 client certificate chain (e.g. `FreeIPA` ML-DSA-65 cert).
+    #[arg(long)]
+    client_cert: Option<PathBuf>,
     /// Path or name of the `kuipa` CLI binary when unlocking a `.sealed` identity [default: kuipa].
     #[arg(long)]
     kuipa_bin: Option<String>,
@@ -238,6 +279,8 @@ struct ServerSettings {
     tls_cert: PathBuf,
     tls_key: PathBuf,
     allow_peers: Vec<PeerId>,
+    static_allow_peers: Vec<PeerId>,
+    allow_peers_file: Option<PathBuf>,
     allow_any: bool,
     subnet: IpNet,
     push_routes: Vec<IpNet>,
@@ -246,6 +289,7 @@ struct ServerSettings {
     deny_cidrs: Vec<IpNet>,
     allow_cidrs: Vec<IpNet>,
     kuipa_relay: Option<KuipaRelayConfig>,
+    client_cert: Option<ClientCertPolicy>,
 }
 
 /// Fully resolved client settings.
@@ -254,6 +298,7 @@ struct ConnectSettings {
     sni: String,
     server_peer_id: PeerId,
     identity: PathBuf,
+    client_cert: Option<PathBuf>,
     ca_cert: Option<PathBuf>,
     proxy_listen: String,
     suite: SuiteArg,
@@ -290,6 +335,8 @@ fn require_file(label: &str, path: &Path) -> Result<(), CliError> {
 
 struct ResolvedPeers {
     allow_peers: Vec<PeerId>,
+    static_allow_peers: Vec<PeerId>,
+    allow_peers_file: Option<PathBuf>,
     peer_principals: HashMap<PeerId, String>,
     allow_any: bool,
 }
@@ -297,18 +344,21 @@ struct ResolvedPeers {
 fn resolve_server_peers(
     args: &ServerArgs,
     file: &config::ServerFile,
+    has_dynamic_auth: bool,
     report: &mut Report,
 ) -> Result<ResolvedPeers, CliError> {
-    let mut allow_peers = Vec::new();
+    let mut static_peers = Vec::new();
     let mut peer_principals: HashMap<PeerId, String> = HashMap::new();
     for text in &file.allow_peers {
-        allow_peers.push(config::parse_peer(text, "allow_peers")?);
+        static_peers.push(config::parse_peer(text, "allow_peers")?);
     }
+    let static_allow_peers = config::merge_lists(&static_peers, &args.allow_peers);
+    let mut allow_peers = static_allow_peers.clone();
     let peers_file = args
         .allow_peers_file
-        .as_ref()
-        .or(file.allow_peers_file.as_ref());
-    if let Some(f) = peers_file {
+        .clone()
+        .or_else(|| file.allow_peers_file.clone());
+    if let Some(f) = &peers_file {
         for entry in config::read_peers_file_entries(f)? {
             allow_peers.push(entry.peer_id);
             if let Some(principal) = entry.principal {
@@ -316,7 +366,7 @@ fn resolve_server_peers(
             }
         }
     }
-    let allow_peers = config::merge_lists(&allow_peers, &args.allow_peers);
+    let allow_peers = config::merge_lists(&allow_peers, &[]);
     let allow_any = args.allow_any || file.allow_any;
     report.line(
         "authorized peers",
@@ -327,55 +377,78 @@ fn resolve_server_peers(
         },
         if args.allow_any { "flag" } else { "config" },
     );
-    if !allow_any && allow_peers.is_empty() {
+    if !allow_any && allow_peers.is_empty() && !has_dynamic_auth {
         eprintln!(
             "warning: no authorized peers configured; nobody can connect. Use \
-             `pqpn authorize <PEER_ID>` (or allow_peers / allow_peers_file)."
+             `pqpn authorize <PEER_ID>` (or client_ca / kuipa allow_seals / allow_realms)."
         );
     }
     Ok(ResolvedPeers {
         allow_peers,
+        static_allow_peers,
+        allow_peers_file: peers_file,
         peer_principals,
         allow_any,
     })
 }
 
 fn resolve_kuipa_relay(
-    args: &ServerArgs,
+    args: &KuipaServerArgs,
     kuipa_file: config::KuipaServerFile,
     peer_principals: HashMap<PeerId, String>,
     report: &mut Report,
 ) -> Result<Option<KuipaRelayConfig>, CliError> {
     let mut kuipa_servers = kuipa_file.servers;
-    for raw in &args.kuipa_servers {
+    for raw in &args.servers {
         let (name, url) = raw
             .split_once('=')
             .ok_or_else(|| format!("--kuipa-server `{raw}` must have the form NAME=URL"))?;
         kuipa_servers.insert(name.trim().to_owned(), url.trim().to_owned());
     }
-    let kuipa_ca = args.kuipa_ca_cert.clone().or(kuipa_file.ca_cert);
+    let kuipa_ca = args.ca_cert.clone().or(kuipa_file.ca_cert);
     if let Some(ca) = &kuipa_ca {
         require_file("kuipa.ca_cert", ca)?;
     }
-    let require_fresh = args.kuipa_require_fresh_unlock || kuipa_file.require_fresh_unlock;
-    if kuipa_servers.is_empty() && !require_fresh && peer_principals.is_empty() {
+    let require_fresh = args.require_fresh_unlock || kuipa_file.require_fresh_unlock;
+    let raw_seals = config::merge_lists(&kuipa_file.allow_seals, &args.allow_seals);
+    let mut allow_seals = Vec::with_capacity(raw_seals.len());
+    for s in &raw_seals {
+        allow_seals.push(config::parse_seal_id(s)?);
+    }
+    let allow_realms = config::merge_lists(&kuipa_file.allow_realms, &args.allow_realms);
+    if kuipa_servers.is_empty()
+        && !require_fresh
+        && peer_principals.is_empty()
+        && allow_seals.is_empty()
+        && allow_realms.is_empty()
+    {
         return Ok(None);
     }
     let rate_limit = args
-        .kuipa_rate_limit
+        .rate_limit
         .or(kuipa_file.rate_limit_per_min)
         .unwrap_or(30);
     let ttl_secs = args
-        .kuipa_fresh_ttl
+        .fresh_ttl
         .or(kuipa_file.fresh_unlock_ttl_secs)
         .unwrap_or(60);
-    let ca_cert_pem = kuipa_ca.as_deref().map(fs::read).transpose()?;
+    let require_device = !args.no_require_device && kuipa_file.require_device.unwrap_or(true);
+    let min_ipeq_version = args
+        .min_version
+        .or(kuipa_file.min_ipeq_version)
+        .unwrap_or(1);
+    let ca_cert_pem = kuipa_ca
+        .as_deref()
+        .map(|p| fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display())))
+        .transpose()?;
     report.line(
         "kuipa_relay",
         format!(
-            "{} server(s), fresh_unlock={require_fresh}, bound_peers={}",
+            "{} server(s), fresh_unlock={require_fresh}, bound_peers={}, allow_seals={}, allow_realms={}",
             kuipa_servers.len(),
-            peer_principals.len()
+            peer_principals.len(),
+            allow_seals.len(),
+            allow_realms.len()
         ),
         "config+flag",
     );
@@ -386,7 +459,49 @@ fn resolve_kuipa_relay(
         fresh_unlock_ttl: Duration::from_secs(ttl_secs),
         require_fresh_unlock: require_fresh,
         peer_principals,
+        allow_seals,
+        allow_realms,
+        require_device,
+        min_ipeq_version,
         ..KuipaRelayConfig::default()
+    }))
+}
+
+fn resolve_client_cert_policy(
+    args: &ClientCertArgs,
+    file: &config::ServerFile,
+    report: &mut Report,
+) -> Result<Option<ClientCertPolicy>, CliError> {
+    let Some(ca_path) = args.client_ca.as_ref().or(file.client_ca.as_ref()) else {
+        return Ok(None);
+    };
+    require_file("client_ca", ca_path)?;
+    let ca_pem =
+        fs::read(ca_path).map_err(|e| format!("cannot read {}: {e}", ca_path.display()))?;
+    let allowed_san_suffixes =
+        config::merge_lists(&file.allowed_san_suffixes, &args.allowed_san_suffixes);
+    let require_kuipa_match = args.require_cert_kuipa_match || file.require_cert_kuipa_match;
+    report.line(
+        "client_ca",
+        format!(
+            "{} (san_suffixes={}, kuipa_match={require_kuipa_match})",
+            ca_path.display(),
+            if allowed_san_suffixes.is_empty() {
+                "any".to_owned()
+            } else {
+                allowed_san_suffixes.join(",")
+            }
+        ),
+        if args.client_ca.is_some() {
+            "flag"
+        } else {
+            "config"
+        },
+    );
+    Ok(Some(ClientCertPolicy {
+        ca_pem,
+        allowed_san_suffixes,
+        require_kuipa_match,
     }))
 }
 
@@ -438,7 +553,14 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
     }
     report.line("mtu", mtu, o);
 
-    let peers = resolve_server_peers(args, &file, &mut report)?;
+    let client_cert = resolve_client_cert_policy(&args.client_cert, &file, &mut report)?;
+    let has_dynamic_auth = client_cert.is_some()
+        || !args.kuipa.allow_seals.is_empty()
+        || !args.kuipa.allow_realms.is_empty()
+        || file.kuipa.as_ref().is_some_and(|k| {
+            !k.allow_seals.is_empty() || !k.allow_realms.is_empty()
+        });
+    let peers = resolve_server_peers(args, &file, has_dynamic_auth, &mut report)?;
     let push_routes = config::merge_lists(&file.push_routes, &args.push_routes);
     let dns_servers = config::merge_lists(&file.dns, &args.dns_servers);
     let deny_cidrs = config::merge_lists(&file.deny_cidrs, &args.deny_cidrs);
@@ -447,7 +569,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
     report.line("dns", format!("{dns_servers:?}"), "config+flag");
 
     let kuipa_relay = resolve_kuipa_relay(
-        args,
+        &args.kuipa,
         file.kuipa.unwrap_or_default(),
         peers.peer_principals,
         &mut report,
@@ -461,6 +583,8 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             tls_cert,
             tls_key,
             allow_peers: peers.allow_peers,
+            static_allow_peers: peers.static_allow_peers,
+            allow_peers_file: peers.allow_peers_file,
             allow_any: peers.allow_any,
             subnet,
             push_routes,
@@ -469,6 +593,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             deny_cidrs,
             allow_cidrs,
             kuipa_relay,
+            client_cert,
         },
         report,
     ))
@@ -626,6 +751,20 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
     require_file("identity", &identity)?;
     report.line("identity", identity.display(), o);
 
+    let client_cert = args.client_cert.clone().or_else(|| file.client_cert.clone());
+    if let Some(cert) = &client_cert {
+        require_file("client_cert", cert)?;
+        report.line(
+            "client_cert",
+            cert.display(),
+            if args.client_cert.is_some() {
+                "flag"
+            } else {
+                "config"
+            },
+        );
+    }
+
     let ca_cert = args.ca_cert.clone().or_else(|| file.ca_cert.clone());
     if let Some(ca) = &ca_cert {
         require_file("ca_cert", ca)?;
@@ -660,6 +799,7 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
             sni,
             server_peer_id,
             identity,
+            client_cert,
             ca_cert,
             proxy_listen: mode.proxy_listen,
             suite,
@@ -695,7 +835,7 @@ fn read_secret_file(path: &Path) -> Result<Vec<u8>, CliError> {
 }
 
 async fn run_server(args: ServerSettings) -> Result<(), CliError> {
-    let id = IdentityKeyPair::from_seed_json(&read_secret_file(&args.identity)?)?;
+    let id = IdentityKeyPair::from_key_bytes(&read_secret_file(&args.identity)?)?;
     let kem = KemKeyPair::from_seed_json(&read_secret_file(&args.kem)?)?;
     let cert_pem = fs::read(&args.tls_cert)
         .map_err(|e| format!("cannot read {}: {e}", args.tls_cert.display()))?;
@@ -711,7 +851,7 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         PeerAllowlist::AllowAny
     } else {
         let set: HashSet<PeerId> = args.allow_peers.into_iter().collect();
-        PeerAllowlist::AllowSet(set)
+        PeerAllowlist::Dynamic(Arc::new(std::sync::RwLock::new(set)))
     };
 
     let mut acl = DestinationAcl::default_secure();
@@ -743,9 +883,15 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         acl,
         mtu: args.mtu,
         kuipa_relay: args.kuipa_relay,
+        client_cert: args.client_cert,
     };
 
     let gateway = Arc::new(Gateway::try_with_config(id, kem, allowlist, gw_cfg)?);
+    if !args.allow_any
+        && let Some(peers_file) = args.allow_peers_file
+    {
+        spawn_peers_reloader(Arc::clone(&gateway), peers_file, args.static_allow_peers);
+    }
     println!(
         "PQPN gateway PeerId: {} (subnet {})",
         gateway.peer_id(),
@@ -755,6 +901,78 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         .serve_https(&args.listen, &cert_pem, &key_pem)
         .await?;
     Ok(())
+}
+
+/// Reload `allow_peers_file` into the running gateway on `SIGHUP` (e.g.
+/// `systemctl reload pqpn-server.service`) or whenever the file's mtime changes.
+fn spawn_peers_reloader(
+    gateway: Arc<Gateway>,
+    peers_file: PathBuf,
+    static_peers: Vec<PeerId>,
+) {
+    tokio::spawn(async move {
+        let mut last_mtime = fs::metadata(&peers_file).and_then(|m| m.modified()).ok();
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        interval.tick().await;
+        #[cfg(unix)]
+        let mut sighup =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+
+        loop {
+            let forced = {
+                #[cfg(unix)]
+                {
+                    if let Some(sig) = sighup.as_mut() {
+                        tokio::select! {
+                            _ = sig.recv() => true,
+                            _ = interval.tick() => false,
+                        }
+                    } else {
+                        interval.tick().await;
+                        false
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    interval.tick().await;
+                    false
+                }
+            };
+            let current_mtime = fs::metadata(&peers_file).and_then(|m| m.modified()).ok();
+            if !forced && current_mtime == last_mtime {
+                continue;
+            }
+            last_mtime = current_mtime;
+            match config::read_peers_file_entries(&peers_file) {
+                Ok(entries) => {
+                    let mut peers: HashSet<PeerId> = static_peers.iter().copied().collect();
+                    let mut principals = HashMap::new();
+                    for e in entries {
+                        peers.insert(e.peer_id);
+                        if let Some(p) = e.principal {
+                            principals.insert(e.peer_id, p);
+                        }
+                    }
+                    let count = peers.len();
+                    let bound = principals.len();
+                    gateway.reload_peers(peers, principals);
+                    tracing::info!(
+                        path = %peers_file.display(),
+                        peers = count,
+                        bound_principals = bound,
+                        "reloaded authorized peers"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %peers_file.display(),
+                        error = %err,
+                        "failed to reload authorized peers; keeping previous list"
+                    );
+                }
+            }
+        }
+    });
 }
 
 /// An authenticated tunnel plus the configuration pushed by the gateway.
@@ -790,13 +1008,21 @@ async fn open_session(args: &ConnectSettings, shards: u8) -> Result<Established,
     let id = if kuipa_shim::is_sealed_identity(&args.identity) {
         kuipa_shim::unlock_sealed_identity(&h2, &args.identity, &args.kuipa).await?
     } else {
-        IdentityKeyPair::from_seed_json(&read_secret_file(&args.identity)?)?
+        IdentityKeyPair::from_key_bytes(&read_secret_file(&args.identity)?)?
+    };
+    let client_cert_chain = match &args.client_cert {
+        Some(path) => {
+            let pem =
+                fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            pem_certs_to_der(&pem)?
+        }
+        None => Vec::new(),
     };
 
     let active = h2
         .open_tunnel()
         .await?
-        .handshake(suite, &id, args.server_peer_id)
+        .handshake_with_cert(suite, &id, args.server_peer_id, client_cert_chain.clone())
         .await?;
     println!(
         "Connected to PQPN gateway {} (session {}, suite {suite})",
@@ -812,7 +1038,7 @@ async fn open_session(args: &ConnectSettings, shards: u8) -> Result<Established,
         let shard = Tunnel::new()
             .connect_https(&args.server, &args.sni, &tls_policy)
             .await?
-            .handshake(suite, &id, args.server_peer_id)
+            .handshake_with_cert(suite, &id, args.server_peer_id, client_cert_chain.clone())
             .await?;
         mux.attach_shard(shard).await?;
         tracing::debug!(shard = n, "attached data shard");
@@ -946,7 +1172,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Command::PeerId { identity } => {
             let bytes = fs::read(&identity)
                 .map_err(|e| format!("cannot read {}: {e}", identity.display()))?;
-            let id = IdentityKeyPair::from_seed_json(&bytes)?;
+            let id = IdentityKeyPair::from_key_bytes(&bytes)?;
             println!("{}", id.peer_id());
         }
         Command::Server(args) => {

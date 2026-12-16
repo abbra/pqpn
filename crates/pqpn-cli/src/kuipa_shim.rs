@@ -209,7 +209,7 @@ pub async fn unlock_sealed_identity(
         .into());
     }
 
-    let parsed = IdentityKeyPair::from_seed_json(&out.stdout)
+    let parsed = IdentityKeyPair::from_key_bytes(&out.stdout)
         .map_err(|e| format!("unlocked kuipa file is not a valid pqpn identity.json: {e}"));
     // Wipe plaintext seed bytes from the temporary Vec before returning.
     out.stdout.fill(0);

@@ -14,6 +14,12 @@ tls_key = "/etc/pqpn/key.pem"
 
 allow_peers_file = "/etc/pqpn/authorized_peers"
 
+# Optional: automatic zero-restart authorization for FreeIPA-enrolled hosts
+# presenting ML-DSA-65 X.509 certificates signed by the realm CA.
+# client_ca = "/etc/ipa/ca.crt"
+# allowed_san_suffixes = [".ipa.test"]
+# require_cert_kuipa_match = false
+
 # Virtual IPv4 pool handed out to connected clients.
 subnet = "10.100.0.0/24"
 push_routes = ["10.100.0.0/24"]
@@ -28,6 +34,12 @@ mtu = 1400
 # require_fresh_unlock = true
 # rate_limit_per_min = 30
 # fresh_unlock_ttl_secs = 60
+# # Dynamic admission without authorized_peers (bind to a dedicated VPN seal
+# # and/or realm, requiring a registered kuipa device key):
+# # allow_seals = ["0123456789abcdef0123456789abcdef"]
+# # allow_realms = ["IPA.TEST"]
+# # require_device = true
+# # min_ipeq_version = 1
 #
 # [kuipa.servers]
 # "master1.ipa.test" = "https://master1.ipa.test"

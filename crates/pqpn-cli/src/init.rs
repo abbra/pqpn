@@ -487,7 +487,9 @@ pub fn authorize(args: &AuthorizeArgs) -> Result<(), CliError> {
     }
     writeln!(f, "{line}")?;
     println!("Authorized {} in {}", args.peer_id, file.display());
-    println!("Restart the gateway for the change to take effect.");
+    println!(
+        "A running gateway reloads the file automatically (or send SIGHUP / `systemctl reload pqpn-server`)."
+    );
     Ok(())
 }
 
