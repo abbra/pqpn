@@ -538,6 +538,7 @@ impl KuipaRelay {
         remote_ip: IpAddr,
         unlocked: Arc<UnlockedPrincipals>,
     ) {
+        let upstream_timeout = self.upstream_timeout;
         let (status, content_type, body) = self.process(req, remote_ip, &unlocked).await;
         let mut builder = Response::builder().status(status);
         if let Some(ct) = content_type {
@@ -549,8 +550,31 @@ impl KuipaRelay {
         if body.is_empty() {
             let _ = respond.send_response(resp, true);
         } else if let Ok(mut send) = respond.send_response(resp, false) {
-            let _ = send_all_h2(&mut send, Bytes::from(body)).await;
+            // Bound the response write too: a client that never opens its
+            // flow-control window must not pin the stream.
+            let _ = timeout(upstream_timeout, send_all_h2(&mut send, Bytes::from(body))).await;
         }
+    }
+
+    /// Read and validate the request, bounded in time so a client that stalls
+    /// mid-body cannot hold the stream open indefinitely.
+    async fn prepare_bounded(
+        &self,
+        method: &Method,
+        subpath: &str,
+        query: Option<&str>,
+        body_stream: h2::RecvStream,
+        remote_ip: IpAddr,
+    ) -> std::result::Result<PreparedRelayRequest, StatusCode> {
+        timeout(
+            self.upstream_timeout,
+            prepare_relay_request(method, subpath, query, body_stream, remote_ip),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!(%remote_ip, "kuipa relay request body timed out");
+            Err(StatusCode::REQUEST_TIMEOUT)
+        })
     }
 
     async fn process(
@@ -600,11 +624,13 @@ impl KuipaRelay {
         {
             return (StatusCode::BAD_REQUEST, None, Vec::new());
         }
-        let prepared =
-            match prepare_relay_request(&method, subpath, query, body_stream, remote_ip).await {
-                Ok(p) => p,
-                Err(status) => return (status, None, Vec::new()),
-            };
+        let prepared = match self
+            .prepare_bounded(&method, subpath, query, body_stream, remote_ip)
+            .await
+        {
+            Ok(p) => p,
+            Err(status) => return (status, None, Vec::new()),
+        };
 
         let result = timeout(
             self.upstream_timeout,
