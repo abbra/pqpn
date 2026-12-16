@@ -36,10 +36,12 @@ RustCrypto or BoringSSL/`ring` dependencies.
   TUN interface and routes into the tunnel. No proxy awareness, no root.
 - **Linux desktop NetworkManager integration** (`pqpn nm install`, `pqpn nm add`):
   native `NetworkManager` VPN plugin (`nm-pqpn-service`) exposing full OS-level
-  L3 routing, DNS, and desktop VPN toggles (see [docs/NETWORKMANAGER.md](docs/NETWORKMANAGER.md)).
-- **`kuipa seal` integration**: seal client `identity.json` at rest and unlock
-  it in RAM through the gateway's allowlisted pre-auth `kuipa` recovery relay
-  with optional same-connection fresh-unlock binding (see [docs/KUIPA-INTEGRATION.md](docs/KUIPA-INTEGRATION.md)).
+  L3 routing, DNS, and desktop VPN toggles (see [NetworkManager and desktop GUI](docs/src/client/networkmanager.md)).
+- **FreeIPA & `kuipa` integration**: zero-restart client authorization via
+  FreeIPA CA-signed ML-DSA-65/87 client certificates, `kuipa seal` in-RAM key
+  unlock and dynamic seal/realm/device admission, live `SIGHUP`/`mtime` peer
+  reloads, and zero-line-of-sight unenrolled host bootstrapping using `kuipa`
+  enrollment strings (see [FreeIPA and kuipa integration](docs/src/kuipa/overview.md)).
 - **Cross-platform & mobile ready**: Pure I/O-free protocol core (`pqpn-proto`)
   and `PacketDevice` abstraction ready for Linux TUN FDs, Android `VpnService`,
   iOS `NEPacketTunnelProvider`, Windows Wintun, and macOS `utun`.
@@ -47,12 +49,12 @@ RustCrypto or BoringSSL/`ring` dependencies.
 ## Quick Start
 
 After building, the fastest path is the guided setup (details in
-[docs/CONFIGURATION.md](docs/CONFIGURATION.md)):
+[Quick start](docs/src/quickstart.md) and [Configuration](docs/src/reference/configuration.md)):
 
 ```sh
 pqpn init server --hostname vpn.example.com        # gateway: keys, cert, server.toml
 pqpn init client --server vpn.example.com:8444 --server-peer-id <GATEWAY_ID>
-pqpn authorize <CLIENT_ID> --name laptop           # on the gateway, then restart it
+pqpn authorize <CLIENT_ID> --name laptop           # live-reloaded by a running gateway
 pqpn server                                        # gateway
 pqpn connect                                       # client (or: pqpn connect -- ssh 10.100.0.7 with netns = true)
 ```
@@ -148,17 +150,28 @@ Benchmarked in release mode on Linux with OpenSSL 4.0.3 (`cargo bench`):
 
 ## Documentation
 
-- [Getting Started Guide](docs/GETTING-STARTED.md) — Step-by-step setup,
-  client application configuration, and troubleshooting
-- [CLI Reference](docs/CLI-REFERENCE.md) — Complete flag, environment
-  variable, and key-format reference
-- [Routing & Security Guide](docs/ROUTING-AND-SECURITY.md) — Virtual IP pools,
-  L3 peer-to-peer routing, anti-spoofing, split-tunneling, ACLs, and cipher
-  suites
-- [Deployment & Mobile Guide](docs/DEPLOYMENT.md) — Unprivileged systemd
-  units, reverse-proxy/CDN scaling, Android/iOS/Windows/macOS integration
-- [Architecture & Protocol Design](docs/DESIGN.md) — Wire protocol, key
-  schedule, and typestate trait architecture
+The documentation is built as an [mdBook](https://rust-lang.github.io/mdBook/)
+in `docs/` (with Mermaid diagrams):
+
+```sh
+mdbook build docs           # build static HTML into docs/book/
+mdbook serve docs --open    # live preview in your browser
+```
+
+Key chapters (source in `docs/src/`):
+
+- [Introduction & Quick Start](docs/src/quickstart.md) — Installation (COPR or
+  source), setup, and troubleshooting
+- [Gateway Administrators](docs/src/gateway/deploy.md) — Systemd deployment,
+  zero-restart authorization, routing/ACLs, RPM packaging & SELinux (`pqpn_t`)
+- [Client Users](docs/src/client/connect.md) — Proxy mode, rootless L3
+  (`--netns`), NetworkManager, and GTK4/Qt6 desktop GUI
+- [FreeIPA & `kuipa` Integration](docs/src/kuipa/overview.md) — Sealed client
+  identities, ML-DSA client certificates, dynamic seal/realm admission, and
+  unenrolled host bootstrapping
+- [Reference & Protocol Design](docs/src/reference/commands.md) — Complete CLI
+  flags, TOML configuration, `pqpn/v1` handshake/typestate design, and
+  cross-platform integration
 
 ## Workspace Crates
 

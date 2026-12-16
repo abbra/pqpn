@@ -1,0 +1,85 @@
+# Authorizing clients
+
+`pqpn-server` evaluates four authorization paths in order on every
+`/pqpn/v1/tunnel` handshake — **none of them require restarting the gateway**:
+
+```mermaid
+flowchart TD
+    Hello["ClientHello (peer_id, optional X.509 cert chain)"] --> Static{"In authorized_peers<br/>(live-reloaded)?"}
+    Static -->|Yes| FreshCheck{"kuipa principal bound or<br/>require_fresh_unlock?"}
+    FreshCheck -->|Pass| Admit["Admit into VPN tunnel"]
+    FreshCheck -->|Fail| Reject["Reject"]
+    Static -->|No| Cert{"client_ca configured<br/>and cert chain present?"}
+    Cert -->|Yes| VerifyCert["Verify ML-DSA X.509 chain,<br/>leaf pubkey == client_identity_pk,<br/>SAN/CN suffix, optional kuipa match"]
+    VerifyCert -->|Pass| Admit
+    VerifyCert -->|Fail| Reject
+    Cert -->|No| Seal{"Fresh 200 OK kuipa unlock<br/>matching allow_seals / allow_realms?"}
+    Seal -->|Yes| Admit
+    Seal -->|No| Enroll{"Fresh 200 OK kuipa join<br/>matching allow_enrollment_realms?"}
+    Enroll -->|Yes| Admit
+    Enroll -->|No| Reject
+```
+
+## 1. Live-reloaded `authorized_peers` file
+
+Add a peer at any time:
+
+```sh
+pqpn authorize <CLIENT_PEER_ID> --name laptop
+# With optional kuipa principal binding:
+pqpn authorize <CLIENT_PEER_ID> --name laptop --principal alice@IPA.TEST
+```
+
+The running `pqpn server` reloads `allow_peers_file` automatically:
+
+- **On `SIGHUP`:** `sudo systemctl reload pqpn-server.service` (immediate).
+- **On file `mtime` change:** polled every 2 seconds automatically.
+
+Both peer IDs and `principal=` bindings are swapped atomically without
+dropping existing tunnels. Removing a line revokes future connections from
+that peer.
+
+## 2. FreeIPA / CA-signed ML-DSA client certificates
+
+For FreeIPA-enrolled fleets (with an ML-DSA-65/87 CA), authorize every
+enrolled host or user automatically by configuring `client_ca`:
+
+```toml
+client_ca = "/etc/ipa/ca.crt"
+allowed_san_suffixes = [".ipa.test"]
+require_cert_kuipa_match = false   # set true to also require matching kuipa unlock
+```
+
+See [Certificate and dynamic admission](../kuipa/dynamic-admission.md) for
+full details and client commands.
+
+## 3. Dynamic `kuipa` seal / realm / device admission
+
+Authorize roaming users based on a fresh `200 OK` `kuipa` recovery on the
+same HTTPS/2 connection, bound to specific VPN `SealId`s, realms, registered
+hardware device keys, and minimum `IPEQ` factor levels:
+
+```toml
+[kuipa]
+allow_seals = ["0123456789abcdef0123456789abcdef"]
+allow_realms = ["IPA.TEST"]
+require_device = true
+min_ipeq_version = 1    # 1 = device/ticket, 2 = approval, 3 = passkey
+```
+
+See [Certificate and dynamic admission](../kuipa/dynamic-admission.md).
+
+## 4. Bootstrap admission via `kuipa` enrollment string
+
+Allow unenrolled hosts with no direct line of sight to IPA servers to enroll
+via `POST /ipa/ku/join/{kid}` through the gateway relay and immediately open
+a bootstrap VPN session:
+
+```toml
+[kuipa]
+allow_enrollment_realms = ["IPA.TEST"]
+allow_enrollment_suffixes = [".ipa.test"]
+allow_enrollment_auth_types = ["otp", "voucher"]
+```
+
+See [Bootstrapping unenrolled hosts](../kuipa/bootstrap.md).

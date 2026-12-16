@@ -112,14 +112,8 @@ systemd gateway daemon and `NetworkManager-pqpn` for desktop VPN integration.
 %license LICENSE.dependencies
 %license cargo-vendor.txt
 %doc README.md
-%doc docs/CLI-REFERENCE.md
-%doc docs/CONFIGURATION.md
-%doc docs/DEPLOYMENT.md
-%doc docs/DESIGN.md
-%doc docs/GETTING-STARTED.md
-%doc docs/KUIPA-INTEGRATION.md
-%doc docs/NETWORKMANAGER.md
-%doc docs/ROUTING-AND-SECURITY.md
+%doc docs/book.toml
+%doc docs/src
 %{_bindir}/pqpn
 %{_datadir}/bash-completion/completions/pqpn
 %{_datadir}/zsh/site-functions/_pqpn

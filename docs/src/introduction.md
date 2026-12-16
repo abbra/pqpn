@@ -1,0 +1,38 @@
+# Introduction
+
+**PQPN** (*Post-Quantum Private Network over HTTPS*) is a post-quantum VPN
+designed to run without root privileges over standard **HTTPS (HTTP/2 over
+TLS 1.3)** connections.
+
+All post-quantum cryptography (FIPS 203 **ML-KEM** and FIPS 204 **ML-DSA**)
+and symmetric primitives (HKDF-SHA2, AES-256-GCM) are delegated to **OpenSSL
+3.5+ / 4.0** via `native-ossl` and `rustls-native-ossl`, respecting the host's
+system crypto policy and FIPS provider.
+
+## Key capabilities
+
+- **Post-quantum end-to-end tunnel (`pqpn/v1`)** — mutual ML-DSA-65/87
+  authentication, dual ML-KEM-768/1024 key exchange, in-band ML-KEM epoch
+  rekeying, and AES-256-GCM with a 128-packet sliding replay window.
+- **Unprivileged by default** — clients run as ordinary users with an embedded
+  SOCKS5 + HTTP `CONNECT` proxy, or in **rootless L3 mode**
+  (`pqpn connect --netns -- <cmd>`) inside a private user + network namespace.
+- **Linux desktop integration** — native `NetworkManager` VPN plugin
+  (`nm-pqpn-service`), GTK3/GTK4 `libnm` editor plugin, and a standalone
+  GTK4/Qt6 desktop profile manager.
+- **Zero-restart authorization** — static allowlists hot-reloaded on `SIGHUP`
+  or file modification, automatic FreeIPA CA-signed ML-DSA-65/87 client
+  certificate authorization, dynamic `kuipa` seal/realm admission, and
+  zero-line-of-sight host bootstrapping with `kuipa` enrollment strings.
+- **Hardened Fedora/RHEL packaging** — dedicated `pqpn` system user, strict
+  `systemd` sandboxing, and a confined `pqpn_t` SELinux policy.
+
+## Reading guide
+
+- New to `pqpn`? Start with [Concepts](concepts.md) and
+  [Quick start](quickstart.md).
+- Running a gateway? Read [Gateway administrators](gateway/deploy.md).
+- Integrating with FreeIPA and `kuipa`? Jump to
+  [FreeIPA and kuipa integration](kuipa/overview.md).
+- Looking up flags, TOML keys, or wire formats? See
+  [Reference](reference/commands.md).

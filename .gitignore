@@ -8,4 +8,5 @@ contrib/packages/.pqpn*.ref
 contrib/packages/pqpn.spec
 contrib/packages/pqpn-*.tar.gz
 contrib/packages/pqpn-*.src.rpm
+docs/book/
 

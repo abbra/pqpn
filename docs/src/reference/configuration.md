@@ -1,0 +1,86 @@
+# Configuration
+
+## Precedence and lookup
+
+- **Scalar settings:** CLI flag > config file > built-in default.
+- **List settings** (peers, routes, DNS, CIDRs, realms, suffixes): concatenated
+  (config file first, then CLI flags, deduplicated).
+- **Relative paths** resolve against the directory containing the config file;
+  `~/` expands to `$HOME`. Unknown TOML keys are rejected to catch typos.
+- **Gateway config:** `--config FILE`, else `$XDG_CONFIG_HOME/pqpn/server.toml`
+  (`~/.config/pqpn/server.toml`), else `/etc/pqpn/server.toml`.
+- **Client profile:** `pqpn connect [PROFILE]` looks up
+  `~/.config/pqpn/<PROFILE>.toml` (default `client.toml`) or a file path.
+
+## `server.toml`
+
+```toml
+listen = "0.0.0.0:8444"
+identity = "/etc/pqpn/identity.json"
+kem = "/etc/pqpn/kem.json"
+tls_cert = "/etc/pqpn/cert.pem"
+tls_key = "/etc/pqpn/key.pem"
+
+allow_peers = []
+allow_peers_file = "/etc/pqpn/authorized_peers"
+
+# FreeIPA CA-signed ML-DSA client certificate authorization:
+client_ca = "/etc/ipa/ca.crt"
+allowed_san_suffixes = [".ipa.test"]
+require_cert_kuipa_match = false
+
+subnet = "10.100.0.0/16"
+push_routes = ["10.100.0.0/16"]
+dns = ["10.100.0.1"]
+mtu = 9000
+
+deny_cidrs = []
+allow_cidrs = []
+
+[kuipa]
+ca_cert = "/etc/ipa/ca.crt"
+require_fresh_unlock = true
+rate_limit_per_min = 30
+fresh_unlock_ttl_secs = 60
+allow_seals = []
+allow_realms = ["IPA.TEST"]
+require_device = true
+min_ipeq_version = 1
+allow_enrollment_realms = ["IPA.TEST"]
+allow_enrollment_suffixes = [".ipa.test"]
+allow_enrollment_auth_types = ["otp", "voucher"]
+
+[kuipa.servers]
+"master1.ipa.test" = "https://master1.ipa.test"
+```
+
+## Client profile (`client.toml`, `<name>.toml`)
+
+```toml
+server = "vpn.ipa.test:8444"
+sni = "vpn.ipa.test"
+server_peer_id = "<64-hex-char-gateway-peer-id>"
+identity = "work/identity.json.sealed"   # or identity.json, or host.key (PKCS#8 PEM)
+client_cert = "work/host.crt"            # optional ML-DSA X.509 cert chain
+ca_cert = "/etc/ipa/ca.crt"
+suite = 768                              # 768 or 1024
+
+proxy_listen = "127.0.0.1:1080"
+routes = []
+exclude_routes = ["192.168.0.0/16", "127.0.0.0/8"]
+
+netns = false
+shards = 4
+ifname = "pqpn0"
+command = ["ssh", "10.100.0.7"]
+
+# Optional kuipa seal / enrollment bootstrap settings:
+# kuipa_bin = "/usr/bin/kuipa"
+# kuipa_passphrase_file = "/run/user/1000/pqpn.pw"
+# kuipa_passkey_pin_file = "/run/user/1000/fido.pin"
+# kuipa_request = "<approval-request-id>"
+# kuipa_enrollment_file = "/root/enroll.txt"
+# kuipa_enroll_server = "master1.ipa.test"
+# kuipa_enroll_hostname = "host1.ipa.test"
+# kuipa_voucher_file = "/root/voucher.txt"
+```
