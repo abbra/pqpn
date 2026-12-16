@@ -555,7 +555,7 @@ mod tests {
         let off = inspect_sealed_file(&offline).expect("offline");
         assert!(off.offline);
         assert_eq!(off.principal, "bob@CORP.EXAMPLE");
-        assert!(off.servers.is_empty());
+        assert_eq!(off.servers, Vec::<String>::new());
     }
 
     #[test]
