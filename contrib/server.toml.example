@@ -4,15 +4,15 @@
 #   pqpn init server --dir /etc/pqpn --hostname vpn.ipa.test --listen 0.0.0.0:8443
 #   chgrp -R pqpn /etc/pqpn
 #   chmod 0750 /etc/pqpn
-#   chmod 0640 /etc/pqpn/server.toml /etc/pqpn/identity.json /etc/pqpn/kem.json /etc/pqpn/tls.key
+#   chmod 0640 /etc/pqpn/server.toml /etc/pqpn/identity.json /etc/pqpn/kem.json /etc/pqpn/key.pem
 #   systemctl enable --now pqpn-server.service
 
 listen = "0.0.0.0:8443"
 
 identity = "/etc/pqpn/identity.json"
 kem = "/etc/pqpn/kem.json"
-tls_cert = "/etc/pqpn/tls.crt"
-tls_key = "/etc/pqpn/tls.key"
+tls_cert = "/etc/pqpn/cert.pem"
+tls_key = "/etc/pqpn/key.pem"
 
 allow_peers_file = "/etc/pqpn/authorized_peers"
 

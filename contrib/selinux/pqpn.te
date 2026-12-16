@@ -18,6 +18,7 @@ gen_tunable(pqpn_can_network_connect, true)
 type pqpn_t;
 type pqpn_exec_t;
 init_daemon_domain(pqpn_t, pqpn_exec_t)
+init_nnp_daemon_domain(pqpn_t)
 
 # Configuration and keys under /etc/pqpn
 type pqpn_etc_t;
