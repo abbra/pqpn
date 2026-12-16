@@ -1,0 +1,46 @@
+# FreeIPA master (with kuipad) + PQPN VPN gateway + roaming client on qemu VMs
+# (Fedora 45, SELinux enforcing).
+#
+# - `abbra/pqc` provides FreeIPA with PQC support, `ipacta`, and `kuipa`/`kuipad`.
+# - `abbra/pqpn` provides `pqpn`, `pqpn-server`, and `NetworkManager-pqpn`.
+#
+# Usage with ci-freeipa's `freeipa-env`:
+#   freeipa-env up contrib/ci/freeipa/pqpn-ipa.yaml --workdir /tmp/pqpn-ipa
+#   # Optional: upgrade VMs to locally built RPMs from this checkout:
+#   #   contrib/ci/freeipa/build-rpms.sh /tmp/pqpn-rpms
+#   #   contrib/ci/freeipa/upgrade-pqpn.sh /tmp/pqpn-ipa /tmp/pqpn-rpms
+#   freeipa-env run contrib/ci/freeipa/pqpn-ipa.yaml --workdir /tmp/pqpn-ipa
+#   contrib/ci/freeipa/test-pqpn-kuipa.sh /tmp/pqpn-ipa
+#   freeipa-env down contrib/ci/freeipa/pqpn-ipa.yaml --workdir /tmp/pqpn-ipa
+name: pqpn-ipa
+domain: ipa.test
+provider: nested
+inner: external
+hosts:
+  - {role: master, name: master1}
+  - {role: client, name: client1}
+  - {role: client, name: client2}
+resources:
+  master: {memory: 2500m, memory-swap: 5000m}
+  client: {memory: 2048m, memory-swap: 4000m}
+run:
+  mode: integration
+  tests:
+    - test_integration/test_kuipa_realm.py::TestKuipaRealm::test_install
+vm:
+  backend: qemu
+  image: containerdisk:ghcr.io/freeipa/ci-freeipa-vm-images/fedora-45:latest
+  cpus: 4
+  disk: 40G
+  selinux: enforcing
+  copr:
+    - abbra/pqc
+    - abbra/pqpn
+  vms:
+    - {name: client2, tpm: true}
+  guest_packages:
+    - ipa-distro
+    - ipacta
+    - pqpn
+    - pqpn-server
+    - NetworkManager-pqpn
