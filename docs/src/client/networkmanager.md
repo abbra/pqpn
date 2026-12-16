@@ -19,6 +19,14 @@ This installs `/usr/lib/NetworkManager/VPN/nm-pqpn-service.name`,
 `/usr/share/dbus-1/system.d/nm-pqpn-service.conf`, and
 `/usr/libexec/nm-pqpn-service`.
 
+This registers the VPN service for `nmcli`. To also see **PQPN** in GNOME
+Settings and `nm-connection-editor`, the `libnm` plugin and its GTK editor
+modules must be installed as well: install the `NetworkManager-pqpn` and
+`NetworkManager-pqpn-gnome` packages (the `pqpn` package alone does not
+contain them), or build `nm-plugin/` and install it into the NetworkManager
+plugin directory (`cmake -S nm-plugin -B build && sudo cmake --install build`).
+Restart NetworkManager, and reopen GNOME Settings, afterwards.
+
 ## 2. Add and manage connections
 
 ```sh
