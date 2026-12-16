@@ -102,7 +102,11 @@ impl SystemStoreVerifier {
         store
             .set_default_paths()
             .map_err(|e| TlsError::General(format!("OpenSSL default CA paths: {e}")))?;
-        Ok(Self { store })
+        Ok(Self::from_store(store))
+    }
+
+    const fn from_store(store: X509Store) -> Self {
+        Self { store }
     }
 }
 
@@ -266,11 +270,154 @@ impl ServerCertVerifier for InnerPinVerifier {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::process::Command;
+
     use super::*;
+
+    fn openssl(dir: &Path, args: &[&str]) {
+        let out = Command::new("openssl")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("openssl available");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn load(dir: &Path, name: &str) -> X509 {
+        X509::from_pem(&std::fs::read(dir.join(name)).unwrap()).unwrap()
+    }
 
     #[test]
     fn system_roots_config_builds_via_openssl_default_store() {
         client_config(&TlsCertPolicy::SystemRoots).expect("system store config");
         http1_client_config(&TlsCertPolicy::SystemRoots).expect("system store config");
+    }
+
+    /// Create `ca.pem`, a `localhost` leaf it issued, and an untrusted self-signed `rogue.pem`.
+    fn generate_pki(dir: &Path) {
+        let ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"];
+        // Trusted CA and a leaf for `localhost` issued by it.
+        openssl(
+            dir,
+            &[
+                &[
+                    "req",
+                    "-x509",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=test-ca",
+                    "-addext",
+                    "basicConstraints=critical,CA:TRUE",
+                    "-keyout",
+                    "ca.key",
+                    "-out",
+                    "ca.pem",
+                ][..],
+                &ec,
+            ]
+            .concat(),
+        );
+        openssl(
+            dir,
+            &[
+                &[
+                    "req",
+                    "-nodes",
+                    "-subj",
+                    "/CN=localhost",
+                    "-keyout",
+                    "leaf.key",
+                    "-out",
+                    "leaf.csr",
+                ][..],
+                &ec,
+            ]
+            .concat(),
+        );
+        std::fs::write(dir.join("ext"), "subjectAltName=DNS:localhost\n").unwrap();
+        openssl(
+            dir,
+            &[
+                "x509",
+                "-req",
+                "-in",
+                "leaf.csr",
+                "-CA",
+                "ca.pem",
+                "-CAkey",
+                "ca.key",
+                "-CAcreateserial",
+                "-days",
+                "1",
+                "-extfile",
+                "ext",
+                "-out",
+                "leaf.pem",
+            ],
+        );
+        // Self-signed certificate from a CA that is not in the store.
+        openssl(
+            dir,
+            &[
+                &[
+                    "req",
+                    "-x509",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=localhost",
+                    "-addext",
+                    "subjectAltName=DNS:localhost",
+                    "-keyout",
+                    "rogue.key",
+                    "-out",
+                    "rogue.pem",
+                ][..],
+                &ec,
+            ]
+            .concat(),
+        );
+    }
+
+    #[test]
+    fn system_store_verifier_trusts_only_stored_roots_and_names() {
+        let dir = std::env::temp_dir().join(format!("pqpn-tls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        generate_pki(&dir);
+        let mut store = X509Store::new().unwrap();
+        store.add_cert(&load(&dir, "ca.pem")).unwrap();
+        let verifier = SystemStoreVerifier::from_store(store);
+        let now = UnixTime::now();
+        let name = |n: &'static str| ServerName::try_from(n).unwrap();
+
+        let leaf = load(&dir, "leaf.pem");
+        verifier
+            .verify_chain(&leaf, &[], Some(&name("localhost")), now)
+            .expect("trusted chain");
+        assert!(
+            verifier
+                .verify_chain(&leaf, &[], Some(&name("other.example")), now)
+                .is_err(),
+            "wrong host name must be rejected"
+        );
+        assert!(
+            verifier.verify_chain(&leaf, &[], None, now).is_err(),
+            "a missing server name must be rejected"
+        );
+        assert!(
+            verifier
+                .verify_chain(&load(&dir, "rogue.pem"), &[], Some(&name("localhost")), now)
+                .is_err(),
+            "certificate from an untrusted root must be rejected"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
