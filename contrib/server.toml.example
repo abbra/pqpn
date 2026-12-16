@@ -1,10 +1,8 @@
 # Example configuration for pqpn-server.service (/etc/pqpn/server.toml).
 #
-# Quick bootstrap (run as root, then chown/chgrp to root:pqpn):
+# Quick bootstrap (run as root; `pqpn init server` sets pqpn:pqpn ownership
+# automatically when targeting /etc/pqpn):
 #   pqpn init server --dir /etc/pqpn --hostname vpn.ipa.test --listen 0.0.0.0:8444
-#   chgrp -R pqpn /etc/pqpn
-#   chmod 0750 /etc/pqpn
-#   chmod 0640 /etc/pqpn/server.toml /etc/pqpn/identity.json /etc/pqpn/kem.json /etc/pqpn/key.pem
 #   systemctl enable --now pqpn-server.service
 
 listen = "0.0.0.0:8444"

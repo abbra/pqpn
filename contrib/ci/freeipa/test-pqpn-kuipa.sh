@@ -61,9 +61,10 @@ fresh_unlock_ttl_secs = 120
 "${master_fqdn}" = "https://${master_fqdn}"
 TOML
 
-chgrp -R pqpn /etc/pqpn
+chown pqpn:pqpn /etc/pqpn/identity.json /etc/pqpn/kem.json /etc/pqpn/key.pem
+chmod 0600 /etc/pqpn/identity.json /etc/pqpn/kem.json /etc/pqpn/key.pem
+chgrp pqpn /etc/pqpn /etc/pqpn/server.toml /etc/pqpn/cert.pem /etc/pqpn/authorized_peers
 chmod 0750 /etc/pqpn
-chmod 0640 /etc/pqpn/server.toml /etc/pqpn/identity.json /etc/pqpn/kem.json /etc/pqpn/key.pem
 restorecon -Rv /etc/pqpn /var/lib/pqpn /run/pqpn /usr/libexec/pqpn-server
 
 # Open firewall port if firewalld is active

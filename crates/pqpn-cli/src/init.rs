@@ -191,6 +191,8 @@ pub fn init_server(args: InitServerArgs) -> Result<(), CliError> {
         mtu = args.mtu,
     );
     write_text(&cfg_path, &toml, args.force)?;
+    #[cfg(unix)]
+    adopt_service_ownership(&dir);
 
     let port = args.listen.rsplit_once(':').map_or("8444", |(_, p)| p);
     println!("\nGateway configured in {}", display_path(&dir));
@@ -218,6 +220,43 @@ pub fn init_server(args: InitServerArgs) -> Result<(), CliError> {
     );
     println!("     (restart the gateway to pick up new peers)");
     Ok(())
+}
+
+/// When `pqpn init server` runs as root into a directory owned by the `pqpn`
+/// service group (such as `/etc/pqpn`), transfer ownership of the `0600`
+/// secret key files to `pqpn:pqpn` and the config/cert/peers files to group
+/// `pqpn` so `pqpn-server.service` can read them immediately.
+#[cfg(unix)]
+fn adopt_service_ownership(dir: &Path) {
+    use std::os::unix::fs::{MetadataExt, chown};
+
+    let Ok(passwd) = fs::read_to_string("/etc/passwd") else {
+        return;
+    };
+    let Some((uid, gid)) = passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        if fields.next()? != "pqpn" {
+            return None;
+        }
+        let _pw = fields.next()?;
+        let uid: u32 = fields.next()?.parse().ok()?;
+        let gid: u32 = fields.next()?.parse().ok()?;
+        Some((uid, gid))
+    }) else {
+        return;
+    };
+    let Ok(meta) = fs::metadata(dir) else {
+        return;
+    };
+    if meta.gid() != gid {
+        return;
+    }
+    for name in ["identity.json", "kem.json", "key.pem"] {
+        let _ = chown(dir.join(name), Some(uid), Some(gid));
+    }
+    for name in ["server.toml", "cert.pem", "authorized_peers"] {
+        let _ = chown(dir.join(name), None, Some(gid));
+    }
 }
 
 fn self_signed_cert(host: &str, cert: &Path, key: &Path) -> Result<(), CliError> {

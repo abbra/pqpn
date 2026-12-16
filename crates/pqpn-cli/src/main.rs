@@ -691,13 +691,14 @@ fn read_secret_file(path: &Path) -> Result<Vec<u8>, CliError> {
             );
         }
     }
-    Ok(fs::read(path)?)
+    fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()).into())
 }
 
 async fn run_server(args: ServerSettings) -> Result<(), CliError> {
     let id = IdentityKeyPair::from_seed_json(&read_secret_file(&args.identity)?)?;
     let kem = KemKeyPair::from_seed_json(&read_secret_file(&args.kem)?)?;
-    let cert_pem = fs::read(&args.tls_cert)?;
+    let cert_pem = fs::read(&args.tls_cert)
+        .map_err(|e| format!("cannot read {}: {e}", args.tls_cert.display()))?;
     let key_pem = read_secret_file(&args.tls_key)?;
 
     if args.allow_any {
