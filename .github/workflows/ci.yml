@@ -83,15 +83,21 @@ jobs:
           path: ~/.cargo/registry
           key: cargo-registry-v1-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: cargo-registry-v1-
-      - name: Reject RustCrypto and ring/BoringSSL primitives
+      - name: Reject RustCrypto and crates.io ring/BoringSSL primitives
         run: |
-          forbidden='^(ring|aws-lc-rs|aes|aes-gcm|chacha20poly1305'
-          forbidden+='|ml-kem|ml-dsa|sha2|hkdf|p256|p384|ed25519-dalek|x25519-dalek) '
+          forbidden='^(aws-lc-rs|aead|aes|aes-gcm|aes-gcm-siv|chacha20|chacha20poly1305'
+          forbidden+='|ml-kem|ml-dsa|slh-dsa|sha1|sha2|sha3|hkdf|hmac|digest'
+          forbidden+='|p256|p384|p521|ed25519-dalek|x25519-dalek|curve25519-dalek|rsa) '
           if cargo tree --workspace --locked --prefix none --format '{p}' | grep -E "$forbidden"; then
               echo "::error::Forbidden non-OpenSSL crypto crate found in active dependency graph"
               exit 1
           fi
-          echo "OK: all cryptography comes from OpenSSL (native-ossl)"
+          if awk '/^\[\[package\]\]/{p=""} /^name = "ring"$/{p="ring"} /^source = / && p=="ring"{print; exit 1}' Cargo.lock; then
+              echo "OK: all cryptography comes from OpenSSL (native-ossl / shims/ring)"
+          else
+              echo "::error::Upstream crates.io ring (BoringSSL) found in Cargo.lock; use shims/ring"
+              exit 1
+          fi
 
   clippy:
     name: Clippy
