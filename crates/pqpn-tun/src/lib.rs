@@ -30,9 +30,11 @@
 mod fdpass;
 mod netlink;
 mod netns;
+mod pty;
 mod tun;
 
 pub use netns::{HELPER_ARG, NetnsChild, NetnsSpec, helper_main, spawn_netns};
+pub use pty::{Pty, open_pty};
 pub use tun::{TunDevice, open_tun};
 
 /// Configure an already-opened TUN interface in the current network namespace:
