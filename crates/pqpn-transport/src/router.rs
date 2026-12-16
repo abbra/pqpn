@@ -14,6 +14,9 @@ use tokio::sync::{RwLock, mpsc};
 ///
 /// Reserves the network address (`.0`), gateway address (`.1`), and broadcast
 /// address of the configured subnet.
+///
+/// Internal mutexes are recovered if a panicking task poisoned them, so the
+/// methods never panic on lock poisoning.
 #[derive(Debug)]
 pub struct IpPool {
     subnet: IpNet,
@@ -91,10 +94,6 @@ impl IpPool {
     }
 
     /// Allocate the next available virtual IPv4 address, or `None` if exhausted.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal pool mutex is poisoned.
     #[must_use]
     pub fn allocate(&self) -> Option<Ipv4Addr> {
         let mut guard = self
@@ -117,10 +116,6 @@ impl IpPool {
     }
 
     /// Return a previously allocated virtual IPv4 address to the pool.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal pool mutex is poisoned.
     pub fn release(&self, ip: Ipv4Addr) {
         let mut guard = self
             .state
@@ -186,6 +181,9 @@ pub enum RouteOutcome {
 
 /// Gateway L3 router managing virtual IP allocation, anti-spoofing, ACL
 /// checks, and longest-prefix-match peer-to-peer packet forwarding.
+///
+/// Internal mutexes are recovered if a panicking task poisoned them, so the
+/// methods never panic on lock poisoning.
 pub struct L3Router {
     pool: IpPool,
     acl: DestinationAcl,
@@ -233,10 +231,6 @@ impl L3Router {
 
     /// Allocate a virtual IP for a newly authenticated peer and install its
     /// `/32` host route in the routing table.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal session-map mutex is poisoned.
     pub async fn register_peer(
         &self,
         session_id: SessionId,
@@ -251,10 +245,6 @@ impl L3Router {
     /// host route, and additionally install each CIDR in `routed_subnets`
     /// (enabling bidirectional site-to-site routing for legacy hosts behind
     /// this peer without NAT).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal session-map mutex is poisoned.
     pub async fn register_peer_with_subnets(
         &self,
         session_id: SessionId,
@@ -287,10 +277,6 @@ impl L3Router {
     /// the route of its `primary` session. Returns the primary's virtual IP,
     /// or `None` if the primary is unknown, belongs to a different peer, or
     /// already has [`MAX_SHARDS`] shards.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal session-map mutex is poisoned.
     pub async fn attach_shard(
         &self,
         primary: SessionId,
@@ -343,10 +329,6 @@ impl L3Router {
 
     /// Remove a disconnecting peer's route (and any routed subnets) and release
     /// its virtual IP.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal session-map mutex is poisoned.
     pub async fn unregister_peer(&self, assigned_ip: Ipv4Addr) {
         {
             let mut table = self.table.write().await;
