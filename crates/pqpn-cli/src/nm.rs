@@ -490,6 +490,7 @@ fn connect_argv(data: &HashMap<String, String>) -> Result<Vec<OsString>, CliErro
                 | "kuipa-passphrase-file"
                 | "kuipa-passkey-pin-file"
                 | "kuipa-request"
+                | "kuipa-host-keytab"
                 | "kuipa-ask-passphrase"
                 | "kuipa-ask-passkey-pin"
                 | "service-type"
@@ -521,6 +522,7 @@ fn connect_argv(data: &HashMap<String, String>) -> Result<Vec<OsString>, CliErro
         data.get("kuipa-passkey-pin-file"),
     );
     flag("--kuipa-request", data.get("kuipa-request"));
+    flag("--kuipa-host-keytab", data.get("kuipa-host-keytab"));
     if let Some(routes) = data.get("routes") {
         for r in routes.split(',').map(str::trim).filter(|r| !r.is_empty()) {
             argv.push("--route".into());

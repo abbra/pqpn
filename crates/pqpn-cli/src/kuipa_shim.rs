@@ -222,6 +222,9 @@ pub struct KuipaClientOptions {
     pub prompter: Option<Arc<dyn KuipaPrompter>>,
     /// Run `kuipa` as this user instead of as ourselves (root service only).
     pub run_as: Option<RunAs>,
+    /// Host keytab to take a ticket from for `kuipa seal open`: this host,
+    /// not a user, is the member of the shared seal.
+    pub host_keytab: Option<PathBuf>,
 }
 
 impl fmt::Debug for KuipaClientOptions {
@@ -235,6 +238,7 @@ impl fmt::Debug for KuipaClientOptions {
             .field("request", &self.request)
             .field("has_prompter", &self.prompter.is_some())
             .field("run_as", &self.run_as.as_ref().map(|r| &r.name))
+            .field("host_keytab", &self.host_keytab)
             .finish()
     }
 }
@@ -289,6 +293,50 @@ pub fn is_sealed_identity(path: &Path) -> bool {
     std::io::Read::read_exact(&mut f, &mut magic).is_ok()
         && (magic == pqpn_proto::KUIPA_SEALED_FILE_MAGIC
             || magic == pqpn_proto::KUIPA_OFFLINE_FILE_MAGIC)
+}
+
+/// A private Kerberos credential cache holding this host's ticket, removed on
+/// drop. The ticket comes from the host keytab (`kinit -k`), so a shared seal
+/// can name hosts as members without any user being logged in.
+struct HostTicket(PathBuf);
+
+impl HostTicket {
+    fn obtain(keytab: &Path) -> Result<Self, CliError> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|d| !d.is_empty())
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let guard = Self(base.join(format!("pqpn-kuipa-cc-{}-{n}", std::process::id())));
+        let out = Command::new("kinit")
+            .arg("-k")
+            .arg("-t")
+            .arg(keytab)
+            .arg("-c")
+            .arg(guard.name())
+            .output()
+            .map_err(|e| format!("cannot run kinit: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "kinit -k -t {} failed: {}",
+                keytab.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+            .into());
+        }
+        Ok(guard)
+    }
+
+    /// The `KRB5CCNAME` value.
+    fn name(&self) -> String {
+        format!("FILE:{}", self.0.display())
+    }
+}
+
+impl Drop for HostTicket {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 /// Temporary `0600` secret file that wipes and deletes itself on drop.
@@ -369,6 +417,20 @@ async fn start_unlock_shim(
         h2.clone(),
     ));
     Ok((Some(task), Some(endpoints)))
+/// The host's ticket when `opts` asks for one.
+async fn host_ticket_for(opts: &KuipaClientOptions) -> Result<Option<HostTicket>, CliError> {
+    let Some(keytab) = opts.host_keytab.clone() else {
+        return Ok(None);
+    };
+    if opts.run_as.is_some() {
+        return Err(
+            "kuipa_host_keytab needs a root-owned identity: the host keytab is not a user's".into(),
+        );
+    }
+    let ticket = tokio::task::spawn_blocking(move || HostTicket::obtain(&keytab))
+        .await
+        .map_err(|e| format!("kinit task failed: {e}"))??;
+    Ok(Some(ticket))
 }
 
 /// Unlock a `kuipa`-sealed `identity.json.sealed` through the gateway's
@@ -423,12 +485,16 @@ pub async fn unlock_sealed_identity(
     if let Some(req) = &opts.request {
         cmd.arg("--request").arg(req);
     }
-    if let Some(r) = &opts.run_as {
-        r.apply(&mut cmd);
+    if let Some(run_as) = &opts.run_as {
+        run_as.apply(&mut cmd);
     }
-    if let Some(ep) = &endpoints_env {
-        cmd.env("KUIPA_ENDPOINTS", ep);
-        // Never let ambient HTTP_PROXY hijack the local loopback shim.
+    let host_ticket = host_ticket_for(opts).await?;
+    if let Some(ticket) = &host_ticket {
+        cmd.env("KRB5CCNAME", ticket.name());
+    }
+    if let Some(endpoints) = &endpoints_env {
+        cmd.env("KUIPA_ENDPOINTS", endpoints);
+        // Keep ambient proxies from hijacking the local loopback shim.
         cmd.env("NO_PROXY", "127.0.0.1,localhost");
         cmd.env("no_proxy", "127.0.0.1,localhost");
     }
@@ -439,6 +505,7 @@ pub async fn unlock_sealed_identity(
     }
     drop(temp_pw);
     drop(temp_pin);
+    drop(host_ticket);
 
     let (status, mut stdout) = result?;
     if !status.success() {

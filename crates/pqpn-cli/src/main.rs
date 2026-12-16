@@ -253,6 +253,10 @@ struct ConnectArgs {
     /// Approved release request ID forwarded to `kuipa seal open --request`.
     #[arg(long)]
     kuipa_request: Option<String>,
+    /// Host keytab (for example `/etc/krb5.keytab`): authenticate `kuipa seal
+    /// open` as this host, which is a member of a shared seal. Needs root.
+    #[arg(long)]
+    kuipa_host_keytab: Option<PathBuf>,
     /// Bootstrap an unenrolled IPA host using a `kuipa` enrollment string file
     /// (`ipa-ku1:...` or `ipa-ku2:...`) relayed over the gateway.
     #[arg(long)]
@@ -759,6 +763,13 @@ fn resolve_client_kuipa(
         .kuipa_request
         .clone()
         .or_else(|| file.kuipa_request.clone());
+    let host_keytab = args
+        .kuipa_host_keytab
+        .clone()
+        .or_else(|| file.kuipa_host_keytab.clone());
+    if let Some(p) = &host_keytab {
+        require_file("kuipa_host_keytab", p)?;
+    }
     if identity.is_some_and(kuipa_shim::is_sealed_identity) {
         report.line("kuipa_seal", "enabled (unlock via gateway relay)", "auto");
     }
@@ -813,6 +824,7 @@ fn resolve_client_kuipa(
             request,
             prompter: None,
             run_as: None,
+            host_keytab,
         },
         enroll,
     ))

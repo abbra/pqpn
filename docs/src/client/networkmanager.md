@@ -74,7 +74,7 @@ commands, `--check` validation, and `NetworkManager` sync.
 | `suite` | `768` (default) or `1024`. |
 | `shards` | Parallel tunnel connections (`1`–`16`, default `1`). |
 | `routes` | Comma-separated extra IPv4 CIDRs. |
-| `kuipa-bin`, `kuipa-passphrase-file`, `kuipa-passkey-pin-file`, `kuipa-request` | `kuipa seal open` options. |
+| `kuipa-bin`, `kuipa-passphrase-file`, `kuipa-passkey-pin-file`, `kuipa-request`, `kuipa-host-keytab` | `kuipa seal open` options. |
 | `kuipa-ask-passphrase`, `kuipa-ask-passkey-pin` | Set `yes` to pre-request `kuipa-passphrase` / `kuipa-passkey-pin` via `NetworkManager` `NeedSecrets`. |
 
 ## Interactive `kuipa` prompts on the desktop

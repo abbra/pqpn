@@ -89,6 +89,7 @@ command = ["ssh", "10.100.0.7"]
 # kuipa_passphrase_file = "/run/user/1000/pqpn.pw"
 # kuipa_passkey_pin_file = "/run/user/1000/fido.pin"
 # kuipa_request = "<approval-request-id>"
+# kuipa_host_keytab = "/etc/krb5.keytab"   # host ticket for a shared host seal (see kuipa/host-seal)
 # kuipa_enrollment_file = "/root/enroll.txt"
 # kuipa_enroll_server = "master1.ipa.test"
 # kuipa_enroll_hostname = "host1.ipa.test"
