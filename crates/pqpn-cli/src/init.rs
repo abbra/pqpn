@@ -260,13 +260,30 @@ fn adopt_service_ownership(dir: &Path) {
     }
 }
 
+/// Whether `host` is an IP address or a plain DNS name (labels of ASCII
+/// letters, digits and inner hyphens). This excludes every character that is
+/// special in an OpenSSL `-subj` string or `subjectAltName` list (`/`, `+`,
+/// `,`, `=`, `:`, `\\`, whitespace, ...).
+fn is_valid_cert_host(host: &str) -> bool {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 fn self_signed_cert(host: &str, cert: &Path, key: &Path) -> Result<(), CliError> {
-    if host.is_empty()
-        || host
-            .bytes()
-            .any(|b| !b.is_ascii_graphic() || b == b'/' || b == b'\\')
-    {
-        return Err(format!("invalid host name `{host}` for a certificate subject").into());
+    if !is_valid_cert_host(host) {
+        return Err(format!("`{host}` is not a valid IP address or DNS name").into());
     }
     let san = if host.parse::<std::net::IpAddr>().is_ok() {
         format!("subjectAltName=IP:{host}")
@@ -546,6 +563,34 @@ pub fn authorize(args: &AuthorizeArgs) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cert_host_validation_rejects_openssl_delimiters() {
+        for ok in [
+            "localhost",
+            "vpn.example.com",
+            "10.0.0.1",
+            "::1",
+            "a-b.c1.example.",
+        ] {
+            assert!(is_valid_cert_host(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "a,DNS:evil.example",
+            "gateway+OU=unexpected",
+            "a/CN=b",
+            "a=b",
+            "a b",
+            "-a.example",
+            "a..b",
+            "a_b",
+            "x:y",
+            "a\\b",
+        ] {
+            assert!(!is_valid_cert_host(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn split_pem_separates_key_and_certificate() {
