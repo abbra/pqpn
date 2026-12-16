@@ -34,7 +34,7 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 use crate::error::{Error, Result};
-use crate::tls::{TlsCertPolicy, client_config};
+use crate::tls::{TlsCertPolicy, http1_client_config};
 
 /// URL prefix for the pre-auth `kuipa` relay on the gateway's HTTPS/2 server.
 pub const KUIPA_RELAY_PREFIX: &str = "/pqpn/v1/kuipa/";
@@ -459,7 +459,7 @@ async fn forward_http1(
             base_path,
         } => {
             let tcp = TcpStream::connect((host.as_str(), *port)).await?;
-            let cfg = client_config(tls_policy)?;
+            let cfg = http1_client_config(tls_policy)?;
             let connector = TlsConnector::from(cfg);
             let sni = ServerName::try_from(host.clone())
                 .map_err(|_| Error::Protocol("invalid upstream kuipad TLS SNI"))?;
