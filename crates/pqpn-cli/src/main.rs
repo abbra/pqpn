@@ -376,11 +376,22 @@ fn missing(setting: &str, flag: &str, hint: &str) -> CliError {
     .into()
 }
 
+/// Why `path` is not a usable regular file: missing, unreadable (for
+/// example a private home directory seen by a confined service), or not a
+/// file. `None` when it is a regular file.
+fn file_problem(path: &Path) -> Option<String> {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => None,
+        Ok(_) => Some("not a regular file".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some("not found".into()),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
 fn require_file(label: &str, path: &Path) -> Result<(), CliError> {
-    if path.is_file() {
-        Ok(())
-    } else {
-        Err(format!("{label}: file not found: {}", path.display()).into())
+    match file_problem(path) {
+        None => Ok(()),
+        Some(why) => Err(format!("{label}: cannot use {}: {why}", path.display()).into()),
     }
 }
 
@@ -700,15 +711,17 @@ fn load_client_profile(args: &ConnectArgs) -> Result<(config::ClientFile, String
         .clone()
         .or_else(|| args.profile.as_deref().map(config::client_profile_path));
     let cfg_path = match explicit {
-        Some(p) if p.is_file() => Some(p),
-        Some(p) => {
-            return Err(format!(
-                "profile not found: {}\nCreate it with `pqpn init client ...` or pass a valid path.",
-                p.display()
-            )
-            .into());
-        }
-        None => Some(config::client_profile_path("client")).filter(|p| p.is_file()),
+        Some(p) => match file_problem(&p) {
+            None => Some(p),
+            Some(why) => {
+                return Err(format!(
+                    "profile {}: {why}\nCreate it with `pqpn init client ...` or pass a valid path.",
+                    p.display()
+                )
+                .into());
+            }
+        },
+        None => Some(config::client_profile_path("client")).filter(|p| file_problem(p).is_none()),
     };
     Ok(match &cfg_path {
         Some(p) => (config::load(p)?, p.display().to_string()),
