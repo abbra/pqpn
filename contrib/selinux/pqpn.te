@@ -69,7 +69,8 @@ allow pqpn_t self:unix_stream_socket create_stream_socket_perms;
 
 corenet_tcp_bind_generic_node(pqpn_t)
 corenet_tcp_sendrecv_generic_node(pqpn_t)
-# Default gateway port 8443 (and 443/8080) is http_port_t in Fedora policy.
+# Default gateway port 8444/tcp is labeled pqpn_port_t on package install;
+# http_port_t is also allowed so gateways can bind 443/tcp (or 8443/tcp).
 corenet_tcp_bind_http_port(pqpn_t)
 allow pqpn_t pqpn_port_t:tcp_socket name_bind;
 

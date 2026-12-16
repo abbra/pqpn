@@ -47,7 +47,7 @@ gw_fqdn="$1"
 master_fqdn="$2"
 
 rm -rf /etc/pqpn/*
-pqpn init server --dir /etc/pqpn --hostname "$gw_fqdn" --listen 0.0.0.0:8443 --force
+pqpn init server --dir /etc/pqpn --hostname "$gw_fqdn" --listen 0.0.0.0:8444 --force
 
 cat >> /etc/pqpn/server.toml <<TOML
 
@@ -68,7 +68,7 @@ restorecon -Rv /etc/pqpn /var/lib/pqpn /run/pqpn /usr/libexec/pqpn-server
 
 # Open firewall port if firewalld is active
 if systemctl is-active firewalld >/dev/null 2>&1; then
-    firewall-cmd --add-port=8443/tcp >/dev/null
+    firewall-cmd --add-port=8444/tcp >/dev/null
 fi
 
 systemctl restart pqpn-server.service
@@ -140,7 +140,7 @@ fi
 
 # Now unlock through client1's pre-auth relay and verify L3 tunnel inside --netns!
 pqpn connect \
-    --server "${gw_ip}:8443" \
+    --server "${gw_ip}:8444" \
     --sni "$gw_fqdn" \
     --server-peer-id "$gw_peer_id" \
     --identity "$work/identity.json.sealed" \

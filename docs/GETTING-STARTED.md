@@ -117,11 +117,11 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
 
 ## 5. Starting the Gateway (Unprivileged)
 
-Run the gateway on any unprivileged port (e.g., `8443`):
+Run the gateway on any unprivileged port (e.g., `8444`):
 
 ```sh
 pqpn server \
-  --listen 0.0.0.0:8443 \
+  --listen 0.0.0.0:8444 \
   --identity ~/.config/pqpn/gateway/identity.json \
   --kem ~/.config/pqpn/gateway/kem.json \
   --tls-cert ~/.config/pqpn/gateway/tls.crt \
@@ -152,7 +152,7 @@ Start the unprivileged client on your workstation:
 
 ```sh
 pqpn connect \
-  --server vpn.example.test:8443 \
+  --server vpn.example.test:8444 \
   --sni vpn.example.test \
   --server-peer-id "$GW_ID" \
   --identity ~/.config/pqpn/laptop/identity.json \

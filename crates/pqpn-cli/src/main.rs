@@ -31,7 +31,7 @@ use tracing_subscriber::EnvFilter;
     name = "pqpn",
     version,
     about = "Unprivileged post-quantum VPN over HTTPS/2 (ML-KEM + ML-DSA + AES-256-GCM)",
-    after_help = "Quick start:\n  pqpn init server --hostname vpn.example.com   # on the gateway\n  pqpn init client --server vpn.example.com:8443 --server-peer-id <ID>\n  pqpn authorize <CLIENT_ID> --name laptop       # on the gateway\n  pqpn connect                                   # on the client"
+    after_help = "Quick start:\n  pqpn init server --hostname vpn.example.com   # on the gateway\n  pqpn init client --server vpn.example.com:8444 --server-peer-id <ID>\n  pqpn authorize <CLIENT_ID> --name laptop       # on the gateway\n  pqpn connect                                   # on the client"
 )]
 struct Cli {
     /// More logging (-v debug, -vv trace). `RUST_LOG` takes precedence.
@@ -99,7 +99,7 @@ struct ServerArgs {
     /// Validate the configuration, print the effective settings and exit.
     #[arg(long)]
     check: bool,
-    /// Address to listen on [default: 127.0.0.1:8443].
+    /// Address to listen on [default: 127.0.0.1:8444].
     #[arg(long)]
     listen: Option<String>,
     /// Path to server ML-DSA `identity.json`.
@@ -426,7 +426,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
     let (listen, o) = pick(
         args.listen.clone(),
         file.listen.clone(),
-        Some("127.0.0.1:8443".to_owned()),
+        Some("127.0.0.1:8444".to_owned()),
     )
     .unwrap();
     report.line("listen", &listen, o);

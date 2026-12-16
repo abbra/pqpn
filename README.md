@@ -51,7 +51,7 @@ After building, the fastest path is the guided setup (details in
 
 ```sh
 pqpn init server --hostname vpn.example.com        # gateway: keys, cert, server.toml
-pqpn init client --server vpn.example.com:8443 --server-peer-id <GATEWAY_ID>
+pqpn init client --server vpn.example.com:8444 --server-peer-id <GATEWAY_ID>
 pqpn authorize <CLIENT_ID> --name laptop           # on the gateway, then restart it
 pqpn server                                        # gateway
 pqpn connect                                       # client (or: pqpn connect -- ssh 10.100.0.7 with netns = true)
@@ -97,7 +97,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
 
 ```sh
 pqpn server \
-  --listen 127.0.0.1:8443 \
+  --listen 127.0.0.1:8444 \
   --identity ./server-keys/identity.json \
   --kem ./server-keys/kem.json \
   --tls-cert ./server-keys/tls.crt \
@@ -111,7 +111,7 @@ pqpn server \
 
 ```sh
 pqpn connect \
-  --server 127.0.0.1:8443 \
+  --server 127.0.0.1:8444 \
   --sni localhost \
   --server-peer-id <SERVER_PEER_ID> \
   --identity ./client-keys/identity.json \

@@ -79,7 +79,7 @@ class PqpnQtWindow(QMainWindow):
         gw_box = QGroupBox("Gateway")
         gw_form = QFormLayout(gw_box)
         self._server = QLineEdit()
-        self._server.setPlaceholderText("vpn.example.com:8443")
+        self._server.setPlaceholderText("vpn.example.com:8444")
         self._peer_id = QLineEdit()
         self._peer_id.setPlaceholderText("64-character hex SHA-256 PeerId")
         self._sni = QLineEdit()

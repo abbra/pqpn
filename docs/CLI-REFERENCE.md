@@ -84,7 +84,7 @@ pqpn server \
 
 | Option | Required | Default | Description |
 |---|---|---|---|
-| `--listen <ADDR>` | No | `127.0.0.1:8443` | TCP bind address (`ip:port`). |
+| `--listen <ADDR>` | No | `127.0.0.1:8444` | TCP bind address (`ip:port`). |
 | `--identity <PATH>` | Yes | — | Server ML-DSA `identity.json`. |
 | `--kem <PATH>` | Yes | — | Server ML-KEM `kem.json`. |
 | `--tls-cert <PATH>` | Yes | — | PEM-encoded TLS certificate chain. |
@@ -161,7 +161,7 @@ post-quantum tunnel. No root or `CAP_NET_ADMIN` is needed, only `/dev/net/tun`
 and unprivileged user namespaces.
 
 ```sh
-pqpn connect --server vpn.example.test:8443 --server-peer-id "$GW_ID" \
+pqpn connect --server vpn.example.test:8444 --server-peer-id "$GW_ID" \
   --identity ~/.config/pqpn/laptop/identity.json --netns -- ssh 10.100.0.7
 ```
 

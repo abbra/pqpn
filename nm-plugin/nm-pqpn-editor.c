@@ -283,7 +283,7 @@ init_ui(PqpnEditor *self, NMConnection *connection)
     gtk_widget_set_margin_end(grid, 12);
 
     self->config_entry = make_entry(self, "/home/user/.config/pqpn/client.toml (optional)");
-    self->gateway_entry = make_entry(self, "vpn.example.com:8443");
+    self->gateway_entry = make_entry(self, "vpn.example.com:8444");
     self->peer_id_entry = make_entry(self, "64-hex SHA-256 gateway PeerId");
     self->identity_entry = make_entry(self, "/home/user/.config/pqpn/client/identity.json");
     self->sni_entry = make_entry(self, "optional (defaults to gateway host)");

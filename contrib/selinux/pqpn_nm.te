@@ -31,7 +31,7 @@ allow pqpn_nm_t self:udp_socket create_socket_perms;
 allow pqpn_nm_t self:unix_dgram_socket create_socket_perms;
 allow pqpn_nm_t self:unix_stream_socket create_stream_socket_perms;
 
-# Connect to any remote PQPN gateway port (8443, 443, or custom) and run the
+# Connect to any remote PQPN gateway port (8444, 443, or custom) and run the
 # loopback HTTP shim (127.0.0.1:<ephemeral>) for `kuipa seal open`.
 corenet_tcp_bind_generic_node(pqpn_nm_t)
 corenet_tcp_sendrecv_generic_node(pqpn_nm_t)

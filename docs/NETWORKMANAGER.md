@@ -39,7 +39,7 @@ To remove the installed files, run `sudo pqpn nm install --uninstall`.
 First create a normal `pqpn` client profile (see [CONFIGURATION.md](CONFIGURATION.md)):
 
 ```sh
-pqpn init client --server vpn.example.com:8443 --server-peer-id <GATEWAY_ID> --name work
+pqpn init client --server vpn.example.com:8444 --server-peer-id <GATEWAY_ID> --name work
 ```
 
 Then register it with `NetworkManager`:

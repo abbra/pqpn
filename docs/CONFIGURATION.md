@@ -11,7 +11,7 @@ pqpn init server --hostname vpn.example.com
 #   prints the gateway peer-id and the exact client command to run next
 
 # On each client
-pqpn init client --server vpn.example.com:8443 --server-peer-id <GATEWAY_ID>
+pqpn init client --server vpn.example.com:8444 --server-peer-id <GATEWAY_ID>
 #   prints the client's peer-id
 
 # Back on the gateway
@@ -49,7 +49,7 @@ pqpn connect work --check
 
 | Key | Default | Meaning |
 |---|---|---|
-| `listen` | `127.0.0.1:8443` | Address to listen on. |
+| `listen` | `127.0.0.1:8444` | Address to listen on. |
 | `identity`, `kem` | required | Gateway ML-DSA and ML-KEM key files. |
 | `tls_cert`, `tls_key` | required | TLS certificate chain and key (PEM). |
 | `allow_peers` | `[]` | Authorized client peer IDs. |
@@ -62,7 +62,7 @@ pqpn connect work --check
 | `deny_cidrs`, `allow_cidrs` | `[]` | Extra egress deny / allow rules (anti-SSRF defaults always apply). |
 
 ```toml
-listen = "0.0.0.0:8443"
+listen = "0.0.0.0:8444"
 identity = "identity.json"
 kem = "kem.json"
 tls_cert = "cert.pem"
@@ -91,7 +91,7 @@ mtu = 9000
 | `routes`, `exclude_routes` | `[]` | Extra tunneled CIDRs / bypass CIDRs (bypass is proxy mode only). |
 
 ```toml
-server = "vpn.example.com:8443"
+server = "vpn.example.com:8444"
 server_peer_id = "…"
 identity = "work/identity.json"
 ca_cert = "ca.pem"

@@ -78,7 +78,7 @@ shred -u ~/.config/pqpn/work/identity.json
 Point the client profile at the `.sealed` file:
 
 ```toml
-server = "vpn.corp.example:8443"
+server = "vpn.corp.example:8444"
 server_peer_id = "<GATEWAY_PEER_ID>"
 identity = "work/identity.json.sealed"
 ca_cert = "ca.pem"

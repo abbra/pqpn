@@ -370,6 +370,8 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/org.pqpn.Editor.deskt
 %post server
 %if %{with selinux}
 %selinux_modules_install -s %{selinuxtype} %{_datadir}/selinux/packages/pqpn.pp
+semanage port -a -t pqpn_port_t -p tcp 8444 2>/dev/null || \
+    semanage port -m -t pqpn_port_t -p tcp 8444 2>/dev/null || :
 %selinux_relabel_post -s %{selinuxtype}
 %endif
 %sysusers_create %{_sysusersdir}/pqpn.conf
@@ -382,6 +384,7 @@ systemd-tmpfiles --create %{_tmpfilesdir}/pqpn.conf || :
 %postun server
 %if %{with selinux}
 if [ $1 -eq 0 ]; then
+    semanage port -d -t pqpn_port_t -p tcp 8444 2>/dev/null || :
     %selinux_modules_uninstall -s %{selinuxtype} pqpn
     %selinux_relabel_post -s %{selinuxtype}
 fi

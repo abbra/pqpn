@@ -50,7 +50,7 @@ journalctl --user -u pqpn.service -f
 
 ## 2. Scalable Gateway Deployment
 
-### Unprivileged Systemd Service on Port 8443
+### Unprivileged Systemd Service on Port 8444
 
 Run `pqpn server` under a dedicated unprivileged system user (`pqpn`) with
 strict sandboxing:
@@ -66,7 +66,7 @@ DynamicUser=yes
 StateDirectory=pqpn
 ConfigurationDirectory=pqpn
 ExecStart=/usr/local/bin/pqpn server \
-  --listen 0.0.0.0:8443 \
+  --listen 0.0.0.0:8444 \
   --identity /etc/pqpn/identity.json \
   --kem /etc/pqpn/kem.json \
   --tls-cert /etc/pqpn/fullchain.pem \

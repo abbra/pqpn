@@ -96,7 +96,7 @@ pub struct InitServerArgs {
     #[arg(long)]
     dir: Option<PathBuf>,
     /// Address the gateway will listen on.
-    #[arg(long, default_value = "0.0.0.0:8443")]
+    #[arg(long, default_value = "0.0.0.0:8444")]
     listen: String,
     /// Public host name of this gateway; used for the self-signed certificate
     /// and printed in the client command.
@@ -192,7 +192,7 @@ pub fn init_server(args: InitServerArgs) -> Result<(), CliError> {
     );
     write_text(&cfg_path, &toml, args.force)?;
 
-    let port = args.listen.rsplit_once(':').map_or("8443", |(_, p)| p);
+    let port = args.listen.rsplit_once(':').map_or("8444", |(_, p)| p);
     println!("\nGateway configured in {}", display_path(&dir));
     println!("  server peer-id: {peer_id}");
     println!("\nNext steps:");

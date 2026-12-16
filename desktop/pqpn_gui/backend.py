@@ -121,7 +121,7 @@ class ClientProfile:
         if not self.server.strip():
             errors.append("Gateway address (`host:port`) is required.")
         elif ":" not in self.server.strip():
-            errors.append("Gateway address must include a port (e.g. `vpn.example.com:8443`).")
+            errors.append("Gateway address must include a port (e.g. `vpn.example.com:8444`).")
         pid = self.server_peer_id.strip()
         if not pid:
             errors.append("Gateway Peer ID is required.")
