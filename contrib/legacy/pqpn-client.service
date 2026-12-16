@@ -1,0 +1,25 @@
+# Systemd unit for legacy Linux hosts (RHEL 7 / systemd 219 and RHEL 8 / systemd 239)
+# running the self-contained /opt/pqpn bundle with private OpenSSL 3.5+/4.0.
+#
+# Install:
+#   install -m 0644 /opt/pqpn/share/pqpn-client.service /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now pqpn-client.service
+
+[Unit]
+Description=PQPN Post-Quantum VPN Client (Legacy Host Protection)
+After=network-online.target
+Wants=network-online.target
+Before=sssd.service
+
+[Service]
+Type=simple
+ExecStart=/opt/pqpn/bin/pqpn connect --config /etc/pqpn/client.toml
+Restart=always
+RestartSec=3
+Environment=RUST_LOG=info
+Environment=OPENSSL_MODULES=/opt/pqpn/lib/ossl-modules
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

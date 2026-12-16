@@ -25,6 +25,10 @@
 - [Certificate and dynamic admission](kuipa/dynamic-admission.md)
 - [Bootstrapping unenrolled hosts](kuipa/bootstrap.md)
 
+# Scenarios
+
+- [Protecting legacy non-PQC systems](scenarios/legacy-clients.md)
+
 # Reference
 
 - [Commands](reference/commands.md)
