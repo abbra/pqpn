@@ -66,6 +66,9 @@ pub struct RunAs {
     gid: u32,
     name: String,
     home: PathBuf,
+    /// Supplementary group IDs of the owner, so the child keeps group-based
+    /// access (e.g. `video` for a camera) without inheriting root's groups.
+    groups: Vec<u32>,
 }
 
 impl RunAs {
@@ -79,8 +82,10 @@ impl RunAs {
     /// # Errors
     ///
     /// Fails when the owner is not a permitted user or cannot be looked up.
+    /// The NSS lookup runs off the async executor under a bounded timeout, so
+    /// a slow NSS/SSSD backend cannot stall activation.
     #[cfg(target_os = "linux")]
-    pub fn for_identity(path: &Path, permitted: &[String]) -> Result<Option<Self>, CliError> {
+    pub async fn for_identity(path: &Path, permitted: &[String]) -> Result<Option<Self>, CliError> {
         use std::os::unix::fs::MetadataExt as _;
 
         if pqpn_tun::effective_uid() != 0 {
@@ -117,28 +122,31 @@ impl RunAs {
             gid,
             name,
             home,
+            groups,
         }))
     }
 
     #[cfg(target_os = "linux")]
     fn apply(&self, cmd: &mut Command) {
         let runtime = PathBuf::from(format!("/run/user/{}", self.uid));
-        pqpn_tun::run_as(cmd, self.uid, self.gid);
+        pqpn_tun::run_as(cmd, self.uid, self.gid, self.groups.clone());
         cmd.env("HOME", &self.home)
             .env("USER", &self.name)
             .env("LOGNAME", &self.name)
             .env("XDG_RUNTIME_DIR", &runtime)
             .env_remove("XDG_DATA_HOME")
             .env_remove("KUIPA_USER_DIR")
-            .env_remove("KUIPA_RUNTIME_DIR");
+            .env_remove("KUIPA_RUNTIME_DIR")
+            // The service's own session bus must not leak into the child: the
+            // owner's `kuipa` should talk to its own session, if any.
+            .env_remove("DBUS_SESSION_BUS_ADDRESS");
     }
 
     #[cfg(not(target_os = "linux"))]
     fn apply(&self, _cmd: &mut Command) {}
 }
 
-/// `(name, gid, home)` of `uid`, from `/etc/passwd`, else `getent passwd`
-/// (for users that come from SSSD).
+/// Resolve `uid` through the system's NSS configuration.
 #[cfg(target_os = "linux")]
 fn lookup_user(uid: u32) -> Option<(String, u32, PathBuf)> {
     use std::{ffi::CStr, mem::MaybeUninit, os::unix::ffi::OsStringExt};

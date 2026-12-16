@@ -320,6 +320,7 @@ impl Plugin {
             return Err(fdo::Error::Failed("a connection is already active".into()));
         }
         let mut settings = settings_from_connection(&connection)
+            .await
             .map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
         inner.state = state::STARTING;
         inner.interactive = interactive;
@@ -548,7 +549,7 @@ fn vpn_string_map(vpn: &Setting, field: &str) -> Result<HashMap<String, String>,
         .unwrap_or_default())
 }
 
-fn settings_from_connection(connection: &Connection) -> Result<ConnectSettings, CliError> {
+async fn settings_from_connection(connection: &Connection) -> Result<ConnectSettings, CliError> {
     let vpn = connection
         .get("vpn")
         .ok_or("connection has no `vpn` setting")?;
@@ -563,15 +564,14 @@ fn settings_from_connection(connection: &Connection) -> Result<ConnectSettings, 
     if let Some(pin) = secrets.get("kuipa-passkey-pin").filter(|s| !s.is_empty()) {
         settings.kuipa.passkey_pin_secret = Some(pin.clone());
     }
-    // This service is root; a sealed identity is its owner's, so `kuipa`
-    // runs as the owner (within the connection's permitted users).
-    if let Some(identity) = settings
-        .identity
-        .as_deref()
-        .filter(|p| crate::kuipa_shim::is_sealed_identity(p))
-    {
+    // This service is root; the identity file belongs to some user, so `kuipa`
+    // runs as that owner rather than as root. This covers sealed *and* raw
+    // identity files alike. For a system-wide profile `permitted_users` is
+    // empty, so the permitted-user check is skipped, but the owner-based
+    // `RunAs` still confines `kuipa` to the identity's owner.
+    if let Some(identity) = settings.identity.as_deref() {
         settings.kuipa.run_as =
-            crate::kuipa_shim::RunAs::for_identity(identity, &permitted_users(connection))?;
+            crate::kuipa_shim::RunAs::for_identity(identity, &permitted_users(connection)).await?;
     }
     Ok(settings)
 }
