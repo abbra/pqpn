@@ -812,6 +812,7 @@ fn resolve_client_kuipa(
             passkey_pin_secret: None,
             request,
             prompter: None,
+            run_as: None,
         },
         enroll,
     ))
