@@ -1,0 +1,164 @@
+---
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  DNF_PACKAGES: >-
+    tar gzip gcc make openssl-devel clang-libs clang-devel
+    pkgconf-pkg-config nodejs /usr/bin/npm /usr/bin/node
+    cargo rust rustfmt cargo-clippy git-core
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    container: quay.io/fedora/fedora:45
+    steps:
+      - name: Install native dependencies
+        run: dnf install -y $DNF_PACKAGES
+      - uses: actions/checkout@v7
+      - name: Restore cargo registry cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/registry
+          key: cargo-registry-v1-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-registry-v1-
+      - name: Restore debug build artifacts
+        uses: actions/cache@v6
+        with:
+          path: |
+            target/debug/.fingerprint
+            target/debug/deps
+            target/debug/build
+          key: cargo-target-debug-v1-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-target-debug-v1-
+      - name: Build workspace
+        run: cargo build --workspace
+      - name: Prune incremental artifacts before caching
+        run: rm -rf target/debug/incremental
+
+  fmt:
+    name: Rustfmt
+    runs-on: ubuntu-latest
+    container: quay.io/fedora/fedora:45
+    steps:
+      - name: Install native dependencies
+        run: dnf install -y $DNF_PACKAGES
+      - uses: actions/checkout@v7
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  lint-workflows:
+    name: Workflow Lint
+    runs-on: ubuntu-latest
+    container: quay.io/fedora/fedora:45
+    steps:
+      - name: Install yamllint
+        run: dnf install -y tar gzip nodejs /usr/bin/npm /usr/bin/node yamllint
+      - uses: actions/checkout@v7
+      - name: Validate GitHub Actions workflow files
+        run: |
+          yamllint -d "{extends: relaxed, rules: {line-length: {max: 140}}}" .github/workflows
+
+  deps:
+    name: Dependency policy
+    runs-on: ubuntu-latest
+    container: quay.io/fedora/fedora:45
+    steps:
+      - name: Install dependencies
+        run: dnf install -y tar gzip nodejs /usr/bin/npm /usr/bin/node
+      - uses: actions/checkout@v7
+      - name: Reject RustCrypto and ring/BoringSSL primitives
+        run: |
+          forbidden='^(name = "(ring|aws-lc-rs|aes|aes-gcm|chacha20poly1305'
+          forbidden+='|ml-kem|ml-dsa|sha2|hkdf|p256|p384|ed25519-dalek|x25519-dalek)")$'
+          if grep -E "$forbidden" Cargo.lock; then
+              echo "::error::Forbidden non-OpenSSL crypto crate found in Cargo.lock"
+              exit 1
+          fi
+          echo "OK: all cryptography comes from OpenSSL (native-ossl)"
+
+  clippy:
+    name: Clippy
+    needs: [build]
+    runs-on: ubuntu-latest
+    container: quay.io/fedora/fedora:45
+    steps:
+      - name: Install native dependencies
+        run: dnf install -y $DNF_PACKAGES
+      - uses: actions/checkout@v7
+      - name: Restore cargo registry cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/registry
+          key: cargo-registry-v1-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-registry-v1-
+      - name: Restore debug build artifacts
+        uses: actions/cache@v6
+        with:
+          path: |
+            target/debug/.fingerprint
+            target/debug/deps
+            target/debug/build
+          key: cargo-target-debug-v1-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-target-debug-v1-
+      - name: Run clippy
+        run: cargo clippy --workspace --lib --bins -- -D warnings
+      - name: Check zero clippy suppressions in crates/
+        run: |
+          if grep -rn 'allow(clippy::' crates/; then
+              echo "::error::clippy:: suppression found in crates/"
+              exit 1
+          fi
+
+  test:
+    name: Test Suite
+    needs: [build]
+    runs-on: ubuntu-latest
+    container: quay.io/fedora/fedora:45
+    steps:
+      - name: Install native dependencies
+        run: dnf install -y $DNF_PACKAGES
+      - uses: actions/checkout@v7
+      - name: Restore cargo registry cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/registry
+          key: cargo-registry-v1-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-registry-v1-
+      - name: Restore debug build artifacts
+        uses: actions/cache@v6
+        with:
+          path: |
+            target/debug/.fingerprint
+            target/debug/deps
+            target/debug/build
+          key: cargo-target-debug-v1-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-target-debug-v1-
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace --lib --bins
+
+  nm-plugin:
+    name: NetworkManager Editor Plugin
+    runs-on: ubuntu-latest
+    container: quay.io/fedora/fedora:45
+    steps:
+      - name: Install libnm and GTK build dependencies
+        run: >-
+          dnf install -y tar gzip gcc cmake ninja-build pkgconf-pkg-config
+          nodejs /usr/bin/npm /usr/bin/node
+          NetworkManager-libnm-devel gtk4-devel gtk3-devel
+      - uses: actions/checkout@v7
+      - name: Build GTK3 and GTK4 libnm plugins
+        run: |
+          cmake -S nm-plugin -B nm-plugin/build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr
+          cmake --build nm-plugin/build
