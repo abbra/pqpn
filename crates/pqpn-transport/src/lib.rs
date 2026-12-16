@@ -339,11 +339,7 @@ mod tests {
     async fn kuipa_relay_and_fresh_unlock_binding() {
         use std::collections::HashMap;
 
-        use http::{Method, StatusCode};
-        use pqpn_proto::encode_test_escrow_request;
-
-        // Start a mock internal kuipad HTTP/1.1 server that validates the path
-        // and echoes a synthetic recovery answer.
+        // Start a mock kuipad that validates the path and returns a synthetic recovery answer.
         let mock_kuipad = TcpListener::bind("127.0.0.1:0").await.expect("kuipad");
         let kuipad_addr = mock_kuipad.local_addr().expect("kuipad addr");
         let kuipad_task = tokio::spawn(async move {
@@ -381,7 +377,6 @@ mod tests {
         );
         let mut peer_principals = HashMap::new();
         peer_principals.insert(client_id.peer_id(), "alice@CORP.EXAMPLE".to_owned());
-
         let gw = Arc::new(
             Gateway::try_with_config(
                 gw_id,
@@ -400,43 +395,62 @@ mod tests {
             )
             .expect("gateway with relay"),
         );
-        let gw_peer_id = gw.peer_id();
 
-        // 1. Connecting without a fresh kuipa unlock on this H2 connection must fail.
-        let (c1, s1) = tokio::io::duplex(64 * 1024);
-        let gw1 = Arc::clone(&gw);
-        let t1 = tokio::spawn(async move { gw1.serve_h2_io(s1).await });
-        let conn1 = H2Connection::connect_over_io(c1, "gw.test")
+        assert_fresh_unlock_is_required(&gw, suite, &client_id).await;
+        assert_relay_unlock_allows_same_connection_tunnel(&gw, suite, &client_id).await;
+        kuipad_task.abort();
+    }
+
+    async fn assert_fresh_unlock_is_required(
+        gw: &Arc<Gateway>,
+        suite: CipherSuite,
+        client_id: &IdentityKeyPair,
+    ) {
+        let (c, s) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn({
+            let gw = Arc::clone(gw);
+            async move { gw.serve_h2_io(s).await }
+        });
+        let conn = H2Connection::connect_over_io(c, "gw.test")
             .await
             .expect("h2 1");
-        let err = conn1
+        let err = conn
             .open_tunnel()
             .await
             .expect("open")
-            .handshake(suite, &client_id, gw_peer_id)
+            .handshake(suite, client_id, gw.peer_id())
             .await
             .expect_err("must reject without fresh kuipa unlock");
         assert!(
             matches!(err, Error::H2(_) | Error::Protocol(_) | Error::Proto(_)),
             "unexpected error: {err}"
         );
-        t1.abort();
+        server.abort();
+    }
 
-        // 2. Relay guardrails + fresh unlock + same-connection tunnel handshake succeeds.
-        let (c2, s2) = tokio::io::duplex(64 * 1024);
-        let gw2 = Arc::clone(&gw);
-        let t2 = tokio::spawn(async move { gw2.serve_h2_io(s2).await });
-        let conn2 = H2Connection::connect_over_io(c2, "gw.test")
+    async fn assert_relay_unlock_allows_same_connection_tunnel(
+        gw: &Arc<Gateway>,
+        suite: CipherSuite,
+        client_id: &IdentityKeyPair,
+    ) {
+        use http::{Method, StatusCode};
+        use pqpn_proto::encode_test_escrow_request;
+
+        let (c, s) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn({
+            let gw = Arc::clone(gw);
+            async move { gw.serve_h2_io(s).await }
+        });
+        let conn = H2Connection::connect_over_io(c, "gw.test")
             .await
             .expect("h2 2");
 
-        // Unknown server -> 404; forbidden path -> 403; malformed body -> 400.
-        let (st, _, _) = conn2
+        let (st, _, _) = conn
             .relay_kuipa(Method::GET, "evil.example", "adv", Vec::new())
             .await
             .expect("unknown");
         assert_eq!(st, StatusCode::NOT_FOUND);
-        let (st, _, _) = conn2
+        let (st, _, _) = conn
             .relay_kuipa(
                 Method::POST,
                 "ipa1.corp.example",
@@ -446,7 +460,7 @@ mod tests {
             .await
             .expect("forbidden");
         assert_eq!(st, StatusCode::FORBIDDEN);
-        let (st, _, _) = conn2
+        let (st, _, _) = conn
             .relay_kuipa(
                 Method::POST,
                 "ipa1.corp.example",
@@ -457,17 +471,15 @@ mod tests {
             .expect("malformed");
         assert_eq!(st, StatusCode::BAD_REQUEST);
 
-        // Public adv fetch succeeds.
-        let (st, _, adv) = conn2
+        let (st, _, adv) = conn
             .relay_kuipa(Method::GET, "ipa1.corp.example", "adv", Vec::new())
             .await
             .expect("adv");
         assert_eq!(st, StatusCode::OK);
         assert_eq!(adv, b"{\"adv\":123}");
 
-        // Valid EscrowRequest for alice@CORP.EXAMPLE succeeds and unlocks this H2 conn.
         let req = encode_test_escrow_request("alice@CORP.EXAMPLE", [7; 16], b"kem-ct", None);
-        let (st, ct, rsp) = conn2
+        let (st, ct, rsp) = conn
             .relay_kuipa(Method::POST, "ipa1.corp.example", "rec/kid123", req)
             .await
             .expect("rec");
@@ -475,18 +487,15 @@ mod tests {
         assert_eq!(ct.as_deref(), Some("application/vnd.ipa-ku.rec-rsp"));
         assert_eq!(rsp, b"IPVA-MOCK");
 
-        // Now opening /pqpn/v1/tunnel on the SAME H2 connection succeeds!
-        let active = conn2
+        let active = conn
             .open_tunnel()
             .await
             .expect("open tunnel")
-            .handshake(suite, &client_id, gw_peer_id)
+            .handshake(suite, client_id, gw.peer_id())
             .await
             .expect("handshake after fresh unlock");
-        assert_eq!(active.peer_id(), gw_peer_id);
-
-        t2.abort();
-        kuipad_task.abort();
+        assert_eq!(active.peer_id(), gw.peer_id());
+        server.abort();
     }
 
     #[tokio::test]
