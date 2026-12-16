@@ -81,6 +81,23 @@ optional_policy(`
     dev_rw_tpm(pqpn_nm_t)
 ')
 
+# The service's stdio is a socket inherited from systemd/NetworkManager;
+# kuipa's tty checks issue an ioctl on it.
+init_rw_stream_sockets(pqpn_nm_t)
+
+# kuipa keeps the host's enrollment state (/var/lib/ipa-client/ku, labelled
+# realmd_var_lib_t) and only needs to read it.  Its optional advertisement
+# cache probe writes there first; denying that is fine, kuipa falls back to
+# the user's directory, so the probe is not audited.
+optional_policy(`
+    gen_require(`
+        type realmd_var_lib_t;
+    ')
+    realmd_read_var_lib(pqpn_nm_t)
+    dontaudit pqpn_nm_t realmd_var_lib_t:dir { write add_name remove_name };
+    dontaudit pqpn_nm_t realmd_var_lib_t:file { create write unlink };
+')
+
 # Tokio probes /sys/fs/cgroup for CPU/memory quotas
 gen_require(`
     type cgroup_t;
