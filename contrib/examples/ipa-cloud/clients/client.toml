@@ -1,0 +1,16 @@
+# /etc/pqpn/client.toml: enrolled host (server or laptop) -> cloud IPA gateway.
+# Runs as root from pqpn-client.service because the host keytab and the TPM
+# device are root-only.
+server = "vpn.ipa.test:443"
+sni = "vpn.ipa.test"
+server_peer_id = "<GATEWAY_PEER_ID>"      # `pqpn peer-id --identity /etc/pqpn/identity.json` on the gateway
+ca_cert = "/etc/ipa/ca.crt"
+
+# Private key sealed to the shared `pqpn-vpn` seal (see ../ipa/setup.sh).
+identity = "/etc/pqpn/identity.json.sealed"
+kuipa_host_keytab = "/etc/krb5.keytab"
+
+# Host-wide interface so SSSD, krb5 and ssh need no proxy awareness. Routes and
+# DNS come from the gateway (IPA servers only).
+tun = true
+ifname = "pqpn0"

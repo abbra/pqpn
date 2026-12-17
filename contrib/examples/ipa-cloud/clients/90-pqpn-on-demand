@@ -1,0 +1,22 @@
+#!/bin/sh
+# /etc/NetworkManager/dispatcher.d/90-pqpn-on-demand  (mode 0755, root)
+#
+# Roaming IPA laptops: bring the tunnel up when any real network comes up,
+# before the user logs in (so SSSD can authenticate online), and drop it when
+# the last network goes away. SSSD notices the IPA servers again through its
+# own offline retry (offline_timeout in sssd-ipa.conf).
+IFACE="$1"; EVENT="$2"
+UNIT=pqpn-client.service
+
+# pqpn0 is not managed by NetworkManager; lo carries nothing to tunnel.
+[ "$IFACE" = lo ] && exit 0
+
+case "$EVENT" in
+up|dhcp4-change|dhcp6-change|connectivity-change)
+    [ "$(nmcli -t -g CONNECTIVITY general)" = none ] && exit 0
+    systemctl start --no-block "$UNIT" ;;
+down)
+    # Stop only when no other uplink remains.
+    nmcli -t -f DEVICE,STATE device | grep -v '^\(lo\|pqpn0\):' \
+        | grep -q ':connected$' || systemctl stop --no-block "$UNIT" ;;
+esac

@@ -1,0 +1,18 @@
+# /etc/systemd/system/pqpn-client.service
+#
+# Always-on hosts (cloud/branch servers):  systemctl enable --now pqpn-client
+# Laptops: do NOT enable; NetworkManager starts it, see 90-pqpn-on-demand.
+[Unit]
+Description=PQPN tunnel to the IPA gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/pqpn connect --config /etc/pqpn/client.toml
+# Roaming: a dropped tunnel (new Wi-Fi, suspend/resume) just reconnects.
+Restart=always
+RestartSec=3
+# `kuipa seal open` needs the host ticket (host keytab) and the TPM.
+Environment=RUST_LOG=info
+LimitNOFILE=65536
