@@ -14,6 +14,10 @@ tls_key = "/etc/pqpn/key.pem"
 
 allow_peers_file = "/etc/pqpn/authorized_peers"
 
+# One-time invites for new devices (`pqpn invite`); must be writable by the
+# gateway, which /etc/pqpn is not under pqpn-server.service.
+# join_dir = "/var/lib/pqpn/join"
+
 # Optional: automatic zero-restart authorization for FreeIPA-enrolled hosts
 # presenting ML-DSA-65 X.509 certificates signed by the realm CA.
 # client_ca = "/etc/ipa/ca.crt"

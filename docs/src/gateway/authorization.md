@@ -1,6 +1,6 @@
 # Authorizing clients
 
-`pqpn-server` evaluates four authorization paths in order on every
+`pqpn-server` evaluates its authorization paths in order on every
 `/pqpn/v1/tunnel` handshake — **none of them require restarting the gateway**:
 
 ```mermaid
@@ -19,6 +19,43 @@ flowchart TD
     Enroll -->|Yes| Admit
     Enroll -->|No| Reject
 ```
+
+## 0. One-time invites (recommended for phones)
+
+An invite is a single `pqpn://join?...` link (also shown as a QR code when
+`qrencode` is installed) that carries the gateway address, its `PeerId`, an
+optional certificate, and a one-time token. The device generates its own key,
+sends its `PeerId` with the token, and is authorized immediately: no copying of
+IDs and no restart.
+
+Enable it once in `server.toml` with a directory the gateway can write
+(`/var/lib/pqpn/join` for the packaged unit):
+
+```toml
+join_dir = "/var/lib/pqpn/join"
+```
+
+Then, per device:
+
+```sh
+pqpn invite --server vpn.example.com:8444 --name alice-phone --ttl 15
+# self-signed certificate: embed it so the device can verify the gateway
+pqpn invite --server vpn.example.com:8444 --ca-cert /etc/pqpn/cert.pem
+
+# on a computer instead of a phone
+pqpn join 'pqpn://join?...'
+```
+
+- A token works once and expires after `--ttl` minutes (default 60). Only its
+  hash is stored in `join_dir/tokens`.
+- Devices that joined are listed in `join_dir/peers` (`authorized_peers`
+  format, labelled with `--name`). Delete the line and reload to revoke.
+- The join request is not covered by the post-quantum handshake, so devices
+  send it only over a TLS connection that verifies: against the embedded
+  certificate, or the system roots. Certificates made by older
+  `pqpn init server` releases are marked as CAs and are refused as an
+  embedded trust anchor; regenerate them with the current `init server`.
+- Tokens have 128 bits of entropy; the endpoint has no rate limit.
 
 ## 1. Live-reloaded `authorized_peers` file
 

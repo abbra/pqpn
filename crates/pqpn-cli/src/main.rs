@@ -2,6 +2,7 @@
 
 mod config;
 mod init;
+mod join;
 mod kuipa_shim;
 #[cfg(target_os = "linux")]
 mod nm;
@@ -51,6 +52,10 @@ enum Command {
     Init(InitCommand),
     /// Authorize a client peer ID on the gateway.
     Authorize(init::AuthorizeArgs),
+    /// Mint a one-time invite link (and QR code) for a new device.
+    Invite(join::InviteArgs),
+    /// Join a gateway with an invite link and write a client profile.
+    Join(init::JoinArgs),
     /// Generate post-quantum ML-DSA identity and ML-KEM key files.
     Keygen {
         /// Output directory for `identity.json` and `kem.json`.
@@ -368,6 +373,7 @@ struct ServerSettings {
     allow_peers: Vec<PeerId>,
     static_allow_peers: Vec<PeerId>,
     allow_peers_file: Option<PathBuf>,
+    join_dir: Option<PathBuf>,
     allow_any: bool,
     proxy_protocol: bool,
     dead_peer_timeout: std::time::Duration,
@@ -447,6 +453,7 @@ struct ResolvedPeers {
     allow_peers: Vec<PeerId>,
     static_allow_peers: Vec<PeerId>,
     allow_peers_file: Option<PathBuf>,
+    join_dir: Option<PathBuf>,
     peer_principals: HashMap<PeerId, String>,
     peer_routes: HashMap<PeerId, Vec<IpNet>>,
     peer_policies: HashMap<PeerId, PeerPolicy>,
@@ -486,6 +493,16 @@ fn resolve_server_peers(
             }
         }
     }
+    if let Some(dir) = &file.join_dir
+        && let join_peers = join::peers_file(dir)
+        && join_peers.exists()
+    {
+        allow_peers.extend(
+            config::read_peers_file_entries(&join_peers)?
+                .into_iter()
+                .map(|e| e.peer_id),
+        );
+    }
     let allow_peers = config::merge_lists(&allow_peers, &[]);
     let allow_any = args.allow_any || file.allow_any;
     report.line(
@@ -507,6 +524,7 @@ fn resolve_server_peers(
         allow_peers,
         static_allow_peers,
         allow_peers_file: peers_file,
+        join_dir: file.join_dir.clone(),
         peer_principals,
         peer_routes,
         peer_policies,
@@ -862,6 +880,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             allow_peers: peers.allow_peers,
             static_allow_peers: peers.static_allow_peers,
             allow_peers_file: peers.allow_peers_file,
+            join_dir: peers.join_dir,
             allow_any: peers.allow_any,
             proxy_protocol,
             dead_peer_timeout: std::time::Duration::from_secs(dead_secs),
@@ -1324,11 +1343,22 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
              use only for development"
         );
     }
-    let allowlist = if args.allow_any {
-        PeerAllowlist::AllowAny
-    } else {
+    let live_peers = (!args.allow_any).then(|| {
         let set: HashSet<PeerId> = args.allow_peers.into_iter().collect();
-        PeerAllowlist::Dynamic(Arc::new(std::sync::RwLock::new(set)))
+        Arc::new(std::sync::RwLock::new(set))
+    });
+    let allowlist = live_peers.as_ref().map_or(PeerAllowlist::AllowAny, |set| {
+        PeerAllowlist::Dynamic(Arc::clone(set))
+    });
+    let join: Option<Arc<dyn pqpn_transport::JoinAuthority>> = match &args.join_dir {
+        Some(dir) if live_peers.is_some() => {
+            Some(Arc::new(join::JoinStore::open(dir, live_peers.clone())?))
+        }
+        Some(_) => {
+            eprintln!("warning: join_dir is ignored with --allow-any (everyone is admitted)");
+            None
+        }
+        None => None,
     };
 
     let mut acl = DestinationAcl::default_secure();
@@ -1363,6 +1393,7 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         acl,
         mtu: args.mtu,
         kuipa_relay: args.kuipa_relay,
+        join,
         client_cert: args.client_cert,
         peer_routes: args.peer_routes.clone(),
         peer_policies: args.peer_policies.clone(),
@@ -1375,12 +1406,15 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
     if let Some(ref ifname) = args.tun_ifname {
         attach_gateway_tun(&gateway, ifname, args.subnet, args.mtu, &args.peer_routes).await?;
     }
-    if !args.allow_any
-        && let Some(peers_file) = args.allow_peers_file
-    {
+    let peers_files: Vec<PathBuf> = args
+        .allow_peers_file
+        .into_iter()
+        .chain(args.join_dir.as_deref().map(join::peers_file))
+        .collect();
+    if !args.allow_any && !peers_files.is_empty() {
         spawn_peers_reloader(
             Arc::clone(&gateway),
-            peers_file,
+            peers_files,
             args.static_allow_peers,
             args.tun_ifname.clone(),
         );
@@ -1443,12 +1477,18 @@ async fn attach_gateway_tun(
 /// `systemctl reload pqpn-server.service`) or whenever the file's mtime changes.
 fn spawn_peers_reloader(
     gateway: Arc<Gateway>,
-    peers_file: PathBuf,
+    peers_files: Vec<PathBuf>,
     static_peers: Vec<PeerId>,
     tun_ifname: Option<String>,
 ) {
     tokio::spawn(async move {
-        let mut last_mtime = fs::metadata(&peers_file).and_then(|m| m.modified()).ok();
+        let newest = || {
+            peers_files
+                .iter()
+                .filter_map(|f| fs::metadata(f).and_then(|m| m.modified()).ok())
+                .max()
+        };
+        let mut last_mtime = newest();
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         interval.tick().await;
         #[cfg(unix)]
@@ -1475,12 +1515,16 @@ fn spawn_peers_reloader(
                     false
                 }
             };
-            let current_mtime = fs::metadata(&peers_file).and_then(|m| m.modified()).ok();
+            let current_mtime = newest();
             if !forced && current_mtime == last_mtime {
                 continue;
             }
             last_mtime = current_mtime;
-            match config::read_peers_file_entries(&peers_file) {
+            let entries = peers_files.iter().try_fold(Vec::new(), |mut all, f| {
+                all.extend(config::read_peers_file_entries(f)?);
+                Ok::<_, CliError>(all)
+            });
+            match entries {
                 Ok(entries) => {
                     let mut peers: HashSet<PeerId> = static_peers.iter().copied().collect();
                     let mut principals = HashMap::new();
@@ -1512,7 +1556,7 @@ fn spawn_peers_reloader(
                     gateway.reload_peer_routes(routes);
                     gateway.reload_peer_policies(policies);
                     tracing::info!(
-                        path = %peers_file.display(),
+                        files = peers_files.len(),
                         peers = count,
                         bound_principals = bound,
                         routed_peers = subnet_peers,
@@ -1521,7 +1565,6 @@ fn spawn_peers_reloader(
                 }
                 Err(err) => {
                     tracing::warn!(
-                        path = %peers_file.display(),
                         error = %err,
                         "failed to reload authorized peers; keeping previous list"
                     );
@@ -1951,6 +1994,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Init(InitCommand::Server(args)) => init::init_server(args)?,
         Command::Init(InitCommand::Client(args)) => init::init_client(args)?,
         Command::Authorize(args) => init::authorize(&args)?,
+        Command::Invite(args) => join::invite(&args)?,
+        Command::Join(args) => init::join(args).await?,
         Command::Keygen { dir, suite } => {
             init::keygen(&dir, suite.into())?;
         }

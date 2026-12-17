@@ -173,7 +173,9 @@ pub fn init_server(args: InitServerArgs) -> Result<(), CliError> {
          tls_key = \"key.pem\"\n\n\
          # Who may connect: peer IDs here and/or in the file below.\n\
          allow_peers = []\n\
-         allow_peers_file = \"authorized_peers\"\n\n\
+         allow_peers_file = \"authorized_peers\"\n\
+         # One-time invites for new devices (`pqpn invite`):\n\
+         # join_dir = \"join\"\n\n\
          # Virtual network handed out to clients.\n\
          subnet = \"10.100.0.0/16\"\n\
          # push_routes = [\"10.100.0.0/16\"]\n\
@@ -307,6 +309,11 @@ fn self_signed_cert(host: &str, cert: &Path, key: &Path) -> Result<(), CliError>
             &format!("/CN={host}"),
             "-addext",
             &san,
+            // A self-signed leaf is also the client's trust anchor (`ca_cert`,
+            // invites). webpki refuses an anchor that claims to be a CA when
+            // it is used as the end-entity certificate.
+            "-addext",
+            "basicConstraints=critical,CA:FALSE",
         ])
         // Both PEM blocks go to stdout so openssl never opens a path we chose:
         // a pre-existing file or symlink at `key`/`cert` cannot be followed or
@@ -395,6 +402,9 @@ pub struct InitClientArgs {
     /// Overwrite an existing profile.
     #[arg(long)]
     force: bool,
+    /// The gateway already authorized this client (`pqpn join`).
+    #[arg(skip)]
+    joined: bool,
 }
 
 /// `pqpn init client`.
@@ -461,11 +471,14 @@ pub fn init_client(args: InitClientArgs) -> Result<(), CliError> {
 
     println!("\nClient profile written to {}", display_path(&profile));
     println!("\nNext steps:");
-    println!("  1. On the gateway, authorize this client:");
-    println!("       pqpn authorize {my_id} --name {}", args.name);
-    println!("     and restart the gateway.");
+    if !args.joined {
+        println!("  1. On the gateway, authorize this client:");
+        println!("       pqpn authorize {my_id} --name {}", args.name);
+        println!("     and restart the gateway.");
+    }
     println!(
-        "  2. Connect:  pqpn connect{}{}",
+        "  {}. Connect:  pqpn connect{}{}",
+        if args.joined { 1 } else { 2 },
         if args.name == "client" {
             String::new()
         } else {
@@ -648,4 +661,65 @@ mod tests {
         assert_eq!(entries[0].principal.as_deref(), Some("alice@CORP.EXAMPLE"));
         fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// Arguments of `pqpn join`.
+#[derive(Debug, clap::Args)]
+pub struct JoinArgs {
+    /// The `pqpn://join?...` link from `pqpn invite`.
+    invite: pqpn_client::Invite,
+    /// Profile name; the file is `<dir>/<name>.toml`.
+    #[arg(long, default_value = "client")]
+    name: String,
+    /// Directory for the profile and its keys (default: the user config dir).
+    #[arg(long)]
+    dir: Option<PathBuf>,
+    /// Overwrite an existing profile.
+    #[arg(long)]
+    force: bool,
+}
+
+/// `pqpn join`: generate keys, redeem the invite, write the profile.
+pub async fn join(args: JoinArgs) -> Result<(), CliError> {
+    if args.name.contains('/') || args.name.is_empty() {
+        return Err("--name must be a simple profile name".into());
+    }
+    let dir = args.dir.unwrap_or_else(config::config_dir);
+    fs::create_dir_all(&dir)?;
+    let profile = dir.join(format!("{}.toml", args.name));
+    if profile.exists() && !args.force {
+        return Err(format!(
+            "{} already exists (use --force to overwrite, or choose another --name)",
+            profile.display()
+        )
+        .into());
+    }
+    let invite = args.invite;
+    let my_id = ensure_keys(&dir.join(&args.name), CipherSuite::MlKem768MlDsa65Aes256Gcm)?;
+    // Written before the invite is redeemed: a failure here must not burn it.
+    // The profile names the file relative to itself.
+    let ca_cert = match invite.ca_pem() {
+        Some(pem) => {
+            let file = PathBuf::from(format!("{}-ca.pem", args.name));
+            write_text(&dir.join(&file), &String::from_utf8_lossy(pem), args.force)?;
+            Some(file)
+        }
+        None => None,
+    };
+    pqpn_client::join(&invite, my_id, None).await?;
+    println!("Joined {}", invite.server());
+
+    init_client(InitClientArgs {
+        server: invite.server().to_owned(),
+        server_peer_id: invite.server_peer_id(),
+        name: args.name,
+        dir: Some(dir),
+        sni: invite.sni().map(str::to_owned),
+        ca_cert,
+        suite: SuiteArg::Cat3,
+        netns: false,
+        shards: 1,
+        force: args.force,
+        joined: true,
+    })
 }
