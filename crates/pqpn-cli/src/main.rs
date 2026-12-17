@@ -21,8 +21,8 @@ use kuipa_shim::{KuipaClientOptions, KuipaEnrollmentOptions};
 use pqpn_crypto::{CipherSuite, IdentityKeyPair, KemKeyPair, PeerId, pem_certs_to_der};
 use pqpn_proto::{AclRule, DestinationAcl, IpNet, JoinAuthType, RouteAction, SplitTunnelPolicy};
 use pqpn_transport::{
-    ClientCertPolicy, Gateway, GatewayConfig, H2Connection, IpPool, KuipaRelayConfig,
-    PeerAllowlist, PeerPolicy, ProxyServer, TlsCertPolicy, Tunnel,
+    ClientCertPolicy, Gateway, GatewayConfig, IpPool, KuipaRelayConfig, PeerAllowlist, PeerPolicy,
+    ProxyServer,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -1537,119 +1537,76 @@ struct Established {
     route: pqpn_proto::RouteConfig,
 }
 
-/// Open the primary HTTPS/2 connection and return the TLS policy it used, so
-/// shard connections reuse it.
-///
-/// With `ca_cert`, only that CA is trusted. Without it the gateway's
-/// certificate is first verified against the system trust store (through
-/// OpenSSL), which needs no warning. A certificate that does not verify, such
-/// as the self-signed one `pqpn init server` makes, falls back to relying on
-/// the gateway's pinned `PeerId` alone, with a warning.
-async fn connect_primary(
-    args: &ConnectSettings,
-    server: &str,
-    sni: &str,
-) -> Result<(H2Connection, TlsCertPolicy), CliError> {
-    if let Some(path) = &args.ca_cert {
-        let policy = TlsCertPolicy::CaRootsPem(fs::read(path)?);
-        let h2 = H2Connection::connect_https(server, sni, &policy).await?;
-        return Ok((h2, policy));
-    }
-    match H2Connection::connect_https(server, sni, &TlsCertPolicy::SystemRoots).await {
-        Ok(h2) => Ok((h2, TlsCertPolicy::SystemRoots)),
-        Err(err) if err.is_tls_failure() => {
-            eprintln!(
-                "warning: the gateway's TLS certificate does not verify against the system \
-                 trust store ({err}); continuing because the gateway is authenticated by its \
-                 pinned PeerId, but an on-path attacker can observe or disrupt traffic \
-                 metadata. Set ca_cert / --ca-cert to verify it."
-            );
-            let policy = TlsCertPolicy::InnerPinOnly;
-            let h2 = H2Connection::connect_https(server, sni, &policy).await?;
-            Ok((h2, policy))
+/// Resolves the client identity (kuipa enrollment/unlock, key file, or an
+/// ephemeral key) on the primary gateway connection.
+struct CliIdentity<'a> {
+    args: &'a ConnectSettings,
+    suite: CipherSuite,
+}
+
+impl pqpn_client::IdentitySource for CliIdentity<'_> {
+    async fn identity(
+        &self,
+        h2: &pqpn_transport::H2Connection,
+    ) -> Result<IdentityKeyPair, pqpn_client::BoxError> {
+        if let Some(enroll) = &self.args.kuipa_enroll {
+            kuipa_shim::enroll_via_gateway(h2, enroll).await?;
         }
-        Err(err) => Err(err.into()),
+        Ok(match &self.args.identity {
+            Some(path) if kuipa_shim::is_sealed_identity(path) => {
+                kuipa_shim::unlock_sealed_identity(h2, path, &self.args.kuipa).await?
+            }
+            Some(path) => IdentityKeyPair::from_key_bytes(&read_secret_file(path)?)?,
+            None => IdentityKeyPair::generate(self.suite.sig())?,
+        })
     }
 }
 
 /// Connect, authenticate, receive the gateway's configuration and attach
 /// `shards - 1` extra data connections. Shared by the CLI and the
-/// `NetworkManager` service.
+/// `NetworkManager` service; the session logic lives in `pqpn-client`.
 async fn open_session(args: &ConnectSettings, shards: u8) -> Result<Established, CliError> {
-    let primary = (args.server.clone(), args.sni.clone());
-    let mut last_err = None;
-    for (server, sni) in std::iter::once(&primary).chain(&args.fallbacks) {
-        match open_session_to(args, server, sni, shards).await {
-            Ok(established) => return Ok(established),
-            Err(err) => {
-                tracing::warn!(%server, error = %err, "gateway unavailable");
-                last_err = Some(err);
-            }
-        }
-    }
-    Err(last_err.expect("at least the primary gateway is tried"))
-}
-
-async fn open_session_to(
-    args: &ConnectSettings,
-    server: &str,
-    sni: &str,
-    shards: u8,
-) -> Result<Established, CliError> {
     let suite: CipherSuite = args.suite.into();
-    // Open the primary HTTPS/2 connection first so kuipa enrollment bootstrap
-    // or kuipa-sealed identity unlock runs over the gateway's pre-auth relay
-    // on the *exact same* connection (enabling same-connection admission).
-    let (h2, tls_policy) = connect_primary(args, server, sni).await?;
-    if let Some(enroll) = &args.kuipa_enroll {
-        kuipa_shim::enroll_via_gateway(&h2, enroll).await?;
-    }
-    let id = match &args.identity {
-        Some(path) if kuipa_shim::is_sealed_identity(path) => {
-            kuipa_shim::unlock_sealed_identity(&h2, path, &args.kuipa).await?
-        }
-        Some(path) => IdentityKeyPair::from_key_bytes(&read_secret_file(path)?)?,
-        None => IdentityKeyPair::generate(suite.sig())?,
+    let params = pqpn_client::SessionParams {
+        gateways: std::iter::once((args.server.clone(), args.sni.clone()))
+            .chain(args.fallbacks.iter().cloned())
+            .collect(),
+        server_peer_id: args.server_peer_id,
+        suite,
+        ca_pem: args.ca_cert.as_ref().map(fs::read).transpose()?,
+        client_cert_chain: match &args.client_cert {
+            Some(path) => {
+                let pem =
+                    fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                pem_certs_to_der(&pem)?
+            }
+            None => Vec::new(),
+        },
+        shards,
     };
-    let client_cert_chain = match &args.client_cert {
-        Some(path) => {
-            let pem = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            pem_certs_to_der(&pem)?
-        }
-        None => Vec::new(),
-    };
-
-    let active = h2
-        .open_tunnel()
+    let est = pqpn_client::open_session(&params, &CliIdentity { args, suite })
         .await?
-        .handshake_with_cert(suite, &id, args.server_peer_id, client_cert_chain.clone())
-        .await?;
+        .into_state();
     println!(
         "Connected to PQPN gateway {} (session {}, suite {suite})",
-        active.peer_id(),
-        active.session_id()
+        est.peer_id, est.session_id
     );
-    let mut mux = active.into_multiplexed();
-    let route = mux.wait_route_config().await.unwrap_or_default();
-    if let Some(ip) = route.assigned_ipv4 {
-        println!("Assigned virtual IP: {ip} (MTU {})", route.mtu);
+    if let Some(ip) = est.route.assigned_ipv4 {
+        println!("Assigned virtual IP: {ip} (MTU {})", est.route.mtu);
     }
-    if let Some(ip) = route.assigned_ipv6 {
+    if let Some(ip) = est.route.assigned_ipv6 {
         println!("Assigned virtual IPv6: {ip}");
     }
-    for n in 1..shards {
-        let shard = Tunnel::new()
-            .connect_https(server, sni, &tls_policy)
-            .await?
-            .handshake_with_cert(suite, &id, args.server_peer_id, client_cert_chain.clone())
-            .await?;
-        mux.attach_shard(shard).await?;
-        tracing::debug!(shard = n, "attached data shard");
-    }
     if shards > 1 {
-        println!("Using {} parallel tunnel connections", mux.shard_count());
+        println!(
+            "Using {} parallel tunnel connections",
+            est.mux.shard_count()
+        );
     }
-    Ok(Established { mux, route })
+    Ok(Established {
+        mux: est.mux,
+        route: est.route,
+    })
 }
 
 async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
