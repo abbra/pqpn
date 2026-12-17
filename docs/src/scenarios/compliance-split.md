@@ -250,9 +250,10 @@ Gaps to plan around:
 - **The regulated gateway cannot see "regulated".** It admits whoever holds a
   valid certificate under `allowed_san_suffixes`; keeping 768 keys and the
   general seal off regulated hosts is IPA policy, not something pqpn checks.
-- **No failover or shared state between gateways.** Clients name one
-  gateway; pools, ACLs, and authorized peers are per gateway. No per-group
-  ACL exists, which is why there are two gateways.
+- **No shared state between gateways.** Clients may list `fallback_servers`,
+  but pools, ACLs, and authorized peers are per gateway. Per-peer ACLs exist
+  only for lines in `authorized_peers`; there is no per-IPA-group ACL for
+  certificate-admitted hosts, which is why there are two gateways.
 - **Seal admission on `gw-reg` is not configured.** A `[kuipa]` section there
   would enable seal admission and the pre-tunnel relay for ML-DSA-87
   identities; sealing a 1024 key was not tried here. With

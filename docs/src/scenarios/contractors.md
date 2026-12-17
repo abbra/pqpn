@@ -160,10 +160,12 @@ ipa user-disable contractor1                    # IPA: no more tickets
 kuipa seal revoke pqpn-project                  # contractor's seal; or let --expires lapse
 ```
 
-Without `--now` the line is removed and the gateway reloaded, which stops new
-connections but leaves an established tunnel running. `--now` restarts the
-service, which ends every session on this gateway; that is why it is a
-contractors-only gateway.
+Removing the line and reloading stops new connections **and closes the
+tunnel** of a peer admitted through `authorized_peers` (the gateway logs
+`peer removed from allowlist, closing tunnel`). `--now` additionally restarts
+the service, which ends every session on this gateway; it is now only a
+belt-and-braces step, for example when the tunnel was admitted by a kuipa
+seal or a certificate instead of this file.
 
 ## Limits
 
@@ -172,14 +174,14 @@ contractors-only gateway.
   throwaway user namespace, and the scripts were run with a stubbed `ipa` and
   `systemctl`. Not exercised: `kuipa` (seal create/open, relay), FreeIPA,
   `at`, the live nftables rules, systemd, a real tunnel.
-- **Already-open tunnels survive** a line removal, `reload`, and user
-  disablement. Only `--now` (restart), or an nft `drop` for the session's
-  virtual address (visible in the log as `client authenticated ... assigned_ip`),
-  ends one. There is no session revocation or maximum tunnel lifetime in pqpn.
-- **No per-user routes or ACLs.** `deny_cidrs`/`allow_cidrs` and `push_routes`
-  are gateway-wide, and `routes=` in `authorized_peers` is for subnets *behind*
-  a peer, not a per-user allow-list. Contractors for different projects need a
-  gateway each (or a shared subnet).
+- **Tunnels not admitted through `authorized_peers` survive** a reload and
+  user disablement, as do tunnels of peers kept in the file. Removing the line
+  closes its tunnel within about 2 s; the `at` job still relies on `offboard.sh`
+  having run. There is no maximum tunnel lifetime in pqpn.
+- **Per-user ACLs** are `allow_cidrs=` / `deny_cidrs=` on the contractor's
+  `authorized_peers` line, so contractors of different projects can share a
+  gateway; `push_routes` stays gateway-wide, and `routes=` is for subnets
+  *behind* a peer, not an allow-list.
 - **IPA expiry may not stop the tunnel.** I did not verify whether `kuipad`
   refuses an unlock for an expired or disabled principal when the seal needs
   only a `device` factor. Treat the `authorized_peers` line as the control and

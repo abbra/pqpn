@@ -251,9 +251,9 @@ ip route add 192.168.62.0/24 dev pqpn-gw0     # now; pqpn re-adds it itself at t
 systemctl restart pqpn-branch
 ```
 
-`authorized_peers` reloads without a restart, but the kernel route on
-`pqpn-gw0` is installed only when `pqpn-server` starts, and a router's `routes=`
-are applied when it connects.
+`authorized_peers` reloads without a restart, and a new `routes=` is also added
+to the kernel on `pqpn-gw0` at reload (routes are only added, never removed;
+`ip route del` a stale one). A router's `routes=` are applied when it connects.
 
 ## Verify
 
@@ -299,23 +299,24 @@ port list); from branch 1, `ping 192.168.61.10` fails (gateway ACL).
   namespace; `dnsmasq --test` accepts the DHCP file. Not exercised: the
   tunnel carrying packets, the nftables behaviour, the systemd unit, the VPC
   routes, IPA, `kuipa` and TPM.
-- **Gateway kernel routes are read at startup.** A new or changed `routes=`
-  needs a `pqpn-server` restart or a manual `ip route`; a connected router picks
-  up changed `routes=` only when it reconnects. With strict `rp_filter` on the
-  gateway, replies or branch packets are dropped until that route exists.
-- **No overlap protection.** `pqpn` does not check `routes=` against other
-  branches or the pool. The same CIDR claimed by two routers means the later
-  connection takes the route. Keep them disjoint by policy.
-- **The gateway ACL is destination-only and gateway-wide.** It cannot give one
-  branch different destinations, and branch-to-branch packets never reach the
-  kernel, so nftables cannot filter them; the single `deny_cidrs = 0.0.0.0/0`
-  is what blocks them. Per-branch rules exist only for traffic to the VPC.
-- **No failover.** A router has one gateway and one tunnel; if the gateway or
-  the router is down, the branch's IPA traffic stops (SSSD falls back to its
-  cache). There is no second router, no client-side gateway list, and no shared
-  address pool between gateways.
-- **A removed or revoked router stays connected** until its tunnel drops;
-  deleting its line only blocks the next connection.
+- **Routes added on reload are not removed, and a connected router picks up
+  changed `routes=` only when it reconnects.** With strict `rp_filter` on the
+  gateway, replies or branch packets are dropped until the route exists. The
+  reload logs a warning if the kernel route could not be installed (for
+  example without `CAP_NET_ADMIN`).
+- **Overlap is refused, not resolved.** A router whose `routes=` claim a CIDR
+  that another connected peer already holds is refused at connect with a
+  warning in the gateway log. Exact-CIDR matches are detected; a `/16`
+  covering another router's `/24` is not.
+- **Per-branch destinations** can be limited with `allow_cidrs=` /
+  `deny_cidrs=` on the router's `authorized_peers` line (these apply to
+  packets and to proxy TCP, including branch-to-branch). The global ACL still
+  applies first.
+- **Failover is per client.** A router can list `fallback_servers`, but there
+  is no second router and no shared address pool between gateways.
+- **Deleting a router's line closes its tunnel** at the next reload (within
+  2 s) when it was admitted through `authorized_peers`, which is how this
+  scenario admits routers.
 - **A stolen router can spoof** any address in its branch CIDR toward the
   allowed IPA ports. Gateway nft cannot tell it from a real LAN host.
 - **Only IPv4.** `--tun` skips IPv6 routes, and the example filters are IPv4.

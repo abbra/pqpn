@@ -155,10 +155,13 @@ ln -sf us.toml /etc/pqpn/client.toml && systemctl restart pqpn-client
 
 or run `pqpn connect --config /etc/pqpn/us.toml` by hand.
 
-**There is no client-side failover in pqpn.** A profile names one `server`;
-if that gateway is down the tunnel stays down. The only failover is the DNS
-layer (health-checked geo-DNS drops a dead gateway from `vpn.ipa.test` for the
-next lookup). A host on a per-region profile has none.
+A profile can list `fallback_servers`, tried in order when `server` is
+unreachable or refuses the handshake (all must present the pinned PeerId;
+this scenario's gateways share one identity). Without that, the only failover
+is the DNS layer (health-checked geo-DNS drops a dead gateway from
+`vpn.ipa.test` for the next lookup). Failover is tried on each (re)connect,
+not mid-session, and the tunnel gets a new virtual address from the new
+gateway's slice.
 
 ## Verify
 
@@ -178,7 +181,7 @@ dig +short vpn.ipa.test          # nearest gateway
   profiles pass; the nftables rules, route-to-gateway setup, geo-DNS, IPA
   locations, shared-key copy, and the host-seal flow were not exercised, and
   `gen-regions.sh` was run only to produce the configs checked above.
-- **No client-side failover, no gateway-to-gateway state.** There is no
+- **No gateway-to-gateway state.** There is no
   shared pool, no session handover, no live migration between regions;
   switching region reconnects with a new virtual address. Whether the
   client picks up a changed geo-DNS answer on an automatic reconnect or only

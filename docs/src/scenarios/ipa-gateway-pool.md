@@ -22,7 +22,7 @@ flowchart LR
 | Extra `shards` connections send `ShardJoin` with the primary's session id, resolved in that gateway's memory. | The balancer must send a client's connections to the **same node**: `balance source` with consistent hashing. |
 | Kuipa admission (unlock, enrollment) is tied to the HTTPS/2 connection it happened on. | **Layer 4 only.** An L7 proxy that multiplexes several clients onto shared upstream connections would break admission; plain TCP forwarding cannot. |
 | Clients pin one `server_peer_id`. | All nodes share the same `identity.json`, so the pool has **one PeerId**. `kem.json` and TLS cert/key may differ per node (the PeerId derives from the identity key only). |
-| The kuipa rate limit keys on the socket peer address; pqpn has no PROXY-protocol support. | Behind HAProxy all clients look like one address. Raise `rate_limit_per_min` (as in the example), or use a balancer that preserves client addresses (for example a cloud NLB in IP-preserving mode, or transparent proxying). |
+| The kuipa rate limit keys on the socket peer address. | Set `proxy_protocol = true` on the gateways and `send-proxy-v2` on the HAProxy `server` lines: the limiter then sees the real client address. Enable it only when the gateway port is reachable solely through the balancer (a direct client could spoof its address); a connection without the header is dropped. Without it, all clients look like one address: raise `rate_limit_per_min`, or use an address-preserving balancer. |
 
 Everything else is as in the cloud scenario: shared-seal admission, IPA-only
 routes, deny/allow ACL, and nftables with masquerade on `pqpn-gw0`. Use the same
