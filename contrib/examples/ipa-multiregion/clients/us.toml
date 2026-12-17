@@ -1,0 +1,11 @@
+# /etc/pqpn/us.toml: pin the US gateway. Same as client.toml but a fixed region
+# name; see eu.toml.
+server = "vpn-us.ipa.test:443"
+server_peer_id = "<GATEWAY_PEER_ID>"      # identical in every profile
+ca_cert = "/etc/ipa/ca.crt"
+
+identity = "/etc/pqpn/identity.json.sealed"
+kuipa_host_keytab = "/etc/krb5.keytab"
+
+tun = true
+ifname = "pqpn0"

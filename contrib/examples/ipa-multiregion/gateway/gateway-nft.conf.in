@@ -1,0 +1,26 @@
+#!/usr/sbin/nft -f
+# /etc/nftables/pqpn-gateway.nft on the @R@ gateway, expanded by ../gen-regions.sh.
+#
+# No NAT: IPA sees the clients' real virtual addresses (@POOL@). That needs a
+# route "@POOL@ -> this gateway" in the @R@ network (and, on AWS-like clouds,
+# source/destination check off on the gateway instance). Add
+# `iifname "pqpn-gw0" masquerade` in a nat postrouting chain instead if you
+# cannot add the route.
+
+define ipa_servers = { @NET@.11, @NET@.12 }
+
+table inet pqpn {
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+
+        iifname != "pqpn-gw0" oifname "pqpn-gw0" ct state established,related accept
+
+        iifname "pqpn-gw0" ip daddr $ipa_servers tcp dport {
+            53, 88, 464, 389, 636, 80, 443
+        } accept
+        iifname "pqpn-gw0" ip daddr $ipa_servers udp dport { 53, 88, 464 } accept
+        iifname "pqpn-gw0" ip daddr $ipa_servers icmp type echo-request accept
+
+        iifname "pqpn-gw0" drop
+    }
+}

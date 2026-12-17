@@ -1,0 +1,39 @@
+# /etc/pqpn/server.toml for the @R@ gateway, expanded by ../gen-regions.sh.
+# Only the region name, IPA subnet and pool slice differ per region; the rest is
+# identical. IPA servers in this region: ipa-@R@1 @NET@.11, ipa-@R@2 @NET@.12.
+
+listen = "0.0.0.0:443"
+
+# identity.json is the SAME file on every gateway (one pinned PeerId for the
+# fleet); kem.json and the TLS key/cert are per gateway.
+identity = "/etc/pqpn/identity.json"
+kem = "/etc/pqpn/kem.json"
+# Certificate must cover vpn.ipa.test (geo-DNS name) and vpn-@R@.ipa.test.
+tls_cert = "/etc/pqpn/cert.pem"
+tls_key = "/etc/pqpn/key.pem"
+
+# This region's slice of 10.100.0.0/16. Gateways share no state, so the slices
+# must not overlap; clients keep a plain routable address in IPA logs.
+subnet = "@POOL@"
+mtu = 1400
+tun_ifname = "pqpn-gw0"
+
+# Only this region's IPA servers are reachable and pushed.
+push_routes = ["@NET@.11/32", "@NET@.12/32"]
+dns = ["@NET@.11", "@NET@.12"]
+deny_cidrs = ["0.0.0.0/0"]
+allow_cidrs = ["@NET@.11/32", "@NET@.12/32"]
+
+[kuipa]
+ca_cert = "/etc/ipa/ca.crt"
+# The same fleet seal is admitted in every region (see ipa-cloud/ipa/setup.sh).
+allow_seals = ["0123456789abcdef0123456789abcdef"]
+allow_realms = ["IPA.TEST"]
+require_device = true
+require_fresh_unlock = true
+rate_limit_per_min = 60
+
+# Relay only to this region's kuipad; other regions' names get 404 here.
+[kuipa.servers]
+"ipa-@R@1.ipa.test" = "https://ipa-@R@1.ipa.test"
+"ipa-@R@2.ipa.test" = "https://ipa-@R@2.ipa.test"
