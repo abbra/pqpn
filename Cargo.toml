@@ -25,6 +25,7 @@ pqpn-client = { path = "crates/pqpn-client" }
 pqpn-tun = { path = "crates/pqpn-tun" }
 
 # OpenSSL-backed cryptography & TLS (matching kuipa's dependency policy)
+base64 = "0.22"
 native-ossl = "0.4.0"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-native-ossl = "0.4.0"

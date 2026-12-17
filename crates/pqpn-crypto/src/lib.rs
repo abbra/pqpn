@@ -14,7 +14,9 @@ mod replay;
 
 pub use aead::{IV_PREFIX_LEN, KEY_LEN, TAG_LEN, TrafficKey};
 pub use alg::{CipherSuite, KemAlg, SigAlg};
-pub use cert::{ClientCertVerifier, MAX_CERT_CHAIN_LEN, VerifiedClientCert, pem_certs_to_der};
+pub use cert::{
+    ClientCertVerifier, MAX_CERT_CHAIN_LEN, VerifiedClientCert, cert_der_to_pem, pem_certs_to_der,
+};
 pub use error::{Error, Result};
 pub use keys::{IdentityKeyPair, IdentityPublicKey, KemKeyPair, KemPublicKey, PeerId};
 pub use native_ossl::util::SecretBuf;

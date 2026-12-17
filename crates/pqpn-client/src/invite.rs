@@ -19,7 +19,9 @@
 use std::fmt;
 use std::str::FromStr;
 
-use pqpn_crypto::PeerId;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use pqpn_crypto::{PeerId, cert_der_to_pem, pem_certs_to_der};
 use pqpn_transport::{H2Connection, SocketHook, TlsCertPolicy};
 
 use crate::Error;
@@ -144,58 +146,25 @@ impl Invite {
     }
 }
 
-/// PEM bundle -> comma-separated unpadded base64url certificate bodies.
+/// PEM bundle -> comma-separated unpadded base64url DER certificates.
 fn pem_to_param(pem: &[u8]) -> Option<String> {
-    let (mut certs, mut cur): (Vec<String>, Option<String>) = (Vec::new(), None);
-    for line in std::str::from_utf8(pem).ok()?.lines().map(str::trim) {
-        match (line, &mut cur) {
-            ("-----BEGIN CERTIFICATE-----", None) => cur = Some(String::new()),
-            ("-----END CERTIFICATE-----", Some(_)) => certs.push(cur.take()?),
-            ("", _) => {}
-            (l, Some(body))
-                if l.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) =>
-            {
-                body.extend(l.chars().filter(|c| *c != '=').map(|c| match c {
-                    '+' => '-',
-                    '/' => '_',
-                    c => c,
-                }));
-            }
-            _ => return None,
-        }
-    }
-    (cur.is_none() && !certs.is_empty() && certs.iter().all(|c| !c.is_empty()))
-        .then(|| certs.join(","))
+    let ders = pem_certs_to_der(pem).ok()?;
+    Some(
+        ders.iter()
+            .map(|d| URL_SAFE_NO_PAD.encode(d))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
 }
 
 /// Inverse of [`pem_to_param`].
 fn param_to_pem(param: &str) -> Option<Vec<u8>> {
-    let mut pem = String::new();
+    let mut pem = Vec::new();
     for cert in param.split(',') {
-        let mut b64: String = cert
-            .chars()
-            .map(|c| match c {
-                '-' => Some('+'),
-                '_' => Some('/'),
-                c if c.is_ascii_alphanumeric() => Some(c),
-                _ => None,
-            })
-            .collect::<Option<_>>()?;
-        if b64.is_empty() || b64.len() % 4 == 1 {
-            return None;
-        }
-        while b64.len() % 4 != 0 {
-            b64.push('=');
-        }
-        pem.push_str("-----BEGIN CERTIFICATE-----\n");
-        for chunk in b64.as_bytes().chunks(64) {
-            pem.push_str(std::str::from_utf8(chunk).ok()?);
-            pem.push('\n');
-        }
-        pem.push_str("-----END CERTIFICATE-----\n");
+        let der = URL_SAFE_NO_PAD.decode(cert).ok()?;
+        pem.extend(cert_der_to_pem(&der).ok()?);
     }
-    Some(pem.into_bytes())
+    Some(pem)
 }
 
 fn host_of(addr: &str) -> &str {
@@ -295,8 +264,17 @@ pub async fn join(invite: &Invite, my_id: PeerId, hook: Option<&SocketHook>) -> 
 mod tests {
     use super::*;
 
-    const PEM: &str =
-        "-----BEGIN CERTIFICATE-----\nMIIBkTCB+wIJAL/+8Q==\n-----END CERTIFICATE-----\n";
+    const PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBTTCB9KADAgECAhRXmuWAgg7hwcM6OqVb8qxP/PfM/DAKBggqhkjOPQQDAjAM
+MQowCAYDVQQDDAF0MCAXDTI2MTIxNzIyMTc1MFoYDzIxMjYxMTIzMjIxNzUwWjAM
+MQowCAYDVQQDDAF0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAECIT5r6Taxb84
++R7up3iOqgcOBYGhj8dHhCGL3BrCGn8Y48/qZu5nHa9U3RkGTPhDeyNuiSyPGUmF
+oGoQ4LHMq6MyMDAwHQYDVR0OBBYEFM3YPfnXCpfpYtw+e6SNqLvSLNYaMA8GA1Ud
+EwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhAOTjQemitnAak9WH/0v8fd6+
+AlhF9w0JBqEq4fsLj87RAiBnlTKwEEJCu1kMakfPlREtIdoXJwCSvybGH/Em4Wsd
+Jg==
+-----END CERTIFICATE-----
+";
 
     fn peer() -> PeerId {
         "cd".repeat(32).parse().unwrap()
@@ -314,7 +292,7 @@ mod tests {
         .unwrap();
         assert_eq!(full.to_string().parse::<Invite>().unwrap(), full);
         assert_eq!(full.server_name(), "vpn.test");
-        assert!(full.to_string().contains("&ca=MIIBkTCB-wIJAL_-8Q"));
+        assert!(full.to_string().contains("&ca=MII"));
         let bare = Invite::new("vpn.test:8444", peer(), "Ab12", None, None).unwrap();
         assert_eq!(bare.to_string().parse::<Invite>().unwrap(), bare);
         assert_eq!(bare.server_name(), "vpn.test");
