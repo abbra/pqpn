@@ -67,7 +67,8 @@ class MainActivity : ComponentActivity() {
             runOnUiThread {
                 joining = false
                 joined = result.isSuccess
-                joinError = result.exceptionOrNull()?.message
+                // Some Throwables (e.g. UnsatisfiedLinkError) have no message.
+                joinError = result.exceptionOrNull()?.let { android.util.Log.e("pqpn", "join failed", it); it.toString() }
             }
         }
     }
@@ -90,6 +91,8 @@ class MainActivity : ComponentActivity() {
             value = invite,
             onValueChange = { invite = it },
             label = { Text("pqpn://join?...") },
+            // An invite with an embedded certificate is over 1 KB: keep Join on screen.
+            maxLines = 3,
             modifier = Modifier.fillMaxWidth(),
         )
         Button(onClick = ::join, enabled = invite.isNotBlank() && !joining, modifier = Modifier.fillMaxWidth()) {
