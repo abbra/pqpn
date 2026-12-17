@@ -3,6 +3,10 @@
 //! `UniFFI` generates the Kotlin side. A `VpnService` drives the [`Vpn`]
 //! object in three calls from a background thread (they block):
 //!
+//! First launch: [`new_identity`] (store it wrapped by the Keystore), then
+//! [`Vpn::join`] with the scanned invite, which returns the [`Profile`] to
+//! keep and connect with.
+//!
 //! 1. [`Vpn::connect`]: handshake with the gateway, returns the [`RouteInfo`]
 //!    to build the `VpnService.Builder` from;
 //! 2. [`Vpn::run`]: hand over the fd from `Builder.establish()`;
@@ -81,6 +85,33 @@ impl fmt::Debug for Profile {
             .field("identity", &"<redacted>")
             .finish_non_exhaustive()
     }
+}
+
+/// A freshly generated device identity.
+#[derive(Clone, uniffi::Record)]
+pub struct NewIdentity {
+    /// `identity.json` bytes: secret, keep only Keystore-wrapped.
+    pub identity: Vec<u8>,
+    /// Hex `PeerId` derived from it.
+    pub peer_id: String,
+}
+
+impl fmt::Debug for NewIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewIdentity")
+            .field("peer_id", &self.peer_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Generate the device's post-quantum identity (blocks briefly).
+///
+/// # Errors
+///
+/// [`VpnError::Identity`] if key generation fails.
+#[uniffi::export]
+pub fn new_identity() -> Result<NewIdentity, VpnError> {
+    engine::new_identity()
 }
 
 /// Interface configuration pushed by the gateway.
@@ -182,6 +213,20 @@ impl Vpn {
             host,
             slot: Mutex::new(Slot::Idle),
         })
+    }
+
+    /// Redeem a `pqpn://join?...` invite (blocks, at most 30 s) so the
+    /// gateway authorizes `identity`, and return the [`Profile`] to
+    /// [`Vpn::connect`] with. Works in any state; the request goes through
+    /// [`Host::protect`] like the tunnel itself.
+    ///
+    /// # Errors
+    ///
+    /// [`VpnError::InvalidProfile`] for a malformed invite,
+    /// [`VpnError::Identity`] for an unusable identity, [`VpnError::Connect`]
+    /// if the gateway is unreachable or refuses the invite.
+    pub fn join(&self, invite: &str, identity: Vec<u8>) -> Result<Profile, VpnError> {
+        engine::join(&self.host, invite, identity)
     }
 
     /// Connect to the gateway (blocks, at most 30 s) and return the interface
