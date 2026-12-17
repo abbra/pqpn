@@ -1,0 +1,19 @@
+# Headless x86_64 emulator for the APK smoke test (contrib/ci/android-emulator-test.sh).
+# Built on the build image so it reuses its JDK and SDK. Needs /dev/kvm at
+# run time.
+
+ARG BASE=pqpn-android-build
+FROM ${BASE}
+
+ARG SYSTEM_IMAGE=system-images;android-34;google_apis;x86_64
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+        libpulse0 libnss3 libx11-6 libxcomposite1 libxcursor1 libxdamage1 libxi6 \
+        libxrandr2 libxtst6 libgl1 libasound2 libdbus-1-3 libxkbfile1 libbsd0 procps \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "emulator" "platform-tools" "${SYSTEM_IMAGE}" \
+ && echo no | "${ANDROID_HOME}/cmdline-tools/latest/bin/avdmanager" create avd \
+        -n pqpn -k "${SYSTEM_IMAGE}" -d pixel_5
+ENV PATH=${ANDROID_HOME}/emulator:${ANDROID_HOME}/platform-tools:${PATH}
