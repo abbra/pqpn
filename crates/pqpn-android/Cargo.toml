@@ -1,0 +1,32 @@
+[package]
+name = "pqpn-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Android VPN engine for PQPN: UniFFI bindings over pqpn-client for a VpnService app"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pqpn-client.workspace = true
+pqpn-crypto.workspace = true
+pqpn-proto.workspace = true
+pqpn-transport.workspace = true
+libc = "0.2"
+tokio.workspace = true
+tracing.workspace = true
+uniffi = { version = "0.31", default-features = false }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt"] }
+
+# UniFFI scaffolding and the tun fd hand-over need `unsafe`; the single
+# hand-written block (`OwnedFd::from_raw_fd`) carries a `SAFETY:` comment.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
