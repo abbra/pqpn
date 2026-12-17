@@ -1,0 +1,16 @@
+#cloud-config
+# user-data for a new VM. The image already contains (see the scenario page):
+#   /etc/pqpn/bootstrap.toml
+#   /usr/local/sbin/pqpn-bootstrap-inner.sh
+#   /usr/local/share/pqpn/pqpn-client.service
+# The only per-host secret is the one-time enrollment string; render this file
+# per host from ../ipa/provision-host.sh and keep user-data private.
+write_files:
+  - path: /root/enroll.txt
+    permissions: "0600"
+    content: |
+      ipa-ku1:IPA.TEST:<anchor_thumbprint>:<expiry>:<otp>
+packages: [pqpn, kuipa, freeipa-client]
+runcmd:
+  - GW_PEER_ID=<GATEWAY_PEER_ID> pqpn connect --config /etc/pqpn/bootstrap.toml --tun -- /usr/local/sbin/pqpn-bootstrap-inner.sh
+  - systemctl start pqpn-client.service

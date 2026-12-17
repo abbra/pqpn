@@ -1,0 +1,14 @@
+# /etc/pqpn/bootstrap.toml: used once, by an unenrolled host. No identity, no
+# certificate: the enrollment string is the credential.
+server = "vpn.ipa.test:443"
+sni = "vpn.ipa.test"
+server_peer_id = "<GATEWAY_PEER_ID>"
+kuipa_enrollment_file = "/root/enroll.txt"
+tun = true
+ifname = "pqpn0"
+
+# The gateway's outer TLS certificate is checked against the system trust store.
+# A certificate from the IPA CA is not trusted yet on a new host: pqpn then
+# falls back to the pinned server_peer_id with a warning. To verify it anyway,
+# have cloud-init write the IPA CA here:
+# ca_cert = "/etc/pqpn/ipa-ca.pem"
