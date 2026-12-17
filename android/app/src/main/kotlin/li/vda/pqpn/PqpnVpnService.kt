@@ -276,7 +276,7 @@ class PqpnVpnService : VpnService() {
         return Notification.Builder(this, CHANNEL)
             .setContentTitle(if (name == null) "PQPN" else "PQPN - $name")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setSmallIcon(R.drawable.ic_stat_pqpn)
             .setContentIntent(open)
             .addAction(
                 Notification.Action.Builder(
