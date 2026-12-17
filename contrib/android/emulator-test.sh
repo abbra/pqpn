@@ -5,9 +5,12 @@
 # by the caller.
 set -euo pipefail
 
-APK=/src/android/app/build/outputs/apk/debug/app-debug.apk
+APK=${APK:-/src/android/app/build/outputs/apk/debug/app-debug.apk}
 PKG=li.vda.pqpn
 : "${INVITE:?}"
+
+# One adb client starting the server: two at once race for the port.
+adb start-server
 
 # Reuse a running emulator (handy while iterating).
 adb get-state >/dev/null 2>&1 || emulator -avd pqpn -no-window -no-audio -no-snapshot -no-boot-anim -no-metrics \
