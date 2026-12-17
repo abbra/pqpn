@@ -11,6 +11,8 @@ val targetDir = rootDir.resolve("../target")
 android {
     namespace = "li.vda.pqpn"
     compileSdk = 35
+    // The version baked into the build image (Containerfile BUILD_TOOLS).
+    buildToolsVersion = "35.0.0"
 
     defaultConfig {
         applicationId = "li.vda.pqpn"
