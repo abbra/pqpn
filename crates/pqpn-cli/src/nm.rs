@@ -66,7 +66,7 @@ type Connection = HashMap<String, Setting>;
 
 /// Aborts a spawned task when dropped so cancelling the activation task
 /// immediately closes the TUN device and tears down the interface.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+struct AbortOnDrop(tokio::task::JoinHandle<Vec<Vec<u8>>>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

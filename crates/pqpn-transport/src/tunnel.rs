@@ -900,6 +900,12 @@ impl TunnelMux {
         Ok(())
     }
 
+    /// `true` once the primary connection is gone and nothing can be sent.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.out_tx.is_closed()
+    }
+
     /// Number of data connections carrying L3 traffic (primary plus shards).
     #[must_use]
     pub fn shard_count(&self) -> usize {
@@ -964,7 +970,10 @@ impl TunnelMux {
     ///
     /// Returns a [`JoinHandle`](tokio::task::JoinHandle) that completes when
     /// either direction ends (device error or tunnel closed), so callers can
-    /// react to a dead tunnel. Dropping the handle detaches the bridge.
+    /// react to a dead tunnel. Dropping the handle detaches the bridge. Packets
+    /// the bridge read from the device after the tunnel was already gone are
+    /// returned instead of dropped, so a caller can replay them on the next
+    /// tunnel. Packets already queued on a connection that then dies are lost.
     ///
     /// # Errors
     ///
@@ -972,12 +981,13 @@ impl TunnelMux {
     pub async fn bridge_packet_device<D: PacketDevice + 'static>(
         &self,
         device: Arc<D>,
-    ) -> Result<tokio::task::JoinHandle<()>> {
+    ) -> Result<tokio::task::JoinHandle<Vec<Vec<u8>>>> {
         let mut ip_rx = self.take_ip_receiver().await.ok_or(Error::Closed)?;
         let dev_tx = Arc::clone(&device);
         let mux = self.clone();
         let upstream = async move {
             let mut buf = vec![0u8; 65_536];
+            let mut unsent = Vec::new();
             let mut batch: Vec<Vec<u8>> = Vec::with_capacity(IP_BATCH_MAX);
             let mut carry: Option<Vec<u8>> = None;
             loop {
@@ -988,6 +998,10 @@ impl TunnelMux {
                         _ => break,
                     },
                 };
+                if mux.is_closed() {
+                    unsent.push(first);
+                    break;
+                }
                 let mut bytes = first.len() + 2;
                 batch.push(first);
                 // Drain whatever is already queued in the device so that the
@@ -1014,6 +1028,7 @@ impl TunnelMux {
                     break;
                 }
             }
+            unsent
         };
         let downstream = async move {
             while let Some(pkt) = ip_rx.recv().await {
@@ -1024,8 +1039,8 @@ impl TunnelMux {
         };
         Ok(tokio::spawn(async move {
             tokio::select! {
-                () = upstream => {},
-                () = downstream => {},
+                unsent = upstream => unsent,
+                () = downstream => Vec::new(),
             }
         }))
     }

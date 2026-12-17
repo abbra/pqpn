@@ -318,6 +318,15 @@ struct ConnectArgs {
     shards: Option<u8>,
     #[command(flatten)]
     mode: ConnectModeArgs,
+    /// With `--tun`: create the interface and routes now, but open the tunnel only
+    /// when the first packet is sent through it, and again after it drops. Needs
+    /// `--address` and at least one `--route`.
+    #[arg(long)]
+    on_demand: bool,
+    /// With `--on-demand`: this device's virtual IPv4 address, which the gateway
+    /// must pin with `ip=` in `authorized_peers` (else the connect is refused).
+    #[arg(long)]
+    address: Option<std::net::Ipv4Addr>,
     /// TUN interface name (`--netns` / `--tun` mode) [default: pqpn0].
     #[arg(long)]
     ifname: Option<String>,
@@ -394,6 +403,8 @@ struct ConnectSettings {
     shards: u8,
     mode: DataplaneMode,
     ifname: String,
+    /// `--on-demand`: the pinned virtual IPv4 address of this device.
+    on_demand: Option<std::net::Ipv4Addr>,
     command: Vec<OsString>,
     kuipa: KuipaClientOptions,
     kuipa_enroll: Option<KuipaEnrollmentOptions>,
@@ -1073,29 +1084,19 @@ fn resolve_client_mode(
     })
 }
 
-#[allow(clippy::too_many_lines)]
-fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliError> {
-    let hint = "Run `pqpn init client --server HOST:PORT --server-peer-id ID` to create a profile.";
-    let (file, source) = load_client_profile(&args)?;
-    let mut report = Report::new(&format!("Client configuration ({source})"));
-
-    let (server, o) = pick(args.server.clone(), file.server.clone(), None)
-        .ok_or_else(|| missing("server", "--server", hint))?;
-    report.line("server", &server, o);
-    let (sni, o) = pick(
-        args.sni.clone(),
-        file.sni.clone(),
-        Some(config::host_of(&server).to_owned()),
-    )
-    .unwrap();
-    report.line("sni", &sni, o);
+fn resolve_fallbacks(
+    args: &ConnectArgs,
+    file: &config::ClientFile,
+    sni: &str,
+    report: &mut Report,
+) -> Vec<(String, String)> {
     let sni_fixed = args.sni.is_some() || file.sni.is_some();
     let fallbacks: Vec<(String, String)> =
         config::merge_lists(&file.fallback_servers, &args.fallback_servers)
             .into_iter()
             .map(|s| {
                 let sni = if sni_fixed {
-                    sni.clone()
+                    sni.to_owned()
                 } else {
                     config::host_of(&s).to_owned()
                 };
@@ -1106,15 +1107,21 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
         let names: Vec<_> = fallbacks.iter().map(|(s, _)| s.as_str()).collect();
         report.line("fallback_servers", names.join(", "), "config+flag");
     }
+    fallbacks
+}
 
-    let (peer_text, o) = match (args.server_peer_id, file.server_peer_id.as_deref()) {
-        (Some(id), _) => (id.to_string(), "flag"),
-        (None, Some(t)) => (t.to_owned(), "config"),
-        (None, None) => return Err(missing("server_peer_id", "--server-peer-id", hint)),
-    };
-    let server_peer_id = config::parse_peer(&peer_text, "server_peer_id")?;
-    report.line("server_peer_id", server_peer_id, o);
+struct Credentials {
+    identity: Option<PathBuf>,
+    client_cert: Option<PathBuf>,
+    ca_cert: Option<PathBuf>,
+}
 
+fn resolve_credentials(
+    args: &ConnectArgs,
+    file: &config::ClientFile,
+    hint: &str,
+    report: &mut Report,
+) -> Result<Credentials, CliError> {
     let has_enrollment =
         args.kuipa_enrollment_file.is_some() || file.kuipa_enrollment_file.is_some();
     let identity = match pick(args.identity.clone(), file.identity.clone(), None) {
@@ -1158,6 +1165,80 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
             "default",
         );
     }
+    Ok(Credentials {
+        identity,
+        client_cert,
+        ca_cert,
+    })
+}
+
+fn resolve_on_demand(
+    (on_demand_flag, address_flag): (bool, Option<std::net::Ipv4Addr>),
+    file: &config::ClientFile,
+    mode: &ClientMode,
+    command: &[OsString],
+    routes: &[IpNet],
+    report: &mut Report,
+) -> Result<Option<std::net::Ipv4Addr>, CliError> {
+    Ok(if on_demand_flag || file.on_demand {
+        let origin = if on_demand_flag { "flag" } else { "config" };
+        if mode.dataplane != DataplaneMode::Tun {
+            return Err("--on-demand needs --tun mode".into());
+        }
+        if !command.is_empty() {
+            return Err("--on-demand does not take a command".into());
+        }
+        if routes.is_empty() {
+            return Err("--on-demand needs at least one --route (the tunnel is not open yet, so the gateway cannot push routes)".into());
+        }
+        let address = address_flag.or(file.address).ok_or_else(|| {
+            missing(
+                "address",
+                "--address",
+                "--on-demand needs the virtual IP the gateway pins for this device (`ip=` in authorized_peers).",
+            )
+        })?;
+        report.line(
+            "on_demand",
+            format!("first packet, address {address}"),
+            origin,
+        );
+        Some(address)
+    } else {
+        None
+    })
+}
+
+fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliError> {
+    let hint = "Run `pqpn init client --server HOST:PORT --server-peer-id ID` to create a profile.";
+    let (file, source) = load_client_profile(&args)?;
+    let mut report = Report::new(&format!("Client configuration ({source})"));
+
+    let (server, o) = pick(args.server.clone(), file.server.clone(), None)
+        .ok_or_else(|| missing("server", "--server", hint))?;
+    report.line("server", &server, o);
+    let (sni, o) = pick(
+        args.sni.clone(),
+        file.sni.clone(),
+        Some(config::host_of(&server).to_owned()),
+    )
+    .unwrap();
+    report.line("sni", &sni, o);
+    let fallbacks = resolve_fallbacks(&args, &file, &sni, &mut report);
+
+    let (peer_text, o) = match (args.server_peer_id, file.server_peer_id.as_deref()) {
+        (Some(id), _) => (id.to_string(), "flag"),
+        (None, Some(t)) => (t.to_owned(), "config"),
+        (None, None) => return Err(missing("server_peer_id", "--server-peer-id", hint)),
+    };
+    let server_peer_id = config::parse_peer(&peer_text, "server_peer_id")?;
+    report.line("server_peer_id", server_peer_id, o);
+
+    let Credentials {
+        identity,
+        client_cert,
+        ca_cert,
+    } = resolve_credentials(&args, &file, hint, &mut report)?;
 
     let suite = match (args.suite, file.suite.as_deref()) {
         (Some(s), _) => s,
@@ -1176,6 +1257,16 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
         args.command
     };
 
+    let routes = config::merge_lists(&file.routes, &args.routes);
+    let on_demand = resolve_on_demand(
+        (args.on_demand, args.address),
+        &file,
+        &mode,
+        &command,
+        &routes,
+        &mut report,
+    )?;
+
     Ok((
         ConnectSettings {
             server,
@@ -1187,11 +1278,12 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
             ca_cert,
             proxy_listen: mode.proxy_listen,
             suite,
-            routes: config::merge_lists(&file.routes, &args.routes),
+            routes,
             exclude_routes: config::merge_lists(&file.exclude_routes, &args.exclude_routes),
             shards: mode.shards,
             mode: mode.dataplane,
             ifname: mode.ifname,
+            on_demand,
             command,
             kuipa,
             kuipa_enroll,
@@ -1570,6 +1662,10 @@ async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    if let Some(address) = args.on_demand {
+        return run_on_demand(&args, address).await;
+    }
     let shards = if args.mode == DataplaneMode::Proxy {
         1
     } else {
@@ -1607,6 +1703,141 @@ async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
     );
     proxy.serve().await?;
     Ok(())
+}
+
+/// A packet device with `queued` packets put back at the front, so packets
+/// read before the tunnel was open (or lost with the previous one) are
+/// delivered rather than dropped.
+#[cfg(target_os = "linux")]
+struct Replay<D> {
+    inner: Arc<D>,
+    queued: std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl<D> Replay<D> {
+    fn new(inner: Arc<D>, queued: Vec<Vec<u8>>) -> Self {
+        Self {
+            inner,
+            queued: std::sync::Mutex::new(queued.into()),
+        }
+    }
+
+    fn take_queued(&self, buf: &mut [u8]) -> Option<usize> {
+        let p = self
+            .queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()?;
+        buf[..p.len()].copy_from_slice(&p);
+        Some(p.len())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<D: pqpn_transport::PacketDevice> pqpn_transport::PacketDevice for Replay<D> {
+    async fn read_packet(&self, buf: &mut [u8]) -> pqpn_transport::Result<usize> {
+        match self.take_queued(buf) {
+            Some(n) => Ok(n),
+            None => self.inner.read_packet(buf).await,
+        }
+    }
+
+    fn try_read_packet(&self, buf: &mut [u8]) -> Option<pqpn_transport::Result<usize>> {
+        self.take_queued(buf)
+            .map(Ok)
+            .or_else(|| self.inner.try_read_packet(buf))
+    }
+
+    async fn write_packet(&self, packet: &[u8]) -> pqpn_transport::Result<()> {
+        self.inner.write_packet(packet).await
+    }
+}
+
+/// `--tun --on-demand`: bring the interface up with the configured address
+/// and routes, wait for the first IPv4 packet, then open the tunnel and carry
+/// that packet through it. When the tunnel drops, go back to waiting.
+#[cfg(target_os = "linux")]
+async fn run_on_demand(
+    args: &ConnectSettings,
+    address: std::net::Ipv4Addr,
+) -> Result<(), CliError> {
+    use pqpn_transport::PacketDevice;
+
+    let (fd, name) = pqpn_tun::open_tun(&args.ifname)
+        .map_err(|e| format!("cannot open TUN `{}`: {e}", args.ifname))?;
+    let mut addrs = vec![(IpAddr::V4(address), 32)];
+    let boot = tunnel_routes(&args.routes, false);
+    pqpn_tun::configure_tun(&name, &addrs, pqpn_proto::DEFAULT_MTU, &boot)
+        .map_err(|e| format!("cannot configure TUN `{name}`: {e}"))?;
+    let device = Arc::new(pqpn_tun::TunDevice::new(fd)?);
+    println!(
+        "On-demand TUN ready: {name} = {address}/32, {} route(s); the tunnel opens on the first packet",
+        boot.len()
+    );
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut buf = vec![0u8; 65_536];
+    // Packets that must go out first on the next tunnel.
+    let mut backlog: Vec<Vec<u8>> = Vec::new();
+    loop {
+        // Only IPv4 triggers: a fresh interface also emits IPv6 chatter.
+        while backlog.is_empty() {
+            tokio::select! {
+                n = device.read_packet(&mut buf) => {
+                    let n = n?;
+                    if n > 0 && buf[0] >> 4 == 4 {
+                        backlog.push(buf[..n].to_vec());
+                    }
+                }
+                _ = tokio::signal::ctrl_c() => return Ok(()),
+                _ = sigterm.recv() => return Ok(()),
+            }
+        }
+        println!("First packet seen; opening the tunnel");
+        let established = tokio::select! {
+            r = open_session(args, args.shards) => r,
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = sigterm.recv() => return Ok(()),
+        };
+        let Established { mux, route } = match established {
+            Ok(e) => e,
+            Err(err) => {
+                eprintln!("on-demand connect failed: {err}; retrying on the next packet");
+                backlog.clear();
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+        if route.assigned_ipv4 != Some(address) {
+            return Err(format!(
+                "the gateway assigned {:?}, not {address}; pin it with `ip={address}` in authorized_peers",
+                route.assigned_ipv4
+            )
+            .into());
+        }
+        addrs.truncate(1);
+        addrs.extend(route.assigned_ipv6.map(|a| (IpAddr::V6(a), 128)));
+        let mut pushed = route.routes.clone();
+        pushed.extend(&args.routes);
+        let routes = tunnel_routes(&pushed, route.assigned_ipv6.is_some());
+        pqpn_tun::configure_tun(&name, &addrs, route.mtu, &routes)
+            .map_err(|e| format!("cannot update TUN `{name}`: {e}"))?;
+        let mut bridge = mux
+            .bridge_packet_device(Arc::new(Replay::new(
+                Arc::clone(&device),
+                std::mem::take(&mut backlog),
+            )))
+            .await?;
+        println!("Tunnel open (MTU {})", route.mtu);
+        tokio::select! {
+            unsent = &mut bridge => {
+                backlog = unsent.unwrap_or_default();
+                eprintln!("tunnel closed; waiting for the next packet");
+            }
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = sigterm.recv() => return Ok(()),
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1849,5 +2080,53 @@ async fn async_main() -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use pqpn_transport::PacketDevice;
+
+    use super::Replay;
+
+    struct Fake(Mutex<VecDeque<Vec<u8>>>);
+
+    impl PacketDevice for Fake {
+        fn read_packet(
+            &self,
+            buf: &mut [u8],
+        ) -> impl std::future::Future<Output = pqpn_transport::Result<usize>> {
+            std::future::ready(self.try_read_packet(buf).expect("queued"))
+        }
+
+        fn try_read_packet(&self, buf: &mut [u8]) -> Option<pqpn_transport::Result<usize>> {
+            let p = self.0.lock().unwrap().pop_front()?;
+            buf[..p.len()].copy_from_slice(&p);
+            Some(Ok(p.len()))
+        }
+
+        fn write_packet(
+            &self,
+            _: &[u8],
+        ) -> impl std::future::Future<Output = pqpn_transport::Result<()>> {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_yields_queued_packets_in_order_before_the_device() {
+        let dev = Arc::new(Fake(Mutex::new(VecDeque::from([vec![4, 4]]))));
+        let replay = Replay::new(dev, vec![vec![1], vec![2, 2]]);
+        let mut buf = [0u8; 8];
+        assert_eq!(replay.read_packet(&mut buf).await.unwrap(), 1);
+        assert_eq!(buf[0], 1);
+        let n = replay.try_read_packet(&mut buf).unwrap().unwrap();
+        assert_eq!(&buf[..n], &[2, 2]);
+        let n = replay.read_packet(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], &[4, 4]);
+        assert!(replay.try_read_packet(&mut buf).is_none());
     }
 }

@@ -218,6 +218,10 @@ pub struct ClientFile {
     pub shards: Option<u8>,
     /// TUN interface name (`netns` mode).
     pub ifname: Option<String>,
+    /// `tun` mode: create the interface now, connect on the first packet.
+    pub on_demand: bool,
+    /// `on_demand`: the virtual IPv4 address the gateway pins for this device.
+    pub address: Option<std::net::Ipv4Addr>,
     /// Command to run in the namespace (`netns` mode; default `$SHELL`).
     pub command: Vec<String>,
     /// Path or name of the `kuipa` CLI binary when `identity` is `.sealed`.

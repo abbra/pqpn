@@ -1119,6 +1119,9 @@ impl Gateway {
     async fn route_ip(&self, assigned_ip: Ipv4Addr, session_id: SessionId, packet: Vec<u8>) {
         let noise = is_link_noise(&packet, self.router.ipv6_prefix().is_some());
         let outcome = self.router.route_packet(assigned_ip, packet).await;
+        if outcome == RouteOutcome::NoRoute {
+            tracing::debug!(%session_id, %assigned_ip, "no route for L3 packet");
+        }
         if matches!(
             outcome,
             RouteOutcome::SpoofedSource | RouteOutcome::DeniedByAcl
