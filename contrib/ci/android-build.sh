@@ -5,11 +5,12 @@
 # the NDK, the Rust Android targets, cargo-ndk and per-ABI static OpenSSL.
 #
 # Usage:
-#   ./contrib/ci/android-build.sh [check|build|bindings|shell] [ABI ...]
+#   ./contrib/ci/android-build.sh [check|build|bindings|apk|shell] [ABI ...]
 #     check  cargo check for every ABI (default; fast)
 #     build  size-optimised (profile.android) libpqpn_android.so per ABI into target/android/<abi>/
-#     bindings  Kotlin sources for the UniFFI API into target/android/bindings/
+#     bindings  Kotlin sources for the UniFFI API into target/android-bindings/
 #               (built once, for x86_64; ABI arguments are ignored)
+#     apk    build + bindings, then the debug APK: android/app/build/outputs/apk/debug/
 #     shell  interactive shell in the build container
 #   ABIs: arm64-v8a x86_64 (default: both; 32-bit ABIs are unsupported
 #   because native-ossl 0.4 assumes 64-bit C types)
@@ -36,10 +37,17 @@ abis=(${abis[*]})
 # runs without touching the host's own target/.
 run=("$PODMAN" run --rm --security-opt label=disable
      -v "$PWD:/src" -v pqpn-android-cargo:/usr/local/cargo/registry
-     -v pqpn-android-target:/target -e CARGO_TARGET_DIR=/target -w /src)
+     -v pqpn-android-target:/target
+     -v pqpn-android-gradle:/root/.gradle -e CARGO_TARGET_DIR=/target -w /src)
 
 if [[ "$mode" == shell ]]; then
     exec "${run[@]}" -it "$IMAGE" bash
+fi
+
+if [[ "$mode" == apk ]]; then
+    "$0" build "${abis[@]}"
+    "$0" bindings
+    exec "${run[@]}" "$IMAGE" gradle --no-daemon --console=plain -p android :app:assembleDebug
 fi
 
 [[ "$mode" == bindings ]] && abis=(x86_64)
@@ -55,12 +63,12 @@ for abi in "$@"; do
             cargo ndk -t "$abi" build -p pqpn-android --locked
             uniffi-bindgen generate --language kotlin --no-format \
                 --library /target/${triple}/debug/libpqpn_android.so \
-                --out-dir /src/target/android/bindings ;;
+                --out-dir /src/target/android-bindings ;;
         build) cargo ndk -t "$abi" -o /src/target/android build -p pqpn-android --profile android --locked ;;
     esac
 done'
 
 case "$mode" in
     check | build | bindings) exec "${run[@]}" "$IMAGE" bash -c "$inner" _ "$mode" "${abis[@]}" ;;
-    *) echo "usage: $0 [check|build|bindings|shell] [ABI ...]" >&2; exit 2 ;;
+    *) echo "usage: $0 [check|build|bindings|apk|shell] [ABI ...]" >&2; exit 2 ;;
 esac
