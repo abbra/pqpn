@@ -174,3 +174,16 @@ jobs:
         run: |
           cmake -S nm-plugin -B nm-plugin/build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr
           cmake --build nm-plugin/build
+
+  android:
+    name: Android app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the release APK in the podman image
+        run: ./contrib/ci/android-build.sh release
+      - name: Upload the unsigned APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: pqpn-android-unsigned
+          path: android/app/build/outputs/apk/release/*.apk
