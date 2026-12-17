@@ -21,9 +21,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -84,7 +83,7 @@ fun PqpnTheme(content: @Composable () -> Unit) {
 }
 
 /**
- * The status emblem: a shield in a glowing disc. Teal and ticked when
+ * The status emblem: the Q mark on a glowing disc. Teal when
  * connected, amber with a pulse while connecting, red on failure, grey when idle.
  * The pulse only animates while connecting, so an idle screen draws no frames.
  */
@@ -105,7 +104,6 @@ fun Orb(state: VpnUi, modifier: Modifier = Modifier) {
         0f
     }
     val ticked = state is VpnUi.Connected
-    val bg = cs.background
 
     Canvas(modifier) {
         val c = center
@@ -117,30 +115,22 @@ fun Orb(state: VpnUi, modifier: Modifier = Modifier) {
         if (state == VpnUi.Connecting) {
             drawCircle(color.copy(alpha = (1 - pulse) * 0.55f), r * (0.55f + 0.45f * pulse), style = Stroke(2.dp.toPx()))
         }
-        val core = r * 0.56f
-        drawCircle(color.copy(alpha = 0.16f), core)
-        drawCircle(color, core, style = Stroke(2.dp.toPx()))
+        drawCircle(color.copy(alpha = if (ticked) 0.20f else 0.12f), r * 0.62f)
 
-        val s = core * 0.8f
-        val shield = Path().apply {
-            moveTo(c.x, c.y - s * 0.8f)
-            lineTo(c.x + s * 0.62f, c.y - s * 0.5f)
-            lineTo(c.x + s * 0.62f, c.y + s * 0.05f)
-            cubicTo(c.x + s * 0.62f, c.y + s * 0.45f, c.x + s * 0.28f, c.y + s * 0.72f, c.x, c.y + s * 0.88f)
-            cubicTo(c.x - s * 0.28f, c.y + s * 0.72f, c.x - s * 0.62f, c.y + s * 0.45f, c.x - s * 0.62f, c.y + s * 0.05f)
-            lineTo(c.x - s * 0.62f, c.y - s * 0.5f)
-            close()
-        }
-        if (ticked) {
-            drawPath(shield, color, style = Fill)
-            val tick = Path().apply {
-                moveTo(c.x - s * 0.28f, c.y + s * 0.04f)
-                lineTo(c.x - s * 0.06f, c.y + s * 0.26f)
-                lineTo(c.x + s * 0.3f, c.y - s * 0.18f)
+        // The Q mark, in the launcher icon's 108-unit grid, centred on the disc.
+        val k = r * 1.1f / 65f
+        withTransform({
+            translate(c.x - 55.75f * k, c.y - 53.75f * k)
+            scale(k, k, Offset.Zero)
+        }) {
+            drawCircle(color, 24f, Offset(51f, 51f), style = Stroke(7.5f))
+            drawCircle(color.copy(alpha = 0.6f), 13.5f, Offset(53.5f, 48.5f), style = Stroke(4.5f))
+            drawCircle(color, 5f, Offset(56f, 46.5f))
+            val tail = Path().apply {
+                moveTo(68f, 68f)
+                cubicTo(72.5f, 73.5f, 77f, 79.5f, 84.5f, 80.5f)
             }
-            drawPath(tick, bg, style = Stroke(2.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
-        } else {
-            drawPath(shield, color, style = Stroke(2.dp.toPx(), join = StrokeJoin.Round))
+            drawPath(tail, color, style = Stroke(7.5f, cap = StrokeCap.Round))
         }
     }
 }
