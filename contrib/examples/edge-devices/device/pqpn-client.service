@@ -1,0 +1,60 @@
+# /etc/systemd/system/pqpn-client.service
+#
+# Always-on tunnel for an unattended device. Install, then:
+#   systemctl enable --now pqpn-client
+[Unit]
+Description=PQPN tunnel to the collector gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/pqpn connect --config /etc/pqpn/client.toml
+Environment=RUST_LOG=info
+
+# Any exit (gateway down, link lost, rebooted gateway, revoked key) restarts it.
+# A revoked device keeps retrying; systemd >= 254 backs off from 5 s to 5 min
+# (older systemd ignores the two Restart* lines below with a warning).
+Restart=always
+RestartSec=5
+RestartSteps=6
+RestartMaxDelaySec=300
+
+# Unprivileged user (created by provision.sh) owning identity.json. The only
+# capability is CAP_NET_ADMIN: opening the TUN and the netlink calls that
+# address it and add the pushed route. Connecting out needs none.
+User=pqpn-edge
+Group=pqpn-edge
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+
+# The process only reads /etc/pqpn and never writes to disk.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+# /dev/net/tun is the only device it needs (PrivateDevices= would hide it).
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
