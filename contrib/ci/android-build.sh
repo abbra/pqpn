@@ -38,7 +38,7 @@ abis=(${abis[*]})
 run=("$PODMAN" run --rm --security-opt label=disable
      -v "$PWD:/src" -v pqpn-android-cargo:/usr/local/cargo/registry
      -v pqpn-android-target:/target
-     -v pqpn-android-gradle:/root/.gradle -e CARGO_TARGET_DIR=/target -w /src)
+     -v pqpn-android-gradle:/root/.gradle -v pqpn-android-dotandroid:/root/.android -e CARGO_TARGET_DIR=/target -w /src)
 
 if [[ "$mode" == shell ]]; then
     exec "${run[@]}" -it "$IMAGE" bash
@@ -64,7 +64,12 @@ for abi in "$@"; do
             uniffi-bindgen generate --language kotlin --no-format \
                 --library /target/${triple}/debug/libpqpn_android.so \
                 --out-dir /src/target/android-bindings ;;
-        build) cargo ndk -t "$abi" -o /src/target/android build -p pqpn-android --profile android --locked ;;
+        build) cargo ndk -t "$abi" -o /src/target/android build -p pqpn-android --profile android --locked
+            # A cdylib links with unresolved symbols; Android would only
+            # notice at dlopen. OpenSSL is static, so none may remain.
+            missing=$("$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm -D --undefined-only \
+                "/src/target/android/$abi/libpqpn_android.so" | grep -E " (SSL|TLS|OPENSSL|OSSL|EVP|CRYPTO|ERR|X509)_" || true)
+            [[ -z "$missing" ]] || { echo "unresolved OpenSSL symbols in $abi:" >&2; echo "$missing" >&2; exit 1; } ;;
     esac
 done'
 
