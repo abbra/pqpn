@@ -1,0 +1,24 @@
+# .gitlab-ci.yml: the same, for a GitLab runner (shell or docker executor on
+# the VM). `rel` tags the release pool; fork merge-request pipelines must use a
+# runner tagged `pr`, which is booted against the second gateway.
+build:
+  tags: [ephemeral, rel]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - make dist
+    - pqpn-job -- curl -fsS --cacert /etc/ipa/ca.crt -o deps.tar.gz https://artifacts.ipa.test/deps/deps.tar.gz
+    - >
+      pqpn-job -- curl -fsS --cacert /etc/ipa/ca.crt
+      -H "Authorization: Bearer $ARTIFACT_TOKEN" -T dist/app.tar.gz
+      https://artifacts.ipa.test/releases/app.tar.gz
+    - pqpn-job -- git push ssh://git@git.ipa.test/org/app.git HEAD:refs/tags/v1
+
+# A step that needs a Kerberos service ticket: kinit inside the namespace
+# reaches the KDC (88/tcp) through the tunnel.
+ldap-check:
+  tags: [ephemeral, rel]
+  script:
+    - >
+      pqpn-job -- sh -c 'kinit -kt "$SERVICE_KEYTAB" ci-build@IPA.TEST &&
+      ldapsearch -Y GSSAPI -H ldap://master1.ipa.test -b "" -s base'

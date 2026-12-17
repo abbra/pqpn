@@ -1,0 +1,10 @@
+#!/bin/sh
+# /usr/local/bin/pqpn-job: run one command inside the tunnel, as the calling
+# (non-root) user. The command sees only the gateway's routes (artifact store,
+# git, IPA) and the pushed DNS; it has no other network. Files in the
+# workspace are shared with the rest of the job as usual.
+#   pqpn-job -- git clone ssh://git@git.ipa.test/org/repo.git
+set -eu
+[ "${1:-}" = -- ] && shift
+[ $# -gt 0 ] || { echo "usage: pqpn-job [--] COMMAND [ARG...]" >&2; exit 2; }
+exec pqpn connect --config /etc/pqpn/client.toml --netns -- "$@"

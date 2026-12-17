@@ -1,0 +1,28 @@
+# .github/workflows/build.yml: self-hosted, ephemeral runner.
+# Only the steps that talk to internal services go through pqpn-job; the rest
+# (checkout from github.com, package registries) use the runner's normal
+# network, which the tunnel namespace deliberately does not have.
+name: build
+on:
+  push:
+    branches: [main]
+jobs:
+  build:
+    # The label selects the pool, hence the gateway: rel = release runners.
+    runs-on: [self-hosted, ephemeral, rel]
+    steps:
+      - uses: actions/checkout@v4
+      - run: make dist
+      - name: Fetch internal dependency
+        run: >
+          pqpn-job -- curl -fsS --cacert /etc/ipa/ca.crt
+          -o deps.tar.gz https://artifacts.ipa.test/deps/deps.tar.gz
+      - name: Publish artifact
+        run: >
+          pqpn-job -- curl -fsS --cacert /etc/ipa/ca.crt
+          -H "Authorization: Bearer $ARTIFACT_TOKEN" -T dist/app.tar.gz
+          https://artifacts.ipa.test/releases/app.tar.gz
+        env:
+          ARTIFACT_TOKEN: ${{ secrets.ARTIFACT_TOKEN }}
+      - name: Tag release
+        run: pqpn-job -- git push ssh://git@git.ipa.test/org/app.git HEAD:refs/tags/v1

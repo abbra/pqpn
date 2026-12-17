@@ -1,0 +1,39 @@
+# /etc/pqpn/server.toml on the second gateway: runners for untrusted code
+# (pull requests from forks). Same shape as server.toml; differs in the trust
+# level (host-name suffix), its own pool and TUN, and a shorter allow-list: the
+# artifact store and IPA name service only, no git.
+#
+# Run it on a separate host, or on the same host as a second pqpn-server with
+# its own port, state directory and TUN.
+
+listen = "0.0.0.0:8443"
+
+identity = "/etc/pqpn/pr/identity.json"
+kem = "/etc/pqpn/pr/kem.json"
+tls_cert = "/etc/pqpn/cert.pem"
+tls_key = "/etc/pqpn/key.pem"
+
+subnet = "10.100.16.0/20"
+mtu = 1400
+tun_ifname = "pqpn-pr0"
+
+push_routes = ["10.20.1.11/32", "10.20.1.12/32", "10.20.5.10/32"]
+dns = ["10.20.1.11", "10.20.1.12"]
+
+deny_cidrs = ["0.0.0.0/0"]
+allow_cidrs = ["10.20.1.11/32", "10.20.1.12/32", "10.20.5.10/32"]
+
+client_ca = "/etc/ipa/ca.crt"
+allowed_san_suffixes = [".pr.ci.ipa.test"]
+
+[kuipa]
+ca_cert = "/etc/ipa/ca.crt"
+allow_enrollment_realms = ["IPA.TEST"]
+allow_enrollment_suffixes = [".pr.ci.ipa.test"]
+allow_enrollment_auth_types = ["voucher"]
+fresh_unlock_ttl_secs = 120
+rate_limit_per_min = 600
+
+[kuipa.servers]
+"master1.ipa.test" = "https://master1.ipa.test"
+"replica1.ipa.test" = "https://replica1.ipa.test"

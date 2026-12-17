@@ -1,0 +1,42 @@
+#!/bin/sh
+# /usr/local/sbin/pqpn-runner-bootstrap: runs once as root at first boot.
+#   outer: open a bootstrap tunnel with the voucher (this enrols the host);
+#   inner (inside that tunnel): finish enrolment and get the job credential.
+set -eu
+
+if [ "${1:-}" != --inner ]; then
+    # IPA's name is resolvable before the tunnel DNS is: pin it for the install.
+    grep -q master1.ipa.test /etc/hosts || echo "10.20.1.11 master1.ipa.test" >> /etc/hosts
+    pqpn connect --config /etc/pqpn/bootstrap.toml -- "$0" --inner
+    exit
+fi
+
+fqdn=$(hostname -f)
+umask 077
+
+# ipa-client-install replaces the keys in /etc/krb5.keytab: give it a copy.
+cp -a /etc/krb5.keytab /run/host.keytab
+ipa-client-install --unattended --keytab=/run/host.keytab \
+    --server=master1.ipa.test --domain=ipa.test --realm=IPA.TEST \
+    --ca-cert-file=/etc/ipa/ca.crt --no-ntp --no-dns-sshfp
+rm -f /run/host.keytab
+
+# The tunnel MTU is small for big KDC replies: use TCP.
+printf '[libdefaults]\n    udp_preference_limit = 0\n' > /etc/krb5.conf.d/pqpn-tunnel.conf
+
+# Job credential: a key owned by the `runner` user, certified for this host.
+# (The jobs run as `runner` and need to read it; see "Trust boundary".)
+install -d -m 0700 -o runner -g runner /home/runner/.pqpn
+key=/home/runner/.pqpn/host.key
+openssl genpkey -algorithm ML-DSA-65 -out "$key"
+openssl req -new -key "$key" -subj "/CN=$fqdn" \
+    -addext "subjectAltName=DNS:$fqdn" -out /run/host.csr
+kinit -k
+ipa cert-request /run/host.csr --principal="host/$fqdn" \
+    --certificate-out=/home/runner/.pqpn/host.crt
+chown runner:runner "$key" /home/runner/.pqpn/host.crt
+kdestroy
+rm -f /run/host.csr
+
+# The voucher is spent; the enrolment string is not secret but is not needed.
+rm -f /etc/pqpn/voucher.txt /etc/pqpn/enroll.txt
