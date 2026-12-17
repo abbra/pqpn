@@ -1,4 +1,5 @@
-# Build environment for the Android native library (pqpn-android).
+# Build environment for the Android native library (pqpn-android) and the
+# APK (android/).
 #
 # Everything Android-specific lives in this image, so the host needs only
 # podman: the NDK, the Rust Android targets, cargo-ndk, and a static
@@ -12,10 +13,15 @@ ARG OPENSSL_VERSION=3.5.4
 # 32-bit ABIs are not built: native-ossl 0.4 assumes 64-bit C types.
 # Lowest Android release the library supports (Android 8.0).
 ARG ANDROID_API=26
+ARG GRADLE_VERSION=8.10.2
+ARG CMDLINE_TOOLS=11076708
+ARG PLATFORM=35
+ARG BUILD_TOOLS=35.0.0
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
         unzip perl make pkg-config libclang-dev ca-certificates curl \
+        openjdk-17-jdk-headless \
  && rm -rf /var/lib/apt/lists/*
 
 # The toolchain inside the image is managed by the image's own rustup; the
@@ -48,5 +54,18 @@ RUN set -eu; \
         && cp "/opt/openssl/${abi}/lib/libcrypto.a" "/opt/openssl/${abi}/lib/libssl.a" "/opt/openssl/${abi}/"; \
     done \
  && rm -rf "/tmp/openssl-${OPENSSL_VERSION}"
+
+# Gradle and the Android SDK for the app. Last, so changing them leaves the
+# OpenSSL layers cached.
+ENV ANDROID_HOME=/opt/android-sdk
+RUN curl -fsSL -o /tmp/g.zip "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" \
+ && unzip -q /tmp/g.zip -d /opt && mv "/opt/gradle-${GRADLE_VERSION}" /opt/gradle && rm /tmp/g.zip \
+ && curl -fsSL -o /tmp/t.zip "https://dl.google.com/android/repository/commandlinetools-linux-${CMDLINE_TOOLS}_latest.zip" \
+ && mkdir -p "${ANDROID_HOME}/cmdline-tools" \
+ && unzip -q /tmp/t.zip -d "${ANDROID_HOME}/cmdline-tools" \
+ && mv "${ANDROID_HOME}/cmdline-tools/cmdline-tools" "${ANDROID_HOME}/cmdline-tools/latest" && rm /tmp/t.zip \
+ && yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null \
+ && "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-${PLATFORM}" "build-tools;${BUILD_TOOLS}"
+ENV PATH=/opt/gradle/bin:${PATH}
 
 WORKDIR /src
