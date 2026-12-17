@@ -205,6 +205,10 @@ pub struct ClientCertPolicy {
     /// When `kuipa` fresh-unlock is required, also assert that the unlocked
     /// Kerberos principal matches the verified certificate's SAN/CN.
     pub require_kuipa_match: bool,
+    /// PEM or DER CRL issued by the CA, re-read when its mtime changes. When
+    /// set, a certificate is refused if it is listed, or if the CRL is missing,
+    /// unreadable at startup, expired, or from another issuer (fail closed).
+    pub crl_file: Option<std::path::PathBuf>,
 }
 
 /// Metadata tracked per active session in the sharded [`SessionTable`].
@@ -331,6 +335,34 @@ struct ActiveClientCertPolicy {
     verifier: ClientCertVerifier,
     allowed_san_suffixes: Vec<String>,
     require_kuipa_match: bool,
+    crl_file: Option<std::path::PathBuf>,
+    crl_mtime: std::sync::Mutex<Option<std::time::SystemTime>>,
+}
+
+impl ActiveClientCertPolicy {
+    /// Load the CRL if the file changed since the last load. Returns an error
+    /// string on a read or parse failure (the previous CRL stays in force).
+    fn reload_crl(&self) -> std::result::Result<bool, String> {
+        let Some(path) = &self.crl_file else {
+            return Ok(false);
+        };
+        let mtime = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut last = self
+            .crl_mtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *last == Some(mtime) {
+            return Ok(false);
+        }
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.verifier
+            .set_crl(&bytes)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        *last = Some(mtime);
+        Ok(true)
+    }
 }
 
 /// Scalable HTTPS/2 post-quantum VPN gateway.
@@ -551,12 +583,21 @@ impl Gateway {
             .transpose()?
             .map(Arc::new);
         let client_cert = match config.client_cert {
-            Some(c) => Some(Arc::new(ActiveClientCertPolicy {
-                verifier: ClientCertVerifier::from_ca_pem(&c.ca_pem)
-                    .map_err(|_| Error::Protocol("invalid client_ca PEM"))?,
-                allowed_san_suffixes: c.allowed_san_suffixes,
-                require_kuipa_match: c.require_kuipa_match,
-            })),
+            Some(c) => {
+                let policy = ActiveClientCertPolicy {
+                    verifier: ClientCertVerifier::from_ca_pem(&c.ca_pem)
+                        .map_err(|_| Error::Protocol("invalid client_ca PEM"))?,
+                    allowed_san_suffixes: c.allowed_san_suffixes,
+                    require_kuipa_match: c.require_kuipa_match,
+                    crl_file: c.crl_file,
+                    crl_mtime: std::sync::Mutex::new(None),
+                };
+                policy.reload_crl().map_err(|e| {
+                    tracing::error!(error = %e, "cannot load client certificate CRL");
+                    Error::Protocol("invalid or unreadable client_crl")
+                })?;
+                Some(Arc::new(policy))
+            }
             None => None,
         };
         let mut router = L3Router::new(config.subnet, config.acl);
@@ -723,12 +764,21 @@ impl Gateway {
         acceptor: TlsAcceptor,
     ) -> Result<()> {
         let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-        let refresher = Arc::clone(&self.router);
-        let _lease_keeper = AbortOnDrop(tokio::spawn(async move {
+        let housekeeper = Arc::clone(&self);
+        let _housekeeping = AbortOnDrop(tokio::spawn(async move {
             let mut tick = tokio::time::interval(crate::router::LEASE_REFRESH);
             loop {
                 tick.tick().await;
-                refresher.refresh_leases();
+                housekeeper.router.refresh_leases();
+                if let Some(policy) = &housekeeper.client_cert {
+                    match policy.reload_crl() {
+                        Ok(true) => tracing::info!("client certificate CRL reloaded"),
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(error = %e, "CRL reload failed; keeping the previous CRL");
+                        }
+                    }
+                }
             }
         }));
         loop {

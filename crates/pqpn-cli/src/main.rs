@@ -217,6 +217,10 @@ struct ClientCertArgs {
     /// certificate authorization.
     #[arg(long)]
     client_ca: Option<PathBuf>,
+    /// CRL (PEM or DER) for `--client-ca` certificates; revoked, unlisted-issuer
+    /// or expired-CRL certificates are refused. Re-read when the file changes.
+    #[arg(long)]
+    client_crl: Option<PathBuf>,
     /// Allowed DNS SAN / CN suffix for `--client-ca` certs (e.g. `.ipa.test`; repeatable).
     #[arg(long = "allow-san-suffix")]
     allowed_san_suffixes: Vec<String>,
@@ -603,6 +607,19 @@ fn resolve_client_cert_policy(
     require_file("client_ca", ca_path)?;
     let ca_pem =
         fs::read(ca_path).map_err(|e| format!("cannot read {}: {e}", ca_path.display()))?;
+    let crl_file = args.client_crl.clone().or_else(|| file.client_crl.clone());
+    if let Some(p) = &crl_file {
+        require_file("client_crl", p)?;
+        report.line(
+            "client_crl",
+            p.display(),
+            if args.client_crl.is_some() {
+                "flag"
+            } else {
+                "config"
+            },
+        );
+    }
     let allowed_san_suffixes =
         config::merge_lists(&file.allowed_san_suffixes, &args.allowed_san_suffixes);
     let require_kuipa_match = args.require_cert_kuipa_match || file.require_cert_kuipa_match;
@@ -627,6 +644,7 @@ fn resolve_client_cert_policy(
         ca_pem,
         allowed_san_suffixes,
         require_kuipa_match,
+        crl_file,
     }))
 }
 

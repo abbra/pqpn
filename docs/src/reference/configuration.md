@@ -27,6 +27,7 @@ allow_peers_file = "/etc/pqpn/authorized_peers"
 # FreeIPA CA-signed ML-DSA client certificate authorization:
 client_ca = "/etc/ipa/ca.crt"
 allowed_san_suffixes = [".ipa.test"]
+client_crl = "/etc/pqpn/ipa.crl"   # optional; fail closed, see Authorization
 require_cert_kuipa_match = false
 
 subnet = "10.100.0.0/16"
