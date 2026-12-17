@@ -1,0 +1,13 @@
+# /etc/pqpn/client.toml: nearest gateway via geo-DNS.
+# vpn.ipa.test resolves to the nearest healthy region (geo/latency-routed DNS).
+# One profile works everywhere because every gateway uses the same identity.json,
+# hence the same PeerId.
+server = "vpn.ipa.test:443"
+server_peer_id = "<GATEWAY_PEER_ID>"      # `pqpn peer-id --identity /etc/pqpn/identity.json` on any gateway
+ca_cert = "/etc/ipa/ca.crt"
+
+identity = "/etc/pqpn/identity.json.sealed"
+kuipa_host_keytab = "/etc/krb5.keytab"
+
+tun = true
+ifname = "pqpn0"

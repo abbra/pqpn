@@ -1,0 +1,11 @@
+# /etc/pqpn/eu.toml: pin the EU gateway. Same as client.toml but a fixed region
+# name; copy to us.toml/ap.toml and change only the host (vpn-us/vpn-ap).
+server = "vpn-eu.ipa.test:443"
+server_peer_id = "<GATEWAY_PEER_ID>"      # identical in every profile
+ca_cert = "/etc/ipa/ca.crt"
+
+identity = "/etc/pqpn/identity.json.sealed"
+kuipa_host_keytab = "/etc/krb5.keytab"
+
+tun = true
+ifname = "pqpn0"
