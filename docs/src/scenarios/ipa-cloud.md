@@ -94,6 +94,32 @@ screen is used, so the first SSSD login is online. After the tunnel is up SSSD
 leaves offline mode within `offline_timeout`. Manual control:
 `systemctl start|stop pqpn-client`.
 
+## 4c. Laptops that connect on the first packet
+
+An alternative to the dispatcher: `pqpn connect --on-demand` creates `pqpn0`
+and its routes at boot, and opens the tunnel only when something sends the
+first IPv4 packet (SSSD or `kinit` toward an IPA server, usually). The packet
+that triggered it is delivered, and after a drop (roam, suspend, gateway
+restart) the next packet reconnects. No dispatcher script is needed: enable
+`pqpn-client.service` with this profile instead.
+
+```toml
+{{#include ../../../contrib/examples/ipa-cloud/clients/client-on-demand.toml}}
+```
+
+It costs an identity per laptop. The gateway pins an address by PeerId, and
+the shared seal has one PeerId for the whole fleet, so a laptop needs its own
+key and its own line on the gateway:
+
+```sh
+pqpn init client --server vpn.ipa.test:443 --server-peer-id <GATEWAY_PEER_ID> --dir /etc/pqpn   # on the laptop
+echo '<LAPTOP_PEER_ID> ip=10.100.0.101 allow_cidrs=10.20.0.11/32,10.20.0.12/32' \
+    >> /etc/pqpn/authorized_peers                                                              # on the gateway
+```
+
+Give every laptop its own `ip=` (they must not collide) and the same `address`
+in its `client.toml`. Use either this or the dispatcher on one laptop, not both.
+
 ## Verify
 
 ```sh
@@ -116,3 +142,9 @@ kinit alice && ldapsearch -Y GSSAPI -H ldap://master1.ipa.test -b '' -s base
 - `kuipa_host_keytab` is read by `pqpn-client.service` as root; the
   NetworkManager plugin cannot use it, so laptops use the dispatcher rather than
   a `nmcli` VPN connection.
+- On-demand laptops (4c) do not use the shared seal, so the host-group
+  admission and revocation by `vpn-clients` membership do not apply to them:
+  revoke by removing the laptop's `authorized_peers` line. The gateway only
+  pushes routes after the tunnel is open, so `routes` in the profile must
+  cover everything that should trigger it. Not run against a real gateway
+  with IPA; only the `--on-demand` mechanics were exercised locally.
