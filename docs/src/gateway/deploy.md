@@ -22,6 +22,11 @@ When targeting `/etc/pqpn`, `pqpn init server` automatically sets `pqpn:pqpn`
 ownership on the generated keys, certificate, and `server.toml` so the
 unprivileged service user can read them immediately.
 
+The generated `server.toml` pushes `dns = ["1.1.1.1"]` to clients (override with
+`--dns`, repeatable). That address is outside the pushed routes, so clients
+query it directly over their own network, not through the tunnel. To keep DNS
+inside the tunnel, point `dns` at a resolver in the tunnel subnet and route it.
+
 To reload `authorized_peers` without dropping active tunnels:
 
 ```sh
