@@ -78,6 +78,16 @@ log "connected: $(adb shell dumpsys connectivity | grep -m1 -o 'VPN[^ ]* .*' || 
 sleep 40
 find_node 'Connected \(.*\)' >/dev/null || fail "tunnel dropped"
 shot 6-still-connected
+
+# Network change: Wi-Fi off moves the underlying network to mobile data, back
+# on moves it to Wi-Fi. Each switch must bring the tunnel back by itself.
+for state in disable enable; do
+    adb shell svc wifi "$state"
+    sleep 5
+    wait_for 'Connected \(.*\)' 40 >/dev/null
+    shot "7-wifi-$state"
+    log "wifi $state: still connected"
+done
 tap 'Disconnect'
 wait_for 'Not connected' 15 >/dev/null
 log "PASS"
