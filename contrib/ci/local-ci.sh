@@ -223,7 +223,7 @@ skip_job() {
 # Mirrors .github/workflows/ci.yml plus .github/workflows/docs.yml.
 ALL_JOBS=(build fmt lint-workflows deps clippy test nm-plugin docs)
 # Opt-in jobs: not part of 'all' (need extra toolchains or local GUI/userns).
-EXTRA_JOBS=(msrv bench desktop-test cli-e2e)
+EXTRA_JOBS=(msrv bench desktop-test cli-e2e android)
 
 # Job dependencies — mirrors the 'needs:' fields in .github/workflows/ci.yml.
 declare -A JOB_DEPS=(
@@ -457,6 +457,16 @@ job_cli_e2e() {
     BIN="$bin" sh crates/pqpn-cli/tests/setup_flow.sh
 }
 
+job_android() {
+    if ! command -v podman >/dev/null 2>&1; then
+        skip_job "android requires podman"
+        return $SKIP_RC
+    fi
+
+    echo "Checking the Android native library in a container…"
+    ./contrib/ci/android-build.sh check
+}
+
 dispatch_job() {
     case "$1" in
         build)          run_job build          job_build ;;
@@ -471,6 +481,7 @@ dispatch_job() {
         bench)          run_job bench          job_bench ;;
         desktop-test)   run_job desktop-test   job_desktop_test ;;
         cli-e2e)        run_job cli-e2e        job_cli_e2e ;;
+        android)        run_job android        job_android ;;
         *)
             echo "Unknown job: $1" >&2
             echo "Run '$0 --list' for available jobs." >&2
@@ -542,6 +553,8 @@ Opt-in jobs (not run by 'all'):
   bench        Compile criterion benchmark targets
   desktop-test Run Python tests for the desktop GUI backend and editors
   cli-e2e      Run crates/pqpn-cli/tests/setup_flow.sh against the debug binary
+  android      Check the Android native library for every ABI in a podman
+               container (contrib/android/Containerfile)
 
 Options:
   --list         Print available job names and exit

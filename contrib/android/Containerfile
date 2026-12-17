@@ -1,0 +1,51 @@
+# Build environment for the Android native library (pqpn-android).
+#
+# Everything Android-specific lives in this image, so the host needs only
+# podman: the NDK, the Rust Android targets, cargo-ndk, and a static
+# OpenSSL >= 3.5 (ML-KEM / ML-DSA) cross-built per ABI. Driven by
+# contrib/ci/android-build.sh.
+
+FROM docker.io/library/rust:1-bookworm
+
+ARG NDK_VERSION=r27c
+ARG OPENSSL_VERSION=3.5.4
+# 32-bit ABIs are not built: native-ossl 0.4 assumes 64-bit C types.
+# Lowest Android release the library supports (Android 8.0).
+ARG ANDROID_API=26
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+        unzip perl make pkg-config libclang-dev ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/*
+
+# The toolchain inside the image is managed by the image's own rustup; the
+# host's Rust is never touched.
+RUN rustup target add aarch64-linux-android x86_64-linux-android \
+ && cargo install --locked cargo-ndk
+
+ENV ANDROID_NDK_HOME=/opt/android-ndk ANDROID_NDK_ROOT=/opt/android-ndk
+RUN curl -fsSL -o /tmp/ndk.zip \
+        "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip" \
+ && unzip -q /tmp/ndk.zip -d /opt \
+ && mv "/opt/android-ndk-${NDK_VERSION}" "${ANDROID_NDK_HOME}" \
+ && rm /tmp/ndk.zip
+
+# One static OpenSSL per ABI under /opt/openssl/<abi>/{include,libcrypto.a},
+# the layout native-ossl-sys reads through NATIVE_OSSL_OPENSSL_SOURCES.
+RUN set -eu; \
+    curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" \
+        | tar -xz -C /tmp \
+ && bin="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin" \
+ && for pair in arm64-v8a:android-arm64 x86_64:android-x86_64; do \
+        abi="${pair%%:*}"; target="${pair##*:}"; \
+        ( cd "/tmp/openssl-${OPENSSL_VERSION}" \
+          && PATH="${bin}:${PATH}" ./Configure "${target}" -D__ANDROID_API__=${ANDROID_API} \
+                 no-shared no-tests no-apps no-docs --prefix="/opt/openssl/${abi}" --libdir=lib \
+          && PATH="${bin}:${PATH}" make -j"$(nproc)" build_libs \
+          && PATH="${bin}:${PATH}" make install_dev \
+          && make distclean ) \
+        && cp "/opt/openssl/${abi}/lib/libcrypto.a" "/opt/openssl/${abi}/lib/libssl.a" "/opt/openssl/${abi}/"; \
+    done \
+ && rm -rf "/tmp/openssl-${OPENSSL_VERSION}"
+
+WORKDIR /src

@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# android-build.sh — build the Android native library in a podman container.
+#
+# The host needs only podman. The image (contrib/android/Containerfile) holds
+# the NDK, the Rust Android targets, cargo-ndk and per-ABI static OpenSSL.
+#
+# Usage:
+#   ./contrib/ci/android-build.sh [check|build|shell] [ABI ...]
+#     check  cargo check for every ABI (default; fast)
+#     build  size-optimised (profile.android) libpqpn_android.so per ABI into target/android/<abi>/
+#     shell  interactive shell in the build container
+#   ABIs: arm64-v8a x86_64 (default: both; 32-bit ABIs are unsupported
+#   because native-ossl 0.4 assumes 64-bit C types)
+#
+# Environment:
+#   PODMAN   container engine command (default: podman)
+#   IMAGE    image tag (default: pqpn-android-build)
+
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+PODMAN="${PODMAN:-podman}"
+IMAGE="${IMAGE:-pqpn-android-build}"
+
+mode="${1:-check}"
+shift || true
+abis=("${@:-arm64-v8a x86_64}")
+# shellcheck disable=SC2206
+abis=(${abis[*]})
+
+"$PODMAN" build -q -t "$IMAGE" -f contrib/android/Containerfile contrib/android >/dev/null
+
+# Named volumes keep the cargo registry and the Android target dir between
+# runs without touching the host's own target/.
+run=("$PODMAN" run --rm --security-opt label=disable
+     -v "$PWD:/src" -v pqpn-android-cargo:/usr/local/cargo/registry
+     -v pqpn-android-target:/target -e CARGO_TARGET_DIR=/target -w /src)
+
+if [[ "$mode" == shell ]]; then
+    exec "${run[@]}" -it "$IMAGE" bash
+fi
+
+# Inside the container: per ABI, point native-ossl-sys at that ABI's OpenSSL.
+inner='set -euo pipefail
+mode=$1; shift
+for abi in "$@"; do
+    export NATIVE_OSSL_OPENSSL_SOURCES=/opt/openssl/$abi
+    case $mode in
+        check) cargo ndk -t "$abi" check -p pqpn-android --lib --locked ;;
+        build) cargo ndk -t "$abi" -o /src/target/android build -p pqpn-android --profile android --locked ;;
+    esac
+done'
+
+case "$mode" in
+    check | build) exec "${run[@]}" "$IMAGE" bash -c "$inner" _ "$mode" "${abis[@]}" ;;
+    *) echo "usage: $0 [check|build|shell] [ABI ...]" >&2; exit 2 ;;
+esac
