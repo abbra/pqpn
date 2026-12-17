@@ -1,0 +1,11 @@
+# /etc/systemd/system/pqpn-client.service (same unit for both host classes)
+[Unit]
+Description=PQPN tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/pqpn connect --config /etc/pqpn/client.toml
+Restart=always
+RestartSec=3
+Environment=RUST_LOG=info

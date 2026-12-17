@@ -1,0 +1,36 @@
+# /etc/pqpn/server.toml on gw-gen.ipa.test: the GENERAL gateway (suite 768).
+#
+# Default keys (`pqpn keygen --dir /etc/pqpn`) are ML-DSA-65 + ML-KEM-768, so
+# this gateway serves 768 only. Hosts with ML-DSA-87 identities cannot connect.
+
+listen = "0.0.0.0:443"
+
+identity = "/etc/pqpn/identity.json"     # ML-DSA-65
+kem = "/etc/pqpn/kem.json"               # ML-KEM-768
+tls_cert = "/etc/pqpn/cert.pem"
+tls_key = "/etc/pqpn/key.pem"
+
+subnet = "10.100.0.0/16"
+mtu = 1400
+tun_ifname = "pqpn-gen0"
+
+# IPA servers plus the general intranet. The regulated enclave (10.30.0.0/24)
+# is not pushed and the default deny drops it.
+push_routes = ["10.20.0.11/32", "10.20.0.12/32", "10.20.1.0/24"]
+dns = ["10.20.0.11", "10.20.0.12"]
+deny_cidrs = ["0.0.0.0/0"]
+allow_cidrs = ["10.20.0.11/32", "10.20.0.12/32", "10.20.1.0/24"]
+
+[kuipa]
+ca_cert = "/etc/ipa/ca.crt"
+# Shared seal of host group vpn-clients (see ../ipa/setup.sh).
+allow_seals = ["0123456789abcdef0123456789abcdef"]
+allow_realms = ["IPA.TEST"]
+require_device = true
+require_fresh_unlock = true
+rate_limit_per_min = 60
+
+# Pre-tunnel relay to reach kuipad before the tunnel exists.
+[kuipa.servers]
+"master1.ipa.test" = "https://master1.ipa.test"
+"replica1.ipa.test" = "https://replica1.ipa.test"

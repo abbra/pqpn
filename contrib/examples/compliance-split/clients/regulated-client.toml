@@ -1,0 +1,14 @@
+# /etc/pqpn/client.toml on a host in regulated-clients (root, pqpn-client.service).
+server = "gw-reg.ipa.test:443"
+sni = "gw-reg.ipa.test"
+server_peer_id = "<REGULATED_GATEWAY_PEER_ID>"   # `pqpn peer-id --identity /etc/pqpn/identity.json` on gw-reg
+ca_cert = "/etc/ipa/ca.crt"
+
+# Must be 1024 AND match the key: an ML-DSA-87 key (PKCS#8 PEM) with its
+# IPA-issued certificate. A 768 suite with this key fails locally.
+suite = 1024
+identity = "/etc/pqpn/host.key"
+client_cert = "/etc/pqpn/host.crt"
+
+tun = true
+ifname = "pqpn0"
