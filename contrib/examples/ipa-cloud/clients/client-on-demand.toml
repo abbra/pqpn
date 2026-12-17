@@ -1,0 +1,17 @@
+# /etc/pqpn/client.toml for a roaming laptop that connects on its first packet.
+# Unlike client.toml this uses a per-laptop identity, not the shared seal: the
+# gateway pins a virtual IP per PeerId, and the shared seal has one PeerId for
+# the whole fleet.
+server = "vpn.ipa.test:443"
+sni = "vpn.ipa.test"
+server_peer_id = "<GATEWAY_PEER_ID>"
+ca_cert = "/etc/ipa/ca.crt"
+identity = "/etc/pqpn/identity.json"      # `pqpn init client`; mode 0600
+
+tun = true
+ifname = "pqpn0"
+on_demand = true
+# Must equal `ip=` on this laptop's line in the gateway's authorized_peers.
+address = "10.100.0.101"
+# On demand the gateway cannot push routes yet: list the IPA server subnet.
+routes = ["10.20.0.0/24"]
