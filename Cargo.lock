@@ -822,6 +822,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pqpn-client"
+version = "0.1.0"
+dependencies = [
+ "pqpn-crypto",
+ "pqpn-proto",
+ "pqpn-transport",
+ "tracing",
+]
+
+[[package]]
 name = "pqpn-crypto"
 version = "0.1.0"
 dependencies = [

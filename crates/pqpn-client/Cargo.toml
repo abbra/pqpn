@@ -1,0 +1,16 @@
+[package]
+name = "pqpn-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Platform-neutral PQPN client session setup (TLS policy, fallback gateways, handshake, shards) shared by the CLI, NetworkManager service and Android"
+
+[dependencies]
+pqpn-crypto.workspace = true
+pqpn-proto.workspace = true
+pqpn-transport.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
