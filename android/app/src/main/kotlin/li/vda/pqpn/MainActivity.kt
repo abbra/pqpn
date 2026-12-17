@@ -5,9 +5,31 @@ import android.net.VpnService
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.text.style.TextAlign
+import androidx.core.graphics.drawable.toBitmap
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -76,7 +98,8 @@ class MainActivity : ComponentActivity() {
         conns = store.list()
         invite = intent?.dataString.orEmpty()
         if (conns.isEmpty() || invite.isNotEmpty()) route = Route.Add
-        setContent { MaterialTheme { Screen() } }
+        enableEdgeToEdge()
+        setContent { PqpnTheme { Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Screen() } } }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -137,54 +160,102 @@ class MainActivity : ComponentActivity() {
         val ui by PqpnVpnService.state.collectAsState()
         val activeId by PqpnVpnService.activeConnection.collectAsState()
         BackHandler(enabled = route != Route.Home && conns.isNotEmpty()) { route = Route.Home }
-        when (val r = route) {
-            Route.Home -> Home(ui, activeId)
-            Route.Add -> Add()
-            is Route.Splits -> conns.firstOrNull { it.id == r.connection }
-                ?.let { Splits(it, active = activeId == it.id) } ?: run { route = Route.Home }
+        Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+            when (val r = route) {
+                Route.Home -> Home(ui, activeId)
+                Route.Add -> Add()
+                is Route.Splits -> conns.firstOrNull { it.id == r.connection }
+                    ?.let { Splits(it, active = activeId == it.id) } ?: run { route = Route.Home }
+            }
         }
     }
 
+    private val pill = RoundedCornerShape(50)
+
+    @Composable
+    private fun chipColors() = FilterChipDefaults.filterChipColors(
+        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+    )
+
+    @Composable
+    private fun chipBorder(selected: Boolean) = FilterChipDefaults.filterChipBorder(
+        enabled = true,
+        selected = selected,
+        borderColor = MaterialTheme.colorScheme.outline,
+        selectedBorderColor = Color.Transparent,
+    )
+
     @Composable
     private fun Home(ui: VpnUi, activeId: String?) {
-        Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("PQPN", style = MaterialTheme.typography.headlineLarge)
-            Text(
-                when (ui) {
-                    VpnUi.Disconnected -> "Not connected"
-                    VpnUi.Connecting -> "Connecting..."
-                    is VpnUi.Connected -> "Connected (${ui.ip})"
-                    is VpnUi.Failed -> "Failed: ${ui.message}"
-                },
-                color = if (ui is VpnUi.Failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-            )
+        val cs = MaterialTheme.colorScheme
+        val activeConn = conns.firstOrNull { it.id == activeId }
+        Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                item {
+                    Column(Modifier.fillMaxWidth().padding(top = 24.dp, bottom = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Orb(ui, Modifier.size(200.dp))
+                        Text(
+                            when (ui) {
+                                VpnUi.Disconnected -> "Not connected"
+                                VpnUi.Connecting -> "Connecting..."
+                                is VpnUi.Connected -> "Connected (${ui.ip})"
+                                is VpnUi.Failed -> "Failed: ${ui.message}"
+                            },
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = if (ui is VpnUi.Failed) cs.error else cs.onBackground,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            activeConn?.let { "${it.name}  \u00b7  ${it.split.name}" } ?: "Post-quantum VPN",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = cs.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
+                }
+                item {
+                    Text("CONNECTIONS", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp, start = 4.dp))
+                }
                 items(conns, key = { it.id }) { c -> ConnectionCard(c, activeId, ui) }
             }
-            OutlinedButton(onClick = { route = Route.Add }, modifier = Modifier.fillMaxWidth()) { Text("Add connection") }
+            FilledTonalButton(
+                onClick = { route = Route.Add },
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp).height(52.dp),
+            ) { Text("Add connection") }
         }
     }
 
     @Composable
     private fun ConnectionCard(c: Connection, activeId: String?, ui: VpnUi) {
+        val cs = MaterialTheme.colorScheme
         val running = (ui is VpnUi.Connecting || ui is VpnUi.Connected) && activeId != null
         val mine = running && activeId == c.id
         var menu by remember { mutableStateOf(false) }
         var renaming by remember { mutableStateOf(false) }
         var forgetting by remember { mutableStateOf(false) }
 
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Card(
+            Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(24.dp),
+            colors = CardDefaults.cardColors(containerColor = cs.surfaceVariant),
+            border = BorderStroke(if (mine) 1.5.dp else 1.dp, if (mine) cs.primary else cs.outlineVariant),
+        ) {
+            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(c.name, style = MaterialTheme.typography.titleMedium)
-                        if (c.name != c.address) Text(c.address, style = MaterialTheme.typography.bodySmall)
+                    Box(Modifier.size(10.dp).clip(CircleShape).background(if (mine) cs.primary else cs.outline))
+                    Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                        Text(c.name, style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                        if (c.name != c.address) Text(c.address, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                     }
-                    TextButton(onClick = { menu = true }) { Text("Manage") }
-                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; renaming = true })
-                        DropdownMenuItem(text = { Text("Split profiles") }, onClick = { menu = false; route = Route.Splits(c.id) })
-                        DropdownMenuItem(text = { Text("Forget") }, enabled = !mine, onClick = { menu = false; forgetting = true })
+                    Box {
+                        TextButton(onClick = { menu = true }) { Text("Manage") }
+                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; renaming = true })
+                            DropdownMenuItem(text = { Text("Split profiles") }, onClick = { menu = false; route = Route.Splits(c.id) })
+                            DropdownMenuItem(text = { Text("Forget") }, enabled = !mine, onClick = { menu = false; forgetting = true })
+                        }
                     }
                 }
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -198,13 +269,20 @@ class MainActivity : ComponentActivity() {
                                 if (mine) connect(c.id)
                             },
                             label = { Text(s.name) },
+                            shape = pill,
+                            colors = chipColors(),
+                            border = chipBorder(s.id == c.activeSplit),
                         )
                     }
                 }
-                Button(
-                    onClick = { if (mine) PqpnVpnService.disconnect(this@MainActivity) else connect(c.id) },
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text(if (mine) "Disconnect" else if (running) "Switch here" else "Connect") }
+                val action = { if (mine) PqpnVpnService.disconnect(this@MainActivity) else connect(c.id) }
+                val label = if (mine) "Disconnect" else if (running) "Switch here" else "Connect"
+                val mod = Modifier.fillMaxWidth().height(52.dp)
+                if (mine) {
+                    FilledTonalButton(onClick = action, shape = RoundedCornerShape(16.dp), modifier = mod) { Text(label) }
+                } else {
+                    Button(onClick = action, shape = RoundedCornerShape(16.dp), modifier = mod) { Text(label) }
+                }
             }
         }
 
@@ -213,7 +291,7 @@ class MainActivity : ComponentActivity() {
             AlertDialog(
                 onDismissRequest = { renaming = false },
                 title = { Text("Rename") },
-                text = { OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true) },
+                text = { OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true, shape = RoundedCornerShape(16.dp)) },
                 confirmButton = {
                     TextButton(enabled = name.isNotBlank(), onClick = {
                         store.update(c.copy(name = name.trim()))
@@ -235,7 +313,7 @@ class MainActivity : ComponentActivity() {
                         reload()
                         forgetting = false
                         if (conns.isEmpty()) route = Route.Add
-                    }) { Text("Forget") }
+                    }) { Text("Forget", color = cs.error) }
                 },
                 dismissButton = { TextButton(onClick = { forgetting = false }) { Text("Cancel") } },
             )
@@ -244,41 +322,61 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun Add() {
+        val cs = MaterialTheme.colorScheme
         Column(
-            Modifier.fillMaxSize().padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+            Modifier.fillMaxSize().padding(horizontal = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text(if (conns.isEmpty()) "PQPN" else "Add connection", style = MaterialTheme.typography.headlineLarge)
-            Text("Open an invite link, or paste it here.")
+            Orb(VpnUi.Disconnected, Modifier.size(140.dp))
+            Text(if (conns.isEmpty()) "Welcome to PQPN" else "Add connection", style = MaterialTheme.typography.headlineLarge, color = cs.onBackground)
+            Text(
+                "Open an invite link from your administrator, scan its QR code, or paste it below.",
+                color = cs.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
             OutlinedTextField(
                 value = invite,
                 onValueChange = { invite = it },
                 label = { Text("pqpn://join?...") },
                 // An invite with an embedded certificate is over 1 KB: keep Join on screen.
                 maxLines = 3,
+                shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
             val scan = rememberLauncherForActivityResult(ScanContract()) { r ->
                 // Shown in the field, like a link: the person sees the gateway and taps Join.
                 r.contents?.let { invite = it }
             }
-            OutlinedButton(
-                onClick = { scan.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE).setBeepEnabled(false).setOrientationLocked(false)) },
-                enabled = !joining,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("Scan QR code") }
-            Button(onClick = ::join, enabled = invite.isNotBlank() && !joining, modifier = Modifier.fillMaxWidth()) {
+            val mod = Modifier.fillMaxWidth().height(52.dp)
+            Button(onClick = ::join, enabled = invite.isNotBlank() && !joining, shape = RoundedCornerShape(16.dp), modifier = mod) {
                 Text(if (joining) "Joining..." else "Join")
             }
-            joinError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            if (conns.isNotEmpty()) {
-                TextButton(onClick = { route = Route.Home }, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
-            }
+            FilledTonalButton(
+                onClick = { scan.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE).setBeepEnabled(false).setOrientationLocked(false)) },
+                enabled = !joining,
+                shape = RoundedCornerShape(16.dp),
+                modifier = mod,
+            ) { Text("Scan QR code") }
+            joinError?.let { Text(it, color = cs.error, textAlign = TextAlign.Center) }
+            if (conns.isNotEmpty()) TextButton(onClick = { route = Route.Home }) { Text("Cancel") }
         }
     }
 
     @Composable
+    private fun AppIcon(pkg: String) {
+        val icon by produceState<ImageBitmap?>(null, pkg) {
+            value = withContext(Dispatchers.IO) {
+                runCatching { packageManager.getApplicationIcon(pkg).toBitmap(96, 96).asImageBitmap() }.getOrNull()
+            }
+        }
+        val mod = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp))
+        icon?.let { Image(it, null, mod) } ?: Box(mod.background(MaterialTheme.colorScheme.outlineVariant))
+    }
+
+    @Composable
     private fun Splits(c: Connection, active: Boolean) {
+        val cs = MaterialTheme.colorScheme
         val done = {
             // The new apps take effect by reconnecting, if this connection is up.
             if (active) connect(c.id)
@@ -302,15 +400,20 @@ class MainActivity : ComponentActivity() {
             reload()
         }
 
-        Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Split profiles", style = MaterialTheme.typography.headlineMedium)
-            Text(c.name, style = MaterialTheme.typography.bodySmall)
+        Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column {
+                Text("Split profiles", style = MaterialTheme.typography.headlineSmall, color = cs.onBackground)
+                Text(c.name, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+            }
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 c.splits.forEach { p ->
                     FilterChip(
                         selected = p.id == s.id,
                         onClick = { store.update(c.copy(activeSplit = p.id)); reload() },
                         label = { Text(p.name) },
+                        shape = pill,
+                        colors = chipColors(),
+                        border = chipBorder(p.id == s.id),
                     )
                 }
                 AssistChip(
@@ -320,6 +423,7 @@ class MainActivity : ComponentActivity() {
                         reload()
                     },
                     label = { Text("New profile") },
+                    shape = pill,
                 )
             }
             OutlinedTextField(
@@ -327,15 +431,23 @@ class MainActivity : ComponentActivity() {
                 onValueChange = { save(s.copy(name = it)) },
                 label = { Text("Name") },
                 singleLine = true,
+                shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
-            SplitMode.entries.forEach { m ->
-                Row(
-                    Modifier.fillMaxWidth().selectable(s.mode == m, onClick = { save(s.copy(mode = m)) }),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    RadioButton(selected = s.mode == m, onClick = null)
-                    Text(m.label, Modifier.padding(start = 12.dp))
+            Card(
+                Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = cs.surfaceVariant),
+                border = BorderStroke(1.dp, cs.outlineVariant),
+            ) {
+                SplitMode.entries.forEach { m ->
+                    Row(
+                        Modifier.fillMaxWidth().selectable(s.mode == m, onClick = { save(s.copy(mode = m)) }).padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = s.mode == m, onClick = null)
+                        Text(m.label, Modifier.padding(start = 12.dp), color = cs.onSurface)
+                    }
                 }
             }
             if (s.mode != SplitMode.ALL) {
@@ -344,6 +456,7 @@ class MainActivity : ComponentActivity() {
                     onValueChange = { query = it },
                     label = { Text("Search apps") },
                     singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 LazyColumn(Modifier.weight(1f)) {
@@ -352,25 +465,29 @@ class MainActivity : ComponentActivity() {
                         Row(
                             Modifier.fillMaxWidth().toggleable(on, onValueChange = {
                                 save(s.copy(packages = if (it) s.packages + pkg else s.packages - pkg))
-                            }).padding(vertical = 8.dp),
+                            }).padding(vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            AppIcon(pkg)
+                            Text(label, Modifier.weight(1f).padding(horizontal = 14.dp), color = cs.onSurface)
                             Checkbox(checked = on, onCheckedChange = null)
-                            Text(label, Modifier.padding(start = 12.dp))
                         }
                     }
                 }
             } else {
-                Text("Every app uses the tunnel.", Modifier.weight(1f))
+                Text("Every app uses the tunnel.", Modifier.weight(1f), color = cs.onSurfaceVariant)
             }
-            if (c.splits.size > 1) {
-                TextButton(onClick = {
-                    val rest = c.splits.filter { it.id != s.id }
-                    store.update(c.copy(splits = rest, activeSplit = rest.first().id))
-                    reload()
-                }) { Text("Delete this profile") }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                if (c.splits.size > 1) {
+                    TextButton(onClick = {
+                        val rest = c.splits.filter { it.id != s.id }
+                        store.update(c.copy(splits = rest, activeSplit = rest.first().id))
+                        reload()
+                    }) { Text("Delete this profile", color = cs.error) }
+                }
+                Spacer(Modifier.weight(1f))
             }
-            Button(onClick = done, modifier = Modifier.fillMaxWidth()) { Text("Done") }
+            Button(onClick = done, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().height(52.dp)) { Text("Done") }
         }
     }
 }
