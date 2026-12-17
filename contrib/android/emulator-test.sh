@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Runs inside the emulator container (see contrib/ci/android-emulator-test.sh):
+# boot the emulator, install the APK, join with $INVITE through the deep link,
+# connect, and check the UI reaches "Connected". Gateway-side checks are made
+# by the caller.
+set -euo pipefail
+
+APK=/src/android/app/build/outputs/apk/debug/app-debug.apk
+PKG=li.vda.pqpn
+: "${INVITE:?}"
+
+# Reuse a running emulator (handy while iterating).
+adb get-state >/dev/null 2>&1 || emulator -avd pqpn -no-window -no-audio -no-snapshot -no-boot-anim -no-metrics \
+    -gpu swiftshader_indirect -accel on >/tmp/emulator.log 2>&1 &
+
+log() { echo "[emu-test] $*" >&2; }
+fail() { log "FAIL: $*"; adb exec-out cat /sdcard/ui.xml | head -c 3000 >&2 || true; adb logcat -d -t 200 | grep -iE "pqpn|AndroidRuntime|VpnService" | tail -40 >&2 || true; exit 1; }
+
+adb wait-for-device
+for _ in $(seq 120); do
+    [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]] && break
+    sleep 2
+done
+sleep 10
+adb shell input keyevent 82  # dismiss the keyguard
+log "booted"
+
+# Dump the UI and print the centre of the first node whose text matches the
+# anchored regex $1; exit 1 if none does.
+find_node() {
+    adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || return 1
+    adb exec-out cat /sdcard/ui.xml | python3 -c '
+import re, sys, xml.etree.ElementTree as ET
+pat = re.compile(sys.argv[1])
+for n in ET.parse(sys.stdin).iter("node"):
+    if pat.fullmatch(n.get("text", "")):
+        x1, y1, x2, y2 = map(int, re.findall(r"\d+", n.get("bounds")))
+        print((x1 + x2) // 2, (y1 + y2) // 2)
+        sys.exit(0)
+sys.exit(1)' "$1" 2>/dev/null
+}
+
+# Wait for a node matching $1 (default 60 s); fail early on an error banner.
+wait_for() {
+    for _ in $(seq "${2:-30}"); do
+        if xy=$(find_node "$1"); then echo "$xy"; return 0; fi
+        if find_node 'Failed: .*' >/dev/null; then fail "app reported an error while waiting for $1"; fi
+        sleep 2
+    done
+    fail "timed out waiting for '$1'"
+}
+
+tap() { xy=$(wait_for "$1" "${2:-30}"); adb shell input tap $xy; log "tapped $1"; }
+
+adb uninstall "$PKG" >/dev/null 2>&1 || true  # start without a stored profile
+adb install -r "$APK" >/dev/null
+adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
+adb shell am start -a android.intent.action.VIEW -d "'$INVITE'" "$PKG" >/dev/null
+tap 'Join'
+wait_for 'Not connected' 60 >/dev/null
+log "joined"
+
+tap 'Connect'
+tap 'OK' 15  # system VPN consent dialog
+wait_for 'Connected \(.*\)' 60 >/dev/null
+log "connected: $(adb shell dumpsys connectivity | grep -m1 -o 'VPN[^ ]* .*' || true)"
+
+# Stay up for more than one keepalive probe interval (30 s), then check it is still connected.
+sleep 40
+find_node 'Connected \(.*\)' >/dev/null || fail "tunnel dropped"
+tap 'Disconnect'
+wait_for 'Not connected' 15 >/dev/null
+log "PASS"
