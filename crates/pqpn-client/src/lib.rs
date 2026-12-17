@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use pqpn_crypto::{CipherSuite, IdentityKeyPair, PeerId};
 use pqpn_proto::{RouteConfig, SessionId};
-use pqpn_transport::{H2Connection, TlsCertPolicy, Tunnel, TunnelMux};
+use pqpn_transport::{H2Connection, Liveness, SocketHook, TlsCertPolicy, Tunnel, TunnelMux};
 
 /// Failure while establishing a session.
 #[derive(Debug)]
@@ -95,6 +95,11 @@ pub struct SessionParams {
     pub client_cert_chain: Vec<Vec<u8>>,
     /// Parallel data connections (at least 1).
     pub shards: u8,
+    /// Runs on every outgoing TCP socket before it connects (Android
+    /// `VpnService.protect`).
+    pub socket_hook: Option<SocketHook>,
+    /// Dead-peer detection for every connection.
+    pub liveness: Liveness,
 }
 
 mod private {
@@ -201,7 +206,7 @@ impl Session<Configured> {
     ///
     /// Returns the transport error if the connection fails.
     pub async fn connect(self, server: &str, sni: &str) -> Result<Session<Connected>, Error> {
-        let (h2, tls_policy) = connect_primary(self.params.ca_pem.as_deref(), server, sni).await?;
+        let (h2, tls_policy) = connect_primary(&self.params, server, sni).await?;
         Ok(Session {
             params: self.params,
             state: Connected {
@@ -278,11 +283,11 @@ impl Session<Identified> {
             .handshake_with_cert(p.suite, &id, p.server_peer_id, p.client_cert_chain.clone())
             .await?;
         let (peer_id, session_id) = (active.peer_id(), active.session_id());
-        let mut mux = active.into_multiplexed();
-        let route = mux.wait_route_config().await.unwrap_or_default();
+        let mut mux = active.into_multiplexed_with(p.liveness);
+        let route = mux.wait_route_config().await?;
         for n in 1..p.shards {
             let shard = Tunnel::new()
-                .connect_https(&server, &sni, &tls_policy)
+                .connect_https_with(&server, &sni, &tls_policy, p.socket_hook.as_ref())
                 .await?
                 .handshake_with_cert(p.suite, &id, p.server_peer_id, p.client_cert_chain.clone())
                 .await?;
@@ -311,16 +316,18 @@ impl Session<Established> {
 }
 
 async fn connect_primary(
-    ca_pem: Option<&[u8]>,
+    params: &SessionParams,
     server: &str,
     sni: &str,
 ) -> Result<(H2Connection, TlsCertPolicy), pqpn_transport::Error> {
-    if let Some(pem) = ca_pem {
-        let policy = TlsCertPolicy::CaRootsPem(pem.to_vec());
-        let h2 = H2Connection::connect_https(server, sni, &policy).await?;
+    let hook = params.socket_hook.as_ref();
+    if let Some(pem) = &params.ca_pem {
+        let policy = TlsCertPolicy::CaRootsPem(pem.clone());
+        let h2 = H2Connection::connect_https_with(server, sni, &policy, hook).await?;
         return Ok((h2, policy));
     }
-    match H2Connection::connect_https(server, sni, &TlsCertPolicy::SystemRoots).await {
+    let system = TlsCertPolicy::SystemRoots;
+    match H2Connection::connect_https_with(server, sni, &system, hook).await {
         Ok(h2) => Ok((h2, TlsCertPolicy::SystemRoots)),
         Err(err) if err.is_tls_failure() => {
             tracing::warn!(
@@ -330,7 +337,7 @@ async fn connect_primary(
                  PeerId, but an on-path attacker can observe or disrupt traffic metadata"
             );
             let policy = TlsCertPolicy::InnerPinOnly;
-            let h2 = H2Connection::connect_https(server, sni, &policy).await?;
+            let h2 = H2Connection::connect_https_with(server, sni, &policy, hook).await?;
             Ok((h2, policy))
         }
         Err(err) => Err(err),
