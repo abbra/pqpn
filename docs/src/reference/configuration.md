@@ -36,6 +36,7 @@ mtu = 9000
 
 deny_cidrs = []
 allow_cidrs = []
+proxy_protocol = false   # expect a PROXY v1/v2 header before TLS (behind a balancer only)
 
 [kuipa]
 ca_cert = "/etc/ipa/ca.crt"
@@ -64,10 +65,17 @@ private CA such as the FreeIPA CA.
 per /64 prefix. The gateway also closes HTTP/2 connections that stay idle with
 no open stream for 30 seconds.
 
+`authorized_peers` lines are `<peer-id> [name] [principal=..] [routes=CIDR,..]
+[allow_cidrs=CIDR,..] [deny_cidrs=CIDR,..] [ip=A.B.C.D]`. `allow_cidrs`/`deny_cidrs`
+limit that peer's destinations (deny wins; both apply on top of the global ACL),
+`ip` pins its virtual address. Removing a line closes the peer's tunnel on
+reload. The gateway drops a tunnel that sends nothing for 90 s.
+
 ## Client profile (`client.toml`, `<name>.toml`)
 
 ```toml
 server = "vpn.ipa.test:8444"
+fallback_servers = ["vpn2.ipa.test:8444"]   # tried in order if `server` fails
 sni = "vpn.ipa.test"
 server_peer_id = "<64-hex-char-gateway-peer-id>"
 identity = "work/identity.json.sealed"   # or identity.json, or host.key (PKCS#8 PEM)
@@ -94,4 +102,5 @@ command = ["ssh", "10.100.0.7"]
 # kuipa_enroll_server = "master1.ipa.test"
 # kuipa_enroll_hostname = "host1.ipa.test"
 # kuipa_voucher_file = "/root/voucher.txt"
+# kuipa_ephemeral_key = "/root/voucher-key.pem"   # passed as `kuipa enroll --ephemeral-key`
 ```

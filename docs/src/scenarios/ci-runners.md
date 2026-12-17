@@ -98,8 +98,10 @@ broadcast address are reserved, leaving **4093**. From
   job step (each `pqpn-job` is a separate connect and a separate address, in
   sequence). The pool only runs short through **sessions the gateway still
   considers alive**: a runner VM that is deleted without closing its
-  connection keeps its address until the gateway ends that session. I did not
-  find a dead-peer timeout in the gateway, so size with a wide margin: the
+  connection keeps its address until the gateway notices. The gateway probes
+  each tunnel with a keepalive and drops one that sends nothing for 90 s
+  (`dead_peer_timeout`, not yet a config key), so a vanished runner frees its
+  address within about a minute and a half. Size with margin: the
   `/20` suits a few hundred concurrent runners; use a `/18` or `/16`
   (`10.100.0.0/16`, as in the other examples) for thousands.
 - When the pool is exhausted the handshake fails with *virtual IP pool
@@ -239,21 +241,22 @@ nft list table inet pqpn_ci                             # counters on the drop r
 - **The OTP-less enrollment string** (`ipa-ku1:IPA.TEST:<anchor>:<expiry>`)
   is accepted by `pqpn` when a voucher is given, but I found no command that
   prints it; take it from your `kuipa`/IPA deployment.
-- **Vouchers are bearer secrets until used.** `pqpn connect` has no option for
-  `kuipa enroll --ephemeral-key`, so voucher `--binding` cannot be used: a
-  voucher that leaks from user-data before first use can enrol another host
-  with that name. The single use, the short `--days`, and the name bound by
-  `--fqdn` limit it.
+- **Vouchers are bearer secrets until used.** `pqpn connect` can pass
+  `kuipa_ephemeral_key` (`--kuipa-ephemeral-key`) to `kuipa enroll`, so a
+  voucher issued with `--binding` can be used. This scenario's templates do not
+  bind; see `kuipa enroll --help` for the key and `--binding` flow. Without it, a voucher that leaks from user-data before first use can
+  enrol another host with that name; the single use, the short `--days`, and
+  the name bound by `--fqdn` limit it.
 - **The job credential is a readable key.** The gateway checks the certificate
   chain and validity window; I found no revocation check. A key stolen by a job
   can be used from anywhere until the certificate expires, even after the host
   is gone from IPA. Use a short-lived certificate profile if your CA has one and
   the cloud firewall allow-list above.
-- No per-runner ACLs: `allow_cidrs`, `deny_cidrs`, and `push_routes` are
-  gateway-wide. No client-side gateway failover and no pool shared between
-  gateways: each gateway is a single point of failure and each trust level
-  needs its own. Rate limits are per client address, so runners behind one cloud
-  NAT share them.
+- Per-runner ACLs exist only for peers listed in `authorized_peers`
+  (`allow_cidrs=`/`deny_cidrs=`); certificate-admitted runners get the
+  gateway-wide `allow_cidrs`, `deny_cidrs` and `push_routes`. There is no pool
+  shared between gateways, so each trust level needs its own. Rate limits are
+  per client address, so runners behind one cloud NAT share them.
 - The pushed DNS servers are IPA's, so a job can resolve any internal name in
   the IPA zone even though it can only connect to four hosts. `--netns` needs
   unprivileged user namespaces, which many container runtimes disable by

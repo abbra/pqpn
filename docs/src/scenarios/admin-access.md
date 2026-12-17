@@ -158,7 +158,9 @@ tunnel is up.
   the opening admin (as for the host seal); accountability comes from the
   bastions' own SSH and SSSD logs.
 - Only `tcp/22` is allowed; ICMP to the bastions is dropped, so `ping` fails.
-- No client-side gateway failover: one admin gateway is a single point of
-  failure for this path, so keep a break-glass route (for example a cloud
-  serial console) outside PQPN.
-- A tunnel that is up stays up after revocation until it reconnects.
+- Client-side failover exists (`fallback_servers`), but only between gateways
+  you run; keep a break-glass route (for example a cloud serial console)
+  outside PQPN anyway.
+- A tunnel opened through a kuipa seal or a client certificate (not through a
+  line in `authorized_peers`) stays up after revocation until it reconnects.
+  Lines in `authorized_peers` close their tunnels on reload.

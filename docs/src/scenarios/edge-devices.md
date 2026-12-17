@@ -144,15 +144,13 @@ device's credentials at the collector.
 
 ### Revocation caveats
 
-- **A live tunnel survives the reload.** Reloading swaps the list used for
-  new handshakes; it does not touch existing sessions. The
-  revoked device keeps reaching `10.20.8.20:8883` until its connection drops
-  (a network blip, a reboot of either end, a gateway restart).
-- To end it now, `authorized-peers.sh remove --restart kiosk-0412` restarts the
-  gateway: **every** tunnel drops, and every device reconnects within about five
-  seconds (`RestartSec`). The revoked one is refused. MQTT clients should
-  reconnect on their own; expect a burst of handshakes at the gateway.
-- There is no admin command to close one session. As a stopgap the gateway logs
+- **A reload closes the revoked device's tunnel.** The gateway notices the
+  removal within about 2 s, logs `peer removed from allowlist, closing tunnel`,
+  and the device's next handshake is refused.
+- `authorized-peers.sh remove --restart kiosk-0412` still restarts the gateway
+  (**every** tunnel drops and reconnects within about five seconds,
+  `RestartSec`); it is no longer needed for this case.
+- There is no admin command to close one session other than removing its line. As a stopgap the gateway logs
   `client authenticated … peer_id=… assigned_ip=…` on connect, so you can find
   the device's current virtual address and drop it in nftables
   (`nft insert rule inet pqpn_edge forward ip saddr <assigned_ip> drop`). Remove
@@ -218,13 +216,17 @@ journalctl -u pqpn-server | grep DeniedByAcl              # device-to-device / o
   NAT to a collector, MQTT itself, device-to-device denial at runtime (from reading
   the code: the destination ACL check runs before the peer lookup), the journal check
   after `remove`, and `RestartSteps` on systemd older than 254.
-- pqpn has no per-device or per-group ACL: `deny_cidrs`/`allow_cidrs` are
-  gateway-wide, so every device gets the same reach. Different device classes
-  need different gateways.
-- Virtual addresses are handed out per connection and are not stable per
-  device; do not key collector policy on them.
-- One gateway is a single point of failure: the client takes one `server` and
-  has no failover, so devices simply retry until it returns.
+- Per-device ACLs are `allow_cidrs=` / `deny_cidrs=` on the device's
+  `authorized_peers` line (there is no per-group syntax; generate lines per
+  class). The gateway-wide `deny_cidrs`/`allow_cidrs` still apply first.
+- A device's virtual address can be pinned with `ip=` on its line (inside
+  `subnet`, outside any other device's pin); without it addresses are handed
+  out per connection. A reconnect while the gateway still holds the old
+  session is refused until that session is dropped (at most `dead_peer_timeout`,
+  90 s, for a vanished device).
+- One gateway is a single point of failure unless you list `fallback_servers`
+  in the profile; there is no shared state between gateways, so a fallback
+  gateway needs the same `authorized_peers` and its own pool slice.
 - IPv4 only: IPv6 pushed routes are skipped in `tun` mode, so the collector must
   be reachable over IPv4.
 - The gateway documents rate limiting for the `kuipa` relay only; there is none
