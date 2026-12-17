@@ -1,0 +1,46 @@
+# /etc/pqpn/server.toml: dedicated admin gateway in front of the bastion subnet
+# 10.20.9.0/28 (VPC 10.20.0.0/16). It is a separate gateway from any fleet
+# gateway because the ACL and the pushed routes are gateway-wide.
+#
+# Admission: only an unlock of the passkey seal `pqpn-bastion` (IPEQ v3, with a
+# registered device) on the same HTTPS/2 connection. authorized_peers stays empty.
+
+listen = "0.0.0.0:443"
+
+identity = "/etc/pqpn/identity.json"
+kem = "/etc/pqpn/kem.json"
+tls_cert = "/etc/pqpn/cert.pem"
+tls_key = "/etc/pqpn/key.pem"
+
+# A few admins at a time; distinct from any fleet pool.
+subnet = "10.101.0.0/24"
+mtu = 1400
+
+# Carries netns clients' packets to the bastions (see gateway-nft.conf and
+# gateway-sysctl.conf). Proxy clients do not use it.
+tun_ifname = "pqpn-adm0"
+
+# The only route clients get. No `dns`: ssh to bastions by address.
+push_routes = ["10.20.9.0/28"]
+
+# Destination allow-list: deny everything, re-allow the bastions. This also
+# blocks admin-to-admin traffic and applies to proxy-mode dials. Ports are
+# restricted in gateway-nft.conf.
+deny_cidrs = ["0.0.0.0/0"]
+allow_cidrs = ["10.20.9.0/28"]
+
+[kuipa]
+ca_cert = "/etc/ipa/ca.crt"
+# The id printed by `kuipa seal show pqpn-bastion` (see ../ipa/setup.sh).
+allow_seals = ["0123456789abcdef0123456789abcdef"]
+allow_realms = ["IPA.TEST"]
+require_device = true
+min_ipeq_version = 3             # a FIDO2 passkey assertion is part of the unlock
+require_fresh_unlock = true
+fresh_unlock_ttl_secs = 60
+rate_limit_per_min = 20          # per client address (IPv6: per /64)
+
+# Pre-tunnel relay to kuipad, used to open the sealed identity.
+[kuipa.servers]
+"master1.ipa.test" = "https://master1.ipa.test"
+"replica1.ipa.test" = "https://replica1.ipa.test"

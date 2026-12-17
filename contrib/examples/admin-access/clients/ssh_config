@@ -1,0 +1,19 @@
+# ~/.ssh/config snippet. Bastion addresses are in 10.20.9.0/28.
+
+# Rootless L3: each new ssh connection starts its own tunnel in a private
+# namespace (one passkey touch). ControlPersist keeps that one connection, and
+# so the tunnel, for later sessions.
+Host bastion
+    HostName 10.20.9.4
+    User alice
+    ProxyCommand pqpn connect admin --netns -- nc %h %p
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%C
+    ControlPersist 8h
+
+# Proxy alternative: run `pqpn connect admin --proxy` in a terminal first
+# (one tunnel for all ssh sessions), then:
+Host bastion-proxy
+    HostName 10.20.9.4
+    User alice
+    ProxyCommand nc -X 5 -x 127.0.0.1:1080 %h %p
