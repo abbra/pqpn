@@ -25,6 +25,29 @@ android {
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
 
+    // Release signing comes from the environment (see contrib/ci/android-build.sh
+    // release); without PQPN_KEYSTORE the release APK is left unsigned.
+    val keystore = System.getenv("PQPN_KEYSTORE")
+    signingConfigs {
+        if (keystore != null) {
+            create("release") {
+                storeFile = file(keystore)
+                storePassword = System.getenv("PQPN_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("PQPN_KEY_ALIAS") ?: "pqpn"
+                keyPassword = System.getenv("PQPN_KEY_PASSWORD") ?: System.getenv("PQPN_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = signingConfigs.findByName("release")
+        }
+    }
+
     buildFeatures { compose = true }
 
     sourceSets.getByName("main") {
