@@ -1,0 +1,32 @@
+# /etc/pqpn/server.toml: PQPN gateway in the FreeIPA VPC, serving Kubernetes
+# clusters (one identity per cluster or namespace) in addition to, or instead
+# of, the fleet in ../../ipa-cloud. VPC 10.20.0.0/24: master1 .11, replica1 .12.
+# Host-side nftables/sysctl for pqpn-gw0: reuse ../../ipa-cloud/gateway/.
+
+listen = "0.0.0.0:443"
+
+identity = "/etc/pqpn/identity.json"
+kem = "/etc/pqpn/kem.json"
+tls_cert = "/etc/pqpn/cert.pem"
+tls_key = "/etc/pqpn/key.pem"
+
+# Cluster identities. `pqpn authorize <PEER_ID> --name k8s-prod` appends here;
+# the running gateway reloads the file (SIGHUP or 2 s mtime poll). There is no
+# [kuipa] section: pods hold plain identities, no kuipa seal or ticket.
+allow_peers_file = "/etc/pqpn/authorized_peers"
+
+# One virtual address per pod that runs a pqpn sidecar (released on disconnect).
+subnet = "10.101.0.0/20"
+mtu = 1400
+
+# L3 sidecars (tun = true) reach the VPC through this gateway interface.
+# Proxy-mode sidecars do not need it: the gateway dials from its own stack.
+tun_ifname = "pqpn-gw0"
+
+push_routes = ["10.20.0.11/32", "10.20.0.12/32"]
+
+# Applies to proxy-mode dials and to L3 packets alike, gateway-wide (not per
+# identity): deny everything, re-allow the IPA servers (longest prefix wins).
+# This also blocks pod-to-pod traffic between sidecars.
+deny_cidrs = ["0.0.0.0/0"]
+allow_cidrs = ["10.20.0.11/32", "10.20.0.12/32"]

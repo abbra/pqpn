@@ -1,0 +1,114 @@
+# Pod pattern B: pqpn with tun = true as a sidecar. The TUN device and the two
+# /32 routes live in the POD's network namespace, so every container in the pod
+# reaches the IPA servers with plain TCP/UDP (kinit, ldapsearch with GSSAPI,
+# curl) with no proxy awareness. Cluster networking is untouched.
+#
+# Needs: CAP_NET_ADMIN in the sidecar (root user, all else dropped) and
+# /dev/net/tun, which a pod cannot get from the runtime's default device list.
+# Here it comes from a device plugin (squat/generic-device-plugin exposing
+# squat.ai/tun); `privileged: true` on the sidecar is the blunt alternative.
+#
+# Create first (namespace `apps`): secret pqpn-identity, configmap ipa-ca.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pqpn-l3
+  namespace: apps
+data:
+  client.toml: |
+    server = "vpn.ipa.test:443"
+    sni = "vpn.ipa.test"
+    server_peer_id = "<GATEWAY_PEER_ID>"
+    ca_cert = "/etc/ipa/ca.crt"
+    identity = "/etc/pqpn/identity/identity.json"
+    tun = true
+    ifname = "pqpn0"
+  # Explicit servers: cluster DNS does not know ipa.test, so no SRV discovery.
+  # TCP only: the tunnel MTU is small for large KDC replies.
+  krb5.conf: |
+    [libdefaults]
+        default_realm = IPA.TEST
+        dns_lookup_kdc = false
+        dns_lookup_realm = false
+        rdns = false
+        udp_preference_limit = 0
+    [realms]
+        IPA.TEST = {
+            kdc = master1.ipa.test:88
+            kdc = replica1.ipa.test:88
+            kpasswd_server = master1.ipa.test:464
+        }
+    [domain_realm]
+        .ipa.test = IPA.TEST
+  # SASL_NOCANON: no reverse-DNS of the server (cluster DNS cannot answer it).
+  ldap.conf: |
+    URI ldap://master1.ipa.test ldap://replica1.ipa.test
+    BASE dc=ipa,dc=test
+    TLS_CACERT /etc/ipa/ca.crt
+    SASL_NOCANON on
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ipa-client
+  namespace: apps
+spec:
+  replicas: 2            # each replica opens its own tunnel and virtual address
+  selector:
+    matchLabels: {app: ipa-client}
+  template:
+    metadata:
+      labels: {app: ipa-client}
+    spec:
+      # Name -> address for the IPA servers, written to /etc/hosts of every
+      # container in the pod. Keep in sync with the gateway's push_routes.
+      hostAliases:
+        - {ip: 10.20.0.11, hostnames: [master1.ipa.test]}
+        - {ip: 10.20.0.12, hostnames: [replica1.ipa.test]}
+      securityContext:
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        - name: pqpn
+          image: registry.example.test/pqpn:latest   # must contain /usr/bin/pqpn and grep
+          restartPolicy: Always                      # native sidecar, Kubernetes >= 1.29
+          command: ["pqpn", "connect", "--config", "/etc/pqpn/client.toml"]
+          # The app starts once the TUN interface exists in the pod.
+          startupProbe:
+            exec: {command: ["grep", "-q", "pqpn0", "/proc/net/dev"]}
+            periodSeconds: 1
+            failureThreshold: 30
+          securityContext:
+            runAsUser: 0                 # file capabilities do not reach non-root pods
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL], add: [NET_ADMIN]}
+          resources:
+            limits: {squat.ai/tun: "1"}
+          volumeMounts:
+            - {name: config, mountPath: /etc/pqpn}
+            - {name: identity, mountPath: /etc/pqpn/identity, readOnly: true}
+            - {name: ca, mountPath: /etc/ipa, readOnly: true}
+      containers:
+        - name: app
+          image: registry.example.test/ipa-app:latest   # needs krb5-workstation, openldap-clients, curl
+          command: ["sleep", "infinity"]                # replace with your workload
+          env:
+            - {name: KRB5_CONFIG, value: /etc/pqpn-app/krb5.conf}
+            - {name: LDAPCONF, value: /etc/pqpn-app/ldap.conf}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: config, mountPath: /etc/pqpn-app/krb5.conf, subPath: krb5.conf}
+            - {name: config, mountPath: /etc/pqpn-app/ldap.conf, subPath: ldap.conf}
+            - {name: ca, mountPath: /etc/ipa, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: pqpn-l3}
+        - name: identity
+          secret:
+            secretName: pqpn-identity
+            defaultMode: 0400            # the sidecar runs as root
+        - name: ca
+          configMap: {name: ipa-ca}
