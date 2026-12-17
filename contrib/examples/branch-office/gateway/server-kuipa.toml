@@ -1,0 +1,11 @@
+# Append to server.toml only for sealed router identities (client-sealed.toml).
+# The matching authorized_peers lines also carry principal=<seal owner>@IPA.TEST.
+[kuipa]
+ca_cert = "/etc/ipa/ca.crt"
+allow_seals = ["0123456789abcdef0123456789abcdef"]   # `kuipa seal show pqpn-branch`
+require_device = true
+
+# Pre-tunnel relay: the router reaches kuipad through the gateway to open its key.
+[kuipa.servers]
+"master1.ipa.test" = "https://master1.ipa.test"
+"replica1.ipa.test" = "https://replica1.ipa.test"

@@ -1,0 +1,17 @@
+# /etc/pqpn/client.toml on the branch router (branch1-router, 192.168.60.2).
+# Runs as root from pqpn-branch.service: creating pqpn0 and its routes needs
+# CAP_NET_ADMIN. branch2-router differs only in its own identity file.
+server = "vpn.ipa.test:443"
+sni = "vpn.ipa.test"
+server_peer_id = "<GATEWAY_PEER_ID>"      # `pqpn peer-id --identity /etc/pqpn/identity.json` on the gateway
+# The gateway's CA. The router need not be enrolled in IPA, so ship the file.
+ca_cert = "/etc/pqpn/ipa-ca.crt"
+
+# Plain 0600 file, root-owned; see "The router's own key" for the sealed variant.
+identity = "/etc/pqpn/identity.json"
+
+# Host-wide interface. The IPA /32s pushed by the gateway become kernel routes
+# via pqpn0; the kernel forwards LAN traffic into it (router-sysctl.conf).
+tun = true
+ifname = "pqpn0"
+shards = 4        # parallel HTTP/2 connections; one tunnel address

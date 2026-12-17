@@ -1,0 +1,35 @@
+# /etc/pqpn/server.toml: PQPN gateway in the IPA VPC (10.20.0.0/24: master1
+# 10.20.0.11, replica1 10.20.0.12) that admits branch-office subnet routers.
+#
+# Each branch router is listed in authorized_peers with the LAN it fronts
+# (routes=<CIDR>). No kuipa admission is configured; the sealed-key variant
+# is described in the docs page.
+
+listen = "0.0.0.0:443"
+
+identity = "/etc/pqpn/identity.json"
+kem = "/etc/pqpn/kem.json"
+tls_cert = "/etc/pqpn/cert.pem"
+tls_key = "/etc/pqpn/key.pem"
+
+# Live-reloaded (SIGHUP or mtime). One line per branch router, see
+# authorized_peers.example.
+allow_peers_file = "/etc/pqpn/authorized_peers"
+
+# Virtual addresses for the routers themselves (one /32 each, ~65k is plenty).
+subnet = "10.100.0.0/16"
+mtu = 1400
+
+# Kernel interface toward the VPC. At startup pqpn adds a kernel route
+# `<branch CIDR> dev pqpn-gw0` for every routes= entry in authorized_peers, so
+# replies from the IPA servers to 192.168.6x.0/24 enter the tunnel.
+tun_ifname = "pqpn-gw0"
+
+# Every branch router gets the same pushed routes: the IPA servers only.
+push_routes = ["10.20.0.11/32", "10.20.0.12/32"]
+
+# Destination allow-list for everything a peer sends. It also blocks
+# branch-to-branch traffic (192.168.60.0/24 <-> 192.168.61.0/24), which never
+# reaches the kernel and so cannot be filtered by nftables.
+deny_cidrs = ["0.0.0.0/0"]
+allow_cidrs = ["10.20.0.11/32", "10.20.0.12/32"]
