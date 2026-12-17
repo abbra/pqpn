@@ -24,6 +24,7 @@ use pqpn_proto::RouteConfig;
 use pqpn_transport::{Error, H2Connection, Liveness, PacketDevice, Result, SocketHook, TunnelMux};
 use tokio::io::unix::AsyncFd;
 use tokio::runtime::{Builder, Runtime};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::{Host, Profile, RouteInfo, State, Stats, VpnError};
@@ -319,20 +320,29 @@ impl Engine<Idle> {
         })
     }
 
-    /// Connect, authenticate and learn the route configuration. Blocks.
+    /// Connect, authenticate and learn the route configuration. Blocks until
+    /// done, timed out, or `cancel` is notified.
     ///
     /// # Errors
     ///
     /// [`VpnError::InvalidProfile`], [`VpnError::Identity`] or
     /// [`VpnError::Connect`].
-    pub fn connect(self, profile: Profile) -> std::result::Result<Engine<Connected>, VpnError> {
+    pub fn connect(
+        self,
+        profile: Profile,
+        cancel: &Notify,
+    ) -> std::result::Result<Engine<Connected>, VpnError> {
         let identity = StoredIdentity(profile.identity.clone());
         let params = session_params(profile, &self.host)?;
         let est = self
             .rt
             .block_on(async {
-                tokio::time::timeout(CONNECT_TIMEOUT, open_session(&params, &identity)).await
+                tokio::select! {
+                    r = tokio::time::timeout(CONNECT_TIMEOUT, open_session(&params, &identity)) => Some(r),
+                    () = cancel.notified() => None,
+                }
             })
+            .ok_or_else(|| VpnError::Connect("cancelled".into()))?
             .map_err(|_| VpnError::Connect("timed out".into()))?
             .map_err(|e| match e {
                 pqpn_client::Error::Identity(e) => VpnError::Identity(e.to_string()),
@@ -500,11 +510,40 @@ mod tests {
         let mut p = profile();
         p.identity = id.identity.clone();
         let engine = Engine::<Idle>::new(Arc::clone(&host)).unwrap();
-        assert!(matches!(engine.connect(p), Err(VpnError::Connect(_))));
+        assert!(matches!(
+            engine.connect(p, &Notify::new()),
+            Err(VpnError::Connect(_))
+        ));
         assert!(matches!(
             join(&host, &uri, b"junk".to_vec()),
             Err(VpnError::Identity(_))
         ));
+    }
+
+    #[test]
+    fn stop_cancels_a_connect_stuck_in_the_handshake() {
+        // Accepts TCP, never answers the TLS handshake.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host: Arc<dyn Host> = Arc::new(Recorder::default());
+        let vpn = crate::Vpn::new(host);
+        let mut p = profile();
+        p.gateways[0].addr = silent.local_addr().unwrap().to_string();
+        p.identity = new_identity().unwrap().identity;
+        let t = std::thread::spawn({
+            let vpn = Arc::clone(&vpn);
+            move || vpn.connect(p)
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        let start = std::time::Instant::now();
+        vpn.stop();
+        let r = t.join().unwrap();
+        assert!(
+            matches!(&r, Err(VpnError::Connect(m)) if m == "cancelled"),
+            "{r:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+        // Idle again: a second stop is harmless and connect is allowed.
+        vpn.stop();
     }
 
     #[test]
