@@ -5,12 +5,14 @@
 # the NDK, the Rust Android targets, cargo-ndk and per-ABI static OpenSSL.
 #
 # Usage:
-#   ./contrib/ci/android-build.sh [check|build|bindings|apk|shell] [ABI ...]
+#   ./contrib/ci/android-build.sh [check|build|bindings|apk|release|shell] [ABI ...]
 #     check  cargo check for every ABI (default; fast)
 #     build  size-optimised (profile.android) libpqpn_android.so per ABI into target/android/<abi>/
 #     bindings  Kotlin sources for the UniFFI API into target/android-bindings/
 #               (built once, for x86_64; ABI arguments are ignored)
 #     apk    build + bindings, then the debug APK: android/app/build/outputs/apk/debug/
+#     release  as apk, but the R8-minified release APK: android/app/build/outputs/apk/release/.
+#              Signed when PQPN_KEYSTORE is set (else app-release-unsigned.apk).
 #     shell  interactive shell in the build container
 #   ABIs: arm64-v8a x86_64 (default: both; 32-bit ABIs are unsupported
 #   because native-ossl 0.4 assumes 64-bit C types)
@@ -18,6 +20,9 @@
 # Environment:
 #   PODMAN   container engine command (default: podman)
 #   IMAGE    image tag (default: pqpn-android-build)
+#   PQPN_KEYSTORE            release: host path of the signing keystore
+#   PQPN_KEYSTORE_PASSWORD   its password; PQPN_KEY_ALIAS (default pqpn),
+#   PQPN_KEY_PASSWORD (default: the keystore password)
 
 set -euo pipefail
 
@@ -44,10 +49,18 @@ if [[ "$mode" == shell ]]; then
     exec "${run[@]}" -it "$IMAGE" bash
 fi
 
-if [[ "$mode" == apk ]]; then
+if [[ "$mode" == apk || "$mode" == release ]]; then
     "$0" build "${abis[@]}"
     "$0" bindings
-    exec "${run[@]}" "$IMAGE" gradle --no-daemon --console=plain -p android :app:assembleDebug
+    task=:app:assembleDebug
+    if [[ "$mode" == release ]]; then
+        task=:app:assembleRelease
+        if [[ -n "${PQPN_KEYSTORE:-}" ]]; then
+            run+=(-v "$(realpath "$PQPN_KEYSTORE"):/keystore.jks:ro" -e PQPN_KEYSTORE=/keystore.jks
+                  -e PQPN_KEYSTORE_PASSWORD -e PQPN_KEY_ALIAS -e PQPN_KEY_PASSWORD)
+        fi
+    fi
+    exec "${run[@]}" "$IMAGE" gradle --no-daemon --console=plain -p android "$task"
 fi
 
 [[ "$mode" == bindings ]] && abis=(x86_64)
@@ -75,5 +88,5 @@ done'
 
 case "$mode" in
     check | build | bindings) exec "${run[@]}" "$IMAGE" bash -c "$inner" _ "$mode" "${abis[@]}" ;;
-    *) echo "usage: $0 [check|build|bindings|apk|shell] [ABI ...]" >&2; exit 2 ;;
+    *) echo "usage: $0 [check|build|bindings|apk|release|shell] [ABI ...]" >&2; exit 2 ;;
 esac
