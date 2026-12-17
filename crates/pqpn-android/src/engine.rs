@@ -255,10 +255,15 @@ pub fn join(
         .build()
         .map_err(|e| VpnError::Connect(e.to_string()))?;
     let hook = protect_hook(host);
-    rt.block_on(tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        pqpn_client::join(&invite, my_id, Some(&hook)),
-    ))
+    // `timeout` must be created inside the runtime: it reads the time driver
+    // when constructed, not when polled.
+    rt.block_on(async {
+        tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            pqpn_client::join(&invite, my_id, Some(&hook)),
+        )
+        .await
+    })
     .map_err(|_| VpnError::Connect("timed out".into()))?
     .map_err(|e| VpnError::Connect(e.to_string()))?;
     Ok(profile_from_invite(&invite, identity))
@@ -325,10 +330,9 @@ impl Engine<Idle> {
         let params = session_params(profile, &self.host)?;
         let est = self
             .rt
-            .block_on(tokio::time::timeout(
-                CONNECT_TIMEOUT,
-                open_session(&params, &identity),
-            ))
+            .block_on(async {
+                tokio::time::timeout(CONNECT_TIMEOUT, open_session(&params, &identity)).await
+            })
             .map_err(|_| VpnError::Connect("timed out".into()))?
             .map_err(|e| match e {
                 pqpn_client::Error::Identity(e) => VpnError::Identity(e.to_string()),
@@ -483,9 +487,20 @@ mod tests {
         assert!(IdentityKeyPair::from_key_bytes(&id.identity).is_ok());
 
         assert!(matches!(
-            join(&host, "https://nope", id.identity),
+            join(&host, "https://nope", id.identity.clone()),
             Err(VpnError::InvalidProfile(_))
         ));
+        // Reaches the network: a refused connection is an error, not a panic
+        // from a runtime-less `timeout`.
+        let refused = uri.replace("gw.test:8444", "127.0.0.1:1");
+        assert!(matches!(
+            join(&host, &refused, id.identity.clone()),
+            Err(VpnError::Connect(_))
+        ));
+        let mut p = profile();
+        p.identity = id.identity.clone();
+        let engine = Engine::<Idle>::new(Arc::clone(&host)).unwrap();
+        assert!(matches!(engine.connect(p), Err(VpnError::Connect(_))));
         assert!(matches!(
             join(&host, &uri, b"junk".to_vec()),
             Err(VpnError::Identity(_))
