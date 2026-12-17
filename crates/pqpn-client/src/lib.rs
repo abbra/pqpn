@@ -1,0 +1,375 @@
+//! Client session setup shared by every PQPN front end: connect over
+//! HTTPS/2, authenticate, receive the gateway's [`RouteConfig`] and attach
+//! extra data shards. Holds no I/O policy beyond the network connection, so
+//! it also builds for mobile targets.
+//!
+//! The lifecycle is a sealed typestate, like `Tunnel` in `pqpn-transport`:
+//!
+//! ```text
+//! Session<Configured> --connect--> Session<Connected>
+//!   --identify / with_identity--> Session<Identified>
+//!   --handshake--> Session<Established>
+//! ```
+//!
+//! Every transition consumes the session, so authenticating before the
+//! gateway is reachable, handshaking without an identity, or using a failed
+//! session are compile errors:
+//!
+//! ```compile_fail
+//! # async fn f(s: pqpn_client::Session<pqpn_client::Connected>) {
+//! s.handshake().await; // no identity yet
+//! # }
+//! ```
+//!
+//! [`open_session`] drives the whole sequence with
+//! gateway fallback.
+
+use std::error::Error as StdError;
+use std::fmt;
+use std::future::Future;
+use std::sync::Arc;
+
+use pqpn_crypto::{CipherSuite, IdentityKeyPair, PeerId};
+use pqpn_proto::{RouteConfig, SessionId};
+use pqpn_transport::{H2Connection, TlsCertPolicy, Tunnel, TunnelMux};
+
+/// Failure while establishing a session.
+#[derive(Debug)]
+pub enum Error {
+    /// Transport, TLS, or handshake failure.
+    Transport(pqpn_transport::Error),
+    /// The identity hook (enrollment, unlock, key load) failed.
+    Identity(Box<dyn StdError + Send + Sync>),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(e) => e.fmt(f),
+            Self::Identity(e) => e.fmt(f),
+        }
+    }
+}
+
+impl StdError for Error {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Transport(e) => Some(e),
+            Self::Identity(e) => Some(e.as_ref()),
+        }
+    }
+}
+
+impl From<pqpn_transport::Error> for Error {
+    fn from(e: pqpn_transport::Error) -> Self {
+        Self::Transport(e)
+    }
+}
+
+/// Error type of an [`IdentitySource`].
+pub type BoxError = Box<dyn StdError + Send + Sync>;
+
+/// Supplies the client identity once the primary connection is open, so
+/// kuipa enrollment or sealed-identity unlock can reuse that connection.
+pub trait IdentitySource: Sync {
+    /// Return the identity to authenticate with.
+    fn identity(
+        &self,
+        h2: &H2Connection,
+    ) -> impl Future<Output = Result<IdentityKeyPair, BoxError>> + Send;
+}
+
+/// What to connect to and how to authenticate the gateway.
+#[derive(Debug, Clone)]
+pub struct SessionParams {
+    /// `(host:port, sni)` gateways, tried in order.
+    pub gateways: Vec<(String, String)>,
+    /// Pinned gateway identity.
+    pub server_peer_id: PeerId,
+    /// Post-quantum suite.
+    pub suite: CipherSuite,
+    /// PEM CA bundle verifying the gateway's TLS certificate; `None` uses the
+    /// system roots, falling back to inner-PeerId pinning only.
+    pub ca_pem: Option<Vec<u8>>,
+    /// DER ML-DSA client certificate chain (empty for bare-key identities).
+    pub client_cert_chain: Vec<Vec<u8>>,
+    /// Parallel data connections (at least 1).
+    pub shards: u8,
+}
+
+mod private {
+    pub trait Sealed {}
+}
+
+/// Sealed typestate trait for [`Session`] lifecycle states.
+pub trait SessionState: private::Sealed + fmt::Debug {
+    /// Human-readable state name.
+    const NAME: &'static str;
+}
+
+/// No connection yet.
+#[derive(Debug)]
+pub struct Configured;
+
+/// Primary HTTPS/2 connection open; the gateway is not yet authenticated.
+pub struct Connected {
+    h2: H2Connection,
+    tls_policy: TlsCertPolicy,
+    server: String,
+    sni: String,
+}
+
+/// Client identity chosen; ready for the post-quantum handshake.
+pub struct Identified {
+    h2: H2Connection,
+    tls_policy: TlsCertPolicy,
+    server: String,
+    sni: String,
+    id: IdentityKeyPair,
+}
+
+/// Authenticated tunnel plus the configuration pushed by the gateway.
+#[derive(Debug)]
+pub struct Established {
+    /// The multiplexed tunnel.
+    pub mux: TunnelMux,
+    /// Gateway-pushed addresses, routes, DNS and MTU.
+    pub route: RouteConfig,
+    /// The gateway that accepted the session.
+    pub gateway: String,
+    /// Gateway identity.
+    pub peer_id: PeerId,
+    /// Session identifier.
+    pub session_id: SessionId,
+}
+
+macro_rules! session_state {
+    ($($t:ident),*) => {$(
+        impl private::Sealed for $t {}
+        impl SessionState for $t {
+            const NAME: &'static str = stringify!($t);
+        }
+    )*};
+}
+session_state!(Configured, Connected, Identified, Established);
+
+impl fmt::Debug for Connected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connected")
+            .field("server", &self.server)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Identified {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Identified")
+            .field("server", &self.server)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A client session in lifecycle state `S`.
+#[derive(Debug)]
+pub struct Session<S: SessionState> {
+    params: Arc<SessionParams>,
+    state: S,
+}
+
+impl<S: SessionState> Session<S> {
+    /// State-specific data.
+    pub fn state(&self) -> &S {
+        &self.state
+    }
+}
+
+impl Session<Configured> {
+    /// Start a session with `params`.
+    #[must_use]
+    pub fn new(params: impl Into<Arc<SessionParams>>) -> Self {
+        Self {
+            params: params.into(),
+            state: Configured,
+        }
+    }
+
+    /// Open the primary connection to `server`. Without a CA bundle a failed
+    /// system-root verification degrades to inner-PeerId pinning (logged at
+    /// `warn`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the transport error if the connection fails.
+    pub async fn connect(self, server: &str, sni: &str) -> Result<Session<Connected>, Error> {
+        let (h2, tls_policy) = connect_primary(self.params.ca_pem.as_deref(), server, sni).await?;
+        Ok(Session {
+            params: self.params,
+            state: Connected {
+                h2,
+                tls_policy,
+                server: server.to_owned(),
+                sni: sni.to_owned(),
+            },
+        })
+    }
+}
+
+impl Session<Connected> {
+    /// Obtain the identity from `source`, which gets the primary connection
+    /// so kuipa enrollment or unlock over the pre-auth relay can reuse it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Identity`] if `source` fails.
+    pub async fn identify(
+        self,
+        source: &impl IdentitySource,
+    ) -> Result<Session<Identified>, Error> {
+        let id = source
+            .identity(&self.state.h2)
+            .await
+            .map_err(Error::Identity)?;
+        Ok(self.with_identity(id))
+    }
+
+    /// Use an identity that needs no gateway round trip (for example one
+    /// loaded from app storage).
+    #[must_use]
+    pub fn with_identity(self, id: IdentityKeyPair) -> Session<Identified> {
+        let Connected {
+            h2,
+            tls_policy,
+            server,
+            sni,
+        } = self.state;
+        Session {
+            params: self.params,
+            state: Identified {
+                h2,
+                tls_policy,
+                server,
+                sni,
+                id,
+            },
+        }
+    }
+}
+
+impl Session<Identified> {
+    /// Run the post-quantum handshake, wait for the gateway's route
+    /// configuration and attach the remaining shards.
+    ///
+    /// # Errors
+    ///
+    /// Returns the transport error if the handshake or a shard fails.
+    pub async fn handshake(self) -> Result<Session<Established>, Error> {
+        let Self { params, state } = self;
+        let Identified {
+            h2,
+            tls_policy,
+            server,
+            sni,
+            id,
+        } = state;
+        let p = &params;
+        let active = h2
+            .open_tunnel()
+            .await?
+            .handshake_with_cert(p.suite, &id, p.server_peer_id, p.client_cert_chain.clone())
+            .await?;
+        let (peer_id, session_id) = (active.peer_id(), active.session_id());
+        let mut mux = active.into_multiplexed();
+        let route = mux.wait_route_config().await.unwrap_or_default();
+        for n in 1..p.shards {
+            let shard = Tunnel::new()
+                .connect_https(&server, &sni, &tls_policy)
+                .await?
+                .handshake_with_cert(p.suite, &id, p.server_peer_id, p.client_cert_chain.clone())
+                .await?;
+            mux.attach_shard(shard).await?;
+            tracing::debug!(shard = n, "attached data shard");
+        }
+        Ok(Session {
+            state: Established {
+                mux,
+                route,
+                gateway: server,
+                peer_id,
+                session_id,
+            },
+            params,
+        })
+    }
+}
+
+impl Session<Established> {
+    /// Take the tunnel, route configuration and identifiers.
+    #[must_use]
+    pub fn into_state(self) -> Established {
+        self.state
+    }
+}
+
+async fn connect_primary(
+    ca_pem: Option<&[u8]>,
+    server: &str,
+    sni: &str,
+) -> Result<(H2Connection, TlsCertPolicy), pqpn_transport::Error> {
+    if let Some(pem) = ca_pem {
+        let policy = TlsCertPolicy::CaRootsPem(pem.to_vec());
+        let h2 = H2Connection::connect_https(server, sni, &policy).await?;
+        return Ok((h2, policy));
+    }
+    match H2Connection::connect_https(server, sni, &TlsCertPolicy::SystemRoots).await {
+        Ok(h2) => Ok((h2, TlsCertPolicy::SystemRoots)),
+        Err(err) if err.is_tls_failure() => {
+            tracing::warn!(
+                %err,
+                "the gateway's TLS certificate does not verify against the system trust \
+                 store; continuing because the gateway is authenticated by its pinned \
+                 PeerId, but an on-path attacker can observe or disrupt traffic metadata"
+            );
+            let policy = TlsCertPolicy::InnerPinOnly;
+            let h2 = H2Connection::connect_https(server, sni, &policy).await?;
+            Ok((h2, policy))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Drive a [`Session`] through every state against the first reachable
+/// gateway in `params`, taking the identity from `identity`.
+///
+/// # Errors
+///
+/// Returns the last gateway's error if none could be established.
+///
+/// # Panics
+///
+/// Panics if `params.gateways` is empty.
+pub async fn open_session(
+    params: &SessionParams,
+    identity: &impl IdentitySource,
+) -> Result<Session<Established>, Error> {
+    let params = Arc::new(params.clone());
+    let mut last_err = None;
+    for (server, sni) in &params.gateways {
+        let attempt = async {
+            Session::new(Arc::clone(&params))
+                .connect(server, sni)
+                .await?
+                .identify(identity)
+                .await?
+                .handshake()
+                .await
+        };
+        match attempt.await {
+            Ok(session) => return Ok(session),
+            Err(err) => {
+                tracing::warn!(%server, error = %err, "gateway unavailable");
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.expect("SessionParams::gateways must not be empty"))
+}
