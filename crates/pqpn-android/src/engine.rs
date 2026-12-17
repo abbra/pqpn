@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
-use pqpn_client::{BoxError, IdentitySource, SessionParams, open_session};
+use pqpn_client::{BoxError, IdentitySource, Invite, SessionParams, open_session};
 use pqpn_crypto::{CipherSuite, IdentityKeyPair, PeerId};
 use pqpn_proto::RouteConfig;
 use pqpn_transport::{Error, H2Connection, Liveness, PacketDevice, Result, SocketHook, TunnelMux};
@@ -27,6 +27,9 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinHandle;
 
 use crate::{Host, Profile, RouteInfo, State, Stats, VpnError};
+
+/// Suite for new identities and invite-derived profiles.
+const DEFAULT_SUITE: CipherSuite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
 
 /// Bound on the whole connect (all gateways, handshake, shards).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -180,6 +183,87 @@ impl IdentitySource for StoredIdentity {
     }
 }
 
+/// Run `Host::protect` on every socket before it connects.
+fn protect_hook(host: &Arc<dyn Host>) -> SocketHook {
+    let host = Arc::clone(host);
+    SocketHook::new(move |sock| {
+        if host.protect(sock.as_raw_fd()) {
+            Ok(())
+        } else {
+            Err(io::Error::other("VpnService.protect refused the socket"))
+        }
+    })
+}
+
+/// Settings an invite does not carry: the default suite and conservative
+/// battery-friendly liveness timing.
+fn profile_from_invite(invite: &Invite, identity: Vec<u8>) -> Profile {
+    Profile {
+        gateways: vec![crate::Gateway {
+            addr: invite.server().to_owned(),
+            sni: invite.server_name().to_owned(),
+        }],
+        server_peer_id: invite.server_peer_id().to_string(),
+        suite: DEFAULT_SUITE.id(),
+        ca_pem: invite.ca_pem().map(<[u8]>::to_vec),
+        identity,
+        client_cert_chain: Vec::new(),
+        shards: 1,
+        probe_interval_secs: 30,
+        dead_after_secs: 90,
+    }
+}
+
+/// Generate a fresh device identity.
+///
+/// # Errors
+///
+/// [`VpnError::Identity`] if key generation fails.
+pub fn new_identity() -> std::result::Result<crate::NewIdentity, VpnError> {
+    let id = IdentityKeyPair::generate(DEFAULT_SUITE.sig())
+        .map_err(|e| VpnError::Identity(e.to_string()))?;
+    let json = id
+        .to_seed_json()
+        .map_err(|e| VpnError::Identity(e.to_string()))?;
+    Ok(crate::NewIdentity {
+        identity: json.as_ref().to_vec(),
+        peer_id: id.peer_id().to_string(),
+    })
+}
+
+/// Redeem `invite` for the device owning `identity` and return the profile
+/// to connect with. Blocks, at most [`CONNECT_TIMEOUT`].
+///
+/// # Errors
+///
+/// [`VpnError::InvalidProfile`] for a malformed invite, [`VpnError::Identity`]
+/// for an unusable identity, [`VpnError::Connect`] if the gateway cannot be
+/// reached or refuses the token.
+pub fn join(
+    host: &Arc<dyn Host>,
+    invite: &str,
+    identity: Vec<u8>,
+) -> std::result::Result<Profile, VpnError> {
+    let invite: Invite = invite
+        .parse()
+        .map_err(|e: pqpn_client::InviteError| VpnError::InvalidProfile(e.to_string()))?;
+    let my_id = IdentityKeyPair::from_key_bytes(&identity)
+        .map_err(|e| VpnError::Identity(e.to_string()))?
+        .peer_id();
+    let rt = Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| VpnError::Connect(e.to_string()))?;
+    let hook = protect_hook(host);
+    rt.block_on(tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        pqpn_client::join(&invite, my_id, Some(&hook)),
+    ))
+    .map_err(|_| VpnError::Connect("timed out".into()))?
+    .map_err(|e| VpnError::Connect(e.to_string()))?;
+    Ok(profile_from_invite(&invite, identity))
+}
+
 fn session_params(
     p: Profile,
     host: &Arc<dyn Host>,
@@ -192,7 +276,6 @@ fn session_params(
     if p.shards == 0 {
         return Err(VpnError::InvalidProfile("shards must be at least 1".into()));
     }
-    let hook_host = Arc::clone(host);
     Ok(SessionParams {
         gateways: p.gateways.into_iter().map(|g| (g.addr, g.sni)).collect(),
         server_peer_id: p
@@ -203,13 +286,7 @@ fn session_params(
         ca_pem: p.ca_pem,
         client_cert_chain: p.client_cert_chain,
         shards: p.shards,
-        socket_hook: Some(SocketHook::new(move |sock| {
-            if hook_host.protect(sock.as_raw_fd()) {
-                Ok(())
-            } else {
-                Err(io::Error::other("VpnService.protect refused the socket"))
-            }
-        })),
+        socket_hook: Some(protect_hook(host)),
         liveness: Liveness::new(
             Duration::from_secs(p.probe_interval_secs.into()),
             Duration::from_secs(p.dead_after_secs.into()),
@@ -388,6 +465,31 @@ mod tests {
             probe_interval_secs: 30,
             dead_after_secs: 90,
         }
+    }
+
+    #[test]
+    fn join_gives_a_connectable_profile_and_rejects_bad_input() {
+        let uri = format!(
+            "pqpn://join?server=gw.test:8444&peer={}&token=abc123&sni=gw.test",
+            "ab".repeat(32)
+        );
+        let id = new_identity().unwrap();
+        assert_eq!(id.peer_id.len(), 64);
+        let host: Arc<dyn Host> = Arc::new(Recorder::default());
+        let p = profile_from_invite(&uri.parse().unwrap(), id.identity.clone());
+        assert_eq!(p.gateways[0].addr, "gw.test:8444");
+        assert_eq!(p.server_peer_id, "ab".repeat(32));
+        assert!(session_params(p, &host).is_ok());
+        assert!(IdentityKeyPair::from_key_bytes(&id.identity).is_ok());
+
+        assert!(matches!(
+            join(&host, "https://nope", id.identity),
+            Err(VpnError::InvalidProfile(_))
+        ));
+        assert!(matches!(
+            join(&host, &uri, b"junk".to_vec()),
+            Err(VpnError::Identity(_))
+        ));
     }
 
     #[test]
