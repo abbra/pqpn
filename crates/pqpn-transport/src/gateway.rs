@@ -931,9 +931,14 @@ impl Gateway {
                     tracing::warn!(session_id = %ctx.session_id, "per-session TCP stream limit reached");
                     send_tcp_close(&ctx.session, plain.stream_id, &ctx.out_tx).await;
                 } else {
+                    // Register before the dial so client data that follows the
+                    // open is queued instead of dropped.
+                    let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                    ctx.tcp_streams.lock().await.insert(plain.stream_id, tx);
                     spawn_outbound_tcp(
                         plain.stream_id,
                         target,
+                        rx,
                         Arc::clone(&self.router),
                         Arc::clone(&ctx.session),
                         ctx.out_tx.clone(),
@@ -1097,9 +1102,11 @@ async fn send_l3(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_outbound_tcp(
     stream_id: u32,
     target: String,
+    rx: mpsc::Receiver<Vec<u8>>,
     router: Arc<L3Router>,
     session: SharedServerSession,
     out_tx: mpsc::Sender<Vec<u8>>,
@@ -1107,7 +1114,16 @@ fn spawn_outbound_tcp(
     tcp_budget: Arc<AtomicUsize>,
 ) {
     tokio::spawn(async move {
-        run_outbound_tcp(stream_id, target, router, &session, &out_tx, &tcp_streams).await;
+        run_outbound_tcp(
+            stream_id,
+            target,
+            rx,
+            router,
+            &session,
+            &out_tx,
+            &tcp_streams,
+        )
+        .await;
         tcp_budget.fetch_sub(1, Ordering::AcqRel);
     });
 }
@@ -1115,6 +1131,7 @@ fn spawn_outbound_tcp(
 async fn run_outbound_tcp(
     stream_id: u32,
     target: String,
+    mut rx: mpsc::Receiver<Vec<u8>>,
     router: Arc<L3Router>,
     session: &SharedServerSession,
     out_tx: &mpsc::Sender<Vec<u8>>,
@@ -1134,16 +1151,11 @@ async fn run_outbound_tcp(
         })
         .await;
         let Ok(Some(stream)) = connected else {
+            tcp_streams.lock().await.remove(&stream_id);
             send_tcp_close(session, stream_id, out_tx).await;
             return;
         };
         let _ = stream.set_nodelay(true);
-
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
-        {
-            let mut map = tcp_streams.lock().await;
-            map.insert(stream_id, tx);
-        }
 
         let (mut rd, mut wr) = stream.into_split();
         let write_loop = tokio::spawn(async move {
