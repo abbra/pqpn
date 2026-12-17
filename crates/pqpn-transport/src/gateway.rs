@@ -22,6 +22,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::dataplane::PacketDevice;
 use crate::error::{Error, Result};
 use crate::framing::{H2FrameReader, H2FrameWriter};
+use crate::join::{self, JOIN_PATH, JoinAuthority};
 use crate::kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelay, KuipaRelayConfig, UnlockedPrincipals};
 use crate::proxy_protocol;
 use crate::router::{IpPool, L3Router, PeerPolicy, RegisterError, RouteOutcome};
@@ -293,6 +294,8 @@ pub struct GatewayConfig {
     pub acl: DestinationAcl,
     /// Optional pre-authentication `kuipa` recovery relay configuration.
     pub kuipa_relay: Option<KuipaRelayConfig>,
+    /// Redeems one-time invites at `POST /pqpn/v1/join`; `None` disables the route.
+    pub join: Option<Arc<dyn JoinAuthority>>,
     /// Directory shared with other gateways serving the same `subnet`, so
     /// they never hand out the same virtual IP.
     pub shared_pool_dir: Option<std::path::PathBuf>,
@@ -326,6 +329,7 @@ impl Default for GatewayConfig {
             mtu: DEFAULT_MTU,
             acl: DestinationAcl::default_secure(),
             kuipa_relay: None,
+            join: None,
             shared_pool_dir: None,
             client_cert: None,
             peer_routes: HashMap::new(),
@@ -381,6 +385,7 @@ pub struct Gateway {
     dns_servers: Vec<IpAddr>,
     mtu: u16,
     kuipa_relay: Option<Arc<KuipaRelay>>,
+    join: Option<Arc<dyn JoinAuthority>>,
     client_cert: Option<Arc<ActiveClientCertPolicy>>,
     peer_routes: std::sync::RwLock<HashMap<PeerId, Vec<IpNet>>>,
     proxy_protocol: bool,
@@ -624,6 +629,7 @@ impl Gateway {
             dns_servers: config.dns_servers,
             mtu: config.mtu,
             kuipa_relay,
+            join: config.join,
             client_cert,
             peer_routes: std::sync::RwLock::new(config.peer_routes),
             proxy_protocol: config.proxy_protocol,
@@ -885,6 +891,18 @@ impl Gateway {
                     relay
                         .handle_h2_request(req, respond, remote_ip, unlocked)
                         .await;
+                });
+                continue;
+            }
+            if req.method() == Method::POST
+                && req.uri().path() == JOIN_PATH
+                && let Some(authority) = &self.join
+            {
+                let authority = Arc::clone(authority);
+                let guard = StreamGuard::new(&activity);
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    join::handle(authority, req, respond).await;
                 });
                 continue;
             }
