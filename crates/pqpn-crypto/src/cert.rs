@@ -73,6 +73,15 @@ impl VerifiedClientCert {
     }
 }
 
+/// PEM-encode one DER certificate.
+///
+/// # Errors
+///
+/// Returns an error if `der` is not a certificate.
+pub fn cert_der_to_pem(der: &[u8]) -> Result<Vec<u8>> {
+    Ok(X509::from_der(der)?.to_pem()?)
+}
+
 /// Split a PEM bundle containing one or more `CERTIFICATE` blocks into DER byte
 /// vectors.
 ///
