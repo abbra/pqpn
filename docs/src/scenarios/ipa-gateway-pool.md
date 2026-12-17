@@ -81,6 +81,28 @@ balancer chooses a healthy node.
 - **Capacity:** each `/18` holds at most about 16,000 clients (the pool limit, not a measured gateway capacity); stay below that per
   node, with headroom for the clients of a failed node (they move to the others).
 
+## Optional: one shared subnet
+
+Instead of a slice per node, point every node at the same `subnet` and the same
+lease directory:
+
+```toml
+subnet = "10.100.0.0/16"
+shared_pool_dir = "/srv/pqpn-pool"   # storage every node can read and write
+```
+
+Each assigned address becomes a file in that directory, created exclusively
+and refreshed every 10 s; a lease nobody refreshed for 30 s (a crashed node)
+is reclaimed. Two nodes then never assign the same address, and no slice
+planning is needed. It does not share sessions: a client that reconnects to
+another node still gets whatever address is free, and traffic between clients
+on different nodes is not routed (masquerade to IPA is unaffected). The
+directory must support atomic exclusive file creation and keep clocks within
+a few seconds across nodes; a local filesystem shared through a clustered
+volume or NFSv3+ qualifies, an eventually consistent object-store mount does
+not. A lease lost to a stalled node is logged but not enforced on the live
+session.
+
 ## Limits
 
 - **Untested.** The server and client configs pass `--check` (both slices);

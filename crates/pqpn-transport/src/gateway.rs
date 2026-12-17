@@ -285,6 +285,9 @@ pub struct GatewayConfig {
     pub acl: DestinationAcl,
     /// Optional pre-authentication `kuipa` recovery relay configuration.
     pub kuipa_relay: Option<KuipaRelayConfig>,
+    /// Directory shared with other gateways serving the same `subnet`, so
+    /// they never hand out the same virtual IP.
+    pub shared_pool_dir: Option<std::path::PathBuf>,
     /// Optional X.509 client certificate policy for zero-restart CA-based
     /// authorization (e.g. `FreeIPA` ML-DSA-65 host/user certificates).
     pub client_cert: Option<ClientCertPolicy>,
@@ -314,6 +317,7 @@ impl Default for GatewayConfig {
             mtu: DEFAULT_MTU,
             acl: DestinationAcl::default_secure(),
             kuipa_relay: None,
+            shared_pool_dir: None,
             client_cert: None,
             peer_routes: HashMap::new(),
             peer_policies: HashMap::new(),
@@ -555,7 +559,11 @@ impl Gateway {
             })),
             None => None,
         };
-        let router = Arc::new(L3Router::new(config.subnet, config.acl));
+        let mut router = L3Router::new(config.subnet, config.acl);
+        if let Some(dir) = config.shared_pool_dir {
+            router = router.share_pool(dir)?;
+        }
+        let router = Arc::new(router);
         router.set_peer_policies(config.peer_policies);
         Ok(Self {
             identity: Arc::new(identity),
@@ -715,6 +723,14 @@ impl Gateway {
         acceptor: TlsAcceptor,
     ) -> Result<()> {
         let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let refresher = Arc::clone(&self.router);
+        let _lease_keeper = AbortOnDrop(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(crate::router::LEASE_REFRESH);
+            loop {
+                tick.tick().await;
+                refresher.refresh_leases();
+            }
+        }));
         loop {
             let (mut tcp, mut remote) = listener.accept().await?;
             let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {

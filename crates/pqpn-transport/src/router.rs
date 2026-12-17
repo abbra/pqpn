@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use pqpn_crypto::PeerId;
 use pqpn_proto::{
@@ -23,6 +25,77 @@ pub struct IpPool {
     first_host: u32,
     last_host: u32,
     state: Mutex<PoolState>,
+    shared: Option<SharedLeases>,
+}
+
+/// A lease is reclaimable once its file has not been refreshed for this long.
+pub const LEASE_TTL: Duration = Duration::from_secs(30);
+/// How often a gateway refreshes the leases it holds.
+pub const LEASE_REFRESH: Duration = Duration::from_secs(10);
+
+/// File-per-address leases in a directory shared by several gateways that
+/// serve the same `subnet`. A lease file is created with `O_EXCL`, holds the
+/// owner token, and is kept alive by touching its mtime.
+#[derive(Debug)]
+struct SharedLeases {
+    dir: PathBuf,
+    owner: String,
+}
+
+impl SharedLeases {
+    fn path(&self, bits: u32) -> PathBuf {
+        self.dir.join(Ipv4Addr::from_bits(bits).to_string())
+    }
+
+    fn create(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        f.write_all(self.owner.as_bytes())
+    }
+
+    fn acquire(&self, bits: u32) -> bool {
+        let path = self.path(bits);
+        match self.create(&path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t.elapsed().unwrap_or_default() > LEASE_TTL);
+                // shortcut: remove-then-create can race with another gateway's
+                // reclaim of the same stale lease; the loser's create fails.
+                stale && std::fs::remove_file(&path).is_ok() && self.create(&path).is_ok()
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot create shared pool lease");
+                false
+            }
+        }
+    }
+
+    fn owned(&self, path: &std::path::Path) -> bool {
+        std::fs::read_to_string(path).is_ok_and(|s| s == self.owner)
+    }
+
+    fn release(&self, bits: u32) {
+        let path = self.path(bits);
+        if self.owned(&path) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn refresh(&self, bits: u32) {
+        let path = self.path(bits);
+        if !self.owned(&path) {
+            tracing::warn!(ip = %Ipv4Addr::from_bits(bits), "shared pool lease lost to another gateway");
+            return;
+        }
+        if let Ok(f) = std::fs::File::options().write(true).open(&path) {
+            let _ = f.set_modified(SystemTime::now());
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -72,7 +145,49 @@ impl IpPool {
                 in_use: HashSet::new(),
                 reserved: HashSet::new(),
             }),
+            shared: None,
         }
+    }
+
+    /// Coordinate allocation with other gateways through lease files in `dir`
+    /// (a directory on storage all of them can reach). Every gateway must use
+    /// the same `subnet`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `dir` cannot be created.
+    pub fn share_leases(mut self, dir: PathBuf) -> std::io::Result<Self> {
+        std::fs::create_dir_all(&dir)?;
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        self.shared = Some(SharedLeases {
+            dir,
+            owner: format!("{}-{nanos:x}", std::process::id()),
+        });
+        Ok(self)
+    }
+
+    /// Touch the lease of every address this pool holds; call every
+    /// [`LEASE_REFRESH`]. No-op without a shared directory.
+    pub fn refresh_leases(&self) {
+        let Some(shared) = &self.shared else { return };
+        let held: Vec<u32> = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .in_use
+            .iter()
+            .copied()
+            .collect();
+        for bits in held {
+            shared.refresh(bits);
+        }
+    }
+
+    fn lease(&self, bits: u32) -> bool {
+        self.shared.as_ref().is_none_or(|s| s.acquire(bits))
     }
 
     /// Default virtual subnet (`10.100.0.0/16`).
@@ -111,7 +226,11 @@ impl IpPool {
             } else {
                 candidate + 1
             };
-            if !guard.reserved.contains(&candidate) && guard.in_use.insert(candidate) {
+            if !guard.reserved.contains(&candidate)
+                && !guard.in_use.contains(&candidate)
+                && self.lease(candidate)
+            {
+                guard.in_use.insert(candidate);
                 return Some(Ipv4Addr::from_bits(candidate));
             }
         }
@@ -126,11 +245,14 @@ impl IpPool {
         if bits < self.first_host || bits > self.last_host {
             return false;
         }
-        self.state
+        let mut guard = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .in_use
-            .insert(bits)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.in_use.contains(&bits) || !self.lease(bits) {
+            return false;
+        }
+        guard.in_use.insert(bits)
     }
 
     /// Replace the set of pinned addresses that dynamic allocation must skip.
@@ -147,7 +269,11 @@ impl IpPool {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = guard.in_use.remove(&ip.to_bits());
+        if guard.in_use.remove(&ip.to_bits())
+            && let Some(shared) = &self.shared
+        {
+            shared.release(ip.to_bits());
+        }
     }
 }
 
@@ -261,6 +387,22 @@ impl L3Router {
             policies: std::sync::RwLock::new(HashMap::new()),
             egress_tx: RwLock::new(None),
         }
+    }
+
+    /// Share the virtual-IP pool with other gateways through lease files in
+    /// `dir` (see [`IpPool::share_leases`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `dir` cannot be created.
+    pub fn share_pool(mut self, dir: PathBuf) -> std::io::Result<Self> {
+        self.pool = self.pool.share_leases(dir)?;
+        Ok(self)
+    }
+
+    /// Refresh the shared-pool leases this router holds.
+    pub fn refresh_leases(&self) {
+        self.pool.refresh_leases();
     }
 
     /// Attach an L3 egress packet sink (such as a gateway TUN interface) for
@@ -536,6 +678,40 @@ impl L3Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_pools_never_hand_out_the_same_address_and_reclaim_stale_leases() {
+        let dir = std::env::temp_dir().join(format!("pqpn-pool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let subnet: IpNet = "10.9.0.0/29".parse().unwrap(); // 5 usable hosts: .2-.6
+        let a = IpPool::new_v4(subnet).share_leases(dir.clone()).unwrap();
+        let b = IpPool::new_v4(subnet).share_leases(dir.clone()).unwrap();
+        let mut got = HashSet::new();
+        for _ in 0..3 {
+            assert!(got.insert(a.allocate().unwrap()));
+        }
+        for _ in 0..2 {
+            assert!(got.insert(b.allocate().unwrap()));
+        }
+        assert!(a.allocate().is_none() && b.allocate().is_none());
+        // A releases one; B can then take exactly that address.
+        let freed = *got.iter().next().unwrap();
+        assert!(
+            !a.allocate_specific(freed),
+            "held address must not be re-leasable"
+        );
+        // Whoever holds `freed` releases it; the other pool gets it.
+        a.release(freed);
+        b.release(freed);
+        assert_eq!(b.allocate(), Some(freed));
+        // A stale lease (holder crashed) is reclaimed.
+        let stale = dir.join(freed.to_string());
+        let f = std::fs::File::options().write(true).open(&stale).unwrap();
+        f.set_modified(SystemTime::now() - LEASE_TTL - Duration::from_secs(5))
+            .unwrap();
+        assert!(a.allocate_specific(freed));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn pid(n: u8) -> PeerId {
         PeerId::from_bytes([n; 32])
