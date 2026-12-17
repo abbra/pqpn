@@ -1,0 +1,62 @@
+# /etc/pqpn/server.toml: the ipa-cloud gateway plus bootstrap admission.
+#
+# Two ways in, both without authorized_peers:
+#   1. enrolled hosts: open the shared kuipa seal `pqpn-vpn` (allow_seals);
+#   2. brand-new hosts: complete `kuipa enroll` through this gateway with a
+#      one-time enrollment string (allow_enrollment_*). They get the same
+#      routes, so ipa-client-install can run over the tunnel.
+
+listen = "0.0.0.0:443"          # looks like ordinary HTTPS to hotel/airport networks
+
+identity = "/etc/pqpn/identity.json"
+kem = "/etc/pqpn/kem.json"
+tls_cert = "/etc/pqpn/cert.pem"
+tls_key = "/etc/pqpn/key.pem"
+
+# Virtual addresses handed to clients: room for ~65k hosts.
+subnet = "10.100.0.0/16"
+mtu = 1400
+
+# Gateway kernel interface that carries client packets to the VPC. It needs
+# CAP_NET_ADMIN (granted by pqpn-server.service) plus gateway-nft.conf and
+# gateway-sysctl.conf from this directory.
+tun_ifname = "pqpn-gw0"
+
+# Routes pushed to clients: the IPA servers only. Everything else (web, mail,
+# the user's home LAN) stays on the local network, so no client exclude_routes
+# are needed.
+push_routes = ["10.20.0.11/32", "10.20.0.12/32"]
+# IPA's integrated DNS resolves the IPA zone and the _kerberos/_ldap SRV records.
+dns = ["10.20.0.11", "10.20.0.12"]
+
+# Gateway-side destination allow-list: deny everything, then re-allow the IPA
+# servers (longest prefix wins). This also blocks client-to-client traffic.
+# Ports are restricted separately in gateway-nft.conf.
+deny_cidrs = ["0.0.0.0/0"]
+allow_cidrs = ["10.20.0.11/32", "10.20.0.12/32"]
+
+# Optional: also accept hosts holding a FreeIPA-issued ML-DSA host certificate.
+# client_ca = "/etc/ipa/ca.crt"
+# allowed_san_suffixes = [".ipa.test"]
+
+[kuipa]
+ca_cert = "/etc/ipa/ca.crt"
+# The shared seal id printed by `kuipa seal show pqpn-vpn` (see ../ipa/setup.sh).
+allow_seals = ["0123456789abcdef0123456789abcdef"]
+allow_realms = ["IPA.TEST"]
+require_device = true
+require_fresh_unlock = true
+rate_limit_per_min = 60          # per client address (IPv6: per /64)
+
+# Bootstrap admission for unenrolled hosts. The enrollment OTP is single use:
+# a leaked string is worthless once the host has enrolled.
+allow_enrollment_realms = ["IPA.TEST"]
+allow_enrollment_suffixes = [".ipa.test"]
+allow_enrollment_auth_types = ["otp", "voucher"]
+fresh_unlock_ttl_secs = 120      # enrollment + tunnel setup can take a while
+
+# Pre-tunnel relay: a roaming host reaches kuipad on these servers through the
+# gateway before its tunnel exists, to open the sealed identity key.
+[kuipa.servers]
+"master1.ipa.test" = "https://master1.ipa.test"
+"replica1.ipa.test" = "https://replica1.ipa.test"
