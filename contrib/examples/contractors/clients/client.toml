@@ -1,0 +1,11 @@
+# ~/.config/pqpn/project.toml on the contractor's own laptop (not IPA-enrolled,
+# not root). `pqpn connect project` opens a shell whose network namespace
+# reaches only the project subnet.
+server = "vpn-contractors.example.com:443"
+server_peer_id = "<GATEWAY_PEER_ID>"      # given by the gateway admin
+
+# Identity key sealed to the contractor's own kuipa seal (see the docs page).
+# The gateway's TLS certificate is publicly trusted, so no ca_cert is needed.
+identity = "project/identity.json.sealed"
+
+netns = true      # rootless L3: only commands run in this namespace use the VPN
