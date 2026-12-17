@@ -1,0 +1,8 @@
+# /etc/pqpn/bootstrap.toml: first (root) tunnel of an unenrolled runner.
+server = "vpn-ci.ipa.test:443"
+sni = "vpn-ci.ipa.test"
+server_peer_id = "<GATEWAY_PEER_ID>"
+# No identity: an ephemeral in-memory key is used and the voucher admits it.
+kuipa_enrollment_file = "/etc/pqpn/enroll.txt"
+kuipa_voucher_file = "/etc/pqpn/voucher.txt"
+tun = true

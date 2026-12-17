@@ -1,0 +1,24 @@
+#cloud-config
+# User-data the controller renders per runner; it fills @FQDN@, @ENROLL@ and
+# @VOUCHER@ (the output of controller/issue-voucher.sh).
+# The image already holds pqpn, kuipa, ipa-client, the `runner` user, the CI
+# agent (as ci-runner.service, not enabled), pqpn-runner-bootstrap, pqpn-job,
+# and /etc/pqpn/{bootstrap,client}.toml (the gateway's peer id is fixed, so it
+# is baked in). Only the secrets travel in user-data.
+fqdn: "@FQDN@"                    # must equal the voucher's --fqdn
+prefer_fqdn_over_hostname: true
+manage_etc_hosts: true
+
+write_files:
+  # Realm and anchor pin only, no OTP: `ipa-ku1:IPA.TEST:<anchor>:<expiry>`.
+  - path: /etc/pqpn/enroll.txt
+    permissions: "0600"
+    content: "@ENROLL@\n"
+  - path: /etc/pqpn/voucher.txt
+    permissions: "0600"
+    content: "@VOUCHER@\n"
+
+runcmd:
+  # Enrol, make the job credential, delete the voucher; then the agent may start.
+  - /usr/local/sbin/pqpn-runner-bootstrap
+  - systemctl start ci-runner.service

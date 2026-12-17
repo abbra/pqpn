@@ -1,0 +1,54 @@
+# /etc/pqpn/server.toml: gateway for CI runners that build trusted code
+# (release branches). Runners in several clouds dial this one public endpoint;
+# nothing inside the VPC (10.20.0.0/16) is exposed.
+#
+# Admission has two stages, both without touching this file per runner:
+#  1. Boot: an unenrolled runner proves it holds a single-use IPA voucher
+#     (kuipa bootstrap admission). It gets a short tunnel to finish enrolling.
+#  2. Jobs: the runner presents an IPA-issued ML-DSA host certificate (client_ca).
+
+listen = "0.0.0.0:443"
+
+identity = "/etc/pqpn/identity.json"
+kem = "/etc/pqpn/kem.json"
+tls_cert = "/etc/pqpn/cert.pem"      # public-CA certificate for vpn-ci.ipa.test
+tls_key = "/etc/pqpn/key.pem"
+
+# /20 = 4093 usable virtual IPs. Each connected runner holds one (extra shards
+# of the same runner share it). See the page for sizing.
+subnet = "10.100.0.0/20"
+mtu = 1400
+
+tun_ifname = "pqpn-ci0"              # needs gateway-nft.conf and gateway-sysctl.conf
+
+# Pushed to every runner: IPA master/replica (DNS, KDC, LDAP) and the two
+# internal services. Everything else is unreachable from the job namespace.
+push_routes = ["10.20.1.11/32", "10.20.1.12/32", "10.20.5.10/32", "10.20.5.11/32"]
+dns = ["10.20.1.11", "10.20.1.12"]
+
+# Gateway-side allow-list (longest prefix wins). Also blocks runner-to-runner
+# traffic, since runner virtual IPs are not in the allow list. Ports are
+# restricted in gateway-nft.conf.
+deny_cidrs = ["0.0.0.0/0"]
+allow_cidrs = ["10.20.1.11/32", "10.20.1.12/32", "10.20.5.10/32", "10.20.5.11/32"]
+
+# Stage 2: hosts holding a certificate from the IPA CA whose name is under the
+# release-runner suffix. The suffix is the trust level (see server-pr.toml).
+client_ca = "/etc/ipa/ca.crt"
+allowed_san_suffixes = [".rel.ci.ipa.test"]
+
+[kuipa]
+ca_cert = "/etc/ipa/ca.crt"
+# Stage 1: enrollment with a voucher only. "otp" is left out on purpose: a
+# leaked host OTP would then be useless against this gateway.
+allow_enrollment_realms = ["IPA.TEST"]
+allow_enrollment_suffixes = [".rel.ci.ipa.test"]
+allow_enrollment_auth_types = ["voucher"]
+fresh_unlock_ttl_secs = 120
+# Per client address: runners behind one cloud NAT share the limit, and a
+# scale-out boots many at once.
+rate_limit_per_min = 600
+
+[kuipa.servers]
+"master1.ipa.test" = "https://master1.ipa.test"
+"replica1.ipa.test" = "https://replica1.ipa.test"

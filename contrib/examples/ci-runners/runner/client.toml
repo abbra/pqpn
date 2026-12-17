@@ -1,0 +1,15 @@
+# /etc/pqpn/client.toml: what the job wrapper uses. Rootless: runs as the
+# `runner` user, which owns ~/.pqpn/host.key and host.crt (made at boot).
+# cloud-init.yaml writes the same file; it is shown here for --check.
+server = "vpn-ci.ipa.test:443"
+sni = "vpn-ci.ipa.test"
+server_peer_id = "<GATEWAY_PEER_ID>"     # `pqpn peer-id --identity /etc/pqpn/identity.json` on the gateway
+# Gateway TLS comes from a public CA, so no ca_cert (the system store is used);
+# the inner connection is pinned by server_peer_id anyway.
+
+identity = "~/.pqpn/host.key"
+client_cert = "~/.pqpn/host.crt"
+
+# Rootless L3 namespace: the wrapped command sees only the tunnel.
+netns = true
+shards = 2
