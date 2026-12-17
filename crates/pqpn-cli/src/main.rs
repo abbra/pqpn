@@ -123,6 +123,10 @@ struct ServerArgs {
     /// Allow any valid ML-DSA peer (development/testing only).
     #[arg(long)]
     allow_any: bool,
+    /// Expect a PROXY protocol v1/v2 header on every connection (listener must
+    /// be reachable only through the load balancer).
+    #[arg(long)]
+    proxy_protocol: bool,
     /// Virtual IPv4 CIDR pool assigned to connected peers [default: 10.100.0.0/16].
     #[arg(long)]
     subnet: Option<IpNet>,
@@ -229,6 +233,10 @@ struct ConnectArgs {
     /// Gateway `host:port` address.
     #[arg(long)]
     server: Option<String>,
+    /// Further gateway `host:port` to try when --server fails (repeat). Each
+    /// must present the pinned gateway `PeerId`.
+    #[arg(long = "fallback-server")]
+    fallback_servers: Vec<String>,
     /// TLS SNI / HTTP/2 authority [default: host part of --server].
     #[arg(long)]
     sni: Option<String>,
@@ -337,6 +345,7 @@ struct ServerSettings {
     static_allow_peers: Vec<PeerId>,
     allow_peers_file: Option<PathBuf>,
     allow_any: bool,
+    proxy_protocol: bool,
     subnet: IpNet,
     push_routes: Vec<IpNet>,
     dns_servers: Vec<IpAddr>,
@@ -354,6 +363,8 @@ struct ServerSettings {
 struct ConnectSettings {
     server: String,
     sni: String,
+    /// `(server, sni)` of the gateways tried after `server`.
+    fallbacks: Vec<(String, String)>,
     server_peer_id: PeerId,
     identity: Option<PathBuf>,
     client_cert: Option<PathBuf>,
@@ -610,6 +621,7 @@ fn resolve_client_cert_policy(
     }))
 }
 
+#[allow(clippy::too_many_lines)]
 fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliError> {
     let hint = "Run `pqpn init server` to create a configuration.";
     let cfg_path = match &args.config {
@@ -676,6 +688,18 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
     report.line("push_routes", format!("{push_routes:?}"), "config+flag");
     report.line("dns", format!("{dns_servers:?}"), "config+flag");
 
+    let proxy_protocol = args.proxy_protocol || file.proxy_protocol;
+    if proxy_protocol {
+        report.line(
+            "proxy_protocol",
+            "on",
+            if args.proxy_protocol {
+                "flag"
+            } else {
+                "config"
+            },
+        );
+    }
     let (tun_ifname, tun_origin) = match (args.tun_ifname.as_ref(), file.tun_ifname.as_ref()) {
         (Some(n), _) => (Some(n.clone()), "flag"),
         (None, Some(n)) => (Some(n.clone()), "config"),
@@ -703,6 +727,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             static_allow_peers: peers.static_allow_peers,
             allow_peers_file: peers.allow_peers_file,
             allow_any: peers.allow_any,
+            proxy_protocol,
             subnet,
             push_routes,
             dns_servers,
@@ -920,6 +945,7 @@ fn resolve_client_mode(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliError> {
     let hint = "Run `pqpn init client --server HOST:PORT --server-peer-id ID` to create a profile.";
     let (file, source) = load_client_profile(&args)?;
@@ -935,6 +961,23 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
     )
     .unwrap();
     report.line("sni", &sni, o);
+    let sni_fixed = args.sni.is_some() || file.sni.is_some();
+    let fallbacks: Vec<(String, String)> =
+        config::merge_lists(&file.fallback_servers, &args.fallback_servers)
+            .into_iter()
+            .map(|s| {
+                let sni = if sni_fixed {
+                    sni.clone()
+                } else {
+                    config::host_of(&s).to_owned()
+                };
+                (s, sni)
+            })
+            .collect();
+    if !fallbacks.is_empty() {
+        let names: Vec<_> = fallbacks.iter().map(|(s, _)| s.as_str()).collect();
+        report.line("fallback_servers", names.join(", "), "config+flag");
+    }
 
     let (peer_text, o) = match (args.server_peer_id, file.server_peer_id.as_deref()) {
         (Some(id), _) => (id.to_string(), "flag"),
@@ -1009,6 +1052,7 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
         ConnectSettings {
             server,
             sni,
+            fallbacks,
             server_peer_id,
             identity,
             client_cert,
@@ -1099,6 +1143,8 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         client_cert: args.client_cert,
         peer_routes: args.peer_routes.clone(),
         peer_policies: args.peer_policies.clone(),
+        proxy_protocol: args.proxy_protocol,
+        ..GatewayConfig::default()
     };
 
     let gateway = Arc::new(Gateway::try_with_config(id, kem, allowlist, gw_cfg)?);
@@ -1108,7 +1154,12 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
     if !args.allow_any
         && let Some(peers_file) = args.allow_peers_file
     {
-        spawn_peers_reloader(Arc::clone(&gateway), peers_file, args.static_allow_peers);
+        spawn_peers_reloader(
+            Arc::clone(&gateway),
+            peers_file,
+            args.static_allow_peers,
+            args.tun_ifname.clone(),
+        );
     }
     println!(
         "PQPN gateway PeerId: {} (subnet {})",
@@ -1119,6 +1170,17 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         .serve_https(&args.listen, &cert_pem, &key_pem)
         .await?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn v4_route(net: &IpNet) -> Option<(std::net::Ipv4Addr, u8)> {
+    match *net {
+        IpNet::V4 {
+            network,
+            prefix_len,
+        } => Some((network, prefix_len)),
+        IpNet::V6 { .. } => None,
+    }
 }
 
 async fn attach_gateway_tun(
@@ -1136,18 +1198,11 @@ async fn attach_gateway_tun(
         let (fd, actual_name) = pqpn_tun::open_tun(ifname)
             .map_err(|e| format!("cannot open gateway TUN `{ifname}`: {e}"))?;
         let gw_ip = gateway.router().gateway_ip();
-        let mut tun_routes = Vec::new();
-        for nets in peer_routes.values() {
-            for net in nets {
-                if let IpNet::V4 {
-                    network,
-                    prefix_len: plen,
-                } = *net
-                {
-                    tun_routes.push((network, plen));
-                }
-            }
-        }
+        let tun_routes: Vec<_> = peer_routes
+            .values()
+            .flatten()
+            .filter_map(v4_route)
+            .collect();
         pqpn_tun::configure_tun_v4(&actual_name, gw_ip, prefix_len, mtu, &tun_routes)
             .map_err(|e| format!("cannot configure gateway TUN `{actual_name}`: {e}"))?;
         let dev = pqpn_tun::TunDevice::new(fd)?;
@@ -1164,7 +1219,12 @@ async fn attach_gateway_tun(
 
 /// Reload `allow_peers_file` into the running gateway on `SIGHUP` (e.g.
 /// `systemctl reload pqpn-server.service`) or whenever the file's mtime changes.
-fn spawn_peers_reloader(gateway: Arc<Gateway>, peers_file: PathBuf, static_peers: Vec<PeerId>) {
+fn spawn_peers_reloader(
+    gateway: Arc<Gateway>,
+    peers_file: PathBuf,
+    static_peers: Vec<PeerId>,
+    tun_ifname: Option<String>,
+) {
     tokio::spawn(async move {
         let mut last_mtime = fs::metadata(&peers_file).and_then(|m| m.modified()).ok();
         let mut interval = tokio::time::interval(Duration::from_secs(2));
@@ -1220,6 +1280,13 @@ fn spawn_peers_reloader(gateway: Arc<Gateway>, peers_file: PathBuf, static_peers
                     let bound = principals.len();
                     let subnet_peers = routes.len();
                     gateway.reload_peers(peers, principals);
+                    #[cfg(target_os = "linux")]
+                    if let Some(ifname) = &tun_ifname {
+                        let nets: Vec<_> = routes.values().flatten().filter_map(v4_route).collect();
+                        if let Err(err) = pqpn_tun::add_routes_v4(ifname, &nets) {
+                            tracing::warn!(%ifname, error = %err, "cannot install reloaded routes");
+                        }
+                    }
                     gateway.reload_peer_routes(routes);
                     gateway.reload_peer_policies(policies);
                     tracing::info!(
@@ -1258,13 +1325,15 @@ struct Established {
 /// the gateway's pinned `PeerId` alone, with a warning.
 async fn connect_primary(
     args: &ConnectSettings,
+    server: &str,
+    sni: &str,
 ) -> Result<(H2Connection, TlsCertPolicy), CliError> {
     if let Some(path) = &args.ca_cert {
         let policy = TlsCertPolicy::CaRootsPem(fs::read(path)?);
-        let h2 = H2Connection::connect_https(&args.server, &args.sni, &policy).await?;
+        let h2 = H2Connection::connect_https(server, sni, &policy).await?;
         return Ok((h2, policy));
     }
-    match H2Connection::connect_https(&args.server, &args.sni, &TlsCertPolicy::SystemRoots).await {
+    match H2Connection::connect_https(server, sni, &TlsCertPolicy::SystemRoots).await {
         Ok(h2) => Ok((h2, TlsCertPolicy::SystemRoots)),
         Err(err) if err.is_tls_failure() => {
             eprintln!(
@@ -1274,7 +1343,7 @@ async fn connect_primary(
                  metadata. Set ca_cert / --ca-cert to verify it."
             );
             let policy = TlsCertPolicy::InnerPinOnly;
-            let h2 = H2Connection::connect_https(&args.server, &args.sni, &policy).await?;
+            let h2 = H2Connection::connect_https(server, sni, &policy).await?;
             Ok((h2, policy))
         }
         Err(err) => Err(err.into()),
@@ -1285,11 +1354,31 @@ async fn connect_primary(
 /// `shards - 1` extra data connections. Shared by the CLI and the
 /// `NetworkManager` service.
 async fn open_session(args: &ConnectSettings, shards: u8) -> Result<Established, CliError> {
+    let primary = (args.server.clone(), args.sni.clone());
+    let mut last_err = None;
+    for (server, sni) in std::iter::once(&primary).chain(&args.fallbacks) {
+        match open_session_to(args, server, sni, shards).await {
+            Ok(established) => return Ok(established),
+            Err(err) => {
+                tracing::warn!(%server, error = %err, "gateway unavailable");
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.expect("at least the primary gateway is tried"))
+}
+
+async fn open_session_to(
+    args: &ConnectSettings,
+    server: &str,
+    sni: &str,
+    shards: u8,
+) -> Result<Established, CliError> {
     let suite: CipherSuite = args.suite.into();
     // Open the primary HTTPS/2 connection first so kuipa enrollment bootstrap
     // or kuipa-sealed identity unlock runs over the gateway's pre-auth relay
     // on the *exact same* connection (enabling same-connection admission).
-    let (h2, tls_policy) = connect_primary(args).await?;
+    let (h2, tls_policy) = connect_primary(args, server, sni).await?;
     if let Some(enroll) = &args.kuipa_enroll {
         kuipa_shim::enroll_via_gateway(&h2, enroll).await?;
     }
@@ -1325,7 +1414,7 @@ async fn open_session(args: &ConnectSettings, shards: u8) -> Result<Established,
     }
     for n in 1..shards {
         let shard = Tunnel::new()
-            .connect_https(&args.server, &args.sni, &tls_policy)
+            .connect_https(server, sni, &tls_policy)
             .await?
             .handshake_with_cert(suite, &id, args.server_peer_id, client_cert_chain.clone())
             .await?;

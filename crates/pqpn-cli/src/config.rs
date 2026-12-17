@@ -142,6 +142,9 @@ pub struct ServerFile {
     pub allow_peers_file: Option<PathBuf>,
     /// Accept any valid ML-DSA identity (development only).
     pub allow_any: bool,
+    /// Expect a PROXY protocol v1/v2 header from a layer-4 load balancer.
+    #[serde(default)]
+    pub proxy_protocol: bool,
     /// Virtual IPv4 pool.
     pub subnet: Option<IpNet>,
     /// Routes pushed to clients.
@@ -177,6 +180,9 @@ pub struct ServerFile {
 pub struct ClientFile {
     /// Gateway `host:port`.
     pub server: Option<String>,
+    /// Further gateways (`host:port`) tried in order when `server` cannot be
+    /// reached or refuses the handshake. They must share the pinned `server_peer_id`.
+    pub fallback_servers: Vec<String>,
     /// TLS SNI / HTTP/2 authority (defaults to the host part of `server`).
     pub sni: Option<String>,
     /// Pinned gateway peer ID.
@@ -470,6 +476,28 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authorized_peers_line_carries_policy_tokens() {
+        let id = "ab".repeat(32);
+        let dir = std::env::temp_dir().join(format!("pqpn-peers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("authorized_peers");
+        std::fs::write(
+            &file,
+            format!(
+                "{id} allow_cidrs=10.0.0.0/24,10.1.0.0/16 deny_cidrs=10.0.0.9/32 ip=10.100.0.7 # laptop\n"
+            ),
+        )
+        .unwrap();
+        let e = &read_peers_file_entries(&file).unwrap()[0];
+        assert_eq!(e.policy.allow_cidrs.len(), 2);
+        assert_eq!(e.policy.deny_cidrs, ["10.0.0.9/32".parse().unwrap()]);
+        assert_eq!(e.policy.ip, Some("10.100.0.7".parse().unwrap()));
+        std::fs::write(&file, format!("{id} ip=nope\n")).unwrap();
+        assert!(read_peers_file_entries(&file).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn server_file_parses_and_rejects_unknown_keys() {

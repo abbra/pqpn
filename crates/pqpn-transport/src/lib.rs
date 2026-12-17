@@ -6,6 +6,7 @@ mod error;
 mod framing;
 mod gateway;
 mod kuipa_relay;
+mod proxy_protocol;
 mod router;
 pub mod tls;
 mod tunnel;
@@ -331,6 +332,47 @@ mod tests {
 
         server.await.expect("server");
         gw_task.abort();
+    }
+
+    #[tokio::test]
+    async fn gateway_keepalive_probes_keep_an_idle_live_client_connected() {
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let server_identity = IdentityKeyPair::generate(suite.sig()).expect("server id");
+        let server_kem = KemKeyPair::generate(suite.kem()).expect("server kem");
+        let gw_peer_id = server_identity.peer_id();
+        let client = IdentityKeyPair::generate(suite.sig()).expect("client id");
+        let allowed: HashSet<_> = [client.peer_id()].into();
+        let gateway = Arc::new(
+            Gateway::try_with_config(
+                server_identity,
+                server_kem,
+                PeerAllowlist::Dynamic(Arc::new(std::sync::RwLock::new(allowed))),
+                GatewayConfig {
+                    dead_peer_timeout: std::time::Duration::from_millis(600),
+                    ..GatewayConfig::default()
+                },
+            )
+            .expect("gateway"),
+        );
+        let (c_stream, s_stream) = tokio::io::duplex(65_536);
+        let server = tokio::spawn(Arc::clone(&gateway).serve_h2_io(s_stream));
+        let mux = Tunnel::new()
+            .connect_over_io(c_stream, "gw.test")
+            .await
+            .expect("h2")
+            .handshake(suite, &client, gw_peer_id)
+            .await
+            .expect("hs")
+            .into_multiplexed();
+
+        // Idle for 3x the dead-peer timeout: only the probe/answer exchange
+        // keeps the gateway from dropping this client.
+        tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+        assert!(
+            mux.send_ip_packet(vec![0x45]).await.is_ok(),
+            "live idle client must not be dropped"
+        );
+        server.abort();
     }
 
     #[tokio::test]
