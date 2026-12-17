@@ -1583,6 +1583,8 @@ async fn open_session(args: &ConnectSettings, shards: u8) -> Result<Established,
             None => Vec::new(),
         },
         shards,
+        socket_hook: None,
+        liveness: pqpn_transport::Liveness::DEFAULT,
     };
     let est = pqpn_client::open_session(&params, &CliIdentity { args, suite })
         .await?
