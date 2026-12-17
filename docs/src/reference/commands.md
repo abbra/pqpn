@@ -14,7 +14,7 @@ pqpn [-v|-vv|-q] <COMMAND> [OPTIONS]
 
 | Command | Description |
 |---|---|
-| `pqpn init server [--dir D] [--hostname H] [--listen A] [--mtu N] [--suite 768\|1024]` | Bootstrap gateway keys, self-signed TLS cert, `server.toml`, and `authorized_peers`. Sets `pqpn:pqpn` ownership when targeting `/etc/pqpn`. |
+| `pqpn init server [--dir D] [--hostname H] [--listen A] [--mtu N] [--dns IP]... [--suite 768\|1024]` | Bootstrap gateway keys, self-signed TLS cert, `server.toml`, and `authorized_peers`. Sets `pqpn:pqpn` ownership when targeting `/etc/pqpn`. |
 | `pqpn init client --server H:P --server-peer-id ID [--name N] [--netns]` | Generate client ML-DSA identity and `<name>.toml` profile. |
 | `pqpn keygen --dir <DIR> [--suite 768\|1024]` | Generate `identity.json` and `kem.json` (`0600`). |
 | `pqpn peer-id --identity <PATH>` | Print the 64-hex-char SHA-256 `PeerId` of an `identity.json` or PKCS#8 PEM ML-DSA key. |

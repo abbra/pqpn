@@ -109,12 +109,38 @@ pub struct InitServerArgs {
     /// Tunnel MTU to push to clients.
     #[arg(long, default_value_t = 9000)]
     mtu: u16,
+    /// DNS resolver to push to clients (repeatable). The default is outside the
+    /// tunnel routes, so clients reach it directly, not through the gateway.
+    #[arg(long = "dns", default_values_t = [std::net::IpAddr::from([1, 1, 1, 1])])]
+    dns: Vec<std::net::IpAddr>,
     /// Do not generate a self-signed TLS certificate (supply your own).
     #[arg(long)]
     no_cert: bool,
     /// Overwrite an existing `server.toml`.
     #[arg(long)]
     force: bool,
+}
+
+/// Reuse or create the gateway's TLS pair; returns the config comment that
+/// tells the operator what is still missing, if anything.
+fn ensure_tls(hostname: &str, no_cert: bool, cert: &Path, key: &Path) -> &'static str {
+    if cert.exists() && key.exists() {
+        println!("Reusing existing TLS certificate {}", cert.display());
+        ""
+    } else if no_cert {
+        "# Put your TLS certificate chain and key here (e.g. from Let's Encrypt).\n"
+    } else {
+        match self_signed_cert(hostname, cert, key) {
+            Ok(()) => {
+                println!("Generated self-signed TLS certificate for `{hostname}` (10 years)");
+                ""
+            }
+            Err(e) => {
+                eprintln!("warning: could not create a TLS certificate: {e}");
+                "# TLS certificate not generated; provide cert.pem / key.pem.\n"
+            }
+        }
+    }
 }
 
 /// `pqpn init server`.
@@ -134,24 +160,7 @@ pub fn init_server(args: InitServerArgs) -> Result<(), CliError> {
     let peer_id = ensure_keys(&dir, suite)?;
 
     let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
-    let mut cert_note = String::new();
-    if cert.exists() && key.exists() {
-        println!("Reusing existing TLS certificate {}", cert.display());
-    } else if args.no_cert {
-        cert_note =
-            "# Put your TLS certificate chain and key here (e.g. from Let's Encrypt).\n".into();
-    } else {
-        match self_signed_cert(&args.hostname, &cert, &key) {
-            Ok(()) => println!(
-                "Generated self-signed TLS certificate for `{}` (10 years)",
-                args.hostname
-            ),
-            Err(e) => {
-                eprintln!("warning: could not create a TLS certificate: {e}");
-                cert_note = "# TLS certificate not generated; provide cert.pem / key.pem.\n".into();
-            }
-        }
-    }
+    let cert_note = ensure_tls(&args.hostname, args.no_cert, &cert, &key);
 
     let peers = dir.join("authorized_peers");
     if !peers.exists() {
@@ -179,7 +188,7 @@ pub fn init_server(args: InitServerArgs) -> Result<(), CliError> {
          # Virtual network handed out to clients.\n\
          subnet = \"10.100.0.0/16\"\n\
          # push_routes = [\"10.100.0.0/16\"]\n\
-         # dns = [\"10.100.0.1\"]\n\
+         dns = [{dns}]\n\
          # The outer transport is a reliable stream, so a large MTU is safe and fast.\n\
          mtu = {mtu}\n\n\
          # Egress policy (anti-SSRF defaults always apply):\n\
@@ -192,6 +201,12 @@ pub fn init_server(args: InitServerArgs) -> Result<(), CliError> {
          # require_fresh_unlock = true\n",
         listen = args.listen,
         mtu = args.mtu,
+        dns = args
+            .dns
+            .iter()
+            .map(|ip| format!("\"{ip}\""))
+            .collect::<Vec<_>>()
+            .join(", "),
     );
     write_text(&cfg_path, &toml, args.force)?;
     #[cfg(unix)]
