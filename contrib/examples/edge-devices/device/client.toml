@@ -1,0 +1,20 @@
+# /etc/pqpn/client.toml: edge device -> collector gateway. Template for
+# provision.sh, which fills in <GATEWAY_PEER_ID>.
+#
+# Runs from pqpn-client.service as the unprivileged user pqpn-edge with only
+# CAP_NET_ADMIN (to create the TUN and install the route).
+server = "edge-vpn.example.test:443"
+sni = "edge-vpn.example.test"
+server_peer_id = "<GATEWAY_PEER_ID>"      # `pqpn peer-id --identity /etc/pqpn/identity.json` on the gateway
+# The gateway is authenticated by the pinned ML-DSA peer id above, so the outer
+# TLS certificate may be the gateway's self-signed one (no ca_cert). Set
+# ca_cert only if the gateway presents a certificate from a CA you distribute;
+# a self-signed `pqpn init server` certificate is rejected there.
+
+# Plain 0600 key, generated on this device by provision.sh (see "Key at rest").
+identity = "/etc/pqpn/identity.json"
+
+# Host-wide TUN so the MQTT client needs no proxy awareness. The gateway pushes
+# a single route, 10.20.8.20/32; everything else keeps using the local network.
+tun = true
+ifname = "pqpn0"

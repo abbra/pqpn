@@ -1,0 +1,37 @@
+# /etc/pqpn/server.toml: PQPN gateway for a fleet of unattended edge devices
+# (kiosks, sensors). Every device may reach ONE service, the MQTT-over-TLS
+# collector 10.20.8.20 tcp/8883, and nothing else, including other devices.
+#
+# Admission is per device: each one is a line in authorized_peers, added at
+# provisioning time by authorized-peers.sh. There is no kuipa/IPA here.
+
+listen = "0.0.0.0:443"
+
+identity = "/etc/pqpn/identity.json"
+kem = "/etc/pqpn/kem.json"
+tls_cert = "/etc/pqpn/cert.pem"
+tls_key = "/etc/pqpn/key.pem"
+
+# Live-reloaded (2 s mtime poll, or `systemctl reload pqpn-server`).
+allow_peers_file = "/etc/pqpn/authorized_peers"
+
+# One address per connected device (.0, .1 and the broadcast are reserved):
+# 1021 usable, so a few hundred devices leave plenty of headroom.
+subnet = "10.100.0.0/22"
+mtu = 1400
+
+# Kernel interface for traffic leaving the VPN; needs CAP_NET_ADMIN (granted by
+# the packaged pqpn-server.service) plus gateway-nft.conf and gateway-sysctl.conf.
+tun_ifname = "pqpn-gw0"
+
+# Pushed to devices: only the collector. All other traffic stays on the
+# device's own network. No `dns`: devices address the collector by IP.
+push_routes = ["10.20.8.20/32"]
+
+# Destination allow-list, applied to every L3 packet a device sends. Deny all,
+# re-allow the collector (longest prefix wins). Because devices are addressed
+# from 10.100.0.0/22, this is also what blocks device-to-device traffic: the
+# gateway forwards between peers itself, so nftables never sees those packets.
+# The port is restricted separately in gateway-nft.conf.
+deny_cidrs = ["0.0.0.0/0"]
+allow_cidrs = ["10.20.8.20/32"]
