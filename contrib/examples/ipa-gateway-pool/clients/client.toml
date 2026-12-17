@@ -1,0 +1,13 @@
+# Same profile as ipa-cloud; `server` is the pool's DNS name (A record of the
+# load balancer) and server_peer_id is the one PeerId shared by every gateway.
+server = "vpn.ipa.test:443"
+sni = "vpn.ipa.test"
+server_peer_id = "<POOL_PEER_ID>"
+ca_cert = "/etc/ipa/ca.crt"
+identity = "/etc/pqpn/identity.json.sealed"
+kuipa_host_keytab = "/etc/krb5.keytab"
+tun = true
+ifname = "pqpn0"
+# Laptops with several cores can use more connections. They always reach the
+# same gateway (balance source).
+# shards = 4
