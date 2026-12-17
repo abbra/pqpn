@@ -463,8 +463,8 @@ job_android() {
         return $SKIP_RC
     fi
 
-    echo "Checking the Android native library in a container…"
-    ./contrib/ci/android-build.sh check
+    echo "Building the release APK in a container…"
+    ./contrib/ci/android-build.sh release
 }
 
 dispatch_job() {
@@ -553,7 +553,7 @@ Opt-in jobs (not run by 'all'):
   bench        Compile criterion benchmark targets
   desktop-test Run Python tests for the desktop GUI backend and editors
   cli-e2e      Run crates/pqpn-cli/tests/setup_flow.sh against the debug binary
-  android      Check the Android native library for every ABI in a podman
+  android      Build the Android release APK (both ABIs) in a podman
                container (contrib/android/Containerfile)
 
 Options:
