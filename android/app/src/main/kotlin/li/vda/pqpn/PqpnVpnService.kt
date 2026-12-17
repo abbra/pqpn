@@ -4,7 +4,13 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -12,7 +18,6 @@ import uniffi.pqpn_android.Host
 import uniffi.pqpn_android.RouteInfo
 import uniffi.pqpn_android.State
 import uniffi.pqpn_android.Vpn
-import kotlin.concurrent.thread
 
 /** What the UI shows. */
 sealed interface VpnUi {
@@ -23,38 +28,131 @@ sealed interface VpnUi {
 }
 
 /**
- * Owns the [Vpn] engine. `connect` blocks, so it runs on its own thread; the
- * Rust side then forwards packets on its own two workers.
+ * Owns the [Vpn] engine. All state is touched on [handler]'s thread only, so
+ * the blocking `connect` never stalls the UI and network events queue behind
+ * it. The Rust side forwards packets on its own two workers.
+ *
+ * Once a session has been up, losing the gateway or switching networks
+ * (Wi-Fi <-> mobile) reconnects on its own, with backoff; a failure before the
+ * first success is shown to the user instead.
  */
 class PqpnVpnService : VpnService() {
+    private val worker = HandlerThread("pqpn-worker").apply { start() }
+    private val handler = Handler(worker.looper)
+    private val cm by lazy { getSystemService(ConnectivityManager::class.java) }
+
+    @Volatile private var wanted = false
     private var vpn: Vpn? = null
     private var tun: ParcelFileDescriptor? = null
+    private var network: Network? = null
+    private var everConnected = false
+    private var attempt = 0
+    private var callback: ConnectivityManager.NetworkCallback? = null
 
-    private val host = object : Host {
-        override fun protect(fd: Int) = this@PqpnVpnService.protect(fd)
-
-        override fun onState(state: State, detail: String) {
-            ui.value = VpnUi.Failed(detail)
-            teardown()
-        }
+    private val refreshTask = Runnable { refresh() }
+    private val retry = Runnable {
+        network = bestNetwork()
+        if (network != null) reconnect()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_DISCONNECT) {
-            teardown()
+            wanted = false
             ui.value = VpnUi.Disconnected
+            handler.post(::teardown)
             return START_NOT_STICKY
         }
         startForeground(NOTIFICATION_ID, notification())
+        wanted = true
+        everConnected = false
+        attempt = 0
         ui.value = VpnUi.Connecting
-        thread(name = "pqpn-connect") { connect() }
+        handler.post(::watchNetworks)
         return START_NOT_STICKY
     }
 
-    override fun onDestroy() = teardown()
+    override fun onRevoke() {
+        wanted = false
+        ui.value = VpnUi.Disconnected
+        handler.post(::teardown)
+    }
 
-    private fun connect() {
-        val engine = Vpn(host)
+    override fun onDestroy() {
+        handler.post(::teardown)
+        worker.quitSafely()
+    }
+
+    /** Non-VPN networks that work, preferring Wi-Fi/Ethernet over mobile data. */
+    private fun bestNetwork(): Network? = cm.allNetworks
+        .mapNotNull { n -> cm.getNetworkCapabilities(n)?.let { n to it } }
+        .filter { (_, c) ->
+            c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        }
+        .maxByOrNull { (_, c) -> if (c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) 0 else 1 }
+        ?.first
+
+    private fun watchNetworks() {
+        if (callback != null) return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = settle()
+            override fun onLost(network: Network) = settle()
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = settle()
+        }
+        callback = cb
+        // Not registerDefaultNetworkCallback: with the VPN up, that is the VPN itself.
+        cm.registerNetworkCallback(
+            NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build(),
+            cb,
+            handler,
+        )
+    }
+
+    /** A network switch fires several events in a row; act once they stop. */
+    private fun settle() {
+        handler.removeCallbacks(refreshTask)
+        handler.postDelayed(refreshTask, 1000)
+    }
+
+    /** A different usable network appeared or the current one went away. */
+    private fun refresh() {
+        if (!wanted) return
+        val best = bestNetwork()
+        // No network at all: keep the tunnel; liveness probes decide if it is dead.
+        if (best == null || best == network) return
+        network = best
+        reconnect()
+    }
+
+    private fun newEngine(): Vpn {
+        lateinit var engine: Vpn
+        engine = Vpn(object : Host {
+            override fun protect(fd: Int) = this@PqpnVpnService.protect(fd)
+            override fun onState(state: State, detail: String) {
+                handler.post { if (vpn === engine) lost() }
+            }
+        })
+        return engine
+    }
+
+    private fun lost() {
+        stopEngine()
+        if (!wanted) return
+        ui.value = VpnUi.Connecting
+        handler.removeCallbacks(retry)
+        handler.postDelayed(retry, minOf(1L shl attempt++.coerceAtMost(5), 30L) * 1000)
+    }
+
+    private fun reconnect() {
+        if (!wanted) return
+        handler.removeCallbacks(retry)
+        stopEngine()
+        ui.value = VpnUi.Connecting
+        val engine = newEngine()
         try {
             val profile = ProfileStore(this).load() ?: error("no profile; join first")
             val route = engine.connect(profile)
@@ -64,12 +162,21 @@ class PqpnVpnService : VpnService() {
             // Ownership of the fd moves to the engine; it closes it on stop.
             engine.run(fd.detachFd())
             tun = null
-            ui.value = VpnUi.Connected(route.assignedIpv4 ?: "")
+            setUnderlyingNetworks(network?.let { arrayOf(it) })
+            everConnected = true
+            attempt = 0
+            if (wanted) ui.value = VpnUi.Connected(route.assignedIpv4 ?: "")
         } catch (e: Exception) {
             engine.stop()
             tun?.close()
-            ui.value = VpnUi.Failed(e.message ?: e.toString())
-            teardown()
+            tun = null
+            vpn = null
+            if (everConnected && wanted) {
+                lost()
+            } else if (wanted) {
+                ui.value = VpnUi.Failed(e.message ?: e.toString())
+                teardown()
+            }
         }
     }
 
@@ -86,11 +193,20 @@ class PqpnVpnService : VpnService() {
         r.dnsServers.forEach { addDnsServer(it) }
     }
 
-    private fun teardown() {
+    private fun stopEngine() {
         vpn?.stop()
         vpn = null
         tun?.close()
         tun = null
+    }
+
+    private fun teardown() {
+        wanted = false
+        handler.removeCallbacks(retry)
+        handler.removeCallbacks(refreshTask)
+        callback?.let { cm.unregisterNetworkCallback(it) }
+        callback = null
+        stopEngine()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
