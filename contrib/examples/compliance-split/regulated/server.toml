@@ -1,0 +1,33 @@
+# /etc/pqpn/server.toml on gw-reg.ipa.test: the REGULATED gateway (suite 1024).
+#
+# There is no `suite` key. This gateway serves 1024 because its keys are
+# ML-DSA-87 + ML-KEM-1024:   pqpn keygen --dir /etc/pqpn --suite 1024
+# A client proposing suite 768 is dropped before authorization is evaluated.
+
+listen = "0.0.0.0:443"
+
+identity = "/etc/pqpn/identity.json"     # ML-DSA-87
+kem = "/etc/pqpn/kem.json"               # ML-KEM-1024
+tls_cert = "/etc/pqpn/cert.pem"
+tls_key = "/etc/pqpn/key.pem"
+
+# Own pool, disjoint from the general gateway's (pools cannot be shared), so a
+# virtual address in a log identifies the gateway and therefore the suite.
+subnet = "10.101.0.0/24"
+mtu = 1400
+tun_ifname = "pqpn-reg0"
+
+# The enclave: a regulated IPA replica (DNS/KDC), app1 and db1.
+push_routes = ["10.30.0.2/32", "10.30.0.21/32", "10.30.0.22/32"]
+dns = ["10.30.0.2"]
+deny_cidrs = ["0.0.0.0/0"]
+allow_cidrs = ["10.30.0.2/32", "10.30.0.21/32", "10.30.0.22/32"]
+
+# Admission: a FreeIPA-issued ML-DSA-87 host certificate whose key is the
+# client's handshake identity key and whose SAN/CN is in the regulated zone.
+# This CA bundle should hold only the CA that signs the regulated profile.
+client_ca = "/etc/ipa/ca-regulated.crt"
+allowed_san_suffixes = [".reg.ipa.test"]
+
+# No [kuipa] section: no seal admission and no pre-tunnel relay, so regulated
+# hosts need a working path to IPA (or a cert and key on disk) before connecting.

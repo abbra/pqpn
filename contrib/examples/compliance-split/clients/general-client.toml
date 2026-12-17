@@ -1,0 +1,13 @@
+# /etc/pqpn/client.toml on a host in vpn-clients (root, pqpn-client.service).
+server = "gw-gen.ipa.test:443"
+sni = "gw-gen.ipa.test"
+server_peer_id = "<GENERAL_GATEWAY_PEER_ID>"     # `pqpn peer-id --identity /etc/pqpn/identity.json` on gw-gen
+ca_cert = "/etc/ipa/ca.crt"
+
+# suite defaults to 768; shown for symmetry with the regulated profile.
+suite = 768
+identity = "/etc/pqpn/identity.json.sealed"      # ML-DSA-65 key sealed to pqpn-vpn
+kuipa_host_keytab = "/etc/krb5.keytab"
+
+tun = true
+ifname = "pqpn0"
