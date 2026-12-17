@@ -12,7 +12,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 
-/** Quick Settings toggle. Needs the app for the one-time join and VPN consent. */
+/** Quick Settings toggle. Needs the app for the first join and VPN consent. */
 class PqpnTileService : TileService() {
     private var watching: Job? = null
 
@@ -28,9 +28,9 @@ class PqpnTileService : TileService() {
         val ui = PqpnVpnService.state.value
         when {
             ui is VpnUi.Connecting || ui is VpnUi.Connected ->
-                startService(Intent(this, PqpnVpnService::class.java).setAction(PqpnVpnService.ACTION_DISCONNECT))
-            !ProfileStore(this).exists() || VpnService.prepare(this) != null -> openApp()
-            else -> startForegroundService(Intent(this, PqpnVpnService::class.java))
+                PqpnVpnService.disconnect(this)
+            !ConnectionStore(this).exists() || VpnService.prepare(this) != null -> openApp()
+            else -> PqpnVpnService.connect(this)
         }
     }
 

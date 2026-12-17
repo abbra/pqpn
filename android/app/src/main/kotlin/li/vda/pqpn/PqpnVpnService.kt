@@ -3,7 +3,10 @@ package li.vda.pqpn
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.Icon
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
@@ -43,6 +46,7 @@ class PqpnVpnService : VpnService() {
     private val cm by lazy { getSystemService(ConnectivityManager::class.java) }
 
     @Volatile private var wanted = false
+    @Volatile private var connId: String? = null
     private var vpn: Vpn? = null
 
     /** The engine of the connect in flight or the running one, for `stop` from any thread. */
@@ -63,23 +67,44 @@ class PqpnVpnService : VpnService() {
         if (intent?.action == ACTION_DISCONNECT) {
             wanted = false
             ui.value = VpnUi.Disconnected
+            active.value = null
             // Cancels a handshake in flight instead of waiting behind it on the worker.
-            current?.stop()
+            current?.cancel()
             handler.post(::teardown)
             return START_NOT_STICKY
         }
-        startForeground(NOTIFICATION_ID, notification())
+        val store = ConnectionStore(this)
+        val conn = (intent?.getStringExtra(EXTRA_CONNECTION) ?: store.lastUsed)?.let(store::get)
+            ?: store.list().firstOrNull()
+        // startForegroundService obliges a startForeground, even when there is nothing to connect to.
+        startForeground(NOTIFICATION_ID, notification(conn?.name, "Connecting..."))
+        if (conn == null) {
+            ui.value = VpnUi.Failed("no connection; add one first")
+            handler.post(::teardown)
+            return START_NOT_STICKY
+        }
+        store.lastUsed = conn.id
+        connId = conn.id
+        active.value = conn.id
         wanted = true
-        everConnected = false
-        attempt = 0
         ui.value = VpnUi.Connecting
-        handler.post(::watchNetworks)
+        // Switching connection or split profile: cut a handshake short; the
+        // worker's reconnect() stops what is running.
+        current?.cancel()
+        handler.post {
+            everConnected = false
+            attempt = 0
+            watchNetworks()
+            network = null
+            refresh()
+        }
         return START_NOT_STICKY
     }
 
     override fun onRevoke() {
         wanted = false
         ui.value = VpnUi.Disconnected
+        current?.cancel()
         handler.post(::teardown)
     }
 
@@ -161,9 +186,10 @@ class PqpnVpnService : VpnService() {
         ui.value = VpnUi.Connecting
         val engine = newEngine()
         try {
-            val profile = ProfileStore(this).load() ?: error("no profile; join first")
-            val route = engine.connect(profile)
-            val fd = buildInterface(route).establish() ?: error("VPN permission was revoked")
+            val store = ConnectionStore(this)
+            val conn = connId?.let(store::get) ?: error("connection was removed")
+            val route = engine.connect(store.profile(conn.id))
+            val fd = buildInterface(route, conn.split).establish() ?: error("VPN permission was revoked")
             vpn = engine
             tun = fd
             // Ownership of the fd moves to the engine; it closes it on stop.
@@ -172,7 +198,13 @@ class PqpnVpnService : VpnService() {
             setUnderlyingNetworks(network?.let { arrayOf(it) })
             everConnected = true
             attempt = 0
-            if (wanted) ui.value = VpnUi.Connected(route.assignedIpv4 ?: "")
+            if (wanted) {
+                ui.value = VpnUi.Connected(route.assignedIpv4 ?: "")
+                getSystemService(NotificationManager::class.java).notify(
+                    NOTIFICATION_ID,
+                    notification(conn.name, "Connected (${route.assignedIpv4}) - ${conn.split.name}"),
+                )
+            }
         } catch (e: Exception) {
             engine.stop()
             tun?.close()
@@ -187,7 +219,7 @@ class PqpnVpnService : VpnService() {
         }
     }
 
-    private fun buildInterface(r: RouteInfo): Builder = Builder().apply {
+    private fun buildInterface(r: RouteInfo, split: SplitProfile): Builder = Builder().apply {
         setSession("PQPN")
         setMtu(r.mtu.toInt())
         r.assignedIpv4?.let { addAddress(it, 32) }
@@ -198,12 +230,10 @@ class PqpnVpnService : VpnService() {
             if (parts.size == 2 && len != null) addRoute(parts[0], len) else android.util.Log.w("pqpn", "ignoring malformed route: $cidr")
         }
         r.dnsServers.forEach { addDnsServer(it) }
-        val split = SplitStore(this@PqpnVpnService)
-        // "Only" with nothing selected tunnels nothing (just this app) rather than everything.
-        val apps = split.packages.ifEmpty { setOf(packageName) }
         when (split.mode) {
             SplitMode.ALL -> {}
-            SplitMode.ONLY -> apps.forEach { addPackage(it, allowed = true) }
+            // Nothing selected tunnels nothing (just this app) rather than everything.
+            SplitMode.ONLY -> split.packages.ifEmpty { setOf(packageName) }.forEach { addPackage(it, allowed = true) }
             SplitMode.EXCEPT -> split.packages.forEach { addPackage(it, allowed = false) }
         }
     }
@@ -229,29 +259,57 @@ class PqpnVpnService : VpnService() {
         handler.removeCallbacks(refreshTask)
         callback?.let { cm.unregisterNetworkCallback(it) }
         callback = null
+        active.value = null
         stopEngine()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    private fun notification(): Notification {
+    private fun notification(name: String?, text: String): Notification {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "VPN status", NotificationManager.IMPORTANCE_LOW),
         )
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val stop = PendingIntent.getService(
+            this, 0, Intent(this, PqpnVpnService::class.java).setAction(ACTION_DISCONNECT), PendingIntent.FLAG_IMMUTABLE,
+        )
         return Notification.Builder(this, CHANNEL)
-            .setContentTitle("PQPN")
-            .setContentText("Post-quantum VPN active")
+            .setContentTitle(if (name == null) "PQPN" else "PQPN - $name")
+            .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setContentIntent(open)
+            .addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel), "Disconnect", stop,
+                ).build(),
+            )
             .setOngoing(true)
             .build()
     }
 
     companion object {
         const val ACTION_DISCONNECT = "li.vda.pqpn.DISCONNECT"
+        private const val EXTRA_CONNECTION = "connection"
         private const val CHANNEL = "vpn"
         private const val NOTIFICATION_ID = 1
 
         private val ui = MutableStateFlow<VpnUi>(VpnUi.Disconnected)
         val state: StateFlow<VpnUi> = ui
+
+        private val active = MutableStateFlow<String?>(null)
+
+        /** The connection being brought up or running, if any. */
+        val activeConnection: StateFlow<String?> = active
+
+        /** Connect to [connection], or the last used one; switches if another is running. */
+        fun connect(context: Context, connection: String? = null) {
+            context.startForegroundService(
+                Intent(context, PqpnVpnService::class.java).apply { connection?.let { putExtra(EXTRA_CONNECTION, it) } },
+            )
+        }
+
+        fun disconnect(context: Context) {
+            context.startService(Intent(context, PqpnVpnService::class.java).setAction(ACTION_DISCONNECT))
+        }
     }
 }
