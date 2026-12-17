@@ -121,18 +121,38 @@ done
 adb shell iptables -D OUTPUT -d 10.0.2.2 -j DROP
 log "disconnect cancelled a stuck handshake"
 
-# Split tunnel: only Chrome goes through the VPN.
-tap 'Split tunnel'
+# A second split profile on the same connection: only Chrome goes through the VPN.
+tap 'Manage'
+tap 'Split profiles'
+tap 'New profile'
 tap 'Only selected apps'
 tap 'Chrome'
-shot 9-split-tunnel
+sleep 1  # let the checkbox redraw before the screenshot
+shot 9-split-profile
 tap 'Done'
+tap 'Profile 2'  # the chip on the connection card
 tap 'Connect'
 wait_for 'Connected \(.*\)' 60 >/dev/null
 uid=$(adb shell pm list packages -U com.android.chrome | grep -o 'uid:[0-9]*' | cut -d: -f2)
 uids=$(adb shell dumpsys connectivity | grep -io 'uids[^ ]*: *<[^>]*>' | grep -m1 -F "$uid" || true)
 log "chrome uid $uid; vpn uids: $uids"
 [[ "$uids" == *"$uid"* && "$uids" != *"0-99999"* ]] || fail "VPN is not limited to Chrome"
+
+# Picking another split profile on the running connection reconnects with it.
+tap 'All apps'
+sleep 8
+wait_for 'Connected \(.*\)' 60 >/dev/null
+adb shell dumpsys connectivity | grep -io 'uids[^ ]*: *<[^>]*>' | grep -q "$uid" && fail "split profile did not change on the running connection"
+log "switching split profile reconnected"
+
+# A second connection, to another gateway, while the first is up.
+adb shell am start -a android.intent.action.VIEW -d "'$INVITE2'" "$PKG" >/dev/null
+tap 'Join'
+tap 'Switch here'
+sleep 8
+wait_for 'Connected \(.*\)' 60 >/dev/null
+shot 10-second-connection
+log "switched to the second connection"
 tap 'Disconnect'
 wait_for 'Not connected' 15 >/dev/null
 log "PASS"

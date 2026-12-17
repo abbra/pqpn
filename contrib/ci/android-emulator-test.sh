@@ -18,7 +18,7 @@ IMAGE=pqpn-android-emulator
 
 VARIANT="${VARIANT:-debug}"
 tmp=$(mktemp -d)
-trap 'kill "${gw:-}" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+trap 'kill "${gw:-}" "${gw2:-}" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 
 if [[ "$VARIANT" == release ]]; then
     "$PODMAN" run --rm --security-opt label=disable -v "$tmp:/k" pqpn-android-build \
@@ -41,16 +41,27 @@ sleep 1
 invite=$("$pqpn" invite --config "$tmp/srv/server.toml" --server "10.0.2.2:$PORT" \
     --ca-cert "$tmp/srv/cert.pem" --name emulator 2>/dev/null | head -1)
 
+# A second gateway for the multi-connection part of the test.
+"$pqpn" init server --hostname 10.0.2.2 --dir "$tmp/srv2" --listen "127.0.0.1:$((PORT + 1))" >/dev/null
+echo 'join_dir = "join"' >>"$tmp/srv2/server.toml"
+"$pqpn" server --config "$tmp/srv2/server.toml" >"$tmp/gateway2.log" 2>&1 &
+gw2=$!
+sleep 1
+invite2=$("$pqpn" invite --config "$tmp/srv2/server.toml" --server "10.0.2.2:$((PORT + 1))" \
+    --ca-cert "$tmp/srv2/cert.pem" --name emulator 2>/dev/null | head -1)
+
 rm -rf target/emulator-artifacts
 rc=0
 "$PODMAN" run --rm --network host --device /dev/kvm --security-opt label=disable \
-    -v "$PWD:/src" -e "INVITE=$invite" -e "APK=/src/android/app/build/outputs/apk/$VARIANT/app-$VARIANT.apk" -e ANDROID_ADB_SERVER_PORT=$((20000 + RANDOM % 20000)) "$IMAGE" /src/contrib/android/emulator-test.sh || rc=$?
+    -v "$PWD:/src" -e "INVITE=$invite" -e "INVITE2=$invite2" -e "APK=/src/android/app/build/outputs/apk/$VARIANT/app-$VARIANT.apk" -e ANDROID_ADB_SERVER_PORT=$((20000 + RANDOM % 20000)) "$IMAGE" /src/contrib/android/emulator-test.sh || rc=$?
 
 echo "--- gateway log"
 cat "$tmp/gateway.log"
 cp "$tmp/gateway.log" target/emulator-artifacts/gateway.log
+cp "$tmp/gateway2.log" target/emulator-artifacts/gateway2.log
 echo "artifacts: target/emulator-artifacts"
 grep -q "device joined with an invite" "$tmp/gateway.log" || { echo "gateway never saw the join"; rc=1; }
 grep -q "client disconnected" "$tmp/gateway.log" || { echo "gateway never saw the disconnect"; rc=1; }
-[[ $(grep -c "client authenticated" "$tmp/gateway.log") -ge 3 ]] || { echo "gateway did not authenticate the device on connect and after both network changes"; rc=1; }
+grep -q "client authenticated" "$tmp/gateway2.log" || { echo "second gateway never authenticated the device"; rc=1; }
+[[ $(grep -c "client authenticated" "$tmp/gateway.log") -ge 4 ]] || { echo "gateway did not authenticate the device on connect, both network changes and the split-profile switch"; rc=1; }
 exit "$rc"
