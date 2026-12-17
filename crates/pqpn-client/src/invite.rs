@@ -1,8 +1,11 @@
 //! Invites: everything a new device needs to enroll, in one string.
 //!
 //! ```text
-//! pqpn://join?server=vpn.example.com:8444&peer=<server peer id>&token=<token>[&sni=<name>][&ca=<hex PEM>]
+//! pqpn://join?server=vpn.example.com:8444&peer=<server peer id>&token=<token>[&sni=<name>][&ca=<cert>[,<cert>...]]
 //! ```
+//!
+//! Each `cert` is one CA certificate's DER as unpadded base64url: the PEM
+//! body with `-`/`_` for `+`/`/`, which keeps the QR code small.
 //!
 //! The gateway operator mints one with `pqpn invite`; the device scans or
 //! opens it, sends its own peer ID with the token to the gateway
@@ -61,7 +64,8 @@ impl Invite {
     /// # Errors
     ///
     /// [`InviteError`] if `server`/`sni` contain characters outside host
-    /// syntax, `server` lacks a port, or `token` is empty or not alphanumeric.
+    /// syntax, `server` lacks a port, `token` is empty or not alphanumeric, or
+    /// `ca_pem` is not a PEM bundle of certificates.
     pub fn new(
         server: &str,
         server_peer_id: PeerId,
@@ -86,6 +90,14 @@ impl Invite {
         {
             return Err(InviteError("bad token"));
         }
+        // Normalized, so an invite equals its own re-parse.
+        let ca_pem = ca_pem
+            .map(|pem| {
+                pem_to_param(&pem)
+                    .and_then(|p| param_to_pem(&p))
+                    .ok_or(InviteError("bad ca"))
+            })
+            .transpose()?;
         Ok(Self {
             server: server.to_owned(),
             server_peer_id,
@@ -132,6 +144,60 @@ impl Invite {
     }
 }
 
+/// PEM bundle -> comma-separated unpadded base64url certificate bodies.
+fn pem_to_param(pem: &[u8]) -> Option<String> {
+    let (mut certs, mut cur): (Vec<String>, Option<String>) = (Vec::new(), None);
+    for line in std::str::from_utf8(pem).ok()?.lines().map(str::trim) {
+        match (line, &mut cur) {
+            ("-----BEGIN CERTIFICATE-----", None) => cur = Some(String::new()),
+            ("-----END CERTIFICATE-----", Some(_)) => certs.push(cur.take()?),
+            ("", _) => {}
+            (l, Some(body))
+                if l.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) =>
+            {
+                body.extend(l.chars().filter(|c| *c != '=').map(|c| match c {
+                    '+' => '-',
+                    '/' => '_',
+                    c => c,
+                }));
+            }
+            _ => return None,
+        }
+    }
+    (cur.is_none() && !certs.is_empty() && certs.iter().all(|c| !c.is_empty()))
+        .then(|| certs.join(","))
+}
+
+/// Inverse of [`pem_to_param`].
+fn param_to_pem(param: &str) -> Option<Vec<u8>> {
+    let mut pem = String::new();
+    for cert in param.split(',') {
+        let mut b64: String = cert
+            .chars()
+            .map(|c| match c {
+                '-' => Some('+'),
+                '_' => Some('/'),
+                c if c.is_ascii_alphanumeric() => Some(c),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        if b64.is_empty() || b64.len() % 4 == 1 {
+            return None;
+        }
+        while b64.len() % 4 != 0 {
+            b64.push('=');
+        }
+        pem.push_str("-----BEGIN CERTIFICATE-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).ok()?);
+            pem.push('\n');
+        }
+        pem.push_str("-----END CERTIFICATE-----\n");
+    }
+    Some(pem.into_bytes())
+}
+
 fn host_of(addr: &str) -> &str {
     let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
     host.trim_start_matches('[').trim_end_matches(']')
@@ -158,8 +224,8 @@ impl fmt::Display for Invite {
         if let Some(sni) = &self.sni {
             write!(f, "&sni={sni}")?;
         }
-        if let Some(ca) = &self.ca_pem {
-            write!(f, "&ca={}", hex::encode(ca))?;
+        if let Some(ca) = self.ca_pem.as_deref().and_then(pem_to_param) {
+            write!(f, "&ca={ca}")?;
         }
         Ok(())
     }
@@ -194,7 +260,7 @@ impl FromStr for Invite {
             .parse::<PeerId>()
             .map_err(|_| InviteError("bad peer id"))?;
         let ca = ca
-            .map(|h| hex::decode(h).map_err(|_| InviteError("bad ca")))
+            .map(|p| param_to_pem(p).ok_or(InviteError("bad ca")))
             .transpose()?;
         Self::new(
             server.ok_or(missing.clone())?,
@@ -229,6 +295,9 @@ pub async fn join(invite: &Invite, my_id: PeerId, hook: Option<&SocketHook>) -> 
 mod tests {
     use super::*;
 
+    const PEM: &str =
+        "-----BEGIN CERTIFICATE-----\nMIIBkTCB+wIJAL/+8Q==\n-----END CERTIFICATE-----\n";
+
     fn peer() -> PeerId {
         "cd".repeat(32).parse().unwrap()
     }
@@ -240,11 +309,12 @@ mod tests {
             peer(),
             "Ab12",
             Some("vpn.test"),
-            Some(b"PEM\n".to_vec()),
+            Some(PEM.as_bytes().to_vec()),
         )
         .unwrap();
         assert_eq!(full.to_string().parse::<Invite>().unwrap(), full);
         assert_eq!(full.server_name(), "vpn.test");
+        assert!(full.to_string().contains("&ca=MIIBkTCB-wIJAL_-8Q"));
         let bare = Invite::new("vpn.test:8444", peer(), "Ab12", None, None).unwrap();
         assert_eq!(bare.to_string().parse::<Invite>().unwrap(), bare);
         assert_eq!(bare.server_name(), "vpn.test");
@@ -272,7 +342,9 @@ mod tests {
         );
         assert!(ok.replace("token=t", "token=").parse::<Invite>().is_err());
         assert!(format!("{ok}&token=u").parse::<Invite>().is_err());
-        assert!(format!("{ok}&ca=zz").parse::<Invite>().is_err());
+        assert!(format!("{ok}&ca=z+z").parse::<Invite>().is_err());
+        assert!(format!("{ok}&ca=").parse::<Invite>().is_err());
+        assert!(Invite::new("h.test:1", peer(), "t", None, Some(b"junk".to_vec())).is_err());
         assert!(Invite::new("h.test:1", peer(), "a&b", None, None).is_err());
         // An unbracketed IPv6 literal has no port: its last group is not one.
         assert!(Invite::new("::1", peer(), "t", None, None).is_err());

@@ -862,7 +862,6 @@ dependencies = [
 name = "pqpn-client"
 version = "0.1.0"
 dependencies = [
- "hex",
  "pqpn-crypto",
  "pqpn-proto",
  "pqpn-transport",
