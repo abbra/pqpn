@@ -336,6 +336,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn principal_binding_added_by_reload_without_relay_refuses_the_peer() {
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let server_identity = IdentityKeyPair::generate(suite.sig()).expect("server id");
+        let server_kem = KemKeyPair::generate(suite.kem()).expect("server kem");
+        let gw_peer_id = server_identity.peer_id();
+        let client = IdentityKeyPair::generate(suite.sig()).expect("client id");
+        let allowed: HashSet<_> = [client.peer_id()].into();
+        let gateway = Arc::new(
+            Gateway::try_with_config(
+                server_identity,
+                server_kem,
+                PeerAllowlist::Dynamic(Arc::new(std::sync::RwLock::new(allowed.clone()))),
+                GatewayConfig::default(),
+            )
+            .expect("gateway"),
+        );
+        gateway.reload_peers(
+            allowed,
+            [(client.peer_id(), "alice@IPA.TEST".to_string())].into(),
+        );
+        let (c_stream, s_stream) = tokio::io::duplex(65_536);
+        tokio::spawn(Arc::clone(&gateway).serve_h2_io(s_stream));
+        let res = Tunnel::new()
+            .connect_over_io(c_stream, "localhost")
+            .await
+            .expect("h2")
+            .handshake(suite, &client, gw_peer_id)
+            .await;
+        assert!(res.is_err(), "bound peer must be refused without a relay");
+    }
+
+    #[tokio::test]
     async fn gateway_keepalive_probes_keep_an_idle_live_client_connected() {
         let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
         let server_identity = IdentityKeyPair::generate(suite.sig()).expect("server id");

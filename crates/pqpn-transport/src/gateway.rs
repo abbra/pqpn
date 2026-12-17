@@ -346,10 +346,14 @@ pub struct Gateway {
     dead_peer_timeout: Duration,
     /// Bumped on every allowlist reload so live sessions re-check admission.
     peers_generation: tokio::sync::watch::Sender<u64>,
+    /// Peers whose `principal=` binding arrived by reload on a gateway that
+    /// has no kuipa relay to verify it; they are refused (fail closed).
+    unverifiable_peers: std::sync::RwLock<HashSet<PeerId>>,
 }
 
 struct ConnectionAuthorizer<'a> {
     allowlist: &'a PeerAllowlist,
+    unverifiable: &'a std::sync::RwLock<HashSet<PeerId>>,
     kuipa_relay: Option<&'a KuipaRelay>,
     client_cert: Option<&'a ActiveClientCertPolicy>,
     unlocked: &'a UnlockedPrincipals,
@@ -359,7 +363,7 @@ struct ConnectionAuthorizer<'a> {
 
 impl PeerAuthorizer for ConnectionAuthorizer<'_> {
     fn is_authorized(&self, peer_id: PeerId) -> bool {
-        if !self.allowlist.is_authorized(peer_id) {
+        if !self.allowlist_admits(peer_id) {
             return false;
         }
         if let Some(relay) = self.kuipa_relay
@@ -377,7 +381,7 @@ impl PeerAuthorizer for ConnectionAuthorizer<'_> {
     fn authorize_hello(&self, hello: &ClientHello, peer_id: PeerId) -> bool {
         // 1. Static or live-reloaded PeerId allowlist (with optional kuipa
         //    principal fresh-unlock binding).
-        if self.allowlist.is_authorized(peer_id) {
+        if self.allowlist_admits(peer_id) {
             if let Some(relay) = self.kuipa_relay
                 && !relay.check_fresh_unlock(peer_id, self.unlocked)
             {
@@ -434,6 +438,20 @@ impl PeerAuthorizer for ConnectionAuthorizer<'_> {
 }
 
 impl ConnectionAuthorizer<'_> {
+    fn allowlist_admits(&self, peer_id: PeerId) -> bool {
+        if !self.allowlist.is_authorized(peer_id) {
+            return false;
+        }
+        if self.unverifiable.read().is_ok_and(|s| s.contains(&peer_id)) {
+            tracing::warn!(
+                %peer_id,
+                "rejected peer: authorized_peers binds a principal but this gateway has no kuipa relay to verify it (restart with kuipa configured)"
+            );
+            return false;
+        }
+        true
+    }
+
     fn authorize_via_cert(
         &self,
         policy: &ActiveClientCertPolicy,
@@ -554,6 +572,7 @@ impl Gateway {
             proxy_protocol: config.proxy_protocol,
             dead_peer_timeout: config.dead_peer_timeout,
             peers_generation: tokio::sync::watch::channel(0).0,
+            unverifiable_peers: std::sync::RwLock::default(),
         })
     }
 
@@ -569,6 +588,8 @@ impl Gateway {
         }
         if let Some(relay) = &self.kuipa_relay {
             relay.update_peer_principals(peer_principals);
+        } else if let Ok(mut guard) = self.unverifiable_peers.write() {
+            *guard = peer_principals.into_keys().collect();
         }
         self.peers_generation.send_modify(|g| *g += 1);
     }
@@ -577,7 +598,11 @@ impl Gateway {
     async fn wait_revoked(&self, peer_id: PeerId) {
         let mut rx = self.peers_generation.subscribe();
         loop {
-            if !self.allowlist.is_authorized(peer_id) {
+            let unverifiable = self
+                .unverifiable_peers
+                .read()
+                .is_ok_and(|s| s.contains(&peer_id));
+            if unverifiable || !self.allowlist.is_authorized(peer_id) {
                 return;
             }
             if rx.changed().await.is_err() {
@@ -828,6 +853,7 @@ impl Gateway {
 
         let authorizer = ConnectionAuthorizer {
             allowlist: self.allowlist.as_ref(),
+            unverifiable: &self.unverifiable_peers,
             kuipa_relay: self.kuipa_relay.as_deref(),
             client_cert: self.client_cert.as_deref(),
             unlocked,
