@@ -25,6 +25,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import uniffi.pqpn_android.Host
 import uniffi.pqpn_android.State
 import uniffi.pqpn_android.Vpn
@@ -95,6 +97,14 @@ class MainActivity : ComponentActivity() {
             maxLines = 3,
             modifier = Modifier.fillMaxWidth(),
         )
+        val scan = rememberLauncherForActivityResult(ScanContract()) { r ->
+            r.contents?.let { invite = it; join() }
+        }
+        OutlinedButton(
+            onClick = { scan.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE).setBeepEnabled(false).setOrientationLocked(false)) },
+            enabled = !joining,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Scan QR code") }
         Button(onClick = ::join, enabled = invite.isNotBlank() && !joining, modifier = Modifier.fillMaxWidth()) {
             Text(if (joining) "Joining..." else "Join")
         }
