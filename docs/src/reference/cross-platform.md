@@ -10,18 +10,15 @@
 |---|---|---|
 | **Linux (Unprivileged)** | Zero root / zero `CAP_NET_ADMIN` | Built-in SOCKS5 & HTTP `CONNECT` proxy, or rootless `--netns` L3 namespace |
 | **Linux Desktop** | System VPN via `NetworkManager` | `nm-pqpn-service` + `libnm` GTK3/GTK4 plugin + `pqpn-editor` |
-| **Android** | Unprivileged app (`VpnService`) | `VpnService.Builder.establish().detachFd()` bridged to `PacketDevice` via JNI/UniFFI |
+| **Android** | Unprivileged app (`VpnService`) | [App](../client/android.md): `establish().detachFd()` bridged to `PacketDevice` via UniFFI |
 | **iOS / macOS** | Sandboxed `NEPacketTunnelProvider` | `packetFlow.readPackets` / `writePackets` bridged to `PacketDevice` over C-FFI/Swift |
 | **Windows** | Unprivileged proxy or Wintun | Built-in SOCKS5 / HTTP `CONNECT` proxy today; Wintun via `PacketDevice` |
 
 ## Android (`VpnService`)
 
-1. Build `pqpn-proto` + `pqpn-transport` as a `cdylib` targeting
-   `aarch64-linux-android` linked against OpenSSL 3.5+/4.0.
-2. Apply the gateway-pushed `RouteConfig` to `VpnService.Builder`
-   (`addAddress`, `addRoute`, `addDnsServer`, `setMtu`).
-3. Wrap `establish().detachFd()` in a `PacketDevice` implementation and call
-   `mux.bridge_packet_device(tun_device)`.
+Implemented: see [Android app](../client/android.md). The app is Kotlin and
+Compose over a UniFFI wrapper (`pqpn-android`) around `pqpn-client`; the
+tunnel fd from `VpnService.Builder.establish()` is bridged to `PacketDevice`.
 
 ## iOS and macOS (`NEPacketTunnelProvider`)
 

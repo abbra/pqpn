@@ -42,8 +42,11 @@ RustCrypto or BoringSSL/`ring` dependencies.
   unlock and dynamic seal/realm/device admission, live `SIGHUP`/`mtime` peer
   reloads, and zero-line-of-sight unenrolled host bootstrapping using `kuipa`
   enrollment strings (see [FreeIPA and kuipa integration](docs/src/kuipa/overview.md)).
+- **Android app** (`android/`): join with a one-time invite link or QR code,
+  several saved gateways, per-app split tunnel, Quick Settings tile (see
+  [Android app](docs/src/client/android.md)).
 - **Cross-platform & mobile ready**: Pure I/O-free protocol core (`pqpn-proto`)
-  and `PacketDevice` abstraction ready for Linux TUN FDs, Android `VpnService`,
+  and `PacketDevice` abstraction for Linux TUN FDs, Android `VpnService`,
   iOS `NEPacketTunnelProvider`, Windows Wintun, and macOS `utun`.
 
 ## Quick Start
