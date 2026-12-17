@@ -28,6 +28,7 @@
 
 # Scenarios
 
+- [Overview](scenarios/overview.md)
 - [Protecting legacy non-PQC systems](scenarios/legacy-clients.md)
 - [FreeIPA in the cloud, enrolled hosts worldwide](scenarios/ipa-cloud.md)
 - [From blank VM to enrolled fleet member](scenarios/ipa-bootstrap.md)
