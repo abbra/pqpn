@@ -227,8 +227,8 @@ journalctl -u pqpn-server | grep DeniedByAcl              # device-to-device / o
 - One gateway is a single point of failure unless you list `fallback_servers`
   in the profile; there is no shared state between gateways, so a fallback
   gateway needs the same `authorized_peers` and its own pool slice.
-- IPv4 only: IPv6 pushed routes are skipped in `tun` mode, so the collector must
-  be reachable over IPv4.
+- IPv4 only here: the example sets no `ipv6_subnet`, so IPv6 pushed routes are
+  skipped in `tun` mode and the collector must be reachable over IPv4.
 - The gateway documents rate limiting for the `kuipa` relay only; there is none
   for failed static-peer handshakes, so a large revoked fleet retrying is plain
   load.

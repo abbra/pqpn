@@ -1,4 +1,4 @@
-//! Minimal `NETLINK_ROUTE` client: link up/MTU, IPv4 address and route install.
+//! Minimal `NETLINK_ROUTE` client: link up/MTU, IPv4/IPv6 address and route install.
 //!
 //! Netlink (rather than the legacy `SIOC*` ioctls) keeps the message layout
 //! independent of the target architecture's `struct rtentry`/`ifreq` ABI.
@@ -6,10 +6,11 @@
 #![allow(unsafe_code)]
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 const AF_INET: u8 = 2;
+const AF_INET6: u8 = 10;
 const NLMSG_ERROR: u16 = 2;
 const NLM_F_REQUEST: u16 = 0x1;
 const NLM_F_ACK: u16 = 0x4;
@@ -92,13 +93,13 @@ impl Netlink {
     }
 
     /// Assign `addr/prefix` to the interface.
-    pub(crate) fn addr_add(&mut self, ifindex: u32, addr: Ipv4Addr, prefix: u8) -> io::Result<()> {
+    pub(crate) fn addr_add(&mut self, ifindex: u32, addr: IpAddr, prefix: u8) -> io::Result<()> {
         let mut body = vec![0u8; 8]; // struct ifaddrmsg
-        body[0] = AF_INET;
+        body[0] = family(addr);
         body[1] = prefix;
         body[3] = RT_SCOPE_UNIVERSE;
         body[4..8].copy_from_slice(&ifindex.to_ne_bytes());
-        let a = addr.octets().to_vec();
+        let a = octets(addr);
         self.request(
             RTM_NEWADDR,
             NLM_F_CREATE | NLM_F_EXCL,
@@ -111,11 +112,11 @@ impl Netlink {
     pub(crate) fn route_add_dev(
         &mut self,
         ifindex: u32,
-        net: Ipv4Addr,
+        net: IpAddr,
         prefix: u8,
     ) -> io::Result<()> {
         let mut body = vec![0u8; 12]; // struct rtmsg
-        body[0] = AF_INET;
+        body[0] = family(net);
         body[1] = prefix; // rtm_dst_len
         body[4] = RT_TABLE_MAIN;
         body[5] = RTPROT_BOOT;
@@ -123,10 +124,24 @@ impl Netlink {
         body[7] = RTN_UNICAST;
         let mut attrs = Vec::new();
         if prefix > 0 {
-            attrs.push((RTA_DST, net.octets().to_vec()));
+            attrs.push((RTA_DST, octets(net)));
         }
         attrs.push((RTA_OIF, ifindex.to_ne_bytes().to_vec()));
         self.request(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &body, &attrs)
+    }
+}
+
+const fn family(addr: IpAddr) -> u8 {
+    match addr {
+        IpAddr::V4(_) => AF_INET,
+        IpAddr::V6(_) => AF_INET6,
+    }
+}
+
+fn octets(addr: IpAddr) -> Vec<u8> {
+    match addr {
+        IpAddr::V4(a) => a.octets().to_vec(),
+        IpAddr::V6(a) => a.octets().to_vec(),
     }
 }
 

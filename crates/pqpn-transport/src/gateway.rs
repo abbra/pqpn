@@ -279,6 +279,10 @@ impl Default for SessionTable {
 pub struct GatewayConfig {
     /// Virtual IPv4 subnet allocated to connected peers (default `10.100.0.0/16`).
     pub subnet: IpNet,
+    /// Optional IPv6 prefix (length <= 96). Each peer also gets the address
+    /// whose low 32 bits are its IPv4 address (tunnel mode only; it adds
+    /// no pool of its own). Include it in `pushed_routes` to route it.
+    pub ipv6_subnet: Option<IpNet>,
     /// CIDR routes advertised to clients via [`FrameKind::RouteConfig`].
     pub pushed_routes: Vec<IpNet>,
     /// DNS servers advertised to clients.
@@ -316,6 +320,7 @@ impl Default for GatewayConfig {
         let subnet = IpPool::default_subnet();
         Self {
             subnet,
+            ipv6_subnet: None,
             pushed_routes: vec![subnet],
             dns_servers: Vec::new(),
             mtu: DEFAULT_MTU,
@@ -601,6 +606,9 @@ impl Gateway {
             None => None,
         };
         let mut router = L3Router::new(config.subnet, config.acl);
+        if let Some(prefix) = config.ipv6_subnet {
+            router = router.with_ipv6_prefix(prefix).map_err(Error::Protocol)?;
+        }
         if let Some(dir) = config.shared_pool_dir {
             router = router.share_pool(dir)?;
         }
@@ -1109,7 +1117,7 @@ impl Gateway {
     }
 
     async fn route_ip(&self, assigned_ip: Ipv4Addr, session_id: SessionId, packet: Vec<u8>) {
-        let noise = is_link_noise(&packet);
+        let noise = is_link_noise(&packet, self.router.ipv6_prefix().is_some());
         let outcome = self.router.route_packet(assigned_ip, packet).await;
         if matches!(
             outcome,
@@ -1133,7 +1141,7 @@ impl Gateway {
     ) -> Result<()> {
         let route_cfg = RouteConfig {
             assigned_ipv4: Some(assigned_ip),
-            assigned_ipv6: None,
+            assigned_ipv6: self.router.v6_of(assigned_ip),
             routes: self.pushed_routes.clone(),
             dns_servers: self.dns_servers.clone(),
             mtu: self.mtu,
@@ -1444,11 +1452,15 @@ async fn run_outbound_tcp(job: OutboundTcp) {
     }
 }
 
-/// Packets a freshly brought-up interface emits on its own: any IPv6 (the
-/// tunnel carries IPv4 only) or IPv4 from the unspecified address.
-fn is_link_noise(packet: &[u8]) -> bool {
+/// Packets a freshly brought-up interface emits on its own: IPv4 from the
+/// unspecified address, and IPv6 from `::` or a link-local address (all IPv6
+/// when the gateway has no IPv6 prefix).
+fn is_link_noise(packet: &[u8], ipv6_enabled: bool) -> bool {
     match packet.first().map(|b| b >> 4) {
-        Some(6) => true,
+        Some(6) if !ipv6_enabled => true,
+        Some(6) => packet
+            .get(8..24)
+            .is_some_and(|src| src == [0u8; 16] || (src[0] == 0xfe && src[1] & 0xc0 == 0x80)),
         Some(4) => packet.get(12..16).is_some_and(|src| src == [0, 0, 0, 0]),
         _ => false,
     }
@@ -1481,11 +1493,11 @@ mod idle_tests {
         let mut v4 = vec![0u8; 20];
         v4[0] = 0x45;
         v4[12..16].copy_from_slice(&[10, 100, 0, 4]);
-        assert!(!super::is_link_noise(&v4));
+        assert!(!super::is_link_noise(&v4, false));
         v4[12..16].copy_from_slice(&[0, 0, 0, 0]);
-        assert!(super::is_link_noise(&v4));
-        assert!(super::is_link_noise(&[0x60, 0, 0, 0]));
-        assert!(!super::is_link_noise(&[]));
+        assert!(super::is_link_noise(&v4, false));
+        assert!(super::is_link_noise(&[0x60, 0, 0, 0], false));
+        assert!(!super::is_link_noise(&[], false));
     }
 
     use super::*;

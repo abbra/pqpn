@@ -263,5 +263,5 @@ nft list table inet pqpn_ci                             # counters on the drop r
   the IPA zone even though it can only connect to four hosts. `--netns` needs
   unprivileged user namespaces, which many container runtimes disable by
   default; container executors need `pqpn`, the key, and `/dev/net/tun` inside
-  the container. IPv4 only. A 4-hour lease also caps Kerberos use on the
+  the container. IPv4 only (the example sets no `ipv6_subnet`). A 4-hour lease also caps Kerberos use on the
   runner.
