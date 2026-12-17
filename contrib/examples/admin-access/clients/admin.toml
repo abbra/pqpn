@@ -1,0 +1,16 @@
+# ~/.config/pqpn/admin.toml: admin workstation (no TPM, no host keytab) -> admin gateway.
+# Rootless: `pqpn connect admin -- <cmd>` runs <cmd> in a private network namespace.
+# `pqpn connect admin --proxy` starts the SOCKS5/CONNECT proxy instead.
+server = "admin-vpn.ipa.test:443"
+sni = "admin-vpn.ipa.test"
+server_peer_id = "<GATEWAY_PEER_ID>"      # `pqpn peer-id --identity /etc/pqpn/identity.json` on the gateway
+ca_cert = "/etc/ipa/ca.crt"               # copy it to the workstation; or drop this line for a public CA cert
+
+# Relative to this file. Sealed to `pqpn-bastion` (see ../ipa/setup.sh).
+identity = "admin/identity.json.sealed"
+
+# Optional: answer the security key's PIN from a file instead of a prompt. Keep
+# it on tmpfs, since the PIN is half of the second factor; the key still needs a touch.
+# kuipa_passkey_pin_file = "/run/user/1000/fido.pin"
+
+netns = true
