@@ -809,6 +809,7 @@ dependencies = [
  "clap_complete",
  "http",
  "libc",
+ "pqpn-client",
  "pqpn-crypto",
  "pqpn-proto",
  "pqpn-transport",
