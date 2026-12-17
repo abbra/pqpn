@@ -120,4 +120,19 @@ done
 ! adb shell dumpsys activity services "$PKG" | grep -q PqpnVpnService || fail "service still alive 10 s after Disconnect mid-handshake"
 adb shell iptables -D OUTPUT -d 10.0.2.2 -j DROP
 log "disconnect cancelled a stuck handshake"
+
+# Split tunnel: only Chrome goes through the VPN.
+tap 'Split tunnel'
+tap 'Only selected apps'
+tap 'Chrome'
+shot 9-split-tunnel
+tap 'Done'
+tap 'Connect'
+wait_for 'Connected \(.*\)' 60 >/dev/null
+uid=$(adb shell pm list packages -U com.android.chrome | grep -o 'uid:[0-9]*' | cut -d: -f2)
+uids=$(adb shell dumpsys connectivity | grep -io 'uids[^ ]*: *<[^>]*>' | grep -m1 -F "$uid" || true)
+log "chrome uid $uid; vpn uids: $uids"
+[[ "$uids" == *"$uid"* && "$uids" != *"0-99999"* ]] || fail "VPN is not limited to Chrome"
+tap 'Disconnect'
+wait_for 'Not connected' 15 >/dev/null
 log "PASS"
