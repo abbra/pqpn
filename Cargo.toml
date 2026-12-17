@@ -6,6 +6,7 @@ members = [
     "crates/pqpn-client",
     "crates/pqpn-tun",
     "crates/pqpn-cli",
+    "crates/pqpn-android",
     "shims/ring",
 ]
 resolver = "3"
@@ -60,3 +61,13 @@ incompatible_msrv = "deny"
 # enters Cargo.lock or vendor tarballs.
 [patch.crates-io]
 ring = { path = "shims/ring" }
+
+# Size- and battery-oriented build of the Android library
+# (contrib/ci/android-build.sh).
+[profile.android]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

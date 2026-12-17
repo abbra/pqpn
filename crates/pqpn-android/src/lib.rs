@@ -1,0 +1,300 @@
+//! Android VPN engine for PQPN.
+//!
+//! `UniFFI` generates the Kotlin side. A `VpnService` drives the [`Vpn`]
+//! object in three calls from a background thread (they block):
+//!
+//! 1. [`Vpn::connect`]: handshake with the gateway, returns the [`RouteInfo`]
+//!    to build the `VpnService.Builder` from;
+//! 2. [`Vpn::run`]: hand over the fd from `Builder.establish()`;
+//! 3. [`Vpn::stop`].
+//!
+//! The Kotlin [`Host`] implementation must call `VpnService.protect(fd)` in
+//! [`Host::protect`], otherwise the tunnel's own socket would loop into the
+//! VPN.
+
+mod engine;
+
+use std::fmt;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use engine::{Connected, Engine, Idle, Running};
+
+uniffi::setup_scaffolding!();
+
+/// Callbacks into the app.
+#[uniffi::export(with_foreign)]
+pub trait Host: Send + Sync {
+    /// Exclude `fd` from the VPN (`VpnService.protect`). Returning `false`
+    /// aborts the connection attempt.
+    fn protect(&self, fd: i32) -> bool;
+
+    /// The session changed state without the app asking for it.
+    fn on_state(&self, state: State, detail: String);
+}
+
+/// Asynchronous state change reported through [`Host::on_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum State {
+    /// The tunnel is gone; the app should reconnect or stop.
+    Disconnected,
+}
+
+/// One gateway to try.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Gateway {
+    /// `host:port`.
+    pub addr: String,
+    /// TLS server name.
+    pub sni: String,
+}
+
+/// Everything needed to connect, usually derived from an invite.
+#[derive(Clone, uniffi::Record)]
+pub struct Profile {
+    /// Gateways, tried in order.
+    pub gateways: Vec<Gateway>,
+    /// Hex `PeerId` of the gateway.
+    pub server_peer_id: String,
+    /// Cipher-suite wire id (1 = ML-KEM-768 / ML-DSA-65).
+    pub suite: u8,
+    /// PEM CA bundle for the gateway certificate; `None` uses system roots.
+    pub ca_pem: Option<Vec<u8>>,
+    /// Identity file bytes (`identity.json` or PKCS#8 PEM), unwrapped by the
+    /// app from its Keystore only for this call.
+    pub identity: Vec<u8>,
+    /// DER ML-DSA client certificate chain, empty for bare-key identities.
+    pub client_cert_chain: Vec<Vec<u8>>,
+    /// Parallel data connections, at least 1.
+    pub shards: u8,
+    /// Seconds between keepalive probes; larger saves battery.
+    pub probe_interval_secs: u32,
+    /// Seconds of silence after which the tunnel is dropped; at least twice
+    /// `probe_interval_secs`.
+    pub dead_after_secs: u32,
+}
+
+impl fmt::Debug for Profile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Profile")
+            .field("gateways", &self.gateways)
+            .field("identity", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Interface configuration pushed by the gateway.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RouteInfo {
+    /// Virtual IPv4 address.
+    pub assigned_ipv4: Option<String>,
+    /// Virtual IPv6 address.
+    pub assigned_ipv6: Option<String>,
+    /// CIDRs to route into the tunnel.
+    pub routes: Vec<String>,
+    /// DNS resolvers.
+    pub dns_servers: Vec<String>,
+    /// Tunnel MTU.
+    pub mtu: u32,
+}
+
+/// Packet counters since [`Vpn::run`], from the TUN fd's point of view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct Stats {
+    /// Bytes written to the TUN fd (received from the gateway).
+    pub rx_bytes: u64,
+    /// Bytes read from the TUN fd (sent to the gateway).
+    pub tx_bytes: u64,
+    /// Packets received.
+    pub rx_packets: u64,
+    /// Packets sent.
+    pub tx_packets: u64,
+}
+
+/// Failure reported to the app.
+#[derive(Debug, uniffi::Error)]
+#[uniffi(flat_error)]
+pub enum VpnError {
+    /// The profile is malformed.
+    InvalidProfile(String),
+    /// The stored identity could not be loaded.
+    Identity(String),
+    /// No gateway could be reached or authenticated.
+    Connect(String),
+    /// The TUN fd could not be used.
+    Tun(String),
+    /// The call does not fit the current lifecycle state.
+    State(String),
+}
+
+impl fmt::Display for VpnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidProfile(m) => write!(f, "invalid profile: {m}"),
+            Self::Identity(m) => write!(f, "identity: {m}"),
+            Self::Connect(m) => write!(f, "connect: {m}"),
+            Self::Tun(m) => write!(f, "tun: {m}"),
+            Self::State(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl std::error::Error for VpnError {}
+
+/// The engine's runtime lifecycle, as seen across the FFI boundary where the
+/// typestate must live in a value.
+enum Slot {
+    Idle,
+    /// A blocking call owns the engine; `stop` ends up here only to flag it.
+    Busy,
+    Connected(Engine<Connected>),
+    Running(Engine<Running>),
+}
+
+/// A VPN session.
+#[derive(uniffi::Object)]
+pub struct Vpn {
+    host: Arc<dyn Host>,
+    slot: Mutex<Slot>,
+}
+
+impl Vpn {
+    fn slot(&self) -> MutexGuard<'_, Slot> {
+        self.slot.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Take the slot, leaving `Busy` while a blocking call runs unlocked.
+    fn take(&self, want: &str, ok: impl FnOnce(&Slot) -> bool) -> Result<Slot, VpnError> {
+        let mut slot = self.slot();
+        if !ok(&slot) {
+            return Err(VpnError::State(format!("not {want}")));
+        }
+        Ok(std::mem::replace(&mut *slot, Slot::Busy))
+    }
+}
+
+#[uniffi::export]
+impl Vpn {
+    /// A new, idle session reporting to `host`.
+    #[uniffi::constructor]
+    pub fn new(host: Arc<dyn Host>) -> Arc<Self> {
+        Arc::new(Self {
+            host,
+            slot: Mutex::new(Slot::Idle),
+        })
+    }
+
+    /// Connect to the gateway (blocks, at most 30 s) and return the interface
+    /// configuration. Only valid when idle.
+    ///
+    /// # Errors
+    ///
+    /// [`VpnError::State`] unless idle, otherwise as the engine's connect.
+    pub fn connect(&self, profile: Profile) -> Result<RouteInfo, VpnError> {
+        self.take("idle", |s| matches!(s, Slot::Idle))?;
+        let result = Engine::<Idle>::new(Arc::clone(&self.host))
+            .map_err(|e| VpnError::Connect(e.to_string()))
+            .and_then(|e| e.connect(profile));
+        let mut slot = self.slot();
+        match result {
+            Ok(engine) => {
+                let route = engine.route();
+                *slot = Slot::Connected(engine);
+                Ok(route)
+            }
+            Err(e) => {
+                *slot = Slot::Idle;
+                Err(e)
+            }
+        }
+    }
+
+    /// Start forwarding packets over `tun_fd`, the fd from
+    /// `VpnService.Builder.establish()`. Ownership of the fd moves here (pass
+    /// `ParcelFileDescriptor.detachFd()`, or a `dup` to keep the interface
+    /// across reconnects). Only valid after [`Vpn::connect`]; on failure the
+    /// fd is closed and the session is idle again.
+    ///
+    /// # Errors
+    ///
+    /// [`VpnError::State`] unless connected; [`VpnError::Tun`] if the fd is
+    /// negative or cannot be used.
+    pub fn run(&self, tun_fd: i32) -> Result<(), VpnError> {
+        if tun_fd < 0 {
+            return Err(VpnError::Tun("negative fd".into()));
+        }
+        // SAFETY: the caller transfers ownership of an open fd (documented
+        // contract of this call); nothing else closes it. Owned before the
+        // state check so every error path closes it.
+        #[allow(unsafe_code)]
+        let tun = unsafe { OwnedFd::from_raw_fd(tun_fd) };
+        let Slot::Connected(engine) =
+            self.take("connected", |s| matches!(s, Slot::Connected(_)))?
+        else {
+            unreachable!("take checked the variant")
+        };
+        let result = engine.run(tun);
+        let mut slot = self.slot();
+        match result {
+            Ok(engine) => {
+                *slot = Slot::Running(engine);
+                Ok(())
+            }
+            Err(e) => {
+                *slot = Slot::Idle;
+                Err(e)
+            }
+        }
+    }
+
+    /// Counters, or `None` unless running.
+    pub fn stats(&self) -> Option<Stats> {
+        match &*self.slot() {
+            Slot::Running(e) => Some(e.stats()),
+            _ => None,
+        }
+    }
+
+    /// Tear the session down and return to idle. Safe in any state; while a
+    /// `connect` is in flight it only takes effect once that call returns
+    /// (at most 30 s).
+    pub fn stop(&self) {
+        let old = {
+            let mut slot = self.slot();
+            match &*slot {
+                Slot::Busy => return,
+                _ => std::mem::replace(&mut *slot, Slot::Idle),
+            }
+        };
+        if let Slot::Running(e) = old {
+            e.stop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::os::fd::IntoRawFd;
+
+    use super::*;
+
+    struct NoHost;
+    impl Host for NoHost {
+        fn protect(&self, _: i32) -> bool {
+            true
+        }
+        fn on_state(&self, _: State, _: String) {}
+    }
+
+    #[test]
+    fn run_closes_the_fd_when_not_connected() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let err = Vpn::new(Arc::new(NoHost))
+            .run(reader.into_raw_fd())
+            .unwrap_err();
+        assert!(matches!(err, VpnError::State(_)));
+        // The read end is gone, so writing fails instead of buffering.
+        assert!(writer.write_all(b"x").is_err());
+    }
+}

@@ -1,0 +1,486 @@
+//! Platform-neutral engine behind the FFI object. The lifecycle is a sealed
+//! typestate, like `Session` in `pqpn-client`:
+//!
+//! ```text
+//! Engine<Idle> --connect--> Engine<Connected> --run(tun fd)--> Engine<Running>
+//! ```
+//!
+//! The split exists because Android only hands out the TUN fd
+//! (`VpnService.Builder.establish`) after the app knows the gateway's route
+//! configuration, which only the handshake yields.
+
+use std::fs::File;
+use std::future::Future;
+use std::io::{self, Read, Write};
+use std::net::IpAddr;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
+
+use pqpn_client::{BoxError, IdentitySource, SessionParams, open_session};
+use pqpn_crypto::{CipherSuite, IdentityKeyPair, PeerId};
+use pqpn_proto::RouteConfig;
+use pqpn_transport::{Error, H2Connection, Liveness, PacketDevice, Result, SocketHook, TunnelMux};
+use tokio::io::unix::AsyncFd;
+use tokio::runtime::{Builder, Runtime};
+use tokio::task::JoinHandle;
+
+use crate::{Host, Profile, RouteInfo, State, Stats, VpnError};
+
+/// Bound on the whole connect (all gateways, handshake, shards).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+mod private {
+    pub trait Sealed {}
+}
+
+/// Lifecycle state of an [`Engine`]; sealed.
+pub trait EngineState: private::Sealed {}
+
+/// Nothing connected.
+pub struct Idle;
+/// Handshake done; waiting for the TUN fd.
+pub struct Connected {
+    mux: TunnelMux,
+    route: RouteConfig,
+}
+/// Packets flowing between the TUN fd and the gateway.
+pub struct Running {
+    counters: Arc<Counters>,
+    supervisor: JoinHandle<()>,
+}
+
+impl private::Sealed for Idle {}
+impl private::Sealed for Connected {}
+impl private::Sealed for Running {}
+impl EngineState for Idle {}
+impl EngineState for Connected {}
+impl EngineState for Running {}
+
+/// One VPN session. Owns a small tokio runtime so a phone pays for two
+/// worker threads, not one per core.
+pub struct Engine<S: EngineState> {
+    rt: Runtime,
+    host: Arc<dyn Host>,
+    state: S,
+}
+
+#[derive(Default)]
+struct Counters {
+    rx_bytes: AtomicU64,
+    tx_bytes: AtomicU64,
+    rx_packets: AtomicU64,
+    tx_packets: AtomicU64,
+}
+
+/// Async packet I/O over the `VpnService` TUN fd: one read or write per IP
+/// packet.
+struct FdDevice {
+    fd: AsyncFd<File>,
+}
+
+impl FdDevice {
+    /// Switch `fd` to non-blocking mode (`establish()` hands out a blocking
+    /// one) and register it with the reactor. Needs a runtime context.
+    fn new(fd: OwnedFd) -> io::Result<Self> {
+        let raw = fd.as_raw_fd();
+        // SAFETY: `raw` is a valid open fd owned by `fd` for the whole block;
+        // F_GETFL/F_SETFL take and return plain ints.
+        #[allow(unsafe_code)]
+        unsafe {
+            let flags = libc::fcntl(raw, libc::F_GETFL);
+            if flags < 0 || libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        // `AsyncFd::register` needs a newer tokio than the workspace's `1`;
+        // a `File` built from an `OwnedFd` is I/O-safe.
+        #[allow(deprecated)]
+        let fd = AsyncFd::new(File::from(fd))?;
+        Ok(Self { fd })
+    }
+}
+
+impl PacketDevice for FdDevice {
+    async fn read_packet(&self, buf: &mut [u8]) -> Result<usize> {
+        loop {
+            let mut guard = self.fd.readable().await.map_err(Error::from)?;
+            if let Ok(res) = guard.try_io(|fd| fd.get_ref().read(buf)) {
+                return res.map_err(Error::from);
+            }
+        }
+    }
+
+    fn try_read_packet(&self, buf: &mut [u8]) -> Option<Result<usize>> {
+        match self.fd.get_ref().read(buf) {
+            Ok(n) => Some(Ok(n)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+            Err(e) => Some(Err(Error::from(e))),
+        }
+    }
+
+    async fn write_packet(&self, packet: &[u8]) -> Result<()> {
+        loop {
+            let mut guard = self.fd.writable().await.map_err(Error::from)?;
+            if let Ok(res) = guard.try_io(|fd| fd.get_ref().write(packet)) {
+                return res.map(drop).map_err(Error::from);
+            }
+        }
+    }
+}
+
+/// Counts packets crossing the TUN fd. `tx` is device → gateway.
+struct Counted {
+    inner: FdDevice,
+    counters: Arc<Counters>,
+}
+
+impl Counted {
+    fn tx(&self, n: usize) {
+        self.counters.tx_bytes.fetch_add(n as u64, Relaxed);
+        self.counters.tx_packets.fetch_add(1, Relaxed);
+    }
+}
+
+impl PacketDevice for Counted {
+    async fn read_packet(&self, buf: &mut [u8]) -> Result<usize> {
+        let n = self.inner.read_packet(buf).await?;
+        self.tx(n);
+        Ok(n)
+    }
+
+    fn try_read_packet(&self, buf: &mut [u8]) -> Option<Result<usize>> {
+        let res = self.inner.try_read_packet(buf);
+        if let Some(Ok(n)) = &res {
+            self.tx(*n);
+        }
+        res
+    }
+
+    async fn write_packet(&self, packet: &[u8]) -> Result<()> {
+        self.inner.write_packet(packet).await?;
+        self.counters
+            .rx_bytes
+            .fetch_add(packet.len() as u64, Relaxed);
+        self.counters.rx_packets.fetch_add(1, Relaxed);
+        Ok(())
+    }
+}
+
+/// The identity bytes from the profile, parsed when the gateway asks.
+struct StoredIdentity(Vec<u8>);
+
+impl IdentitySource for StoredIdentity {
+    fn identity(
+        &self,
+        _: &H2Connection,
+    ) -> impl Future<Output = std::result::Result<IdentityKeyPair, BoxError>> + Send {
+        std::future::ready(IdentityKeyPair::from_key_bytes(&self.0).map_err(Into::into))
+    }
+}
+
+fn session_params(
+    p: Profile,
+    host: &Arc<dyn Host>,
+) -> std::result::Result<SessionParams, VpnError> {
+    let bad =
+        |what: &str, e: &dyn std::fmt::Display| VpnError::InvalidProfile(format!("{what}: {e}"));
+    if p.gateways.is_empty() {
+        return Err(VpnError::InvalidProfile("no gateways".into()));
+    }
+    if p.shards == 0 {
+        return Err(VpnError::InvalidProfile("shards must be at least 1".into()));
+    }
+    let hook_host = Arc::clone(host);
+    Ok(SessionParams {
+        gateways: p.gateways.into_iter().map(|g| (g.addr, g.sni)).collect(),
+        server_peer_id: p
+            .server_peer_id
+            .parse::<PeerId>()
+            .map_err(|e| bad("server_peer_id", &e))?,
+        suite: CipherSuite::from_id(p.suite).map_err(|e| bad("suite", &e))?,
+        ca_pem: p.ca_pem,
+        client_cert_chain: p.client_cert_chain,
+        shards: p.shards,
+        socket_hook: Some(SocketHook::new(move |sock| {
+            if hook_host.protect(sock.as_raw_fd()) {
+                Ok(())
+            } else {
+                Err(io::Error::other("VpnService.protect refused the socket"))
+            }
+        })),
+        liveness: Liveness::new(
+            Duration::from_secs(p.probe_interval_secs.into()),
+            Duration::from_secs(p.dead_after_secs.into()),
+        )
+        .map_err(|e| bad("liveness", &e))?,
+    })
+}
+
+impl Engine<Idle> {
+    /// Create the runtime.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the runtime cannot start.
+    pub fn new(host: Arc<dyn Host>) -> io::Result<Self> {
+        let rt = Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("pqpn")
+            .enable_all()
+            .build()?;
+        Ok(Self {
+            rt,
+            host,
+            state: Idle,
+        })
+    }
+
+    /// Connect, authenticate and learn the route configuration. Blocks.
+    ///
+    /// # Errors
+    ///
+    /// [`VpnError::InvalidProfile`], [`VpnError::Identity`] or
+    /// [`VpnError::Connect`].
+    pub fn connect(self, profile: Profile) -> std::result::Result<Engine<Connected>, VpnError> {
+        let identity = StoredIdentity(profile.identity.clone());
+        let params = session_params(profile, &self.host)?;
+        let est = self
+            .rt
+            .block_on(tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                open_session(&params, &identity),
+            ))
+            .map_err(|_| VpnError::Connect("timed out".into()))?
+            .map_err(|e| match e {
+                pqpn_client::Error::Identity(e) => VpnError::Identity(e.to_string()),
+                pqpn_client::Error::Transport(e) => VpnError::Connect(e.to_string()),
+            })?
+            .into_state();
+        Ok(Engine {
+            rt: self.rt,
+            host: self.host,
+            state: Connected {
+                mux: est.mux,
+                route: est.route,
+            },
+        })
+    }
+}
+
+impl Engine<Connected> {
+    /// Route configuration to build the `VpnService` interface from.
+    #[must_use]
+    pub fn route(&self) -> RouteInfo {
+        let r = &self.state.route;
+        let ip = |a: Option<IpAddr>| a.map(|a| a.to_string());
+        RouteInfo {
+            assigned_ipv4: ip(r.assigned_ipv4.map(Into::into)),
+            assigned_ipv6: ip(r.assigned_ipv6.map(Into::into)),
+            routes: r.routes.iter().map(ToString::to_string).collect(),
+            dns_servers: r.dns_servers.iter().map(ToString::to_string).collect(),
+            mtu: r.mtu.into(),
+        }
+    }
+
+    /// Start moving packets between `tun` (non-blocking) and the gateway.
+    /// A lost tunnel is reported once through [`Host::on_state`].
+    ///
+    /// # Errors
+    ///
+    /// [`VpnError::Tun`] if the fd cannot be registered, or the packet
+    /// receiver was already taken.
+    pub fn run(self, tun: OwnedFd) -> std::result::Result<Engine<Running>, VpnError> {
+        let Self { rt, host, state } = self;
+        let counters = Arc::new(Counters::default());
+        let mux = state.mux;
+        let bridge = rt.block_on(async {
+            let device = Counted {
+                inner: FdDevice::new(tun)?,
+                counters: Arc::clone(&counters),
+            };
+            mux.bridge_packet_device(Arc::new(device))
+                .await
+                .map_err(io::Error::other)
+        });
+        let mut bridge = bridge.map_err(|e| VpnError::Tun(e.to_string()))?;
+        let supervisor = rt.spawn({
+            let (mux, host) = (mux.clone(), Arc::clone(&host));
+            async move {
+                let why = tokio::select! {
+                    () = mux.closed() => "gateway connection lost",
+                    _ = &mut bridge => "tun device closed",
+                };
+                bridge.abort();
+                host.on_state(State::Disconnected, why.into());
+            }
+        });
+        Ok(Engine {
+            rt,
+            host,
+            state: Running {
+                counters,
+                supervisor,
+            },
+        })
+    }
+}
+
+impl Engine<Running> {
+    /// Traffic counters since `run`.
+    #[must_use]
+    pub fn stats(&self) -> Stats {
+        let c = &self.state.counters;
+        Stats {
+            rx_bytes: c.rx_bytes.load(Relaxed),
+            tx_bytes: c.tx_bytes.load(Relaxed),
+            rx_packets: c.rx_packets.load(Relaxed),
+            tx_packets: c.tx_packets.load(Relaxed),
+        }
+    }
+
+    /// Tear everything down. The supervisor is aborted first, so a
+    /// deliberate stop is not reported as a lost connection; dropping the
+    /// runtime then closes the tunnel and the TUN fd. The other states need
+    /// no method: dropping them does the same.
+    pub fn stop(self) {
+        self.state.supervisor.abort();
+        self.rt.shutdown_timeout(Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixDatagram;
+    use std::sync::Mutex;
+
+    use pqpn_crypto::KemKeyPair;
+    use pqpn_transport::{Gateway, PeerAllowlist, Tunnel};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<(State, String)>>);
+
+    impl Host for Recorder {
+        fn protect(&self, _: i32) -> bool {
+            true
+        }
+        fn on_state(&self, state: State, detail: String) {
+            self.0.lock().unwrap().push((state, detail));
+        }
+    }
+
+    fn profile() -> Profile {
+        Profile {
+            gateways: vec![crate::Gateway {
+                addr: "127.0.0.1:1".into(),
+                sni: "gw.test".into(),
+            }],
+            server_peer_id: "00".repeat(32),
+            suite: 1,
+            ca_pem: None,
+            identity: Vec::new(),
+            client_cert_chain: Vec::new(),
+            shards: 1,
+            probe_interval_secs: 30,
+            dead_after_secs: 90,
+        }
+    }
+
+    #[test]
+    fn invalid_profiles_are_rejected_before_any_network_use() {
+        let host: Arc<dyn Host> = Arc::new(Recorder::default());
+        for (name, edit) in [
+            (
+                "no gateways",
+                Box::new(|p: &mut Profile| p.gateways.clear()) as Box<dyn Fn(&mut Profile)>,
+            ),
+            ("zero shards", Box::new(|p| p.shards = 0)),
+            ("bad peer id", Box::new(|p| p.server_peer_id = "zz".into())),
+            ("bad suite", Box::new(|p| p.suite = 200)),
+            ("short window", Box::new(|p| p.dead_after_secs = 10)),
+        ] {
+            let mut p = profile();
+            edit(&mut p);
+            assert!(
+                matches!(session_params(p, &host), Err(VpnError::InvalidProfile(_))),
+                "{name}"
+            );
+        }
+        assert!(session_params(profile(), &host).is_ok());
+    }
+
+    #[test]
+    fn running_engine_counts_tun_traffic_and_reports_a_lost_gateway() {
+        let host = Arc::new(Recorder::default());
+        let rt = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let server_identity = IdentityKeyPair::generate(suite.sig()).unwrap();
+        let server_kem = KemKeyPair::generate(suite.kem()).unwrap();
+        let client_identity = IdentityKeyPair::generate(suite.sig()).unwrap();
+        let gw_peer_id = server_identity.peer_id();
+        let gateway = Arc::new(Gateway::new(
+            server_identity,
+            server_kem,
+            PeerAllowlist::AllowAny,
+        ));
+        let (c_io, s_io) = tokio::io::duplex(65_536);
+        let gw_task = rt.spawn(Arc::clone(&gateway).serve_h2_io(s_io));
+        let mut mux = rt.block_on(async {
+            Tunnel::new()
+                .connect_over_io(c_io, "gw.test")
+                .await
+                .unwrap()
+                .handshake(suite, &client_identity, gw_peer_id)
+                .await
+                .unwrap()
+                .into_multiplexed()
+        });
+        let route = rt.block_on(mux.wait_route_config()).unwrap();
+
+        let engine = Engine {
+            rt,
+            host: host.clone() as Arc<dyn Host>,
+            state: Connected { mux, route },
+        };
+        let info = engine.route();
+        assert!(info.assigned_ipv4.is_some());
+
+        let (tun, app) = UnixDatagram::pair().unwrap();
+        tun.set_nonblocking(true).unwrap();
+        let engine = engine
+            .run(tun.as_fd().try_clone_to_owned().unwrap())
+            .unwrap();
+        let mut pkt = vec![0u8; 28];
+        pkt[0] = 0x45;
+        pkt[3] = 28;
+        app.send(&pkt).unwrap();
+        wait_until(|| engine.stats().tx_packets == 1);
+        assert_eq!(engine.stats().tx_bytes, 28);
+
+        // A deliberate stop reports nothing; a dead gateway reports once.
+        gw_task.abort();
+        wait_until(|| !host.0.lock().unwrap().is_empty());
+        assert_eq!(host.0.lock().unwrap().len(), 1);
+        assert_eq!(host.0.lock().unwrap()[0].0, State::Disconnected);
+        engine.stop();
+        assert_eq!(host.0.lock().unwrap().len(), 1);
+    }
+
+    fn wait_until(mut cond: impl FnMut() -> bool) {
+        for _ in 0..250 {
+            if cond() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("condition not reached in 5 s");
+    }
+}
