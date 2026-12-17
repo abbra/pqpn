@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -197,6 +198,22 @@ class PqpnVpnService : VpnService() {
             if (parts.size == 2 && len != null) addRoute(parts[0], len) else android.util.Log.w("pqpn", "ignoring malformed route: $cidr")
         }
         r.dnsServers.forEach { addDnsServer(it) }
+        val split = SplitStore(this@PqpnVpnService)
+        // "Only" with nothing selected tunnels nothing (just this app) rather than everything.
+        val apps = split.packages.ifEmpty { setOf(packageName) }
+        when (split.mode) {
+            SplitMode.ALL -> {}
+            SplitMode.ONLY -> apps.forEach { addPackage(it, allowed = true) }
+            SplitMode.EXCEPT -> split.packages.forEach { addPackage(it, allowed = false) }
+        }
+    }
+
+    /** An app uninstalled since it was selected is skipped. */
+    private fun Builder.addPackage(pkg: String, allowed: Boolean) {
+        try {
+            if (allowed) addAllowedApplication(pkg) else addDisallowedApplication(pkg)
+        } catch (_: PackageManager.NameNotFoundException) {
+        }
     }
 
     private fun stopEngine() {
