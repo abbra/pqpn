@@ -31,12 +31,15 @@ sleep 1
 invite=$("$pqpn" invite --config "$tmp/srv/server.toml" --server "10.0.2.2:$PORT" \
     --ca-cert "$tmp/srv/cert.pem" --name emulator 2>/dev/null | head -1)
 
+rm -rf target/emulator-artifacts
 rc=0
 "$PODMAN" run --rm --network host --device /dev/kvm --security-opt label=disable \
     -v "$PWD:/src" -e "INVITE=$invite" -e ANDROID_ADB_SERVER_PORT=15037 "$IMAGE" /src/contrib/android/emulator-test.sh || rc=$?
 
 echo "--- gateway log"
 cat "$tmp/gateway.log"
+cp "$tmp/gateway.log" target/emulator-artifacts/gateway.log
+echo "artifacts: target/emulator-artifacts"
 grep -q "device joined with an invite" "$tmp/gateway.log" || { echo "gateway never saw the join"; rc=1; }
 grep -q "client disconnected" "$tmp/gateway.log" || { echo "gateway never saw the disconnect"; rc=1; }
 grep -q "client authenticated" "$tmp/gateway.log" || { echo "gateway never authenticated the device"; rc=1; }

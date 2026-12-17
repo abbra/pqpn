@@ -13,6 +13,12 @@ PKG=li.vda.pqpn
 adb get-state >/dev/null 2>&1 || emulator -avd pqpn -no-window -no-audio -no-snapshot -no-boot-anim -no-metrics \
     -gpu swiftshader_indirect -accel on >/tmp/emulator.log 2>&1 &
 
+OUT=/src/target/emulator-artifacts
+mkdir -p "$OUT"
+shot() { adb exec-out screencap -p >"$OUT/$1.png" 2>/dev/null || true; }
+# Whatever the outcome, keep the app's logcat and the final screen.
+trap 'shot final; adb logcat -d >"$OUT/logcat.txt" 2>&1 || true' EXIT
+
 log() { echo "[emu-test] $*" >&2; }
 fail() { log "FAIL: $*"; adb exec-out cat /sdcard/ui.xml | head -c 3000 >&2 || true; adb logcat -d -t 200 | grep -iE "pqpn|AndroidRuntime|VpnService" | tail -40 >&2 || true; exit 1; }
 
@@ -23,6 +29,7 @@ for _ in $(seq 120); do
 done
 sleep 10
 adb shell input keyevent 82  # dismiss the keyguard
+shot 1-booted
 log "booted"
 
 # Dump the UI and print the centre of the first node whose text matches the
@@ -50,7 +57,7 @@ wait_for() {
     fail "timed out waiting for '$1'"
 }
 
-tap() { xy=$(wait_for "$1" "${2:-30}"); adb shell input tap $xy; log "tapped $1"; }
+tap() { xy=$(wait_for "$1" "${2:-30}"); shot "tap-$1"; adb shell input tap $xy; log "tapped $1"; }
 
 adb uninstall "$PKG" >/dev/null 2>&1 || true  # start without a stored profile
 adb install -r "$APK" >/dev/null
@@ -58,16 +65,19 @@ adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
 adb shell am start -a android.intent.action.VIEW -d "'$INVITE'" "$PKG" >/dev/null
 tap 'Join'
 wait_for 'Not connected' 60 >/dev/null
+shot 3-joined
 log "joined"
 
 tap 'Connect'
 tap 'OK' 15  # system VPN consent dialog
 wait_for 'Connected \(.*\)' 60 >/dev/null
+shot 5-connected
 log "connected: $(adb shell dumpsys connectivity | grep -m1 -o 'VPN[^ ]* .*' || true)"
 
 # Stay up for more than one keepalive probe interval (30 s), then check it is still connected.
 sleep 40
 find_node 'Connected \(.*\)' >/dev/null || fail "tunnel dropped"
+shot 6-still-connected
 tap 'Disconnect'
 wait_for 'Not connected' 15 >/dev/null
 log "PASS"
