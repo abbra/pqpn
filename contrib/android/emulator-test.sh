@@ -90,4 +90,31 @@ for state in disable enable; do
 done
 tap 'Disconnect'
 wait_for 'Not connected' 15 >/dev/null
+
+# Quick Settings tile: toggle through the tile service (consent is already granted).
+TILE=$PKG/$PKG.PqpnTileService
+adb shell cmd statusbar add-tile "$TILE" >/dev/null || true
+adb shell cmd statusbar click-tile "$TILE"
+wait_for 'Connected \(.*\)' 60 >/dev/null
+shot 8-tile-connected
+adb shell cmd statusbar click-tile "$TILE"
+wait_for 'Not connected' 15 >/dev/null
+log "tile toggled the VPN"
+
+# Disconnect while the handshake hangs must stop the service now, not after
+# the 30 s connect timeout: drop traffic to the gateway, connect, disconnect.
+adb root >/dev/null; adb wait-for-device
+adb shell iptables -I OUTPUT -d 10.0.2.2 -j DROP
+tap 'Connect'
+wait_for 'Connecting\.\.\.' 15 >/dev/null
+sleep 3
+tap 'Disconnect'
+wait_for 'Not connected' 5 >/dev/null
+for _ in $(seq 10); do
+    adb shell dumpsys activity services "$PKG" | grep -q PqpnVpnService || break
+    sleep 1
+done
+! adb shell dumpsys activity services "$PKG" | grep -q PqpnVpnService || fail "service still alive 10 s after Disconnect mid-handshake"
+adb shell iptables -D OUTPUT -d 10.0.2.2 -j DROP
+log "disconnect cancelled a stuck handshake"
 log "PASS"
