@@ -278,6 +278,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcp_data_sent_right_after_open_is_not_lost() {
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let server_identity = IdentityKeyPair::generate(suite.sig()).expect("server id");
+        let server_kem = KemKeyPair::generate(suite.kem()).expect("server kem");
+        let client_identity = IdentityKeyPair::generate(suite.sig()).expect("client id");
+        let gw_peer_id = server_identity.peer_id();
+        let gateway = Arc::new(Gateway::with_config(
+            server_identity,
+            server_kem,
+            PeerAllowlist::AllowAny,
+            GatewayConfig {
+                acl: DestinationAcl::allow_all(),
+                ..GatewayConfig::default()
+            },
+        ));
+        let (c_stream, s_stream) = tokio::io::duplex(65_536);
+        let gw_task = tokio::spawn({
+            let gw = Arc::clone(&gateway);
+            async move { gw.serve_h2_io(s_stream).await }
+        });
+        let mux = Tunnel::new()
+            .connect_over_io(c_stream, "gw.test")
+            .await
+            .expect("h2")
+            .handshake(suite, &client_identity, gw_peer_id)
+            .await
+            .expect("hs")
+            .into_multiplexed();
+
+        // Client-speaks-first target: it never sends a banner.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4];
+            s.read_exact(&mut buf).await.expect("request");
+            s.write_all(&buf).await.expect("reply");
+        });
+
+        // Data goes out immediately after the open, before the gateway has dialed.
+        let (sid, mut rx) = mux.open_tcp_stream(&addr.to_string()).await.expect("open");
+        mux.send_tcp_data(sid, b"ping".to_vec())
+            .await
+            .expect("send");
+
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("reply before timeout")
+            .expect("stream open");
+        assert_eq!(reply, b"ping");
+
+        server.await.expect("server");
+        gw_task.abort();
+    }
+
+    #[tokio::test]
     async fn gateway_default_acl_blocks_loopback_and_split_tunnel_bypasses() {
         let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
         let server_identity = IdentityKeyPair::generate(suite.sig()).expect("server id");
