@@ -2,6 +2,7 @@
 
 [Introduction](introduction.md)
 
+- [What pqpn is for](use-cases.md)
 - [Concepts](concepts.md)
 - [Quick start](quickstart.md)
 
