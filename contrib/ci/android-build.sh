@@ -5,9 +5,11 @@
 # the NDK, the Rust Android targets, cargo-ndk and per-ABI static OpenSSL.
 #
 # Usage:
-#   ./contrib/ci/android-build.sh [check|build|shell] [ABI ...]
+#   ./contrib/ci/android-build.sh [check|build|bindings|shell] [ABI ...]
 #     check  cargo check for every ABI (default; fast)
 #     build  size-optimised (profile.android) libpqpn_android.so per ABI into target/android/<abi>/
+#     bindings  Kotlin sources for the UniFFI API into target/android/bindings/
+#               (built once, for x86_64; ABI arguments are ignored)
 #     shell  interactive shell in the build container
 #   ABIs: arm64-v8a x86_64 (default: both; 32-bit ABIs are unsupported
 #   because native-ossl 0.4 assumes 64-bit C types)
@@ -40,6 +42,8 @@ if [[ "$mode" == shell ]]; then
     exec "${run[@]}" -it "$IMAGE" bash
 fi
 
+[[ "$mode" == bindings ]] && abis=(x86_64)
+
 # Inside the container: per ABI, point native-ossl-sys at that ABI's OpenSSL.
 inner='set -euo pipefail
 mode=$1; shift
@@ -47,11 +51,16 @@ for abi in "$@"; do
     export NATIVE_OSSL_OPENSSL_SOURCES=/opt/openssl/$abi
     case $mode in
         check) cargo ndk -t "$abi" check -p pqpn-android --lib --locked ;;
+        bindings) triple=x86_64-linux-android
+            cargo ndk -t "$abi" build -p pqpn-android --locked
+            uniffi-bindgen generate --language kotlin --no-format \
+                --library /target/${triple}/debug/libpqpn_android.so \
+                --out-dir /src/target/android/bindings ;;
         build) cargo ndk -t "$abi" -o /src/target/android build -p pqpn-android --profile android --locked ;;
     esac
 done'
 
 case "$mode" in
-    check | build) exec "${run[@]}" "$IMAGE" bash -c "$inner" _ "$mode" "${abis[@]}" ;;
-    *) echo "usage: $0 [check|build|shell] [ABI ...]" >&2; exit 2 ;;
+    check | build | bindings) exec "${run[@]}" "$IMAGE" bash -c "$inner" _ "$mode" "${abis[@]}" ;;
+    *) echo "usage: $0 [check|build|bindings|shell] [ABI ...]" >&2; exit 2 ;;
 esac

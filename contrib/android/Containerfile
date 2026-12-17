@@ -21,7 +21,8 @@ RUN apt-get update \
 # The toolchain inside the image is managed by the image's own rustup; the
 # host's Rust is never touched.
 RUN rustup target add aarch64-linux-android x86_64-linux-android \
- && cargo install --locked cargo-ndk
+ && cargo install --locked cargo-ndk \
+ && cargo install --locked uniffi --version 0.31.2 --features cli
 
 ENV ANDROID_NDK_HOME=/opt/android-ndk ANDROID_NDK_ROOT=/opt/android-ndk
 RUN curl -fsSL -o /tmp/ndk.zip \
