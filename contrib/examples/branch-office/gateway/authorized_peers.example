@@ -1,0 +1,7 @@
+# /etc/pqpn/authorized_peers: one branch router per line.
+#   <peer id>  routes=<LAN CIDR>   # label
+# Generate lines with:  pqpn authorize <ID> --name <label> --route <CIDR> --config /etc/pqpn/server.toml
+# The two IDs below are placeholders; replace them with `pqpn peer-id --identity ...` of each router.
+# CIDRs must not overlap each other, 10.20.0.0/24, or the 10.100.0.0/16 pool.
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  routes=192.168.60.0/24   # branch1-router
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  routes=192.168.61.0/24   # branch2-router

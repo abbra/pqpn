@@ -1,0 +1,25 @@
+# /etc/systemd/system/pqpn-branch.service
+[Unit]
+Description=PQPN tunnel and subnet router for the branch LAN
+After=network-online.target nftables.service
+Wants=network-online.target
+# Unattended: never give up retrying.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/pqpn connect --config /etc/pqpn/client.toml
+# pqpn exits when the tunnel drops (and pqpn0 with it); come back as soon as the
+# WAN link or the gateway does.
+Restart=always
+RestartSec=5
+Environment=RUST_LOG=info
+# Root is needed for pqpn0 (and the host keytab/TPM in the sealed variant), so
+# only restrict what the sealed variant does not need.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

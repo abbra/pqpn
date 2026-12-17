@@ -1,0 +1,14 @@
+# Variant of client.toml: identity key sealed to the router's TPM and host
+# keytab (the router must be an IPA-enrolled host). Needs a [kuipa] section on
+# the gateway, see the docs page.
+server = "vpn.ipa.test:443"
+sni = "vpn.ipa.test"
+server_peer_id = "<GATEWAY_PEER_ID>"
+ca_cert = "/etc/ipa/ca.crt"
+
+identity = "/etc/pqpn/identity.json.sealed"
+kuipa_host_keytab = "/etc/krb5.keytab"
+
+tun = true
+ifname = "pqpn0"
+shards = 4
