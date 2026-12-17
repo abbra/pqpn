@@ -1,0 +1,48 @@
+# /etc/pqpn/server.toml: dedicated PQPN gateway for external contractors.
+#
+# Contractors reach ONE project subnet (10.20.7.0/26) and nothing else. The
+# ACL below is gateway-wide, so this gateway serves contractors only; employees
+# use a different gateway (see ipa-cloud). Admission is per person: one
+# `authorized_peers` line per contractor, bound to their IPA principal.
+
+listen = "0.0.0.0:443"
+
+identity = "/etc/pqpn/identity.json"
+kem = "/etc/pqpn/kem.json"
+tls_cert = "/etc/pqpn/cert.pem"        # publicly trusted: contractor laptops have no IPA CA
+tls_key = "/etc/pqpn/key.pem"
+
+# Live-reloaded: add/remove contractors without a restart (see offboard.sh).
+allow_peers_file = "/etc/pqpn/authorized_peers"
+
+# Small pool, deliberately: it bounds how many contractors can be online.
+subnet = "10.99.0.0/24"
+mtu = 1400
+
+# Kernel interface towards the project network; needs CAP_NET_ADMIN plus
+# gateway-nft.conf and gateway-sysctl.conf from this directory.
+tun_ifname = "pqpn-gw0"
+
+# Only the project subnet is pushed (a hint to the client, not enforcement).
+push_routes = ["10.20.7.0/26"]
+# dns = ["10.20.7.2"]               # set if the project has its own resolver
+
+# Enforcement: deny everything, re-allow the project subnet. Also blocks
+# contractor-to-contractor traffic. Ports are filtered in gateway-nft.conf.
+deny_cidrs = ["0.0.0.0/0"]
+allow_cidrs = ["10.20.7.0/26"]
+
+[kuipa]
+ca_cert = "/etc/ipa/ca.crt"
+# Required: without a [kuipa] section that builds the relay, `principal=` in
+# authorized_peers is ignored. With it, an `authorized_peers` line WITHOUT
+# `principal=` is refused, so a mistyped line fails closed.
+require_fresh_unlock = true
+fresh_unlock_ttl_secs = 60
+rate_limit_per_min = 20          # per client address (IPv6: per /64)
+# No allow_seals / allow_realms: that would admit any IPA user without a line.
+
+# Pre-tunnel relay: the laptop opens its sealed identity key through the
+# gateway, which forwards to kuipad.
+[kuipa.servers]
+"master1.ipa.test" = "https://master1.ipa.test"
