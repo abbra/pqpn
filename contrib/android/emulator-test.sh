@@ -148,6 +148,8 @@ log "switching split profile reconnected"
 # A second connection, to another gateway, while the first is up.
 adb shell am start -a android.intent.action.VIEW -d "'$INVITE2'" "$PKG" >/dev/null
 tap 'Join'
+wait_for 'Connected \(.*\)' 30 >/dev/null; sleep 2  # home screen is back
+adb shell input swipe 540 1800 540 600  # the second card is below the fold
 tap 'Switch here'
 sleep 8
 wait_for 'Connected \(.*\)' 60 >/dev/null
@@ -155,4 +157,6 @@ shot 10-second-connection
 log "switched to the second connection"
 tap 'Disconnect'
 wait_for 'Not connected' 15 >/dev/null
+adb shell input swipe 540 600 540 1800
+adb shell cmd uimode night yes; sleep 3; shot 11-dark; adb shell cmd uimode night no
 log "PASS"
