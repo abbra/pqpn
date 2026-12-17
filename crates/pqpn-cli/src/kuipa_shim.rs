@@ -281,6 +281,8 @@ pub struct KuipaEnrollmentOptions {
     /// Optional ML-DSA enrollment voucher file (`--voucher-file`); when unset,
     /// `--ldap-otp` is used with the secret embedded in the enrollment string.
     pub voucher_file: Option<PathBuf>,
+    /// Optional ephemeral key (`--ephemeral-key`) for a voucher issued with `--binding`.
+    pub ephemeral_key: Option<PathBuf>,
     /// Optional interactive prompter for headless/GUI environments.
     pub prompter: Option<Arc<dyn KuipaPrompter>>,
 }
@@ -293,6 +295,7 @@ impl fmt::Debug for KuipaEnrollmentOptions {
             .field("server", &self.server)
             .field("hostname", &self.hostname)
             .field("voucher_file", &self.voucher_file)
+            .field("ephemeral_key", &self.ephemeral_key)
             .field("has_prompter", &self.prompter.is_some())
             .finish()
     }
@@ -733,6 +736,9 @@ pub async fn enroll_via_gateway(
     }
     if let Some(voucher) = &opts.voucher_file {
         cmd.arg("--voucher-file").arg(voucher);
+        if let Some(key) = &opts.ephemeral_key {
+            cmd.arg("--ephemeral-key").arg(key);
+        }
     } else {
         cmd.arg("--ldap-otp");
     }
