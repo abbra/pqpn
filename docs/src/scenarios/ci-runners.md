@@ -254,8 +254,9 @@ nft list table inet pqpn_ci                             # counters on the drop r
   the cloud firewall allow-list above.
 - Per-runner ACLs exist only for peers listed in `authorized_peers`
   (`allow_cidrs=`/`deny_cidrs=`); certificate-admitted runners get the
-  gateway-wide `allow_cidrs`, `deny_cidrs` and `push_routes`. There is no pool
-  shared between gateways, so each trust level needs its own. Rate limits are
+  gateway-wide `allow_cidrs`, `deny_cidrs` and `push_routes`. Pools are per gateway unless `shared_pool_dir` is set (see the
+  gateway-pool page), and nothing else is shared, so each trust level needs its
+  own gateway. Rate limits are
   per client address, so runners behind one cloud NAT share them.
 - The pushed DNS servers are IPA's, so a job can resolve any internal name in
   the IPA zone even though it can only connect to four hosts. `--netns` needs

@@ -130,6 +130,10 @@ struct ServerArgs {
     /// Drop a peer that sends nothing for this many seconds (3-86400) [default: 90].
     #[arg(long)]
     dead_peer_timeout_secs: Option<u64>,
+    /// Directory shared with other gateways serving the same `--subnet`, so
+    /// they never assign the same virtual IP.
+    #[arg(long)]
+    shared_pool_dir: Option<PathBuf>,
     /// Virtual IPv4 CIDR pool assigned to connected peers [default: 10.100.0.0/16].
     #[arg(long)]
     subnet: Option<IpNet>,
@@ -350,6 +354,7 @@ struct ServerSettings {
     allow_any: bool,
     proxy_protocol: bool,
     dead_peer_timeout: std::time::Duration,
+    shared_pool_dir: Option<PathBuf>,
     subnet: IpNet,
     push_routes: Vec<IpNet>,
     dns_servers: Vec<IpAddr>,
@@ -702,6 +707,21 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
         return Err(format!("dead_peer_timeout_secs {dead_secs} out of range (3-86400)").into());
     }
     report.line("dead_peer_timeout_secs", dead_secs, o);
+    let shared_pool_dir = args
+        .shared_pool_dir
+        .clone()
+        .or_else(|| file.shared_pool_dir.clone());
+    if let Some(d) = &shared_pool_dir {
+        report.line(
+            "shared_pool_dir",
+            d.display(),
+            if args.shared_pool_dir.is_some() {
+                "flag"
+            } else {
+                "config"
+            },
+        );
+    }
     let proxy_protocol = args.proxy_protocol || file.proxy_protocol;
     if proxy_protocol {
         report.line(
@@ -743,6 +763,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             allow_any: peers.allow_any,
             proxy_protocol,
             dead_peer_timeout: std::time::Duration::from_secs(dead_secs),
+            shared_pool_dir,
             subnet,
             push_routes,
             dns_servers,
@@ -1160,6 +1181,7 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         peer_policies: args.peer_policies.clone(),
         proxy_protocol: args.proxy_protocol,
         dead_peer_timeout: args.dead_peer_timeout,
+        shared_pool_dir: args.shared_pool_dir.clone(),
     };
 
     let gateway = Arc::new(Gateway::try_with_config(id, kem, allowlist, gw_cfg)?);
