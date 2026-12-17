@@ -18,6 +18,7 @@
 - [Connecting](client/connect.md)
 - [Rootless L3 mode](client/netns.md)
 - [NetworkManager and desktop GUI](client/networkmanager.md)
+- [Android app](client/android.md)
 
 # FreeIPA and kuipa integration
 
