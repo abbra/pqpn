@@ -46,6 +46,11 @@ pqpn invite --server vpn.example.com:8444 --ca-cert /etc/pqpn/cert.pem
 pqpn join 'pqpn://join?...'
 ```
 
+- With `--ca-cert`, each certificate is embedded as `ca=<base64url DER>`
+  (unpadded; several are comma-separated). A self-signed gateway certificate
+  makes the link about 630 characters, which a phone camera scans as a QR code
+  without trouble. Links from older builds that carried `ca=` as hex-encoded
+  PEM are no longer accepted; mint a new one.
 - A token works once and expires after `--ttl` minutes (default 60). Only its
   hash is stored in `join_dir/tokens`.
 - Devices that joined are listed in `join_dir/peers` (`authorized_peers`
