@@ -145,6 +145,8 @@ pub struct ServerFile {
     /// Expect a PROXY protocol v1/v2 header from a layer-4 load balancer.
     #[serde(default)]
     pub proxy_protocol: bool,
+    /// Seconds of silence after which a peer is dropped (default 90).
+    pub dead_peer_timeout_secs: Option<u64>,
     /// Virtual IPv4 pool.
     pub subnet: Option<IpNet>,
     /// Routes pushed to clients.

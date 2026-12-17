@@ -222,8 +222,8 @@ journalctl -u pqpn-server | grep DeniedByAcl              # device-to-device / o
 - A device's virtual address can be pinned with `ip=` on its line (inside
   `subnet`, outside any other device's pin); without it addresses are handed
   out per connection. A reconnect while the gateway still holds the old
-  session is refused until that session is dropped (at most `dead_peer_timeout`,
-  90 s, for a vanished device).
+  session is refused until that session is dropped (at most `dead_peer_timeout_secs`,
+  90 by default, for a vanished device).
 - One gateway is a single point of failure unless you list `fallback_servers`
   in the profile; there is no shared state between gateways, so a fallback
   gateway needs the same `authorized_peers` and its own pool slice.

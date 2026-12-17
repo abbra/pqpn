@@ -100,7 +100,7 @@ broadcast address are reserved, leaving **4093**. From
   considers alive**: a runner VM that is deleted without closing its
   connection keeps its address until the gateway notices. The gateway probes
   each tunnel with a keepalive and drops one that sends nothing for 90 s
-  (`dead_peer_timeout`, not yet a config key), so a vanished runner frees its
+  (`dead_peer_timeout_secs`), so a vanished runner frees its
   address within about a minute and a half. Size with margin: the
   `/20` suits a few hundred concurrent runners; use a `/18` or `/16`
   (`10.100.0.0/16`, as in the other examples) for thousands.

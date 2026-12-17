@@ -127,6 +127,9 @@ struct ServerArgs {
     /// be reachable only through the load balancer).
     #[arg(long)]
     proxy_protocol: bool,
+    /// Drop a peer that sends nothing for this many seconds (3-86400) [default: 90].
+    #[arg(long)]
+    dead_peer_timeout_secs: Option<u64>,
     /// Virtual IPv4 CIDR pool assigned to connected peers [default: 10.100.0.0/16].
     #[arg(long)]
     subnet: Option<IpNet>,
@@ -346,6 +349,7 @@ struct ServerSettings {
     allow_peers_file: Option<PathBuf>,
     allow_any: bool,
     proxy_protocol: bool,
+    dead_peer_timeout: std::time::Duration,
     subnet: IpNet,
     push_routes: Vec<IpNet>,
     dns_servers: Vec<IpAddr>,
@@ -688,6 +692,16 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
     report.line("push_routes", format!("{push_routes:?}"), "config+flag");
     report.line("dns", format!("{dns_servers:?}"), "config+flag");
 
+    let (dead_secs, o) = pick(
+        args.dead_peer_timeout_secs,
+        file.dead_peer_timeout_secs,
+        Some(pqpn_transport::DEFAULT_DEAD_PEER_TIMEOUT.as_secs()),
+    )
+    .unwrap();
+    if !(3..=86400).contains(&dead_secs) {
+        return Err(format!("dead_peer_timeout_secs {dead_secs} out of range (3-86400)").into());
+    }
+    report.line("dead_peer_timeout_secs", dead_secs, o);
     let proxy_protocol = args.proxy_protocol || file.proxy_protocol;
     if proxy_protocol {
         report.line(
@@ -728,6 +742,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             allow_peers_file: peers.allow_peers_file,
             allow_any: peers.allow_any,
             proxy_protocol,
+            dead_peer_timeout: std::time::Duration::from_secs(dead_secs),
             subnet,
             push_routes,
             dns_servers,
@@ -1144,7 +1159,7 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         peer_routes: args.peer_routes.clone(),
         peer_policies: args.peer_policies.clone(),
         proxy_protocol: args.proxy_protocol,
-        ..GatewayConfig::default()
+        dead_peer_timeout: args.dead_peer_timeout,
     };
 
     let gateway = Arc::new(Gateway::try_with_config(id, kem, allowlist, gw_cfg)?);
