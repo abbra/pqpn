@@ -22,7 +22,7 @@ use pqpn_crypto::{CipherSuite, IdentityKeyPair, KemKeyPair, PeerId, pem_certs_to
 use pqpn_proto::{AclRule, DestinationAcl, IpNet, JoinAuthType, RouteAction, SplitTunnelPolicy};
 use pqpn_transport::{
     ClientCertPolicy, Gateway, GatewayConfig, H2Connection, IpPool, KuipaRelayConfig,
-    PeerAllowlist, ProxyServer, TlsCertPolicy, Tunnel,
+    PeerAllowlist, PeerPolicy, ProxyServer, TlsCertPolicy, Tunnel,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -345,6 +345,7 @@ struct ServerSettings {
     allow_cidrs: Vec<IpNet>,
     tun_ifname: Option<String>,
     peer_routes: HashMap<PeerId, Vec<IpNet>>,
+    peer_policies: HashMap<PeerId, PeerPolicy>,
     kuipa_relay: Option<KuipaRelayConfig>,
     client_cert: Option<ClientCertPolicy>,
 }
@@ -408,6 +409,7 @@ struct ResolvedPeers {
     allow_peers_file: Option<PathBuf>,
     peer_principals: HashMap<PeerId, String>,
     peer_routes: HashMap<PeerId, Vec<IpNet>>,
+    peer_policies: HashMap<PeerId, PeerPolicy>,
     allow_any: bool,
 }
 
@@ -420,6 +422,7 @@ fn resolve_server_peers(
     let mut static_peers = Vec::new();
     let mut peer_principals: HashMap<PeerId, String> = HashMap::new();
     let mut peer_routes: HashMap<PeerId, Vec<IpNet>> = HashMap::new();
+    let mut peer_policies: HashMap<PeerId, PeerPolicy> = HashMap::new();
     for text in &file.allow_peers {
         static_peers.push(config::parse_peer(text, "allow_peers")?);
     }
@@ -437,6 +440,9 @@ fn resolve_server_peers(
             }
             if !entry.routes.is_empty() {
                 peer_routes.insert(entry.peer_id, entry.routes);
+            }
+            if entry.policy != PeerPolicy::default() {
+                peer_policies.insert(entry.peer_id, entry.policy);
             }
         }
     }
@@ -463,6 +469,7 @@ fn resolve_server_peers(
         allow_peers_file: peers_file,
         peer_principals,
         peer_routes,
+        peer_policies,
         allow_any,
     })
 }
@@ -704,6 +711,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             allow_cidrs,
             tun_ifname,
             peer_routes: peers.peer_routes,
+            peer_policies: peers.peer_policies,
             kuipa_relay,
             client_cert,
         },
@@ -1090,6 +1098,7 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         kuipa_relay: args.kuipa_relay,
         client_cert: args.client_cert,
         peer_routes: args.peer_routes.clone(),
+        peer_policies: args.peer_policies.clone(),
     };
 
     let gateway = Arc::new(Gateway::try_with_config(id, kem, allowlist, gw_cfg)?);
@@ -1194,7 +1203,11 @@ fn spawn_peers_reloader(gateway: Arc<Gateway>, peers_file: PathBuf, static_peers
                     let mut peers: HashSet<PeerId> = static_peers.iter().copied().collect();
                     let mut principals = HashMap::new();
                     let mut routes = HashMap::new();
+                    let mut policies = HashMap::new();
                     for e in entries {
+                        if e.policy != PeerPolicy::default() {
+                            policies.insert(e.peer_id, e.policy);
+                        }
                         peers.insert(e.peer_id);
                         if let Some(p) = e.principal {
                             principals.insert(e.peer_id, p);
@@ -1208,6 +1221,7 @@ fn spawn_peers_reloader(gateway: Arc<Gateway>, peers_file: PathBuf, static_peers
                     let subnet_peers = routes.len();
                     gateway.reload_peers(peers, principals);
                     gateway.reload_peer_routes(routes);
+                    gateway.reload_peer_policies(policies);
                     tracing::info!(
                         path = %peers_file.display(),
                         peers = count,

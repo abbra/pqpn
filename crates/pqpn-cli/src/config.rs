@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use pqpn_crypto::PeerId;
 use pqpn_proto::IpNet;
+use pqpn_transport::PeerPolicy;
 use serde::{Deserialize, Deserializer};
 
 /// Boxed error with a human-readable message.
@@ -348,10 +349,24 @@ pub struct AuthorizedPeerEntry {
     /// Optional client-side routed subnets (`routes=192.168.50.0/24,...`) for
     /// bidirectional site-to-site / legacy host protection without NAT.
     pub routes: Vec<IpNet>,
+    /// Per-peer destination limits (`allow_cidrs=`, `deny_cidrs=`) and pinned
+    /// virtual IP (`ip=`).
+    pub policy: PeerPolicy,
+}
+
+fn parse_cidrs(list: &str, origin: &str) -> Result<Vec<IpNet>, CliError> {
+    list.split(',')
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            raw.parse()
+                .map_err(|e| format!("{origin}: invalid CIDR `{raw}`: {e}").into())
+        })
+        .collect()
 }
 
 /// Read an authorized-peers file: one peer ID per line, optional
-/// `principal=<IPA_PRINCIPAL>` and `routes=<CIDR,...>` tokens, and `#` comments.
+/// `principal=<IPA_PRINCIPAL>`, `routes=<CIDR,...>`, `allow_cidrs=<CIDR,...>`,
+/// `deny_cidrs=<CIDR,...>` and `ip=<IPV4>` tokens, and `#` comments.
 pub fn read_peers_file_entries(path: &Path) -> Result<Vec<AuthorizedPeerEntry>, CliError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read allow_peers_file {}: {e}", path.display()))?;
@@ -366,6 +381,7 @@ pub fn read_peers_file_entries(path: &Path) -> Result<Vec<AuthorizedPeerEntry>, 
         let peer_id = parse_peer(first, &origin)?;
         let mut principal = None;
         let mut routes = Vec::new();
+        let mut policy = PeerPolicy::default();
         for tok in tokens {
             if let Some(p) = tok.strip_prefix("principal=") {
                 if !pqpn_proto::is_plausible_principal(p) {
@@ -379,6 +395,15 @@ pub fn read_peers_file_entries(path: &Path) -> Result<Vec<AuthorizedPeerEntry>, 
                         .map_err(|e| format!("{origin}: invalid route CIDR `{raw}`: {e}"))?;
                     routes.push(net);
                 }
+            } else if let Some(list) = tok.strip_prefix("allow_cidrs=") {
+                policy.allow_cidrs = parse_cidrs(list, &origin)?;
+            } else if let Some(list) = tok.strip_prefix("deny_cidrs=") {
+                policy.deny_cidrs = parse_cidrs(list, &origin)?;
+            } else if let Some(ip) = tok.strip_prefix("ip=") {
+                policy.ip = Some(
+                    ip.parse()
+                        .map_err(|e| format!("{origin}: invalid ip `{ip}`: {e}"))?,
+                );
             } else {
                 return Err(format!("{origin}: unknown peer attribute `{tok}`").into());
             }
@@ -387,6 +412,7 @@ pub fn read_peers_file_entries(path: &Path) -> Result<Vec<AuthorizedPeerEntry>, 
             peer_id,
             principal,
             routes,
+            policy,
         });
     }
     Ok(out)
