@@ -43,6 +43,9 @@ class PqpnVpnService : VpnService() {
 
     @Volatile private var wanted = false
     private var vpn: Vpn? = null
+
+    /** The engine of the connect in flight or the running one, for `stop` from any thread. */
+    @Volatile private var current: Vpn? = null
     private var tun: ParcelFileDescriptor? = null
     private var network: Network? = null
     private var everConnected = false
@@ -59,6 +62,8 @@ class PqpnVpnService : VpnService() {
         if (intent?.action == ACTION_DISCONNECT) {
             wanted = false
             ui.value = VpnUi.Disconnected
+            // Cancels a handshake in flight instead of waiting behind it on the worker.
+            current?.stop()
             handler.post(::teardown)
             return START_NOT_STICKY
         }
@@ -136,6 +141,7 @@ class PqpnVpnService : VpnService() {
                 handler.post { if (vpn === engine) lost() }
             }
         })
+        current = engine
         return engine
     }
 
