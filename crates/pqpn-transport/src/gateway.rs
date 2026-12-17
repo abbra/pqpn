@@ -23,6 +23,7 @@ use crate::dataplane::PacketDevice;
 use crate::error::{Error, Result};
 use crate::framing::{H2FrameReader, H2FrameWriter};
 use crate::kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelay, KuipaRelayConfig, UnlockedPrincipals};
+use crate::proxy_protocol;
 use crate::router::{IpPool, L3Router, PeerPolicy, RegisterError, RouteOutcome};
 use crate::tls::server_config;
 use crate::tunnel::TUNNEL_PATH;
@@ -46,6 +47,8 @@ const PQ_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum time an HTTP/2 connection may sit with no open stream before it
 /// is closed, so idle pre-auth connections cannot pin connection slots.
+/// Default for [`GatewayConfig::dead_peer_timeout`].
+pub const DEFAULT_DEAD_PEER_TIMEOUT: Duration = Duration::from_secs(90);
 const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Stream bookkeeping for one HTTP/2 connection, used to decide when it is idle.
@@ -114,6 +117,48 @@ const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 type StreamMap = Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>;
 type SharedServerSession = Arc<Mutex<Session<pqpn_proto::Server, pqpn_proto::Established>>>;
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Send a sealed `Keepalive` every `every`; a live client answers with one,
+/// which resets the gateway's dead-peer deadline.
+fn spawn_keepalive_probes(
+    session: SharedServerSession,
+    out_tx: mpsc::Sender<Vec<u8>>,
+    every: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let wire = {
+                let mut guard = session.lock().await;
+                guard
+                    .seal_frame(&PlainFrame {
+                        kind: FrameKind::Keepalive,
+                        stream_id: 0,
+                        payload: Vec::new(),
+                    })
+                    .and_then(|m| m.to_bytes())
+            };
+            match wire {
+                Ok(w) => {
+                    if out_tx.send(w).await.is_err() {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    })
+}
 
 /// Per-stream runtime context for an authenticated gateway tunnel session.
 struct TunnelSessionCtx {
@@ -249,6 +294,14 @@ pub struct GatewayConfig {
     pub peer_routes: HashMap<PeerId, Vec<IpNet>>,
     /// Optional per-peer destination limits and pinned virtual IPs.
     pub peer_policies: HashMap<PeerId, PeerPolicy>,
+    /// Expect a `HAProxy` PROXY protocol v1/v2 header on every accepted TCP
+    /// connection and use its address as the client address (rate limiting).
+    /// Enable only when the listener is reachable solely through the proxy.
+    pub proxy_protocol: bool,
+    /// Close a tunnel (freeing its virtual IP and routes) when the client has
+    /// sent nothing, not even an answer to the gateway's keepalive probes, for
+    /// this long.
+    pub dead_peer_timeout: Duration,
 }
 
 impl Default for GatewayConfig {
@@ -264,6 +317,8 @@ impl Default for GatewayConfig {
             client_cert: None,
             peer_routes: HashMap::new(),
             peer_policies: HashMap::new(),
+            proxy_protocol: false,
+            dead_peer_timeout: DEFAULT_DEAD_PEER_TIMEOUT,
         }
     }
 }
@@ -287,6 +342,8 @@ pub struct Gateway {
     kuipa_relay: Option<Arc<KuipaRelay>>,
     client_cert: Option<Arc<ActiveClientCertPolicy>>,
     peer_routes: std::sync::RwLock<HashMap<PeerId, Vec<IpNet>>>,
+    proxy_protocol: bool,
+    dead_peer_timeout: Duration,
     /// Bumped on every allowlist reload so live sessions re-check admission.
     peers_generation: tokio::sync::watch::Sender<u64>,
 }
@@ -494,6 +551,8 @@ impl Gateway {
             kuipa_relay,
             client_cert,
             peer_routes: std::sync::RwLock::new(config.peer_routes),
+            proxy_protocol: config.proxy_protocol,
+            dead_peer_timeout: config.dead_peer_timeout,
             peers_generation: tokio::sync::watch::channel(0).0,
         })
     }
@@ -632,7 +691,7 @@ impl Gateway {
     ) -> Result<()> {
         let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         loop {
-            let (tcp, remote) = listener.accept().await?;
+            let (mut tcp, mut remote) = listener.accept().await?;
             let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
                 tracing::warn!(%remote, "connection limit reached; dropping connection");
                 continue;
@@ -642,6 +701,20 @@ impl Gateway {
             let gw = Arc::clone(&self);
             tokio::spawn(async move {
                 let _permit = permit;
+                if gw.proxy_protocol {
+                    match timeout(CONNECT_TIMEOUT, proxy_protocol::read_header(&mut tcp)).await {
+                        Ok(Ok(Some(client))) => remote = client,
+                        Ok(Ok(None)) => {}
+                        Ok(Err(err)) => {
+                            tracing::debug!(%remote, error = %err, "bad PROXY protocol header");
+                            return;
+                        }
+                        Err(_) => {
+                            tracing::debug!(%remote, "PROXY protocol header timed out");
+                            return;
+                        }
+                    }
+                }
                 match timeout(CONNECT_TIMEOUT, acceptor.accept(tcp)).await {
                     Ok(Ok(tls)) => {
                         if let Err(err) = gw.serve_h2_io_with_remote(tls, remote.ip()).await {
@@ -895,7 +968,18 @@ impl Gateway {
         reader: &mut H2FrameReader,
         ctx: &mut TunnelSessionCtx,
     ) -> Result<()> {
-        while let Some(wire) = reader.read_message().await? {
+        // Probe quietly, and drop a peer that answers nothing for a whole
+        // `dead_peer_timeout`: its virtual IP and routes are freed.
+        let probe = spawn_keepalive_probes(
+            Arc::clone(&ctx.session),
+            ctx.out_tx.clone(),
+            self.dead_peer_timeout / 3,
+        );
+        let _probe = AbortOnDrop(probe);
+        while let Some(wire) = timeout(self.dead_peer_timeout, reader.read_message())
+            .await
+            .map_err(|_| Error::Protocol("peer unresponsive"))??
+        {
             let plain = {
                 let mut guard = ctx.session.lock().await;
                 guard.open_wire(&wire)?
