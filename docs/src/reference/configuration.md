@@ -37,6 +37,7 @@ mtu = 9000
 deny_cidrs = []
 allow_cidrs = []
 proxy_protocol = false   # expect a PROXY v1/v2 header before TLS (behind a balancer only)
+dead_peer_timeout_secs = 90   # drop a tunnel silent for this long (3-86400)
 
 [kuipa]
 ca_cert = "/etc/ipa/ca.crt"
@@ -69,7 +70,7 @@ no open stream for 30 seconds.
 [allow_cidrs=CIDR,..] [deny_cidrs=CIDR,..] [ip=A.B.C.D]`. `allow_cidrs`/`deny_cidrs`
 limit that peer's destinations (deny wins; both apply on top of the global ACL),
 `ip` pins its virtual address. Removing a line closes the peer's tunnel on
-reload. The gateway drops a tunnel that sends nothing for 90 s.
+reload. The gateway drops a tunnel that sends nothing for `dead_peer_timeout_secs` (default 90).
 
 ## Client profile (`client.toml`, `<name>.toml`)
 

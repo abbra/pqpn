@@ -14,7 +14,8 @@ mod tunnel;
 pub use dataplane::{PacketDevice, ProxyServer};
 pub use error::{Error, Result};
 pub use gateway::{
-    ClientCertPolicy, Gateway, GatewayConfig, PeerAllowlist, SessionInfo, SessionTable,
+    ClientCertPolicy, DEFAULT_DEAD_PEER_TIMEOUT, Gateway, GatewayConfig, PeerAllowlist,
+    SessionInfo, SessionTable,
 };
 pub use kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelayConfig};
 pub use router::{IpPool, L3Router, PeerPolicy, PeerRouteHandle, RegisterError, RouteOutcome};
