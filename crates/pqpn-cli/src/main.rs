@@ -271,6 +271,9 @@ struct ConnectArgs {
     /// ML-DSA enrollment voucher file (`ipa-ku-voucher1:...`) for bootstrap enrollment.
     #[arg(long)]
     kuipa_voucher_file: Option<PathBuf>,
+    /// Ephemeral key from `kuipa voucher-key` (binds the voucher to this host key).
+    #[arg(long)]
+    kuipa_ephemeral_key: Option<PathBuf>,
     /// PEM CA bundle for outer TLS verification (default: the system trust store,
     /// falling back to the inner ML-DSA pin alone with a warning).
     #[arg(long)]
@@ -786,6 +789,13 @@ fn resolve_client_kuipa(
         if let Some(vf) = &voucher_file {
             require_file("kuipa_voucher_file", vf)?;
         }
+        let ephemeral_key = args
+            .kuipa_ephemeral_key
+            .clone()
+            .or_else(|| file.kuipa_ephemeral_key.clone());
+        if let Some(ek) = &ephemeral_key {
+            require_file("kuipa_ephemeral_key", ek)?;
+        }
         let server = args
             .kuipa_enroll_server
             .clone()
@@ -809,6 +819,7 @@ fn resolve_client_kuipa(
             server,
             hostname,
             voucher_file,
+            ephemeral_key,
             prompter: None,
         })
     } else {

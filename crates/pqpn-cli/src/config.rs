@@ -224,6 +224,8 @@ pub struct ClientFile {
     pub kuipa_enroll_hostname: Option<String>,
     /// Optional `kuipa` enrollment voucher file (`ipa-ku-voucher1:...`).
     pub kuipa_voucher_file: Option<PathBuf>,
+    /// Ephemeral key written by `kuipa voucher-key`, for vouchers issued with `--binding`.
+    pub kuipa_ephemeral_key: Option<PathBuf>,
 }
 
 /// Rebase file-relative paths of a config against the file's directory.
@@ -262,6 +264,7 @@ impl Rebase for ClientFile {
         rebase_opt(&mut self.client_cert, base);
         rebase_opt(&mut self.kuipa_enrollment_file, base);
         rebase_opt(&mut self.kuipa_voucher_file, base);
+        rebase_opt(&mut self.kuipa_ephemeral_key, base);
         rebase_opt(&mut self.ca_cert, base);
         rebase_opt(&mut self.kuipa_passphrase_file, base);
         rebase_opt(&mut self.kuipa_passkey_pin_file, base);
