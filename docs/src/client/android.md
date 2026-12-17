@@ -17,6 +17,10 @@ The Android app is an unprivileged `VpnService` client built on the same
    and stores the key wrapped by an Android Keystore key.
 3. Tap **Connect** and accept the system VPN prompt once.
 
+| Join | Connected | Split profile |
+|---|---|---|
+| ![Add connection](images/android-join.png) | ![Connected](images/android-connected.png) | ![Split profiles](images/android-split.png) |
+
 ## Using it
 
 - Several gateways can be saved; Android allows one VPN at a time, so
