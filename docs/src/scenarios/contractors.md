@@ -42,13 +42,14 @@ From the gateway code (`kuipa_relay.rs`, `gateway.rs`), exactly:
   `allow_realms`, `require_device`, and `min_ipeq_version` are **not**
   evaluated; they apply to dynamic admission and certificates. Device and
   factor requirements come from the seal itself, enforced by `kuipad`.
-- Bindings are only enforced when the kuipa relay exists. `pqpn server` builds
-  it when `[kuipa]` has servers (as here), `require_fresh_unlock`, or a
-  `principal=` line is present at startup. A gateway started with none of
-  these and later given a `principal=` line **ignores** the binding and admits
-  the peer. Keep the `[kuipa]` section.
-- `authorized_peers` is checked at the handshake only. Removing a line never
-  drops a tunnel that is already up.
+- Bindings are verified by the kuipa relay. `pqpn server` builds it when
+  `[kuipa]` has servers (as here), `require_fresh_unlock`, or a `principal=`
+  line is present at startup. A gateway started with none of these and later
+  given a `principal=` line **refuses** that peer (and closes its tunnel),
+  logging that it has no relay to verify the binding; restart with `[kuipa]`
+  configured. Keep the `[kuipa]` section.
+- `authorized_peers` is re-read within about 2 s: removing a line closes that
+  peer's tunnel (see Limits for peers admitted other ways).
 
 ## 1. Gateway
 
