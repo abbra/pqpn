@@ -137,6 +137,10 @@ struct ServerArgs {
     /// Virtual IPv4 CIDR pool assigned to connected peers [default: 10.100.0.0/16].
     #[arg(long)]
     subnet: Option<IpNet>,
+    /// Optional IPv6 CIDR (prefix length <= 96): every peer also gets the address
+    /// with its IPv4 address in the low 32 bits. Added to the pushed routes.
+    #[arg(long)]
+    ipv6_subnet: Option<IpNet>,
     /// CIDR routes pushed to clients (repeat; defaults to the subnet).
     #[arg(long = "push-route")]
     push_routes: Vec<IpNet>,
@@ -360,6 +364,7 @@ struct ServerSettings {
     dead_peer_timeout: std::time::Duration,
     shared_pool_dir: Option<PathBuf>,
     subnet: IpNet,
+    ipv6_subnet: Option<IpNet>,
     push_routes: Vec<IpNet>,
     dns_servers: Vec<IpAddr>,
     mtu: u16,
@@ -648,40 +653,18 @@ fn resolve_client_cert_policy(
     }))
 }
 
-#[allow(clippy::too_many_lines)]
-fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliError> {
-    let hint = "Run `pqpn init server` to create a configuration.";
-    let cfg_path = match &args.config {
-        Some(p) => Some(p.clone()),
-        None => config::first_existing(&config::server_config_candidates()),
-    };
-    let (file, source): (config::ServerFile, String) = match &cfg_path {
-        Some(p) => (config::load(p)?, p.display().to_string()),
-        None => (config::ServerFile::default(), "no config file".into()),
-    };
-    let mut report = Report::new(&format!("Gateway configuration ({source})"));
+struct Addressing {
+    listen: String,
+    subnet: IpNet,
+    ipv6_subnet: Option<IpNet>,
+    mtu: u16,
+}
 
-    macro_rules! need {
-        ($name:ident, $flag:literal) => {{
-            let (v, o) = pick(args.$name.clone(), file.$name.clone(), None)
-                .ok_or_else(|| missing(stringify!($name), $flag, hint))?;
-            report.line(stringify!($name), format_args!("{}", v.display()), o);
-            v
-        }};
-    }
-    let identity = need!(identity, "--identity");
-    let kem = need!(kem, "--kem");
-    let tls_cert = need!(tls_cert, "--tls-cert");
-    let tls_key = need!(tls_key, "--tls-key");
-    for (label, p) in [
-        ("identity", &identity),
-        ("kem", &kem),
-        ("tls_cert", &tls_cert),
-        ("tls_key", &tls_key),
-    ] {
-        require_file(label, p)?;
-    }
-
+fn resolve_addressing(
+    args: &ServerArgs,
+    file: &config::ServerFile,
+    report: &mut Report,
+) -> Result<Addressing, CliError> {
     let (listen, o) = pick(
         args.listen.clone(),
         file.listen.clone(),
@@ -691,30 +674,48 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
     report.line("listen", &listen, o);
     let (subnet, o) = pick(args.subnet, file.subnet, Some(IpPool::default_subnet())).unwrap();
     report.line("subnet", subnet, o);
+    let ipv6_subnet = args.ipv6_subnet.or(file.ipv6_subnet);
+    if let Some(net) = ipv6_subnet {
+        if !matches!(net, IpNet::V6 { prefix_len, .. } if prefix_len <= 96) {
+            return Err(
+                format!("ipv6_subnet {net} must be an IPv6 CIDR with prefix length <= 96").into(),
+            );
+        }
+        report.line(
+            "ipv6_subnet",
+            net,
+            if args.ipv6_subnet.is_some() {
+                "flag"
+            } else {
+                "config"
+            },
+        );
+    }
     let (mtu, o) = pick(args.mtu, file.mtu, Some(pqpn_proto::DEFAULT_MTU)).unwrap();
     if !(576..=65000).contains(&mtu) {
         return Err(format!("mtu {mtu} out of range (576-65000)").into());
     }
     report.line("mtu", mtu, o);
+    Ok(Addressing {
+        listen,
+        subnet,
+        ipv6_subnet,
+        mtu,
+    })
+}
 
-    let client_cert = resolve_client_cert_policy(&args.client_cert, &file, &mut report)?;
-    let has_dynamic_auth = client_cert.is_some()
-        || !args.kuipa.allow_seals.is_empty()
-        || !args.kuipa.allow_realms.is_empty()
-        || !args.kuipa.allow_enrollment_realms.is_empty()
-        || file.kuipa.as_ref().is_some_and(|k| {
-            !k.allow_seals.is_empty()
-                || !k.allow_realms.is_empty()
-                || !k.allow_enrollment_realms.is_empty()
-        });
-    let peers = resolve_server_peers(args, &file, has_dynamic_auth, &mut report)?;
-    let push_routes = config::merge_lists(&file.push_routes, &args.push_routes);
-    let dns_servers = config::merge_lists(&file.dns, &args.dns_servers);
-    let deny_cidrs = config::merge_lists(&file.deny_cidrs, &args.deny_cidrs);
-    let allow_cidrs = config::merge_lists(&file.allow_cidrs, &args.allow_cidrs);
-    report.line("push_routes", format!("{push_routes:?}"), "config+flag");
-    report.line("dns", format!("{dns_servers:?}"), "config+flag");
+struct Runtime {
+    dead_secs: u64,
+    shared_pool_dir: Option<PathBuf>,
+    proxy_protocol: bool,
+    tun_ifname: Option<String>,
+}
 
+fn resolve_runtime(
+    args: &ServerArgs,
+    file: &config::ServerFile,
+    report: &mut Report,
+) -> Result<Runtime, CliError> {
     let (dead_secs, o) = pick(
         args.dead_peer_timeout_secs,
         file.dead_peer_timeout_secs,
@@ -760,6 +761,78 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
     if let Some(ref ifname) = tun_ifname {
         report.line("tun_ifname", ifname, tun_origin);
     }
+    Ok(Runtime {
+        dead_secs,
+        shared_pool_dir,
+        proxy_protocol,
+        tun_ifname,
+    })
+}
+
+fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliError> {
+    let hint = "Run `pqpn init server` to create a configuration.";
+    let cfg_path = match &args.config {
+        Some(p) => Some(p.clone()),
+        None => config::first_existing(&config::server_config_candidates()),
+    };
+    let (file, source): (config::ServerFile, String) = match &cfg_path {
+        Some(p) => (config::load(p)?, p.display().to_string()),
+        None => (config::ServerFile::default(), "no config file".into()),
+    };
+    let mut report = Report::new(&format!("Gateway configuration ({source})"));
+
+    macro_rules! need {
+        ($name:ident, $flag:literal) => {{
+            let (v, o) = pick(args.$name.clone(), file.$name.clone(), None)
+                .ok_or_else(|| missing(stringify!($name), $flag, hint))?;
+            report.line(stringify!($name), format_args!("{}", v.display()), o);
+            v
+        }};
+    }
+    let identity = need!(identity, "--identity");
+    let kem = need!(kem, "--kem");
+    let tls_cert = need!(tls_cert, "--tls-cert");
+    let tls_key = need!(tls_key, "--tls-key");
+    for (label, p) in [
+        ("identity", &identity),
+        ("kem", &kem),
+        ("tls_cert", &tls_cert),
+        ("tls_key", &tls_key),
+    ] {
+        require_file(label, p)?;
+    }
+
+    let Addressing {
+        listen,
+        subnet,
+        ipv6_subnet,
+        mtu,
+    } = resolve_addressing(args, &file, &mut report)?;
+
+    let client_cert = resolve_client_cert_policy(&args.client_cert, &file, &mut report)?;
+    let has_dynamic_auth = client_cert.is_some()
+        || !args.kuipa.allow_seals.is_empty()
+        || !args.kuipa.allow_realms.is_empty()
+        || !args.kuipa.allow_enrollment_realms.is_empty()
+        || file.kuipa.as_ref().is_some_and(|k| {
+            !k.allow_seals.is_empty()
+                || !k.allow_realms.is_empty()
+                || !k.allow_enrollment_realms.is_empty()
+        });
+    let peers = resolve_server_peers(args, &file, has_dynamic_auth, &mut report)?;
+    let push_routes = config::merge_lists(&file.push_routes, &args.push_routes);
+    let dns_servers = config::merge_lists(&file.dns, &args.dns_servers);
+    let deny_cidrs = config::merge_lists(&file.deny_cidrs, &args.deny_cidrs);
+    let allow_cidrs = config::merge_lists(&file.allow_cidrs, &args.allow_cidrs);
+    report.line("push_routes", format!("{push_routes:?}"), "config+flag");
+    report.line("dns", format!("{dns_servers:?}"), "config+flag");
+
+    let Runtime {
+        dead_secs,
+        shared_pool_dir,
+        proxy_protocol,
+        tun_ifname,
+    } = resolve_runtime(args, &file, &mut report)?;
 
     let kuipa_relay = resolve_kuipa_relay(
         &args.kuipa,
@@ -783,6 +856,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             dead_peer_timeout: std::time::Duration::from_secs(dead_secs),
             shared_pool_dir,
             subnet,
+            ipv6_subnet,
             push_routes,
             dns_servers,
             mtu,
@@ -1182,13 +1256,16 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
     }
 
     let pushed_routes = if args.push_routes.is_empty() {
-        vec![args.subnet]
+        std::iter::once(args.subnet)
+            .chain(args.ipv6_subnet)
+            .collect()
     } else {
         args.push_routes
     };
     let _ = IpPool::new_v4(args.subnet);
     let gw_cfg = GatewayConfig {
         subnet: args.subnet,
+        ipv6_subnet: args.ipv6_subnet,
         pushed_routes,
         dns_servers: args.dns_servers,
         acl,
@@ -1228,14 +1305,8 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
 }
 
 #[cfg(target_os = "linux")]
-fn v4_route(net: &IpNet) -> Option<(std::net::Ipv4Addr, u8)> {
-    match *net {
-        IpNet::V4 {
-            network,
-            prefix_len,
-        } => Some((network, prefix_len)),
-        IpNet::V6 { .. } => None,
-    }
+fn tun_route(net: &IpNet) -> (IpAddr, u8) {
+    (net.network(), net.prefix_len())
 }
 
 async fn attach_gateway_tun(
@@ -1253,12 +1324,16 @@ async fn attach_gateway_tun(
         let (fd, actual_name) = pqpn_tun::open_tun(ifname)
             .map_err(|e| format!("cannot open gateway TUN `{ifname}`: {e}"))?;
         let gw_ip = gateway.router().gateway_ip();
-        let tun_routes: Vec<_> = peer_routes
-            .values()
-            .flatten()
-            .filter_map(v4_route)
-            .collect();
-        pqpn_tun::configure_tun_v4(&actual_name, gw_ip, prefix_len, mtu, &tun_routes)
+        let mut addrs = vec![(IpAddr::V4(gw_ip), prefix_len)];
+        let mut tun_routes: Vec<_> = peer_routes.values().flatten().map(tun_route).collect();
+        if let Some(prefix) = gateway.router().ipv6_prefix()
+            && let Some(gw6) = gateway.router().v6_of(gw_ip)
+        {
+            addrs.push((IpAddr::V6(gw6), prefix.prefix_len()));
+        }
+        tun_routes.sort_unstable();
+        tun_routes.dedup();
+        pqpn_tun::configure_tun(&actual_name, &addrs, mtu, &tun_routes)
             .map_err(|e| format!("cannot configure gateway TUN `{actual_name}`: {e}"))?;
         let dev = pqpn_tun::TunDevice::new(fd)?;
         gateway.attach_egress_device(dev).await;
@@ -1337,8 +1412,8 @@ fn spawn_peers_reloader(
                     gateway.reload_peers(peers, principals);
                     #[cfg(target_os = "linux")]
                     if let Some(ifname) = &tun_ifname {
-                        let nets: Vec<_> = routes.values().flatten().filter_map(v4_route).collect();
-                        if let Err(err) = pqpn_tun::add_routes_v4(ifname, &nets) {
+                        let nets: Vec<_> = routes.values().flatten().map(tun_route).collect();
+                        if let Err(err) = pqpn_tun::add_routes(ifname, &nets) {
                             tracing::warn!(%ifname, error = %err, "cannot install reloaded routes");
                         }
                     }
@@ -1467,6 +1542,9 @@ async fn open_session_to(
     if let Some(ip) = route.assigned_ipv4 {
         println!("Assigned virtual IP: {ip} (MTU {})", route.mtu);
     }
+    if let Some(ip) = route.assigned_ipv6 {
+        println!("Assigned virtual IPv6: {ip}");
+    }
     for n in 1..shards {
         let shard = Tunnel::new()
             .connect_https(server, sni, &tls_policy)
@@ -1551,33 +1629,27 @@ async fn run_netns(
              uplink; unmatched destinations are unreachable)"
         );
     }
-    let mut v4 = Vec::new();
-    for net in routes {
-        if let IpNet::V4 {
-            network,
-            prefix_len,
-        } = *net
-        {
-            v4.push((network, prefix_len));
-        } else {
-            eprintln!("warning: skipping IPv6 route {net} (not supported with --netns yet)");
-        }
-    }
+    let mut addrs = vec![IpAddr::V4(addr)];
+    addrs.extend(route.assigned_ipv6.map(IpAddr::V6));
+    let tun_routes = tunnel_routes(routes, route.assigned_ipv6.is_some());
     let mut command = args.command.clone();
     if command.is_empty() {
         command.push(std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into()));
     }
     let spec = pqpn_tun::NetnsSpec {
         ifname: args.ifname.clone(),
-        addr,
+        addrs,
         mtu: route.mtu,
-        routes: v4,
+        routes: tun_routes,
         dns: route.dns_servers.clone(),
     };
     let netns = pqpn_tun::spawn_netns(&spec, &command).await?;
     println!(
-        "Rootless namespace ready: {} = {addr}/32, {} route(s) via the tunnel",
+        "Rootless namespace ready: {} = {addr}/32{}, {} route(s) via the tunnel",
         spec.ifname,
+        route
+            .assigned_ipv6
+            .map_or_else(String::new, |a| format!(" + {a}/128")),
         if spec.routes.is_empty() {
             "default".to_owned()
         } else {
@@ -1605,6 +1677,25 @@ async fn run_netns(
     }
 }
 
+/// Routes to install on the client TUN. IPv6 routes are dropped (with a
+/// warning) when the gateway assigned no IPv6 address.
+#[cfg(target_os = "linux")]
+fn tunnel_routes(routes: &[IpNet], have_v6: bool) -> Vec<(IpAddr, u8)> {
+    routes
+        .iter()
+        .filter(|net| {
+            let keep = have_v6 || matches!(net, IpNet::V4 { .. });
+            if !keep {
+                eprintln!(
+                    "warning: skipping IPv6 route {net} (the gateway assigned no IPv6 address)"
+                );
+            }
+            keep
+        })
+        .map(tun_route)
+        .collect()
+}
+
 #[cfg(target_os = "linux")]
 /// Host-wide L3 TUN mode: create `pqpn0` and install gateway routes in the host
 /// network namespace (requires root / `CAP_NET_ADMIN`). If `args.command` is
@@ -1620,21 +1711,12 @@ async fn run_host_tun(
     let addr = route
         .assigned_ipv4
         .ok_or("gateway did not assign an IPv4 address; --tun needs one")?;
-    let mut v4 = Vec::new();
-    for net in routes {
-        if let IpNet::V4 {
-            network,
-            prefix_len,
-        } = *net
-        {
-            v4.push((network, prefix_len));
-        } else {
-            eprintln!("warning: skipping IPv6 route {net} (not supported with --tun yet)");
-        }
-    }
+    let mut addrs = vec![(IpAddr::V4(addr), 32)];
+    addrs.extend(route.assigned_ipv6.map(|a| (IpAddr::V6(a), 128)));
+    let v4 = tunnel_routes(routes, route.assigned_ipv6.is_some());
     let (fd, actual_name) = pqpn_tun::open_tun(&args.ifname)
         .map_err(|e| format!("cannot open TUN `{}`: {e}", args.ifname))?;
-    pqpn_tun::configure_tun_v4(&actual_name, addr, 32, route.mtu, &v4)
+    pqpn_tun::configure_tun(&actual_name, &addrs, route.mtu, &v4)
         .map_err(|e| format!("cannot configure TUN `{actual_name}`: {e}"))?;
     let device = pqpn_tun::TunDevice::new(fd)?;
     println!(

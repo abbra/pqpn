@@ -31,6 +31,7 @@ client_crl = "/etc/pqpn/ipa.crl"   # optional; fail closed, see Authorization
 require_cert_kuipa_match = false
 
 subnet = "10.100.0.0/16"
+# ipv6_subnet = "fd64:100::/64"   # optional dual stack; prefix length <= 96
 push_routes = ["10.100.0.0/16"]
 dns = ["10.100.0.1"]
 mtu = 9000

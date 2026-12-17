@@ -34,6 +34,8 @@ mod netns;
 mod pty;
 mod tun;
 
+use std::net::IpAddr;
+
 pub use creds::{effective_uid, run_as};
 pub use netns::{HELPER_ARG, NetnsChild, NetnsSpec, helper_main, spawn_netns};
 pub use pty::{Pty, open_pty};
@@ -47,7 +49,7 @@ pub use tun::{TunDevice, open_tun};
 ///
 /// Returns an [`std::io::Error`] if netlink fails (for example, lacking
 /// `CAP_NET_ADMIN`).
-pub fn add_routes_v4(ifname: &str, routes: &[(std::net::Ipv4Addr, u8)]) -> std::io::Result<()> {
+pub fn add_routes(ifname: &str, routes: &[(IpAddr, u8)]) -> std::io::Result<()> {
     let ifindex = netlink::if_index(ifname)?;
     let mut nl = netlink::Netlink::open()?;
     for &(net, plen) in routes {
@@ -61,26 +63,28 @@ pub fn add_routes_v4(ifname: &str, routes: &[(std::net::Ipv4Addr, u8)]) -> std::
 }
 
 /// Configure an already-opened TUN interface in the current network namespace:
-/// assign `addr/prefix`, bring the link up with `mtu`, and install each
-/// `(network, prefix_len)` route via the interface (ignoring `EEXIST`).
+/// assign each `(address, prefix)` in `addrs` (IPv4 and/or IPv6), bring the
+/// link up with `mtu`, and install each `(network, prefix_len)` route via the
+/// interface (ignoring `EEXIST`).
 ///
 /// # Errors
 ///
 /// Returns an [`std::io::Error`] if netlink setup fails (for example, lacking
 /// `CAP_NET_ADMIN`).
-pub fn configure_tun_v4(
+pub fn configure_tun(
     ifname: &str,
-    addr: std::net::Ipv4Addr,
-    prefix: u8,
+    addrs: &[(IpAddr, u8)],
     mtu: u16,
-    routes: &[(std::net::Ipv4Addr, u8)],
+    routes: &[(IpAddr, u8)],
 ) -> std::io::Result<()> {
     let ifindex = netlink::if_index(ifname)?;
     let mut nl = netlink::Netlink::open()?;
-    if let Err(err) = nl.addr_add(ifindex, addr, prefix)
-        && err.kind() != std::io::ErrorKind::AlreadyExists
-    {
-        return Err(err);
+    for &(addr, prefix) in addrs {
+        if let Err(err) = nl.addr_add(ifindex, addr, prefix)
+            && err.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(err);
+        }
     }
     nl.link_up(ifindex, Some(u32::from(mtu)))?;
     for &(net, plen) in routes {

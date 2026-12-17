@@ -1,7 +1,7 @@
 //! Virtual IP address pool and L3 longest-prefix-match peer-to-peer router.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -286,6 +286,8 @@ pub struct PeerRouteHandle {
     pub peer_id: PeerId,
     /// Assigned virtual IPv4 address.
     pub assigned_ip: Ipv4Addr,
+    /// Assigned virtual IPv6 address, when the gateway has an IPv6 prefix.
+    pub assigned_ip6: Option<Ipv6Addr>,
     /// Channel delivering plaintext L3 packets to be encrypted and sent to this peer.
     pub packet_tx: mpsc::Sender<Vec<u8>>,
     /// Additional connections ("shards") of the same peer. When non-empty,
@@ -373,6 +375,9 @@ pub struct L3Router {
     by_session: Mutex<HashMap<SessionId, Ipv4Addr>>,
     policies: std::sync::RwLock<HashMap<PeerId, PeerPolicy>>,
     egress_tx: RwLock<Option<mpsc::Sender<Vec<u8>>>>,
+    /// Optional IPv6 prefix (length <= 96): a peer with IPv4 address `a` also
+    /// owns the IPv6 address whose low 32 bits are `a`.
+    ipv6: Option<IpNet>,
 }
 
 impl L3Router {
@@ -386,6 +391,49 @@ impl L3Router {
             by_session: Mutex::new(HashMap::new()),
             policies: std::sync::RwLock::new(HashMap::new()),
             egress_tx: RwLock::new(None),
+            ipv6: None,
+        }
+    }
+
+    /// Give every peer (and the gateway) an IPv6 address inside `prefix`,
+    /// derived from its IPv4 address: the prefix with the IPv4 bits in the low
+    /// 32 bits. Being derived, it needs no pool, lease or pinning of its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if `prefix` is not an IPv6 CIDR of length `<= 96`.
+    pub fn with_ipv6_prefix(mut self, prefix: IpNet) -> Result<Self, &'static str> {
+        match prefix {
+            IpNet::V6 { prefix_len, .. } if prefix_len <= 96 => {
+                self.ipv6 = Some(prefix);
+                Ok(self)
+            }
+            _ => Err("ipv6_subnet must be an IPv6 CIDR with prefix length <= 96"),
+        }
+    }
+
+    /// The IPv6 prefix, if enabled.
+    #[must_use]
+    pub const fn ipv6_prefix(&self) -> Option<IpNet> {
+        self.ipv6
+    }
+
+    /// IPv6 address derived from the IPv4 address `ip`, if IPv6 is enabled.
+    #[must_use]
+    pub fn v6_of(&self, ip: Ipv4Addr) -> Option<Ipv6Addr> {
+        match self.ipv6? {
+            IpNet::V6 { network, .. } => Some(Ipv6Addr::from_bits(
+                (network.to_bits() & !u128::from(u32::MAX)) | u128::from(ip.to_bits()),
+            )),
+            IpNet::V4 { .. } => None,
+        }
+    }
+
+    /// Insert `handle` under its IPv4 and (if any) IPv6 host routes.
+    fn install(table: &mut RoutingTable<PeerRouteHandle>, handle: &PeerRouteHandle) {
+        table.insert(IpNet::host(IpAddr::V4(handle.assigned_ip)), handle.clone());
+        if let Some(v6) = handle.assigned_ip6 {
+            table.insert(IpNet::host(IpAddr::V6(v6)), handle.clone());
         }
     }
 
@@ -505,11 +553,12 @@ impl L3Router {
             session_id,
             peer_id,
             assigned_ip,
+            assigned_ip6: self.v6_of(assigned_ip),
             packet_tx,
             shards: Arc::new(Vec::new()),
             routed_subnets: routed_subnets.clone(),
         };
-        table.insert(IpNet::host(IpAddr::V4(assigned_ip)), handle.clone());
+        Self::install(&mut table, &handle);
         for net in routed_subnets {
             table.insert(net, handle.clone());
         }
@@ -545,7 +594,7 @@ impl L3Router {
             handle.shards = Arc::new(shards);
         }
         let subnets = handle.routed_subnets.clone();
-        table.insert(net, handle.clone());
+        Self::install(&mut table, &handle);
         if ok {
             for sub in subnets {
                 table.insert(sub, handle.clone());
@@ -567,7 +616,7 @@ impl L3Router {
                 .collect();
             handle.shards = Arc::new(shards);
             let subnets = handle.routed_subnets.clone();
-            table.insert(net, handle.clone());
+            Self::install(&mut table, &handle);
             for sub in subnets {
                 table.insert(sub, handle.clone());
             }
@@ -580,6 +629,9 @@ impl L3Router {
         {
             let mut table = self.table.write().await;
             if let Some(handle) = table.remove(IpNet::host(IpAddr::V4(assigned_ip))) {
+                if let Some(v6) = handle.assigned_ip6 {
+                    let _ = table.remove(IpNet::host(IpAddr::V6(v6)));
+                }
                 for sub in handle.routed_subnets {
                     // A reconnect of the same peer may already own the subnet.
                     if table
@@ -604,7 +656,9 @@ impl L3Router {
         let Ok(meta) = inspect_ip_packet(&raw_packet) else {
             return RouteOutcome::Malformed;
         };
-        let src_ok = if meta.src == IpAddr::V4(sender_ip) {
+        let src_ok = if meta.src == IpAddr::V4(sender_ip)
+            || self.v6_of(sender_ip).map(IpAddr::V6) == Some(meta.src)
+        {
             true
         } else {
             let table = self.table.read().await;
@@ -943,5 +997,61 @@ mod tests {
             r.deliver_from_egress(tcp4(ipa_ip, rhel7_ip, 389)).await,
             RouteOutcome::NoRoute
         );
+    }
+
+    fn tcp6(src: Ipv6Addr, dst: Ipv6Addr) -> Vec<u8> {
+        let mut p = vec![0u8; 60];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&20u16.to_be_bytes());
+        p[6] = 6;
+        p[7] = 64;
+        p[8..24].copy_from_slice(&src.octets());
+        p[24..40].copy_from_slice(&dst.octets());
+        p
+    }
+
+    #[tokio::test]
+    async fn dual_stack_peers_route_over_derived_ipv6_and_release_it() {
+        let prefix: IpNet = "fd64:100::/64".parse().unwrap();
+        let r = router().with_ipv6_prefix(prefix).unwrap();
+        assert!(
+            router()
+                .with_ipv6_prefix("10.0.0.0/8".parse().unwrap())
+                .is_err()
+        );
+        assert!(
+            router()
+                .with_ipv6_prefix("fd00::/112".parse().unwrap())
+                .is_err()
+        );
+        let (a_tx, _a_rx) = mpsc::channel(8);
+        let (b_tx, mut b_rx) = mpsc::channel(8);
+        let a = r.register_peer(sid(1), pid(1), a_tx).await.unwrap();
+        let b = r.register_peer(sid(2), pid(2), b_tx).await.unwrap();
+        let (a6, b6) = (r.v6_of(a).unwrap(), r.v6_of(b).unwrap());
+        assert_eq!(a6.to_bits() & u128::from(u32::MAX), u128::from(a.to_bits()));
+        assert!(prefix.contains(IpAddr::V6(a6)) && a6 != b6);
+
+        assert_eq!(
+            r.route_packet(a, tcp6(a6, b6)).await,
+            RouteOutcome::DeliveredToPeer(sid(2))
+        );
+        assert!(b_rx.try_recv().is_ok());
+        // A peer cannot source another peer's IPv6 address.
+        assert_eq!(
+            r.route_packet(a, tcp6(b6, a6)).await,
+            RouteOutcome::SpoofedSource
+        );
+        // Without a prefix there is no IPv6 identity at all.
+        let plain = router();
+        let (p_tx, _p_rx) = mpsc::channel(8);
+        let p = plain.register_peer(sid(1), pid(1), p_tx).await.unwrap();
+        assert_eq!(
+            plain.route_packet(p, tcp6(a6, b6)).await,
+            RouteOutcome::SpoofedSource
+        );
+
+        r.unregister_peer(b).await;
+        assert_eq!(r.route_packet(a, tcp6(a6, b6)).await, RouteOutcome::NoRoute);
     }
 }

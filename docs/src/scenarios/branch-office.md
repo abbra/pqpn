@@ -319,7 +319,7 @@ port list); from branch 1, `ping 192.168.61.10` fails (gateway ACL).
   scenario admits routers.
 - **A stolen router can spoof** any address in its branch CIDR toward the
   allowed IPA ports. Gateway nft cannot tell it from a real LAN host.
-- **Only IPv4.** `--tun` skips IPv6 routes, and the example filters are IPv4.
+- **Only IPv4.** The example sets no `ipv6_subnet`, and its filters and routes are IPv4. I did not test IPv6 prefixes behind a branch router.
 - IPA's DNS may refuse recursion or SRV queries from the branch ranges; if so
   allow them in IPA. Not checked.
 - The unit runs as root with `ProtectSystem=strict`; the sealed variant, which

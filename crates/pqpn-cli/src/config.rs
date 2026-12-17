@@ -153,6 +153,8 @@ pub struct ServerFile {
     pub client_crl: Option<PathBuf>,
     /// Virtual IPv4 pool.
     pub subnet: Option<IpNet>,
+    /// Optional IPv6 prefix (length <= 96); peers get derived addresses in it.
+    pub ipv6_subnet: Option<IpNet>,
     /// Routes pushed to clients.
     pub push_routes: Vec<IpNet>,
     /// DNS servers pushed to clients.

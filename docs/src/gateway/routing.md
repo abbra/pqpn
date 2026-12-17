@@ -64,6 +64,23 @@ dialing outbound TCP and on every L3 `IpPacket`.
 IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are canonicalized to IPv4 before
 matching.
 
+### IPv6 (dual stack)
+
+Set `ipv6_subnet = "fd64:100::/64"` (or `--ipv6-subnet`; prefix length at most
+96) and every peer also gets an IPv6 address, which the gateway pushes as
+`assigned_ipv6` along with the prefix as a route. There is no second pool: the
+address is the prefix with the peer's IPv4 address in the low 32 bits
+(`10.100.0.2` becomes `fd64:100::a64:2`), so pinned IPs, shared pools and
+releases apply to both families, and the gateway TUN gets the `.1` equivalent.
+The same anti-spoofing, ACLs and per-peer `allow_cidrs`/`deny_cidrs` apply.
+
+Limits: only `--tun` and `--netns` clients configure the IPv6 address and
+routes (the NetworkManager profile and proxy mode are IPv4 only); the gateway
+does no NAT, so reaching the IPv6 internet needs your own NAT66 or routed
+prefix; the gateway still needs an IPv4 pool. I ran this only as a rootless
+`--netns` client against a local gateway (address and routes appeared in the
+namespace); I did not pass IPv6 traffic through a gateway TUN or test NM.
+
 ### Customizing ACLs
 
 Rules use longest-prefix-match (most specific CIDR wins):

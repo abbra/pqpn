@@ -4,7 +4,7 @@
 
 use std::ffi::{CString, OsString};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -25,13 +25,14 @@ const SETUP_FAILED: i32 = 125;
 pub struct NetnsSpec {
     /// TUN interface name (e.g. `pqpn0`).
     pub ifname: String,
-    /// Virtual address assigned by the gateway (configured as a `/32`).
-    pub addr: Ipv4Addr,
+    /// Virtual addresses assigned by the gateway (configured as `/32` or
+    /// `/128`); at least one.
+    pub addrs: Vec<IpAddr>,
     /// Interface MTU.
     pub mtu: u16,
-    /// IPv4 destinations routed through the tunnel as `(network, prefix)`.
-    /// An empty list installs a default route.
-    pub routes: Vec<(Ipv4Addr, u8)>,
+    /// Destinations routed through the tunnel as `(network, prefix)`. An empty
+    /// list installs a default route for each address family in `addrs`.
+    pub routes: Vec<(IpAddr, u8)>,
     /// Resolvers written to a private `/etc/resolv.conf` (mount namespace).
     pub dns: Vec<IpAddr>,
 }
@@ -70,7 +71,7 @@ pub async fn spawn_netns(spec: &NetnsSpec, command: &[OsString]) -> io::Result<N
     cmd.arg(HELPER_ARG)
         .arg(sock_fd.to_string())
         .arg(&spec.ifname)
-        .arg(spec.addr.to_string())
+        .arg(join(spec.addrs.iter().map(ToString::to_string).collect()))
         .arg(spec.mtu.to_string())
         .arg(join(
             spec.routes
@@ -149,7 +150,10 @@ fn helper(args: &[OsString]) -> io::Result<std::convert::Infallible> {
     };
     let spec = NetnsSpec {
         ifname: text(1)?.to_owned(),
-        addr: text(2)?.parse().map_err(|_| bad("bad address"))?,
+        addrs: list(text(2)?)
+            .iter()
+            .map(|a| a.parse().map_err(|_| bad("bad address")))
+            .collect::<io::Result<_>>()?,
         mtu: text(3)?.parse().map_err(|_| bad("bad mtu"))?,
         routes: list(text(4)?)
             .iter()
@@ -224,10 +228,17 @@ fn enter_and_configure(spec: &NetnsSpec) -> io::Result<OwnedFd> {
 
     let (tun, name) = open_tun(&spec.ifname)?;
     let idx = if_index(&name)?;
-    nl.addr_add(idx, spec.addr, 32)?;
+    for &addr in &spec.addrs {
+        nl.addr_add(idx, addr, if addr.is_ipv4() { 32 } else { 128 })?;
+    }
     nl.link_up(idx, Some(u32::from(spec.mtu)))?;
     if spec.routes.is_empty() {
-        nl.route_add_dev(idx, Ipv4Addr::UNSPECIFIED, 0)?;
+        if spec.addrs.iter().any(IpAddr::is_ipv4) {
+            nl.route_add_dev(idx, Ipv4Addr::UNSPECIFIED.into(), 0)?;
+        }
+        if spec.addrs.iter().any(IpAddr::is_ipv6) {
+            nl.route_add_dev(idx, Ipv6Addr::UNSPECIFIED.into(), 0)?;
+        }
     }
     for &(net, prefix) in &spec.routes {
         nl.route_add_dev(idx, net, prefix)?;
