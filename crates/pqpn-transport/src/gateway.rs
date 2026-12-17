@@ -23,7 +23,7 @@ use crate::dataplane::PacketDevice;
 use crate::error::{Error, Result};
 use crate::framing::{H2FrameReader, H2FrameWriter};
 use crate::kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelay, KuipaRelayConfig, UnlockedPrincipals};
-use crate::router::{IpPool, L3Router, RouteOutcome};
+use crate::router::{IpPool, L3Router, RegisterError, RouteOutcome};
 use crate::tls::server_config;
 use crate::tunnel::TUNNEL_PATH;
 
@@ -284,6 +284,8 @@ pub struct Gateway {
     kuipa_relay: Option<Arc<KuipaRelay>>,
     client_cert: Option<Arc<ActiveClientCertPolicy>>,
     peer_routes: std::sync::RwLock<HashMap<PeerId, Vec<IpNet>>>,
+    /// Bumped on every allowlist reload so live sessions re-check admission.
+    peers_generation: tokio::sync::watch::Sender<u64>,
 }
 
 struct ConnectionAuthorizer<'a> {
@@ -291,6 +293,8 @@ struct ConnectionAuthorizer<'a> {
     kuipa_relay: Option<&'a KuipaRelay>,
     client_cert: Option<&'a ActiveClientCertPolicy>,
     unlocked: &'a UnlockedPrincipals,
+    /// Set when the allowlist (not a certificate or kuipa admission) admitted the peer.
+    admitted_by_allowlist: std::cell::Cell<bool>,
 }
 
 impl PeerAuthorizer for ConnectionAuthorizer<'_> {
@@ -323,6 +327,7 @@ impl PeerAuthorizer for ConnectionAuthorizer<'_> {
                 );
                 return false;
             }
+            self.admitted_by_allowlist.set(true);
             return true;
         }
 
@@ -485,12 +490,14 @@ impl Gateway {
             kuipa_relay,
             client_cert,
             peer_routes: std::sync::RwLock::new(config.peer_routes),
+            peers_generation: tokio::sync::watch::channel(0).0,
         })
     }
 
     /// Replace the dynamic peer allowlist and `kuipa` principal bindings in
-    /// place without dropping active tunnels (used by `SIGHUP` and file-watch
-    /// reloads).
+    /// place (used by `SIGHUP` and file-watch reloads). Tunnels of peers that
+    /// were admitted through the allowlist and are no longer in it are closed;
+    /// all other tunnels stay up.
     pub fn reload_peers(&self, peers: HashSet<PeerId>, peer_principals: HashMap<PeerId, String>) {
         if let PeerAllowlist::Dynamic(lock) = self.allowlist.as_ref()
             && let Ok(mut guard) = lock.write()
@@ -499,6 +506,20 @@ impl Gateway {
         }
         if let Some(relay) = &self.kuipa_relay {
             relay.update_peer_principals(peer_principals);
+        }
+        self.peers_generation.send_modify(|g| *g += 1);
+    }
+
+    /// Resolves once `peer_id` is no longer in the allowlist after a reload.
+    async fn wait_revoked(&self, peer_id: PeerId) {
+        let mut rx = self.peers_generation.subscribe();
+        loop {
+            if !self.allowlist.is_authorized(peer_id) {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
         }
     }
 
@@ -714,7 +735,7 @@ impl Gateway {
         reader: &mut H2FrameReader,
         writer: &mut H2FrameWriter,
         unlocked: &UnlockedPrincipals,
-    ) -> Result<Session<pqpn_proto::Server, pqpn_proto::Established>> {
+    ) -> Result<(Session<pqpn_proto::Server, pqpn_proto::Established>, bool)> {
         let hello_bytes = reader
             .read_message()
             .await?
@@ -727,6 +748,7 @@ impl Gateway {
             kuipa_relay: self.kuipa_relay.as_deref(),
             client_cert: self.client_cert.as_deref(),
             unlocked,
+            admitted_by_allowlist: std::cell::Cell::new(false),
         };
         let (awaiting, server_hello) = Session::new_server().accept_client_hello(
             &self.identity,
@@ -734,6 +756,7 @@ impl Gateway {
             &authorizer,
             &client_hello,
         )?;
+        let admitted_by_allowlist = authorizer.admitted_by_allowlist.get();
         writer.write_message(&server_hello.to_bytes()?).await?;
 
         let finish_bytes = reader
@@ -741,7 +764,10 @@ impl Gateway {
             .await?
             .ok_or(Error::Protocol("EOF before ClientFinish"))?;
         let client_finish = ClientFinish::from_bytes(&finish_bytes, suite)?;
-        Ok(awaiting.handle_client_finish(&self.kem, &client_finish)?)
+        Ok((
+            awaiting.handle_client_finish(&self.kem, &client_finish)?,
+            admitted_by_allowlist,
+        ))
     }
 
     async fn handle_tunnel_stream(
@@ -752,15 +778,19 @@ impl Gateway {
     ) -> Result<()> {
         let mut reader = H2FrameReader::new(recv_stream);
         let mut writer = H2FrameWriter::new(send_stream);
-        let established = timeout(
+        let (established, admitted_by_allowlist) = timeout(
             PQ_HANDSHAKE_TIMEOUT,
             self.handshake_tunnel(&mut reader, &mut writer, &unlocked),
         )
         .await
-        .map_err(|_| Error::Protocol("PQPN handshake timed out"))??;
+        .map_err(|_| Error::Protocol("PQPN handshake timed out"))
+        .and_then(|r| r)
+        .inspect_err(|err| tracing::info!(error = %err, "client handshake refused"))?;
 
         let session_id = established.session_id();
         let peer_id = established.peer_id();
+        // Certificate- or kuipa-admitted peers are not in the allowlist and
+        // must not be closed by an allowlist reload.
         let (l3_tx, l3_rx) = mpsc::channel::<Vec<u8>>(1024);
         let routed_subnets = self
             .peer_routes
@@ -772,7 +802,13 @@ impl Gateway {
             .router
             .register_peer_with_subnets(session_id, peer_id, l3_tx.clone(), routed_subnets.clone())
             .await
-            .ok_or(Error::Protocol("virtual IP pool exhausted"))?;
+            .map_err(|err| match err {
+                RegisterError::PoolExhausted => Error::Protocol("virtual IP pool exhausted"),
+                RegisterError::SubnetConflict(net) => {
+                    tracing::warn!(%session_id, %peer_id, %net, "routed subnet already claimed by another peer");
+                    Error::Protocol("routed subnet already claimed by another peer")
+                }
+            })?;
 
         self.sessions
             .insert(
@@ -783,7 +819,11 @@ impl Gateway {
                 },
             )
             .await;
-        tracing::info!(%session_id, %peer_id, %assigned_ip, "client authenticated");
+        tracing::info!(
+            %session_id, %peer_id, %assigned_ip,
+            suite = ?established.suite(),
+            "client authenticated"
+        );
 
         let session: SharedServerSession = Arc::new(Mutex::new(established));
         let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(1024);
@@ -803,7 +843,19 @@ impl Gateway {
             tcp_streams: Arc::new(Mutex::new(HashMap::new())),
             tcp_budget: Arc::new(AtomicUsize::new(0)),
         };
-        let loop_result = self.run_session_loop(&mut reader, &mut ctx).await;
+        let loop_result = tokio::select! {
+            r = self.run_session_loop(&mut reader, &mut ctx) => r,
+            () = async {
+                if admitted_by_allowlist {
+                    self.wait_revoked(peer_id).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                tracing::info!(%session_id, %peer_id, "peer removed from allowlist, closing tunnel");
+                Ok(())
+            }
+        };
 
         l3_task.abort();
         ctx.tcp_streams.lock().await.clear();

@@ -162,6 +162,15 @@ impl PeerRouteHandle {
 /// Maximum additional shard connections per peer.
 pub const MAX_SHARDS: usize = 15;
 
+/// Why [`L3Router::register_peer_with_subnets`] refused a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterError {
+    /// No free virtual IP.
+    PoolExhausted,
+    /// Another peer already routes this subnet.
+    SubnetConflict(IpNet),
+}
+
 /// Outcome of routing an L3 IP packet through [`L3Router`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteOutcome {
@@ -239,20 +248,34 @@ impl L3Router {
     ) -> Option<Ipv4Addr> {
         self.register_peer_with_subnets(session_id, peer_id, packet_tx, Vec::new())
             .await
+            .ok()
     }
 
     /// Allocate a virtual IP for a newly authenticated peer, install its `/32`
     /// host route, and additionally install each CIDR in `routed_subnets`
     /// (enabling bidirectional site-to-site routing for legacy hosts behind
     /// this peer without NAT).
+    ///
+    /// # Errors
+    ///
+    /// [`RegisterError::SubnetConflict`] if a *different* peer already routes
+    /// one of `routed_subnets` (the same peer reconnecting takes over its
+    /// routes); [`RegisterError::PoolExhausted`] if no virtual IP is free.
     pub async fn register_peer_with_subnets(
         &self,
         session_id: SessionId,
         peer_id: PeerId,
         packet_tx: mpsc::Sender<Vec<u8>>,
         routed_subnets: Vec<IpNet>,
-    ) -> Option<Ipv4Addr> {
-        let assigned_ip = self.pool.allocate()?;
+    ) -> Result<Ipv4Addr, RegisterError> {
+        let mut table = self.table.write().await;
+        if let Some(net) = routed_subnets
+            .iter()
+            .find(|net| table.get(**net).is_some_and(|h| h.peer_id != peer_id))
+        {
+            return Err(RegisterError::SubnetConflict(*net));
+        }
+        let assigned_ip = self.pool.allocate().ok_or(RegisterError::PoolExhausted)?;
         let handle = PeerRouteHandle {
             session_id,
             peer_id,
@@ -261,7 +284,6 @@ impl L3Router {
             shards: Arc::new(Vec::new()),
             routed_subnets: routed_subnets.clone(),
         };
-        let mut table = self.table.write().await;
         table.insert(IpNet::host(IpAddr::V4(assigned_ip)), handle.clone());
         for net in routed_subnets {
             table.insert(net, handle.clone());
@@ -270,7 +292,7 @@ impl L3Router {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(session_id, assigned_ip);
-        Some(assigned_ip)
+        Ok(assigned_ip)
     }
 
     /// Bind an additional connection (`tx`) of the same authenticated peer to
@@ -334,7 +356,13 @@ impl L3Router {
             let mut table = self.table.write().await;
             if let Some(handle) = table.remove(IpNet::host(IpAddr::V4(assigned_ip))) {
                 for sub in handle.routed_subnets {
-                    let _ = table.remove(sub);
+                    // A reconnect of the same peer may already own the subnet.
+                    if table
+                        .get(sub)
+                        .is_some_and(|h| h.session_id == handle.session_id)
+                    {
+                        let _ = table.remove(sub);
+                    }
                 }
             }
         }
@@ -510,6 +538,41 @@ mod tests {
         }
         let (s, _r) = mpsc::channel(8);
         assert!(r.attach_shard(sid(1), pid(1), s).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn routed_subnet_claimed_by_another_peer_is_refused() {
+        let r = router();
+        let net: IpNet = "192.168.50.0/24".parse().expect("cidr");
+        let (tx1, _rx1) = mpsc::channel(8);
+        r.register_peer_with_subnets(sid(1), pid(1), tx1, vec![net])
+            .await
+            .expect("first claim");
+
+        let (tx2, _rx2) = mpsc::channel(8);
+        assert_eq!(
+            r.register_peer_with_subnets(sid(2), pid(2), tx2, vec![net])
+                .await,
+            Err(RegisterError::SubnetConflict(net))
+        );
+
+        // The same peer reconnecting takes the subnet over; the stale session
+        // going away afterwards must not remove the new session's route.
+        let (tx3, _rx3) = mpsc::channel(8);
+        r.register_peer_with_subnets(sid(3), pid(1), tx3, vec![net])
+            .await
+            .expect("same peer takes over");
+        let old_ip = *r.by_session.lock().unwrap().get(&sid(1)).expect("old ip");
+        r.unregister_peer(old_ip).await;
+        assert_eq!(
+            r.deliver_from_egress(tcp4(
+                Ipv4Addr::new(192, 168, 100, 10),
+                Ipv4Addr::new(192, 168, 50, 10),
+                389
+            ))
+            .await,
+            RouteOutcome::DeliveredToPeer(sid(3))
+        );
     }
 
     #[tokio::test]

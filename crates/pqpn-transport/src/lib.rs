@@ -25,7 +25,7 @@ pub use tunnel::{
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::Arc;
 
@@ -331,6 +331,61 @@ mod tests {
 
         server.await.expect("server");
         gw_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reload_closes_tunnels_of_revoked_peers_only() {
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let server_identity = IdentityKeyPair::generate(suite.sig()).expect("server id");
+        let server_kem = KemKeyPair::generate(suite.kem()).expect("server kem");
+        let gw_peer_id = server_identity.peer_id();
+        let keep = IdentityKeyPair::generate(suite.sig()).expect("keep id");
+        let revoke = IdentityKeyPair::generate(suite.sig()).expect("revoke id");
+        let allowed: HashSet<_> = [keep.peer_id(), revoke.peer_id()].into();
+        let gateway = Arc::new(Gateway::new(
+            server_identity,
+            server_kem,
+            PeerAllowlist::Dynamic(Arc::new(std::sync::RwLock::new(allowed))),
+        ));
+
+        let mut tasks = Vec::new();
+        let mut muxes = Vec::new();
+        for id in [&keep, &revoke] {
+            let (c_stream, s_stream) = tokio::io::duplex(65_536);
+            tasks.push(tokio::spawn({
+                let gw = Arc::clone(&gateway);
+                async move { gw.serve_h2_io(s_stream).await }
+            }));
+            muxes.push(
+                Tunnel::new()
+                    .connect_over_io(c_stream, "gw.test")
+                    .await
+                    .expect("h2")
+                    .handshake(suite, id, gw_peer_id)
+                    .await
+                    .expect("hs")
+                    .into_multiplexed(),
+            );
+        }
+
+        gateway.reload_peers([keep.peer_id()].into(), HashMap::new());
+
+        // A closed tunnel makes sends fail once the client's session tasks end.
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while muxes[1].send_ip_packet(vec![0x45]).await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "revoked tunnel must close");
+        assert!(
+            muxes[0].send_ip_packet(vec![0x45]).await.is_ok(),
+            "remaining peer's tunnel must stay open"
+        );
+
+        for t in tasks {
+            t.abort();
+        }
     }
 
     #[tokio::test]
