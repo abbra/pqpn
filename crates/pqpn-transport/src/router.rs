@@ -29,6 +29,8 @@ pub struct IpPool {
 struct PoolState {
     next: u32,
     in_use: HashSet<u32>,
+    /// Addresses pinned to a device; never handed out dynamically.
+    reserved: HashSet<u32>,
 }
 
 impl IpPool {
@@ -68,6 +70,7 @@ impl IpPool {
             state: Mutex::new(PoolState {
                 next: first_host,
                 in_use: HashSet::new(),
+                reserved: HashSet::new(),
             }),
         }
     }
@@ -108,11 +111,34 @@ impl IpPool {
             } else {
                 candidate + 1
             };
-            if guard.in_use.insert(candidate) {
+            if !guard.reserved.contains(&candidate) && guard.in_use.insert(candidate) {
                 return Some(Ipv4Addr::from_bits(candidate));
             }
         }
         None
+    }
+
+    /// Take a specific address that was pinned to a device. Returns `false`
+    /// if it lies outside the pool's host range or is currently in use.
+    #[must_use]
+    pub fn allocate_specific(&self, ip: Ipv4Addr) -> bool {
+        let bits = ip.to_bits();
+        if bits < self.first_host || bits > self.last_host {
+            return false;
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .in_use
+            .insert(bits)
+    }
+
+    /// Replace the set of pinned addresses that dynamic allocation must skip.
+    pub fn set_reserved(&self, ips: impl IntoIterator<Item = Ipv4Addr>) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reserved = ips.into_iter().map(Ipv4Addr::to_bits).collect();
     }
 
     /// Return a previously allocated virtual IPv4 address to the pool.
@@ -162,9 +188,30 @@ impl PeerRouteHandle {
 /// Maximum additional shard connections per peer.
 pub const MAX_SHARDS: usize = 15;
 
+/// Per-peer policy from an `authorized_peers` line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerPolicy {
+    /// If non-empty, the peer may only reach destinations inside these nets.
+    pub allow_cidrs: Vec<IpNet>,
+    /// Destinations the peer may never reach (wins over `allow_cidrs`).
+    pub deny_cidrs: Vec<IpNet>,
+    /// Pinned virtual IP for this device.
+    pub ip: Option<Ipv4Addr>,
+}
+
+impl PeerPolicy {
+    fn allows(&self, dst: IpAddr) -> bool {
+        let dst = dst.to_canonical();
+        !self.deny_cidrs.iter().any(|n| n.contains(dst))
+            && (self.allow_cidrs.is_empty() || self.allow_cidrs.iter().any(|n| n.contains(dst)))
+    }
+}
+
 /// Why [`L3Router::register_peer_with_subnets`] refused a peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegisterError {
+    /// The peer's pinned virtual IP is outside the pool or still in use.
+    PinnedIpUnavailable(Ipv4Addr),
     /// No free virtual IP.
     PoolExhausted,
     /// Another peer already routes this subnet.
@@ -198,6 +245,7 @@ pub struct L3Router {
     acl: DestinationAcl,
     table: RwLock<RoutingTable<PeerRouteHandle>>,
     by_session: Mutex<HashMap<SessionId, Ipv4Addr>>,
+    policies: std::sync::RwLock<HashMap<PeerId, PeerPolicy>>,
     egress_tx: RwLock<Option<mpsc::Sender<Vec<u8>>>>,
 }
 
@@ -210,6 +258,7 @@ impl L3Router {
             acl,
             table: RwLock::new(RoutingTable::new()),
             by_session: Mutex::new(HashMap::new()),
+            policies: std::sync::RwLock::new(HashMap::new()),
             egress_tx: RwLock::new(None),
         }
     }
@@ -236,6 +285,30 @@ impl L3Router {
     #[must_use]
     pub const fn acl(&self) -> &DestinationAcl {
         &self.acl
+    }
+
+    /// Replace all per-peer policies (applies to live sessions immediately) and
+    /// the pool's pinned addresses.
+    pub fn set_peer_policies(&self, policies: HashMap<PeerId, PeerPolicy>) {
+        self.pool
+            .set_reserved(policies.values().filter_map(|p| p.ip));
+        *self
+            .policies
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policies;
+    }
+
+    /// Whether `peer` may reach `dst`: the global ACL and the peer's policy
+    /// must both allow it.
+    #[must_use]
+    pub fn dest_allowed(&self, peer: PeerId, dst: IpAddr, port: Option<u16>) -> bool {
+        self.acl.check(dst, port) == RouteAction::Allow
+            && self
+                .policies
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&peer)
+                .is_none_or(|p| p.allows(dst))
     }
 
     /// Allocate a virtual IP for a newly authenticated peer and install its
@@ -275,7 +348,17 @@ impl L3Router {
         {
             return Err(RegisterError::SubnetConflict(*net));
         }
-        let assigned_ip = self.pool.allocate().ok_or(RegisterError::PoolExhausted)?;
+        let pinned = self
+            .policies
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&peer_id)
+            .and_then(|p| p.ip);
+        let assigned_ip = match pinned {
+            Some(ip) if self.pool.allocate_specific(ip) => ip,
+            Some(ip) => return Err(RegisterError::PinnedIpUnavailable(ip)),
+            None => self.pool.allocate().ok_or(RegisterError::PoolExhausted)?,
+        };
         let handle = PeerRouteHandle {
             session_id,
             peer_id,
@@ -390,7 +473,15 @@ impl L3Router {
         if !src_ok {
             return RouteOutcome::SpoofedSource;
         }
-        if self.acl.check(meta.dst, None) == RouteAction::Deny {
+        let sender_peer = {
+            let table = self.table.read().await;
+            table.lookup(IpAddr::V4(sender_ip)).map(|(_, h)| h.peer_id)
+        };
+        let allowed = match sender_peer {
+            Some(peer) => self.dest_allowed(peer, meta.dst, None),
+            None => self.acl.check(meta.dst, None) == RouteAction::Allow,
+        };
+        if !allowed {
             return RouteOutcome::DeniedByAcl;
         }
 
@@ -572,6 +663,64 @@ mod tests {
             ))
             .await,
             RouteOutcome::DeliveredToPeer(sid(3))
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_policy_limits_destinations_and_pins_ip() {
+        let r = router();
+        let pinned = Ipv4Addr::new(10, 100, 0, 77);
+        r.set_peer_policies(HashMap::from([(
+            pid(1),
+            PeerPolicy {
+                allow_cidrs: vec!["192.168.100.0/24".parse().expect("cidr")],
+                deny_cidrs: vec!["192.168.100.66/32".parse().expect("cidr")],
+                ip: Some(pinned),
+            },
+        )]));
+        let (egress_tx, mut egress_rx) = mpsc::channel(8);
+        r.set_egress(egress_tx).await;
+
+        let (tx1, _rx1) = mpsc::channel(8);
+        let ip1 = r
+            .register_peer(sid(1), pid(1), tx1)
+            .await
+            .expect("register");
+        assert_eq!(ip1, pinned);
+        // A different peer is never handed the pinned address.
+        for n in 2..200u8 {
+            let (tx, _rx) = mpsc::channel(1);
+            let ip = r.register_peer(sid(n), pid(n), tx).await.expect("dyn");
+            assert_ne!(ip, pinned);
+        }
+        // The pinned address is refused while its session is still alive.
+        let (tx, _rx) = mpsc::channel(1);
+        assert_eq!(
+            r.register_peer_with_subnets(sid(250), pid(1), tx, Vec::new())
+                .await,
+            Err(RegisterError::PinnedIpUnavailable(pinned))
+        );
+
+        let pkt = |dst| tcp4(pinned, dst, 5000);
+        assert_eq!(
+            r.route_packet(pinned, pkt(Ipv4Addr::new(192, 168, 100, 10)))
+                .await,
+            RouteOutcome::DeliveredToEgress
+        );
+        assert!(egress_rx.try_recv().is_ok());
+        for dst in [Ipv4Addr::new(192, 168, 100, 66), Ipv4Addr::new(8, 8, 8, 8)] {
+            assert_eq!(
+                r.route_packet(pinned, pkt(dst)).await,
+                RouteOutcome::DeniedByAcl,
+                "{dst}"
+            );
+        }
+        // Peers without a policy keep the global ACL only.
+        let other = Ipv4Addr::new(10, 100, 0, 2);
+        assert_eq!(
+            r.route_packet(other, tcp4(other, Ipv4Addr::new(8, 8, 8, 8), 1))
+                .await,
+            RouteOutcome::DeliveredToEgress
         );
     }
 

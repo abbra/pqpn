@@ -11,7 +11,7 @@ use http::{Method, Response, StatusCode};
 use pqpn_crypto::{ClientCertVerifier, IdentityKeyPair, KemKeyPair, PeerId};
 use pqpn_proto::{
     ClientFinish, ClientHello, DEFAULT_MTU, DestinationAcl, FrameKind, IpNet, PeerAuthorizer,
-    PlainFrame, RouteAction, RouteConfig, Session, SessionId, pack_ip_batch, unpack_ip_batch,
+    PlainFrame, RouteConfig, Session, SessionId, pack_ip_batch, unpack_ip_batch,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
@@ -23,7 +23,7 @@ use crate::dataplane::PacketDevice;
 use crate::error::{Error, Result};
 use crate::framing::{H2FrameReader, H2FrameWriter};
 use crate::kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelay, KuipaRelayConfig, UnlockedPrincipals};
-use crate::router::{IpPool, L3Router, RegisterError, RouteOutcome};
+use crate::router::{IpPool, L3Router, PeerPolicy, RegisterError, RouteOutcome};
 use crate::tls::server_config;
 use crate::tunnel::TUNNEL_PATH;
 
@@ -247,6 +247,8 @@ pub struct GatewayConfig {
     /// mode): packets sourced from these CIDRs are accepted from the peer and
     /// return traffic for them is routed back to that peer.
     pub peer_routes: HashMap<PeerId, Vec<IpNet>>,
+    /// Optional per-peer destination limits and pinned virtual IPs.
+    pub peer_policies: HashMap<PeerId, PeerPolicy>,
 }
 
 impl Default for GatewayConfig {
@@ -261,6 +263,7 @@ impl Default for GatewayConfig {
             kuipa_relay: None,
             client_cert: None,
             peer_routes: HashMap::new(),
+            peer_policies: HashMap::new(),
         }
     }
 }
@@ -478,6 +481,7 @@ impl Gateway {
             None => None,
         };
         let router = Arc::new(L3Router::new(config.subnet, config.acl));
+        router.set_peer_policies(config.peer_policies);
         Ok(Self {
             identity: Arc::new(identity),
             kem: Arc::new(kem),
@@ -529,6 +533,12 @@ impl Gateway {
         if let Ok(mut guard) = self.peer_routes.write() {
             *guard = routes;
         }
+    }
+
+    /// Replace per-peer destination limits and pinned IPs. Limits apply to live
+    /// tunnels at once; a changed pinned IP applies at the peer's next connect.
+    pub fn reload_peer_policies(&self, policies: HashMap<PeerId, PeerPolicy>) {
+        self.router.set_peer_policies(policies);
     }
 
     /// Gateway's ML-DSA [`PeerId`] that clients pin.
@@ -804,6 +814,10 @@ impl Gateway {
             .await
             .map_err(|err| match err {
                 RegisterError::PoolExhausted => Error::Protocol("virtual IP pool exhausted"),
+                RegisterError::PinnedIpUnavailable(ip) => {
+                    tracing::warn!(%session_id, %peer_id, %ip, "pinned virtual IP is outside the pool or still in use");
+                    Error::Protocol("pinned virtual IP unavailable")
+                }
                 RegisterError::SubnetConflict(net) => {
                     tracing::warn!(%session_id, %peer_id, %net, "routed subnet already claimed by another peer");
                     Error::Protocol("routed subnet already claimed by another peer")
@@ -988,13 +1002,16 @@ impl Gateway {
                     let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
                     ctx.tcp_streams.lock().await.insert(plain.stream_id, tx);
                     spawn_outbound_tcp(
-                        plain.stream_id,
-                        target,
-                        rx,
-                        Arc::clone(&self.router),
-                        Arc::clone(&ctx.session),
-                        ctx.out_tx.clone(),
-                        Arc::clone(&ctx.tcp_streams),
+                        OutboundTcp {
+                            stream_id: plain.stream_id,
+                            target,
+                            rx,
+                            peer_id: ctx.peer_id,
+                            router: Arc::clone(&self.router),
+                            session: Arc::clone(&ctx.session),
+                            out_tx: ctx.out_tx.clone(),
+                            tcp_streams: Arc::clone(&ctx.tcp_streams),
+                        },
                         Arc::clone(&ctx.tcp_budget),
                     );
                 }
@@ -1154,47 +1171,43 @@ async fn send_l3(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_outbound_tcp(
+/// One client `TcpOpen` the gateway is about to dial.
+struct OutboundTcp {
     stream_id: u32,
     target: String,
     rx: mpsc::Receiver<Vec<u8>>,
+    peer_id: PeerId,
     router: Arc<L3Router>,
     session: SharedServerSession,
     out_tx: mpsc::Sender<Vec<u8>>,
     tcp_streams: StreamMap,
-    tcp_budget: Arc<AtomicUsize>,
-) {
+}
+
+fn spawn_outbound_tcp(job: OutboundTcp, tcp_budget: Arc<AtomicUsize>) {
     tokio::spawn(async move {
-        run_outbound_tcp(
-            stream_id,
-            target,
-            rx,
-            router,
-            &session,
-            &out_tx,
-            &tcp_streams,
-        )
-        .await;
+        run_outbound_tcp(job).await;
         tcp_budget.fetch_sub(1, Ordering::AcqRel);
     });
 }
 
-async fn run_outbound_tcp(
-    stream_id: u32,
-    target: String,
-    mut rx: mpsc::Receiver<Vec<u8>>,
-    router: Arc<L3Router>,
-    session: &SharedServerSession,
-    out_tx: &mpsc::Sender<Vec<u8>>,
-    tcp_streams: &StreamMap,
-) {
+async fn run_outbound_tcp(job: OutboundTcp) {
+    let OutboundTcp {
+        stream_id,
+        target,
+        mut rx,
+        peer_id,
+        router,
+        session,
+        out_tx,
+        tcp_streams,
+    } = job;
+    let (session, out_tx, tcp_streams) = (&session, &out_tx, &tcp_streams);
     {
         let connected = timeout(OUTBOUND_CONNECT_TIMEOUT, async {
             let addrs = lookup_host(&target).await.ok()?;
-            let dial_addr = addrs.into_iter().find(|addr| {
-                router.acl().check(addr.ip(), Some(addr.port())) == RouteAction::Allow
-            });
+            let dial_addr = addrs
+                .into_iter()
+                .find(|addr| router.dest_allowed(peer_id, addr.ip(), Some(addr.port())));
             let Some(dial_addr) = dial_addr else {
                 tracing::warn!(%target, "outbound TcpOpen blocked by gateway ACL");
                 return None;

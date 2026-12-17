@@ -16,7 +16,7 @@ pub use gateway::{
     ClientCertPolicy, Gateway, GatewayConfig, PeerAllowlist, SessionInfo, SessionTable,
 };
 pub use kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelayConfig};
-pub use router::{IpPool, L3Router, PeerRouteHandle, RouteOutcome};
+pub use router::{IpPool, L3Router, PeerPolicy, PeerRouteHandle, RegisterError, RouteOutcome};
 pub use tls::TlsCertPolicy;
 pub use tunnel::{
     Active, ActiveTunnelState, Closed, Disconnected, H2Connection, H2Ready, TUNNEL_PATH, Tunnel,
