@@ -24,6 +24,10 @@
 //! [`open_session`] drives the whole sequence with
 //! gateway fallback.
 
+mod invite;
+
+pub use invite::{Invite, InviteError, join};
+
 use std::error::Error as StdError;
 use std::fmt;
 use std::future::Future;
