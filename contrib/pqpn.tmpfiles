@@ -2,3 +2,4 @@
 d /etc/pqpn     0750 root pqpn -
 d /var/lib/pqpn 0750 pqpn pqpn -
 d /run/pqpn     0755 pqpn pqpn -
+d /var/lib/pqpn/join 0770 pqpn pqpn -

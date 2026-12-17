@@ -140,6 +140,9 @@ pub struct ServerFile {
     pub allow_peers: Vec<String>,
     /// File with one authorized peer ID per line (`#` comments allowed).
     pub allow_peers_file: Option<PathBuf>,
+    /// Directory for one-time invites (`pqpn invite`): pending tokens and the
+    /// devices that joined. Must be writable by the gateway. Unset disables invites.
+    pub join_dir: Option<PathBuf>,
     /// Accept any valid ML-DSA identity (development only).
     pub allow_any: bool,
     /// Expect a PROXY protocol v1/v2 header from a layer-4 load balancer.
@@ -267,6 +270,7 @@ impl Rebase for ServerFile {
             &mut self.tls_cert,
             &mut self.tls_key,
             &mut self.allow_peers_file,
+            &mut self.join_dir,
             &mut self.client_ca,
             &mut self.client_crl,
             &mut self.shared_pool_dir,
