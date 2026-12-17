@@ -94,6 +94,9 @@ exclude_routes = ["192.168.0.0/16", "127.0.0.0/8"]
 netns = false
 shards = 4
 ifname = "pqpn0"
+# tun = true
+# on_demand = true            # connect on the first packet; needs tun, address, routes
+# address = "10.100.0.50"     # must match `ip=` in the gateway authorized_peers
 command = ["ssh", "10.100.0.7"]
 
 # Optional kuipa seal / enrollment bootstrap settings:

@@ -367,6 +367,71 @@ mod tests {
         assert!(res.is_err(), "bound peer must be refused without a relay");
     }
 
+    struct OnePacket(std::sync::Mutex<Option<Vec<u8>>>);
+
+    impl PacketDevice for OnePacket {
+        async fn read_packet(&self, buf: &mut [u8]) -> Result<usize> {
+            let p = self.0.lock().unwrap().take();
+            if let Some(p) = p {
+                buf[..p.len()].copy_from_slice(&p);
+                return Ok(p.len());
+            }
+            std::future::pending().await
+        }
+
+        fn write_packet(&self, _: &[u8]) -> impl std::future::Future<Output = Result<()>> {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_returns_packets_read_after_the_tunnel_died() {
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let server_identity = IdentityKeyPair::generate(suite.sig()).expect("server id");
+        let server_kem = KemKeyPair::generate(suite.kem()).expect("server kem");
+        let client_identity = IdentityKeyPair::generate(suite.sig()).expect("client id");
+        let gw_peer_id = server_identity.peer_id();
+        let gateway = Arc::new(Gateway::with_config(
+            server_identity,
+            server_kem,
+            PeerAllowlist::AllowAny,
+            GatewayConfig::default(),
+        ));
+        let (c_stream, s_stream) = tokio::io::duplex(65_536);
+        let gw_task = tokio::spawn(Arc::clone(&gateway).serve_h2_io(s_stream));
+        let mux = Tunnel::new()
+            .connect_over_io(c_stream, "gw.test")
+            .await
+            .expect("h2")
+            .handshake(suite, &client_identity, gw_peer_id)
+            .await
+            .expect("hs")
+            .into_multiplexed();
+
+        gw_task.abort();
+        let _ = gw_task.await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !mux.is_closed() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("client notices the dead gateway");
+
+        let packet = vec![0x45, 0, 0, 20];
+        let bridge = mux
+            .bridge_packet_device(Arc::new(OnePacket(std::sync::Mutex::new(Some(
+                packet.clone(),
+            )))))
+            .await
+            .expect("bridge");
+        let unsent = tokio::time::timeout(std::time::Duration::from_secs(5), bridge)
+            .await
+            .expect("bridge ends")
+            .expect("join");
+        assert_eq!(unsent, vec![packet]);
+    }
+
     #[tokio::test]
     async fn gateway_keepalive_probes_keep_an_idle_live_client_connected() {
         let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;

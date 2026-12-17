@@ -78,6 +78,7 @@ pqpn connect [PROFILE] [OPTIONS] [-- COMMAND...]
 | `--proxy-listen <ADDR>` | `127.0.0.1:1080` | Local SOCKS5 / HTTP `CONNECT` proxy address. |
 | `--route`, `--exclude-route` | `[]` | Extra tunneled or direct-bypass CIDRs. |
 | `--netns` / `--proxy` | proxy | Rootless L3 namespace mode (`--netns`) or force proxy mode (`--proxy`). |
+| `--on-demand`, `--address <IPV4>` | off | With `--tun`: create the interface and routes now, open the tunnel on the first IPv4 packet, reopen it after it drops. Needs `--address` (the `ip=` the gateway pins for this peer), at least one `--route`, and no command. The packet that triggered the connect is delivered. Routes the gateway pushes are added once connected. |
 | `--ifname <NAME>` | `pqpn0` | TUN interface name (`--netns`). |
 | `--shards <1..16>` | `1` | Parallel tunnel connections (`--netns`). |
 | `--kuipa-bin`, `--kuipa-passphrase-file`, `--kuipa-passkey-pin-file`, `--kuipa-request` | — | Options forwarded to `kuipa seal open`. |
