@@ -30,6 +30,8 @@ class ProfileStore(private val context: Context) {
         return fromJson(JSONObject(String(cipher.doFinal(raw, IV_LEN, raw.size - IV_LEN))))
     }
 
+    fun exists() = prefs.contains(KEY_BLOB)
+
     fun save(profile: Profile) {
         val cipher = Cipher.getInstance(TRANSFORM)
         cipher.init(Cipher.ENCRYPT_MODE, key())
