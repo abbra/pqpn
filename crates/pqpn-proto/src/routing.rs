@@ -367,6 +367,12 @@ impl<T> RoutingTable<T> {
         }
     }
 
+    /// Exact-match lookup of the route installed for `net`.
+    #[must_use]
+    pub fn get(&self, net: IpNet) -> Option<&T> {
+        self.entries.iter().find(|(n, _)| *n == net).map(|(_, t)| t)
+    }
+
     /// Remove the route for `net`, returning its previous target if present.
     pub fn remove(&mut self, net: IpNet) -> Option<T> {
         let pos = self.entries.iter().position(|(n, _)| *n == net)?;
