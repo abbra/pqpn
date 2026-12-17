@@ -149,6 +149,8 @@ pub struct ServerFile {
     pub dead_peer_timeout_secs: Option<u64>,
     /// Directory shared with other gateways on the same `subnet` for virtual-IP leases.
     pub shared_pool_dir: Option<PathBuf>,
+    /// CRL for `client_ca` certificates (PEM or DER); fail closed.
+    pub client_crl: Option<PathBuf>,
     /// Virtual IPv4 pool.
     pub subnet: Option<IpNet>,
     /// Routes pushed to clients.
@@ -260,6 +262,7 @@ impl Rebase for ServerFile {
             &mut self.tls_key,
             &mut self.allow_peers_file,
             &mut self.client_ca,
+            &mut self.client_crl,
             &mut self.shared_pool_dir,
         ] {
             rebase_opt(p, base);

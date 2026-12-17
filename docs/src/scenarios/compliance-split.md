@@ -240,12 +240,14 @@ Gaps to plan around:
   gateway TLS certificate in this example are outside what the suite setting
   controls. Whether the OpenSSL build or the whole product meets your
   authority's requirements is for you to establish.
-- **No CRL/OCSP check and no CA-algorithm check on client certificates.**
+- **No OCSP and no CA-algorithm check on client certificates.**
   `client_ca` chains are verified for signature, validity, and trust, and the
-  leaf key must equal the handshake key; revocation is not consulted and the
-  CA's own signature algorithm is not required to be ML-DSA-87. Removing a
-  host from `regulated-clients` does not stop a certificate it already holds:
-  use short validity, or remove the CA, to cut access. An established tunnel
+  leaf key must equal the handshake key; the CA's own signature algorithm is
+  not required to be ML-DSA-87. Revocation is checked only if you set
+  `client_crl` (a local CRL file, fail closed; see the authorization page), and
+  this scenario does not. Removing a host from `regulated-clients` does not
+  stop a certificate it already holds: revoke it in a CRL you distribute, use
+  short validity, or remove the CA. An established tunnel
   also stays up until it reconnects.
 - **The regulated gateway cannot see "regulated".** It admits whoever holds a
   valid certificate under `allowed_san_suffixes`; keeping 768 keys and the

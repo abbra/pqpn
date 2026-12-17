@@ -50,6 +50,23 @@ allowed_san_suffixes = [".ipa.test"]
 require_cert_kuipa_match = false   # set true to also require matching kuipa unlock
 ```
 
+To refuse revoked certificates, point `client_crl` at a CRL file from the same CA
+(PEM or DER; for FreeIPA, fetch it from the CA's CRL URL with a cron job or timer
+and replace the file):
+
+```toml
+client_crl = "/etc/pqpn/ipa.crl"
+```
+
+The gateway re-reads the file within 10 s of a change. This **fails closed**: it
+refuses to start if the file is missing or invalid, and once a CRL is set a
+certificate is rejected if it is listed, if the CRL has expired (past its
+`nextUpdate`), or if the CRL was not issued by the certificate's CA. So keep the
+file fresh: a stale CRL locks every certificate-admitted client out. A new CRL
+that fails to parse is logged and the previous one stays in force until it
+expires. Only the leaf is checked, not intermediate CAs. Revocation applies to
+new handshakes; a tunnel that is already up stays up until it reconnects.
+
 See [Certificate and dynamic admission](../kuipa/dynamic-admission.md) for
 full details and client commands.
 

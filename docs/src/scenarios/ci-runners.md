@@ -248,7 +248,8 @@ nft list table inet pqpn_ci                             # counters on the drop r
   enrol another host with that name; the single use, the short `--days`, and
   the name bound by `--fqdn` limit it.
 - **The job credential is a readable key.** The gateway checks the certificate
-  chain and validity window; I found no revocation check. A key stolen by a job
+  chain and validity window, and revocation only if you set `client_crl` (a
+  local CRL file; this scenario does not). Without it, a key stolen by a job
   can be used from anywhere until the certificate expires, even after the host
   is gone from IPA. Use a short-lived certificate profile if your CA has one and
   the cloud firewall allow-list above.

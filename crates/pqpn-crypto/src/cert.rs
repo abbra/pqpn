@@ -6,7 +6,8 @@
 
 use native_ossl::pkey::Pkey;
 use native_ossl::pkey_params;
-use native_ossl::x509::{GeneralName, X509, X509Store, X509StoreCtx};
+use native_ossl::x509::{GeneralName, X509, X509Crl, X509Store, X509StoreCtx};
+use std::sync::RwLock;
 
 use crate::alg::SigAlg;
 use crate::error::{Error, Result};
@@ -106,8 +107,13 @@ pub fn pem_certs_to_der(pem: &[u8]) -> Result<Vec<Vec<u8>>> {
 /// Verifier for client ML-DSA X.509 certificate chains backed by an OpenSSL
 /// [`X509Store`].
 pub struct ClientCertVerifier {
-    store: X509Store,
+    ca_ders: Vec<Vec<u8>>,
+    store: RwLock<X509Store>,
 }
+
+/// `X509_V_FLAG_CRL_CHECK`: check the leaf against a CRL and fail if none is
+/// available or it has expired.
+const X509_V_FLAG_CRL_CHECK: u64 = 0x4;
 
 impl std::fmt::Debug for ClientCertVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -123,13 +129,47 @@ impl ClientCertVerifier {
     /// Returns [`Error::Malformed`] or [`Error::OpenSsl`] if no valid CA certs
     /// are present.
     pub fn from_ca_pem(ca_pem: &[u8]) -> Result<Self> {
-        let ders = pem_certs_to_der(ca_pem)?;
+        let ca_ders = pem_certs_to_der(ca_pem)?;
+        let store = Self::build_store(&ca_ders, None)?;
+        Ok(Self {
+            ca_ders,
+            store: RwLock::new(store),
+        })
+    }
+
+    fn build_store(ca_ders: &[Vec<u8>], crl: Option<&[u8]>) -> Result<X509Store> {
         let mut store = X509Store::new()?;
-        for der in &ders {
+        for der in ca_ders {
             let cert = X509::from_der(der)?;
             store.add_cert(&cert)?;
         }
-        Ok(Self { store })
+        if let Some(bytes) = crl {
+            let crl = if bytes.starts_with(b"-----BEGIN") {
+                X509Crl::from_pem(bytes)?
+            } else {
+                X509Crl::from_der(bytes)?
+            };
+            store.add_crl(&crl)?;
+            // Leaf only; with a CRL configured, a leaf whose issuer has no
+            // valid (unexpired) CRL is rejected.
+            store.set_flags(X509_V_FLAG_CRL_CHECK)?;
+        }
+        Ok(store)
+    }
+
+    /// Start (or replace) revocation checking with a PEM or DER CRL. From now
+    /// on a leaf is rejected if it is listed, or if the CRL is expired or was
+    /// not issued by a trusted CA. The previous CRL is kept if this fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the CRL cannot be parsed.
+    pub fn set_crl(&self, crl: &[u8]) -> Result<()> {
+        let store = Self::build_store(&self.ca_ders, Some(crl))?;
+        if let Ok(mut guard) = self.store.write() {
+            *guard = store;
+        }
+        Ok(())
     }
 
     /// Verify a DER client certificate chain (leaf first) against the trusted
@@ -166,7 +206,11 @@ impl ClientCertVerifier {
 
         // Verify X.509 signature chain and validity period against trusted CAs.
         let mut ctx = X509StoreCtx::new()?;
-        ctx.init_with_chain(&self.store, &leaf, &intermediates)?;
+        let store = self
+            .store
+            .read()
+            .map_err(|_| Error::Malformed("certificate store poisoned"))?;
+        ctx.init_with_chain(&store, &leaf, &intermediates)?;
         if !ctx.verify()? {
             return Err(Error::InvalidSignature);
         }
@@ -229,5 +273,82 @@ mod tests {
         };
         assert!(user_cert.matches_principal("alice@IPA.TEST"));
         assert!(!user_cert.matches_principal("bob@IPA.TEST"));
+    }
+
+    /// Issue a CA and two leaves with the `openssl` CLI, revoke one, and
+    /// check the verifier honours the CRL. Skipped without `openssl` ML-DSA.
+    #[test]
+    fn crl_revokes_leaf_and_missing_or_unrelated_crl_fails_closed() {
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("pqpn-crl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sh = |script: &str| {
+            Command::new("sh")
+                .current_dir(&dir)
+                .args(["-ec", script])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        std::fs::write(
+            dir.join("ca.cnf"),
+            "[ca]\ndefault_ca=c\n[c]\ndatabase=index.txt\ncrlnumber=crlnumber\ndefault_md=default\n\
+             new_certs_dir=.\ncertificate=ca.pem\nprivate_key=ca.key\nserial=serial\n\
+             default_crl_days=1\npolicy=p\n[p]\ncommonName=supplied\n",
+        )
+        .unwrap();
+        let ok = sh("openssl genpkey -algorithm ML-DSA-65 -out ca.key \
+             && openssl req -x509 -new -key ca.key -subj /CN=CA -days 2 -out ca.pem \
+                -addext basicConstraints=critical,CA:TRUE -addext keyUsage=keyCertSign,cRLSign \
+             && : > index.txt && echo 01 > crlnumber && echo 01 > serial \
+             && i=0; for n in good bad; do i=$((i+1)); \
+                  openssl genpkey -algorithm ML-DSA-65 -out $n.key \
+                  && openssl req -new -key $n.key -subj /CN=$n.ipa.test -out $n.csr \
+                  && openssl x509 -req -in $n.csr -CA ca.pem -CAkey ca.key -set_serial $i \
+                       -days 2 -out $n.pem 2>/dev/null; done \
+             && openssl ca -config ca.cnf -gencrl -out empty.crl 2>/dev/null \
+             && openssl ca -config ca.cnf -revoke bad.pem -batch 2>/dev/null \
+             && openssl ca -config ca.cnf -gencrl -out revoked.crl 2>/dev/null");
+        if !ok {
+            eprintln!("skipping: openssl without ML-DSA support");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let read = |n: &str| std::fs::read(dir.join(n)).unwrap();
+        let chain = |n: &str| pem_certs_to_der(&read(n)).unwrap();
+        let pk = |n: &str| {
+            let x = X509::from_pem(&read(n)).unwrap();
+            let k: Pkey<native_ossl::pkey::Public> = x.public_key().unwrap();
+            let exported = k.export().unwrap();
+            exported
+                .get_octet_string(pkey_params::PUB_KEY)
+                .unwrap()
+                .to_vec()
+        };
+        let verify = |v: &ClientCertVerifier, n: &str| {
+            v.verify_chain(SigAlg::MlDsa65, &pk(n), &chain(n)).is_ok()
+        };
+        let v = ClientCertVerifier::from_ca_pem(&read("ca.pem")).unwrap();
+        assert!(
+            verify(&v, "good.pem") && verify(&v, "bad.pem"),
+            "no CRL: not checked"
+        );
+        v.set_crl(&read("empty.crl")).unwrap();
+        assert!(verify(&v, "good.pem") && verify(&v, "bad.pem"));
+        v.set_crl(&read("revoked.crl")).unwrap();
+        assert!(verify(&v, "good.pem"));
+        assert!(!verify(&v, "bad.pem"), "revoked leaf must be refused");
+        // A CRL from another CA does not cover this issuer: fail closed.
+        assert!(sh("openssl genpkey -algorithm ML-DSA-65 -out o.key \
+             && openssl req -x509 -new -key o.key -subj /CN=Other -days 2 -out o.pem \
+                -addext basicConstraints=critical,CA:TRUE -addext keyUsage=keyCertSign,cRLSign \
+             && sed 's/ca\\.pem/o.pem/;s/ca\\.key/o.key/;s/index.txt/oindex.txt/' ca.cnf > o.cnf \
+             && : > oindex.txt && openssl ca -config o.cnf -gencrl -out other.crl 2>/dev/null"));
+        v.set_crl(&read("other.crl")).unwrap();
+        assert!(
+            !verify(&v, "good.pem"),
+            "no applicable CRL must fail closed"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
