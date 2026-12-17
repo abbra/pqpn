@@ -24,6 +24,7 @@ use tokio_rustls::TlsConnector;
 use crate::dataplane::PacketDevice;
 use crate::error::{Error, Result};
 use crate::framing::{H2FrameReader, H2FrameWriter};
+use crate::join::{self, JOIN_PATH};
 use crate::kuipa_relay::KUIPA_RELAY_PREFIX;
 use crate::options::{Liveness, SocketHook, connect_tcp};
 use crate::tls::{TlsCertPolicy, client_config};
@@ -315,6 +316,35 @@ impl H2Connection {
             out.extend_from_slice(&chunk);
         }
         Ok((status, content_type, out))
+    }
+
+    /// Redeem a one-time invite token, authorizing `peer` on the gateway.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Protocol`] if the gateway refuses (invalid, expired or used
+    /// token, or invites are disabled); otherwise [`Error::H2`] / [`Error::Http`].
+    pub async fn join(&self, token: &str, peer: PeerId) -> Result<()> {
+        let mut send_req = self.send_req.clone().ready().await?;
+        let uri: Uri = format!("https://{}{JOIN_PATH}", self.authority)
+            .parse()
+            .map_err(|_| Error::Protocol("invalid join URI"))?;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(())?;
+        let (resp_fut, mut send_stream) = send_req.send_request(req, false)?;
+        send_stream.send_data(Bytes::from(join::request_body(token, peer)), true)?;
+        let status = resp_fut.await?.status();
+        match status {
+            StatusCode::NO_CONTENT => Ok(()),
+            StatusCode::FORBIDDEN => Err(Error::Protocol(
+                "invite is invalid, expired or already used",
+            )),
+            StatusCode::NOT_FOUND => Err(Error::Protocol("gateway does not accept invites")),
+            _ => Err(Error::Protocol("gateway failed to process the invite")),
+        }
     }
 
     /// Open a bidirectional VPN tunnel stream (`POST /pqpn/v1/tunnel`) on this

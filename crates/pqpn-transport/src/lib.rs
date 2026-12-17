@@ -5,6 +5,7 @@ mod dataplane;
 mod error;
 mod framing;
 mod gateway;
+mod join;
 mod kuipa_relay;
 mod options;
 mod proxy_protocol;
@@ -18,6 +19,7 @@ pub use gateway::{
     ClientCertPolicy, DEFAULT_DEAD_PEER_TIMEOUT, Gateway, GatewayConfig, PeerAllowlist,
     SessionInfo, SessionTable,
 };
+pub use join::{JOIN_PATH, JoinAuthority, JoinRefusal};
 pub use kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelayConfig};
 pub use options::{Liveness, SocketHook};
 pub use router::{IpPool, L3Router, PeerPolicy, PeerRouteHandle, RegisterError, RouteOutcome};
@@ -33,7 +35,7 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::Arc;
 
-    use pqpn_crypto::{CipherSuite, IdentityKeyPair, KemKeyPair};
+    use pqpn_crypto::{CipherSuite, IdentityKeyPair, KemKeyPair, PeerId};
     use pqpn_proto::{
         DestinationAcl, FrameKind, IpNet, PlainFrame, RouteConfig, SplitTunnelPolicy,
     };
@@ -437,6 +439,65 @@ mod tests {
             .await
             .expect("silent gateway must close the tunnel");
         assert!(mux.is_closed());
+    }
+
+    #[derive(Debug)]
+    struct OneToken(std::sync::Mutex<Option<PeerId>>);
+
+    impl JoinAuthority for OneToken {
+        fn redeem(&self, token: &str, peer: PeerId) -> std::result::Result<(), JoinRefusal> {
+            let mut slot = self.0.lock().unwrap();
+            if token == "good" && slot.is_none() {
+                *slot = Some(peer);
+                Ok(())
+            } else {
+                Err(JoinRefusal::Rejected)
+            }
+        }
+    }
+
+    async fn join_conn(join: Option<Arc<dyn JoinAuthority>>) -> H2Connection {
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let gateway = Arc::new(Gateway::with_config(
+            IdentityKeyPair::generate(suite.sig()).expect("id"),
+            KemKeyPair::generate(suite.kem()).expect("kem"),
+            PeerAllowlist::AllowSet(HashSet::new()),
+            GatewayConfig {
+                join,
+                ..GatewayConfig::default()
+            },
+        ));
+        let (c, s) = tokio::io::duplex(65_536);
+        tokio::spawn(gateway.serve_h2_io(s));
+        H2Connection::connect_over_io(c, "gw.test")
+            .await
+            .expect("h2")
+    }
+
+    #[tokio::test]
+    async fn join_redeems_a_token_once_and_404s_when_disabled() {
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let me = IdentityKeyPair::generate(suite.sig())
+            .expect("id")
+            .peer_id();
+        let auth = Arc::new(OneToken(std::sync::Mutex::new(None)));
+        let conn = join_conn(Some(Arc::clone(&auth) as Arc<dyn JoinAuthority>)).await;
+
+        let err = conn.join("bad", me).await.expect_err("wrong token");
+        assert!(
+            err.to_string().contains("invalid, expired or already used"),
+            "{err}"
+        );
+        assert!(auth.0.lock().unwrap().is_none());
+        conn.join("good", me).await.expect("good token");
+        assert_eq!(*auth.0.lock().unwrap(), Some(me));
+        conn.join("good", me)
+            .await
+            .expect_err("tokens are single use");
+
+        let off = join_conn(None).await;
+        let err = off.join("good", me).await.expect_err("disabled");
+        assert!(err.to_string().contains("does not accept invites"), "{err}");
     }
 
     struct OnePacket(std::sync::Mutex<Option<Vec<u8>>>);
