@@ -20,7 +20,10 @@ mod engine;
 
 use std::fmt;
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use tokio::sync::Notify;
 
 use engine::{Connected, Engine, Idle, Running};
 
@@ -187,11 +190,24 @@ enum Slot {
 pub struct Vpn {
     host: Arc<dyn Host>,
     slot: Mutex<Slot>,
+    /// Wakes the `connect` in flight; `stop` uses it.
+    cancel: Mutex<Option<Arc<Notify>>>,
+    /// Set by a `stop` that found a blocking call running; `run` honors it.
+    stop_requested: AtomicBool,
 }
 
 impl Vpn {
     fn slot(&self) -> MutexGuard<'_, Slot> {
         self.slot.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ask the blocking call in flight to give up. Call with the slot seen
+    /// `Busy` and still locked, so the call cannot finish unnoticed.
+    fn interrupt(&self) {
+        self.stop_requested.store(true, Ordering::SeqCst);
+        if let Some(c) = &*self.cancel.lock().unwrap_or_else(PoisonError::into_inner) {
+            c.notify_one();
+        }
     }
 
     /// Take the slot, leaving `Busy` while a blocking call runs unlocked.
@@ -212,6 +228,8 @@ impl Vpn {
         Arc::new(Self {
             host,
             slot: Mutex::new(Slot::Idle),
+            cancel: Mutex::new(None),
+            stop_requested: AtomicBool::new(false),
         })
     }
 
@@ -237,9 +255,15 @@ impl Vpn {
     /// [`VpnError::State`] unless idle, otherwise as the engine's connect.
     pub fn connect(&self, profile: Profile) -> Result<RouteInfo, VpnError> {
         self.take("idle", |s| matches!(s, Slot::Idle))?;
+        self.stop_requested.store(false, Ordering::SeqCst);
+        // A fresh notifier per call: a `stop` that lands before the engine
+        // starts waiting leaves a permit, so it still cancels this connect.
+        let cancel = Arc::new(Notify::new());
+        *self.cancel.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&cancel));
         let result = Engine::<Idle>::new(Arc::clone(&self.host))
             .map_err(|e| VpnError::Connect(e.to_string()))
-            .and_then(|e| e.connect(profile));
+            .and_then(|e| e.connect(profile, &cancel));
+        *self.cancel.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let mut slot = self.slot();
         match result {
             Ok(engine) => {
@@ -278,7 +302,20 @@ impl Vpn {
         else {
             unreachable!("take checked the variant")
         };
+        let stopped = || VpnError::State("stopped".into());
+        if self.stop_requested.load(Ordering::SeqCst) {
+            *self.slot() = Slot::Idle;
+            return Err(stopped());
+        }
         let result = engine.run(tun);
+        // A stop that arrived while `run` was blocking found the slot Busy.
+        if self.stop_requested.swap(false, Ordering::SeqCst) {
+            *self.slot() = Slot::Idle;
+            if let Ok(engine) = result {
+                engine.stop();
+            }
+            return Err(stopped());
+        }
         let mut slot = self.slot();
         match result {
             Ok(engine) => {
@@ -300,16 +337,27 @@ impl Vpn {
         }
     }
 
-    /// Tear the session down and return to idle. Safe in any state; while a
-    /// `connect` is in flight it only takes effect once that call returns
-    /// (at most 30 s).
+    /// Interrupt a blocking call in flight (a `connect` returns promptly with
+    /// [`VpnError::Connect`], a `run` ends as [`VpnError::State`]) and do
+    /// nothing otherwise. Never blocks, so it suits the main thread.
+    pub fn cancel(&self) {
+        let slot = self.slot();
+        if matches!(*slot, Slot::Busy) {
+            self.interrupt();
+        }
+    }
+
+    /// Tear the session down and return to idle. Safe in any state, from any
+    /// thread; a blocking call in flight is interrupted as by [`Vpn::cancel`].
+    /// Stopping a running session waits up to a second for its tasks.
     pub fn stop(&self) {
         let old = {
             let mut slot = self.slot();
-            match &*slot {
-                Slot::Busy => return,
-                _ => std::mem::replace(&mut *slot, Slot::Idle),
+            if matches!(*slot, Slot::Busy) {
+                self.interrupt();
+                return;
             }
+            std::mem::replace(&mut *slot, Slot::Idle)
         };
         if let Slot::Running(e) = old {
             e.stop();
