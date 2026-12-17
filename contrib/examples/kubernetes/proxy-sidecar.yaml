@@ -1,0 +1,86 @@
+# Pod pattern A: pqpn in proxy mode as a sidecar (SOCKS5 + HTTP CONNECT on
+# 127.0.0.1:1080). Unprivileged: no capabilities, no /dev/net/tun.
+# Only protocols where the SERVER speaks first work today (ssh); see
+# docs/src/scenarios/kubernetes.md `## Limits`.
+#
+# Create first (namespace `apps`):
+#   kubectl -n apps create secret generic pqpn-identity --from-file=identity.json=...
+#   kubectl -n apps create configmap ipa-ca --from-file=ca.crt=/etc/ipa/ca.crt
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pqpn-proxy
+  namespace: apps
+data:
+  client.toml: |
+    server = "vpn.ipa.test:443"
+    sni = "vpn.ipa.test"
+    server_peer_id = "<GATEWAY_PEER_ID>"
+    ca_cert = "/etc/ipa/ca.crt"
+    identity = "/etc/pqpn/identity/identity.json"
+    proxy_listen = "127.0.0.1:1080"
+  # Hostnames are sent to the gateway, which resolves them: cluster DNS never
+  # sees ipa.test.
+  ssh_config: |
+    Host *.ipa.test
+        ProxyCommand nc -X 5 -x 127.0.0.1:1080 %h %p
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ipa-ssh-client
+  namespace: apps
+spec:
+  replicas: 2            # each replica opens its own tunnel and virtual address
+  selector:
+    matchLabels: {app: ipa-ssh-client}
+  template:
+    metadata:
+      labels: {app: ipa-ssh-client}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        # Native sidecar (Kubernetes >= 1.29): starts before the app, restarts
+        # on its own, stops after it. The startupProbe holds the app back until
+        # the tunnel is up (the proxy only listens after the handshake).
+        - name: pqpn
+          image: registry.example.test/pqpn:latest   # must contain /usr/bin/pqpn
+          restartPolicy: Always
+          command: ["pqpn", "connect", "--config", "/etc/pqpn/client.toml"]
+          startupProbe:
+            tcpSocket: {port: 1080, host: 127.0.0.1}
+            periodSeconds: 1
+            failureThreshold: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: config, mountPath: /etc/pqpn}
+            - {name: identity, mountPath: /etc/pqpn/identity, readOnly: true}
+            - {name: ca, mountPath: /etc/ipa, readOnly: true}
+      containers:
+        - name: app
+          image: registry.example.test/ipa-app:latest   # needs openssh-clients + nc (nmap-ncat)
+          command: ["sleep", "infinity"]                # replace with your workload
+          env:
+            - {name: ALL_PROXY, value: "socks5h://127.0.0.1:1080"}
+            - {name: NO_PROXY, value: "localhost,127.0.0.1,.svc,.cluster.local"}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: config, mountPath: /etc/ssh/ssh_config.d/50-pqpn.conf, subPath: ssh_config}
+      volumes:
+        - name: config
+          configMap: {name: pqpn-proxy}
+        - name: identity
+          secret:
+            secretName: pqpn-identity
+            # pqpn warns about group-readable key files; the volume is private to the pod.
+            defaultMode: 0440
+        - name: ca
+          configMap: {name: ipa-ca}
