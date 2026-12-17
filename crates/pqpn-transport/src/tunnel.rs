@@ -6,6 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, Uri, header};
@@ -16,14 +17,15 @@ use pqpn_proto::{
 };
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::time::{MissedTickBehavior, interval, timeout};
 use tokio_rustls::TlsConnector;
 
 use crate::dataplane::PacketDevice;
 use crate::error::{Error, Result};
 use crate::framing::{H2FrameReader, H2FrameWriter};
 use crate::kuipa_relay::KUIPA_RELAY_PREFIX;
+use crate::options::{Liveness, SocketHook, connect_tcp};
 use crate::tls::{TlsCertPolicy, client_config};
 
 /// HTTP/2 tunnel endpoint path.
@@ -193,7 +195,22 @@ impl H2Connection {
         server_name: &str,
         tls_policy: &TlsCertPolicy,
     ) -> Result<Self> {
-        let tcp = TcpStream::connect(addr).await?;
+        Self::connect_https_with(addr, server_name, tls_policy, None).await
+    }
+
+    /// Like [`connect_https`](Self::connect_https), running `hook` on the TCP
+    /// socket before it connects (for example Android `VpnService.protect`).
+    ///
+    /// # Errors
+    ///
+    /// As [`connect_https`](Self::connect_https), plus [`Error::Io`] if `hook` fails.
+    pub async fn connect_https_with(
+        addr: &str,
+        server_name: &str,
+        tls_policy: &TlsCertPolicy,
+        hook: Option<&SocketHook>,
+    ) -> Result<Self> {
+        let tcp = connect_tcp(addr, hook).await?;
         let _ = tcp.set_nodelay(true);
         let cfg = client_config(tls_policy)?;
         let connector = TlsConnector::from(cfg);
@@ -353,7 +370,24 @@ impl Tunnel<Disconnected> {
         server_name: &str,
         tls_policy: &TlsCertPolicy,
     ) -> Result<Tunnel<H2Ready>> {
-        H2Connection::connect_https(addr, server_name, tls_policy)
+        self.connect_https_with(addr, server_name, tls_policy, None)
+            .await
+    }
+
+    /// Like [`connect_https`](Self::connect_https), running `hook` on the TCP
+    /// socket before it connects.
+    ///
+    /// # Errors
+    ///
+    /// As [`connect_https`](Self::connect_https), plus [`Error::Io`] if `hook` fails.
+    pub async fn connect_https_with(
+        self,
+        addr: &str,
+        server_name: &str,
+        tls_policy: &TlsCertPolicy,
+        hook: Option<&SocketHook>,
+    ) -> Result<Tunnel<H2Ready>> {
+        H2Connection::connect_https_with(addr, server_name, tls_policy, hook)
             .await?
             .open_tunnel()
             .await
@@ -542,16 +576,29 @@ impl Tunnel<Active> {
 
     /// Split an active tunnel into a shareable [`TunnelMux`] for concurrent
     /// SOCKS5 / HTTP `CONNECT` / L3 packet streams and spawn its background
-    /// reader/writer tasks.
+    /// reader/writer tasks, with default [`Liveness`] dead-peer detection.
     #[must_use]
     pub fn into_multiplexed(self) -> TunnelMux {
+        self.into_multiplexed_with(Liveness::DEFAULT)
+    }
+
+    /// Like [`into_multiplexed`](Self::into_multiplexed) with explicit
+    /// [`Liveness`] settings, also applied to shards attached later.
+    #[must_use]
+    pub fn into_multiplexed_with(self, liveness: Liveness) -> TunnelMux {
         let session_id = self.state.session.session_id();
         let peer_id = self.state.session.peer_id();
         let (ip_tx, ip_rx) = mpsc::channel::<Vec<u8>>(1024);
         let (route_tx, route_rx) = watch::channel::<Option<RouteConfig>>(None);
         let streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let out_tx = spawn_session_tasks(self.state, Arc::clone(&streams), ip_tx.clone(), route_tx);
+        let out_tx = spawn_session_tasks(
+            self.state,
+            Arc::clone(&streams),
+            ip_tx.clone(),
+            route_tx,
+            liveness,
+        );
 
         TunnelMux {
             session_id,
@@ -563,6 +610,7 @@ impl Tunnel<Active> {
             ip_rx: Arc::new(Mutex::new(Some(ip_rx))),
             route_rx,
             shards: Arc::new(RwLock::new(Vec::new())),
+            liveness,
         }
     }
 }
@@ -592,6 +640,7 @@ fn spawn_session_tasks(
     streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>,
     ip_tx: mpsc::Sender<Vec<u8>>,
     route_tx: watch::Sender<Option<RouteConfig>>,
+    liveness: Liveness,
 ) -> mpsc::Sender<PlainFrame> {
     let Active {
         session,
@@ -603,17 +652,46 @@ fn spawn_session_tasks(
     // Pre-sealed frames (rekey acks) that must precede any frame sealed
     // under the new epoch.
     let (raw_tx, raw_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    spawn_mux_writer(Arc::clone(&session), writer, out_rx, raw_rx);
+    // The reader drops `stop_tx` when the peer goes silent or the stream
+    // ends, which stops the writer and so marks the tunnel closed.
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    spawn_mux_writer(Arc::clone(&session), writer, out_rx, raw_rx, stop_rx);
     spawn_mux_reader(
         session,
         reader,
-        streams,
+        ReaderSinks {
+            streams,
+            ip_tx,
+            route_tx,
+        },
         out_tx.clone(),
         raw_tx,
-        ip_tx,
-        route_tx,
+        (stop_tx, liveness.dead_after()),
     );
+    spawn_liveness_probes(out_tx.clone(), liveness.probe_interval());
     out_tx
+}
+
+/// Queue a sealed `Keepalive` every `every` until the writer is gone. The
+/// gateway echoes it, so any reply resets the reader's dead-peer deadline.
+fn spawn_liveness_probes(tx: mpsc::Sender<PlainFrame>, every: Duration) {
+    tokio::spawn(async move {
+        let mut tick = interval(every);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                () = tx.closed() => return,
+            }
+            // A full queue means real traffic is already flowing.
+            let _ = tx.try_send(PlainFrame {
+                kind: FrameKind::Keepalive,
+                stream_id: 0,
+                payload: Vec::new(),
+            });
+        }
+    });
 }
 
 /// Maximum number of queued frames coalesced into a single HTTP/2 write.
@@ -629,11 +707,13 @@ fn spawn_mux_writer(
     mut writer: H2FrameWriter,
     mut out_rx: mpsc::Receiver<PlainFrame>,
     mut raw_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut stop_rx: oneshot::Receiver<()>,
 ) {
     tokio::spawn(async move {
         loop {
             let first = tokio::select! {
                 biased;
+                _ = &mut stop_rx => break,
                 raw = raw_rx.recv() => {
                     let Some(raw) = raw else { break };
                     if let Err(err) = writer.write_message(&raw).await {
@@ -694,17 +774,35 @@ fn spawn_mux_writer(
     });
 }
 
+/// Where the reader delivers decoded inbound frames.
+struct ReaderSinks {
+    streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>,
+    ip_tx: mpsc::Sender<Vec<u8>>,
+    route_tx: watch::Sender<Option<RouteConfig>>,
+}
+
 fn spawn_mux_reader(
     session: Arc<Mutex<Session<Client, Established>>>,
     mut reader: H2FrameReader,
-    streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>,
+    ReaderSinks {
+        streams,
+        ip_tx,
+        route_tx,
+    }: ReaderSinks,
     ack_tx: mpsc::Sender<PlainFrame>,
     raw_tx: mpsc::UnboundedSender<Vec<u8>>,
-    ip_tx: mpsc::Sender<Vec<u8>>,
-    route_tx: watch::Sender<Option<RouteConfig>>,
+    (stop, dead_after): (oneshot::Sender<()>, Duration),
 ) {
     tokio::spawn(async move {
-        while let Ok(Some(wire)) = reader.read_message().await {
+        loop {
+            let wire = match timeout(dead_after, reader.read_message()).await {
+                Ok(Ok(Some(wire))) => wire,
+                Err(_) => {
+                    tracing::warn!(?dead_after, "gateway silent; closing tunnel");
+                    break;
+                }
+                Ok(_) => break,
+            };
             let plain = {
                 let mut guard = session.lock().await;
                 guard.open_wire(&wire)
@@ -768,6 +866,8 @@ fn spawn_mux_reader(
             }
         }
         streams.lock().await.clear();
+        // Dropping the sender stops the writer, marking the tunnel closed.
+        drop(stop);
     });
 }
 
@@ -787,6 +887,7 @@ pub struct TunnelMux {
     ip_rx: Arc<Mutex<Option<mpsc::Receiver<Vec<u8>>>>>,
     /// Extra data-shard connections (the primary `out_tx` is shard 0).
     shards: Arc<RwLock<Vec<mpsc::Sender<PlainFrame>>>>,
+    liveness: Liveness,
     route_rx: watch::Receiver<Option<RouteConfig>>,
 }
 
@@ -906,6 +1007,12 @@ impl TunnelMux {
         self.out_tx.is_closed()
     }
 
+    /// Completes once the primary connection is gone, including when the
+    /// gateway went silent for longer than the [`Liveness`] limit.
+    pub async fn closed(&self) {
+        self.out_tx.closed().await;
+    }
+
     /// Number of data connections carrying L3 traffic (primary plus shards).
     #[must_use]
     pub fn shard_count(&self) -> usize {
@@ -927,6 +1034,7 @@ impl TunnelMux {
             Arc::clone(&self.streams),
             self.ip_tx.clone(),
             route_tx,
+            self.liveness,
         );
         out_tx
             .send(PlainFrame {

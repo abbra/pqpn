@@ -6,6 +6,7 @@ mod error;
 mod framing;
 mod gateway;
 mod kuipa_relay;
+mod options;
 mod proxy_protocol;
 mod router;
 pub mod tls;
@@ -18,6 +19,7 @@ pub use gateway::{
     SessionInfo, SessionTable,
 };
 pub use kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelayConfig};
+pub use options::{Liveness, SocketHook};
 pub use router::{IpPool, L3Router, PeerPolicy, PeerRouteHandle, RegisterError, RouteOutcome};
 pub use tls::TlsCertPolicy;
 pub use tunnel::{
@@ -365,6 +367,76 @@ mod tests {
             .handshake(suite, &client, gw_peer_id)
             .await;
         assert!(res.is_err(), "bound peer must be refused without a relay");
+    }
+
+    /// Relay `client <-> gateway` bytes; while `mute` is set the gateway's
+    /// output is swallowed, simulating a path that silently died.
+    fn blackholable(
+        gw_io: tokio::io::DuplexStream,
+        mute: Arc<std::sync::atomic::AtomicBool>,
+    ) -> tokio::io::DuplexStream {
+        use std::sync::atomic::Ordering;
+        let (client, proxy_c) = tokio::io::duplex(65_536);
+        let (mut c_rd, mut c_wr) = tokio::io::split(proxy_c);
+        let (mut g_rd, mut g_wr) = tokio::io::split(gw_io);
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut c_rd, &mut g_wr).await;
+        });
+        tokio::spawn(async move {
+            let mut buf = [0u8; 16_384];
+            while let Ok(n) = g_rd.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if !mute.load(Ordering::SeqCst) && c_wr.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        client
+    }
+
+    #[tokio::test]
+    async fn silent_gateway_closes_the_tunnel_but_a_live_one_stays_open() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let server_identity = IdentityKeyPair::generate(suite.sig()).expect("server id");
+        let server_kem = KemKeyPair::generate(suite.kem()).expect("server kem");
+        let client_identity = IdentityKeyPair::generate(suite.sig()).expect("client id");
+        let gw_peer_id = server_identity.peer_id();
+        let gateway = Arc::new(Gateway::new(
+            server_identity,
+            server_kem,
+            PeerAllowlist::AllowAny,
+        ));
+        let (gw_io, s_stream) = tokio::io::duplex(65_536);
+        tokio::spawn(Arc::clone(&gateway).serve_h2_io(s_stream));
+        let mute = Arc::new(AtomicBool::new(false));
+        let c_stream = blackholable(gw_io, Arc::clone(&mute));
+        let liveness = Liveness::new(Duration::from_millis(100), Duration::from_millis(400))
+            .expect("valid liveness");
+        let mux = Tunnel::new()
+            .connect_over_io(c_stream, "gw.test")
+            .await
+            .expect("h2")
+            .handshake(suite, &client_identity, gw_peer_id)
+            .await
+            .expect("hs")
+            .into_multiplexed_with(liveness);
+
+        // Idle for several dead-peer windows: probes are echoed, so it lives.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            !mux.is_closed(),
+            "echoed probes must keep an idle tunnel open"
+        );
+
+        mute.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(3), mux.closed())
+            .await
+            .expect("silent gateway must close the tunnel");
+        assert!(mux.is_closed());
     }
 
     struct OnePacket(std::sync::Mutex<Option<Vec<u8>>>);
