@@ -93,6 +93,12 @@ fun bytes(n: Long): String {
     return if (i == 0) "$n B" else "%.1f %s".format(v, arrayOf("B", "KB", "MB", "GB", "TB")[i])
 }
 
+/** 3725000 ms -> "1:02:05"; under an hour "2:05". */
+fun duration(ms: Long): String {
+    val s = ms / 1000
+    return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60) else "%d:%02d".format(s / 60, s % 60)
+}
+
 fun rate(bytesPerSec: Long): String = bytes(bytesPerSec) + "/s"
 
 /**
