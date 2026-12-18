@@ -82,7 +82,7 @@ sleep 40
 find_node 'Connected \(.*\)' >/dev/null || fail "tunnel dropped"
 # Traffic through the tunnel shows up as throughput and totals on the home screen.
 adb shell ping -c 5 -W 2 10.100.0.1 >/dev/null || true
-wait_for '.* received .* sent' 15 >/dev/null || fail "no traffic statistics on the home screen"
+wait_for '.* received .* sent .* up .*' 15 >/dev/null || fail "no traffic statistics on the home screen"
 shot 6-still-connected
 
 # Network change: Wi-Fi off moves the underlying network to mobile data, back
