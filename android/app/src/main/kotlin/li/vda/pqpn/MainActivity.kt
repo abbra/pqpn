@@ -247,7 +247,7 @@ class MainActivity : ComponentActivity() {
                                 modifier = Modifier.padding(top = 12.dp),
                             )
                             Text(
-                                "${bytes(it.rx)} received  \u00b7  ${bytes(it.tx)} sent",
+                                "${bytes(it.rx)} received  \u00b7  ${bytes(it.tx)} sent  \u00b7  up ${duration(it.upMs)}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = cs.onSurfaceVariant,
                             )

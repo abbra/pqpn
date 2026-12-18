@@ -32,8 +32,8 @@ sealed interface VpnUi {
     data class Failed(val message: String) : VpnUi
 }
 
-/** Bytes through the tunnel since the connection was started (across reconnects), and the last second's rates. */
-data class Traffic(val rx: Long, val tx: Long, val rxRate: Long, val txRate: Long)
+/** Bytes through the tunnel and time up since the connection was started (across reconnects), and the last second's rates. */
+data class Traffic(val rx: Long, val tx: Long, val rxRate: Long, val txRate: Long, val upMs: Long)
 
 /**
  * Owns the [Vpn] engine. All state is touched on [handler]'s thread only, so
@@ -67,6 +67,7 @@ class PqpnVpnService : VpnService() {
     private var prevRx = 0L
     private var prevTx = 0L
     private var prevAt = 0L
+    private var startedAt = 0L
 
     /** Samples the engine once a second, only while the UI is open: no wake-ups with the screen off. */
     private val sampler = object : Runnable {
@@ -81,7 +82,7 @@ class PqpnVpnService : VpnService() {
                 val now = SystemClock.elapsedRealtime()
                 val dt = now - prevAt
                 val rate = { cur: Long, prev: Long -> if (prevAt == 0L || dt <= 0) 0L else ((cur - prev) * 1000 / dt).coerceAtLeast(0) }
-                traffic.value = Traffic(rx, tx, rate(rx, prevRx), rate(tx, prevTx))
+                traffic.value = Traffic(rx, tx, rate(rx, prevRx), rate(tx, prevTx), now - startedAt)
                 prevRx = rx
                 prevTx = tx
                 prevAt = now
@@ -135,6 +136,7 @@ class PqpnVpnService : VpnService() {
             attempt = 0
             baseRx = 0
             baseTx = 0
+            startedAt = 0
             watchNetworks()
             network = null
             refresh()
@@ -247,6 +249,7 @@ class PqpnVpnService : VpnService() {
             everConnected = true
             attempt = 0
             if (wanted) {
+                if (startedAt == 0L) startedAt = SystemClock.elapsedRealtime()
                 startSampling()
                 ui.value = VpnUi.Connected(route.assignedIpv4 ?: "")
                 getSystemService(NotificationManager::class.java).notify(
