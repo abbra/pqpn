@@ -93,6 +93,16 @@ class MainActivity : ComponentActivity() {
     /** A connection waiting for the system's one-time VPN consent. */
     private var pendingConsent: String? = null
 
+    override fun onStart() {
+        super.onStart()
+        PqpnVpnService.watch(true)
+    }
+
+    override fun onStop() {
+        PqpnVpnService.watch(false)
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         conns = store.list()
@@ -206,6 +216,7 @@ class MainActivity : ComponentActivity() {
     private fun Home(ui: VpnUi, activeId: String?) {
         val cs = MaterialTheme.colorScheme
         val activeConn = conns.firstOrNull { it.id == activeId }
+        val traffic by PqpnVpnService.stats.collectAsState()
         Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 item {
@@ -228,6 +239,19 @@ class MainActivity : ComponentActivity() {
                             color = cs.onSurfaceVariant,
                             modifier = Modifier.padding(top = 4.dp),
                         )
+                        traffic?.takeIf { ui is VpnUi.Connected }?.let {
+                            Text(
+                                "\u2193 ${rate(it.rxRate)}   \u2191 ${rate(it.txRate)}",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = cs.primary,
+                                modifier = Modifier.padding(top = 12.dp),
+                            )
+                            Text(
+                                "${bytes(it.rx)} received  \u00b7  ${bytes(it.tx)} sent",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = cs.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
                 item {

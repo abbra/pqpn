@@ -16,6 +16,7 @@ import android.net.VpnService
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import uniffi.pqpn_android.Host
@@ -30,6 +31,9 @@ sealed interface VpnUi {
     data class Connected(val ip: String) : VpnUi
     data class Failed(val message: String) : VpnUi
 }
+
+/** Bytes through the tunnel since the connection was started (across reconnects), and the last second's rates. */
+data class Traffic(val rx: Long, val tx: Long, val rxRate: Long, val txRate: Long)
 
 /**
  * Owns the [Vpn] engine. All state is touched on [handler]'s thread only, so
@@ -56,6 +60,41 @@ class PqpnVpnService : VpnService() {
     private var everConnected = false
     private var attempt = 0
     private var callback: ConnectivityManager.NetworkCallback? = null
+
+    // Counters of engines already stopped in this connection, so totals survive a reconnect.
+    private var baseRx = 0L
+    private var baseTx = 0L
+    private var prevRx = 0L
+    private var prevTx = 0L
+    private var prevAt = 0L
+
+    /** Samples the engine once a second, only while the UI is open: no wake-ups with the screen off. */
+    private val sampler = object : Runnable {
+        override fun run() {
+            if (!watching || !wanted) {
+                traffic.value = null
+                return
+            }
+            vpn?.stats()?.let { s ->
+                val rx = baseRx + s.rxBytes.toLong()
+                val tx = baseTx + s.txBytes.toLong()
+                val now = SystemClock.elapsedRealtime()
+                val dt = now - prevAt
+                val rate = { cur: Long, prev: Long -> if (prevAt == 0L || dt <= 0) 0L else ((cur - prev) * 1000 / dt).coerceAtLeast(0) }
+                traffic.value = Traffic(rx, tx, rate(rx, prevRx), rate(tx, prevTx))
+                prevRx = rx
+                prevTx = tx
+                prevAt = now
+            }
+            handler.postDelayed(this, 1000)
+        }
+    }
+
+    private fun startSampling() {
+        handler.removeCallbacks(sampler)
+        prevAt = 0
+        handler.post(sampler)
+    }
 
     private val refreshTask = Runnable { refresh() }
     private val retry = Runnable {
@@ -94,11 +133,18 @@ class PqpnVpnService : VpnService() {
         handler.post {
             everConnected = false
             attempt = 0
+            baseRx = 0
+            baseTx = 0
             watchNetworks()
             network = null
             refresh()
         }
         return START_NOT_STICKY
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        self = this
     }
 
     override fun onRevoke() {
@@ -109,6 +155,8 @@ class PqpnVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        self = null
+        current?.cancel()
         handler.post(::teardown)
         worker.quitSafely()
     }
@@ -199,6 +247,7 @@ class PqpnVpnService : VpnService() {
             everConnected = true
             attempt = 0
             if (wanted) {
+                startSampling()
                 ui.value = VpnUi.Connected(route.assignedIpv4 ?: "")
                 getSystemService(NotificationManager::class.java).notify(
                     NOTIFICATION_ID,
@@ -247,7 +296,13 @@ class PqpnVpnService : VpnService() {
     }
 
     private fun stopEngine() {
-        vpn?.stop()
+        vpn?.let { v ->
+            v.stats()?.let {
+                baseRx += it.rxBytes.toLong()
+                baseTx += it.txBytes.toLong()
+            }
+            v.stop()
+        }
         vpn = null
         tun?.close()
         tun = null
@@ -260,6 +315,7 @@ class PqpnVpnService : VpnService() {
         callback?.let { cm.unregisterNetworkCallback(it) }
         callback = null
         active.value = null
+        traffic.value = null
         stopEngine()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -297,6 +353,19 @@ class PqpnVpnService : VpnService() {
         val state: StateFlow<VpnUi> = ui
 
         private val active = MutableStateFlow<String?>(null)
+        private val traffic = MutableStateFlow<Traffic?>(null)
+
+        /** Live throughput and totals; null unless connected and [watch]ed. */
+        val stats: StateFlow<Traffic?> = traffic
+
+        @Volatile private var watching = false
+        @Volatile private var self: PqpnVpnService? = null
+
+        /** Sampling runs only while something (the open UI) watches. */
+        fun watch(on: Boolean) {
+            watching = on
+            self?.let { s -> s.handler.post { if (on) s.startSampling() } }
+        }
 
         /** The connection being brought up or running, if any. */
         val activeConnection: StateFlow<String?> = active
