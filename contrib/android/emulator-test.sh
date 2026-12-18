@@ -148,6 +148,16 @@ wait_for 'Connected \(.*\)' 60 >/dev/null
 adb shell dumpsys connectivity | grep -io 'uids[^ ]*: *<[^>]*>' | grep -q "$uid" && fail "split profile did not change on the running connection"
 log "switching split profile reconnected"
 
+# Four parallel connections on the running connection: it reconnects, and the
+# gateway (checked by the caller) sees three extra data shards.
+tap 'Manage'
+tap 'Parallel connections \(1\)'
+shot 9b-shards
+tap '4'
+sleep 8
+wait_for 'Connected \(.*\)' 60 >/dev/null
+log "reconnected with 4 shards"
+
 # A second connection, to another gateway, while the first is up.
 adb shell am start -a android.intent.action.VIEW -d "'$INVITE2'" "$PKG" >/dev/null
 tap 'Join'

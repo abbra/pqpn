@@ -63,5 +63,6 @@ echo "artifacts: target/emulator-artifacts"
 grep -q "device joined with an invite" "$tmp/gateway.log" || { echo "gateway never saw the join"; rc=1; }
 grep -q "client disconnected" "$tmp/gateway.log" || { echo "gateway never saw the disconnect"; rc=1; }
 grep -q "client authenticated" "$tmp/gateway2.log" || { echo "second gateway never authenticated the device"; rc=1; }
+[[ $(grep -c "connection joined as data shard" "$tmp/gateway.log") -eq 3 ]] || { echo "expected 3 extra data shards after choosing 4 parallel connections"; rc=1; }
 [[ $(grep -c "client authenticated" "$tmp/gateway.log") -ge 4 ]] || { echo "gateway did not authenticate the device on connect, both network changes and the split-profile switch"; rc=1; }
 exit "$rc"
