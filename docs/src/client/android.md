@@ -27,6 +27,10 @@ The Android app is an unprivileged `VpnService` client built on the same
   switching reconnects in place without a new prompt.
 - Each connection has named split profiles: all apps, only selected apps, or
   all except selected apps. "Only" with nothing selected tunnels only this app.
+- **Manage → Parallel connections** sets how many data connections (shards:
+  1, 2, 4 or 8) a connection uses; the default is 1. More can raise throughput
+  on a fast link at some battery cost. Changing it reconnects a running tunnel.
+- The home screen shows throughput, totals and uptime while the app is open.
 - A Quick Settings tile connects the last-used connection.
 - The tunnel follows the active network: it reconnects after Wi-Fi/mobile
   changes, with backoff when the gateway is lost.
