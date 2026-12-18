@@ -82,6 +82,19 @@ fun PqpnTheme(content: @Composable () -> Unit) {
     )
 }
 
+/** 1536 -> "1.5 KB"; binary units, as Android's own data-usage screen. */
+fun bytes(n: Long): String {
+    var v = n.toDouble()
+    var i = 0
+    while (v >= 1024 && i < 4) {
+        v /= 1024
+        i++
+    }
+    return if (i == 0) "$n B" else "%.1f %s".format(v, arrayOf("B", "KB", "MB", "GB", "TB")[i])
+}
+
+fun rate(bytesPerSec: Long): String = bytes(bytesPerSec) + "/s"
+
 /**
  * The status emblem: the Q mark on a glowing disc. Teal when
  * connected, amber with a pulse while connecting, red on failure, grey when idle.
