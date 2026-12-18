@@ -36,6 +36,8 @@ data class Connection(
     val address: String,
     val splits: List<SplitProfile>,
     val activeSplit: String,
+    /** Parallel data connections to the gateway; more can raise throughput at some battery cost. */
+    val shards: Int = 1,
 ) {
     val split get() = splits.firstOrNull { it.id == activeSplit } ?: splits.first()
 }
@@ -83,7 +85,10 @@ class ConnectionStore(private val context: Context) {
         if (lastUsed == id) lastUsed = null
     }
 
-    fun profile(id: String): Profile {
+    /** The sealed profile with the connection's own shard count. */
+    fun profile(conn: Connection): Profile = profile(conn.id).copy(shards = conn.shards.toUByte())
+
+    private fun profile(id: String): Profile {
         val raw = Base64.decode(prefs.getString(blobKey(id), null) ?: error("no profile for $id"), Base64.NO_WRAP)
         val cipher = Cipher.getInstance(TRANSFORM)
         cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, raw.copyOfRange(0, IV_LEN)))
@@ -119,7 +124,7 @@ class ConnectionStore(private val context: Context) {
     }
 
     private fun connToJson(c: Connection) = JSONObject()
-        .put("id", c.id).put("name", c.name).put("address", c.address).put("active", c.activeSplit)
+        .put("id", c.id).put("name", c.name).put("address", c.address).put("active", c.activeSplit).put("shards", c.shards)
         .put(
             "splits",
             JSONArray(
@@ -147,6 +152,7 @@ class ConnectionStore(private val context: Context) {
                 )
             },
             activeSplit = j.getString("active"),
+            shards = j.optInt("shards", 1),
         )
     }
 

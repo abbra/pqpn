@@ -238,7 +238,7 @@ class PqpnVpnService : VpnService() {
         try {
             val store = ConnectionStore(this)
             val conn = connId?.let(store::get) ?: error("connection was removed")
-            val route = engine.connect(store.profile(conn.id))
+            val route = engine.connect(store.profile(conn))
             val fd = buildInterface(route, conn.split).establish() ?: error("VPN permission was revoked")
             vpn = engine
             tun = fd
