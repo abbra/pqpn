@@ -45,3 +45,8 @@ Signing uses `PQPN_KEYSTORE` (host path), `PQPN_KEYSTORE_PASSWORD`,
 `PQPN_KEY_ALIAS` (default `pqpn`) and `PQPN_KEY_PASSWORD`. An end-to-end test
 on an x86_64 emulator (needs `/dev/kvm`) is `./contrib/ci/android-emulator-test.sh`;
 set `VARIANT=release` to test the release APK.
+
+`./contrib/ci/android-iperf.sh` benchmarks the tunnel with iperf3 from the
+emulator, next to a no-VPN run that shows the emulator's own network ceiling
+(a few hundred Mbit/s); it needs a host `iperf3` as well. Throughput on a
+real phone is not comparable with either.
