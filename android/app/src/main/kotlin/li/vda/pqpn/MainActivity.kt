@@ -145,7 +145,23 @@ class MainActivity : ComponentActivity() {
         if (it.resultCode == RESULT_OK) PqpnVpnService.connect(this, pendingConsent)
     }
 
+    // Without this (API 33+) the foreground notification, and its Disconnect action, stay hidden.
+    private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        pendingConsent?.let(::askConsent)
+    }
+
     private fun connect(id: String) {
+        pendingConsent = id
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            notifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            askConsent(id)
+        }
+    }
+
+    private fun askConsent(id: String) {
         val prepare = VpnService.prepare(this)
         if (prepare == null) {
             PqpnVpnService.connect(this, id)
@@ -287,11 +303,12 @@ class MainActivity : ComponentActivity() {
         }
 
         if (renaming) {
-            var name by remember { mutableStateOf(c.name) }
+            var field by remember { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(c.name, androidx.compose.ui.text.TextRange(0, c.name.length))) }
+            val name = field.text
             AlertDialog(
                 onDismissRequest = { renaming = false },
                 title = { Text("Rename") },
-                text = { OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true, shape = RoundedCornerShape(16.dp)) },
+                text = { OutlinedTextField(value = field, onValueChange = { field = it }, singleLine = true, shape = RoundedCornerShape(16.dp)) },
                 confirmButton = {
                     TextButton(enabled = name.isNotBlank(), onClick = {
                         store.update(c.copy(name = name.trim()))
