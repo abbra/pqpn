@@ -275,6 +275,7 @@ class MainActivity : ComponentActivity() {
         var menu by remember { mutableStateOf(false) }
         var renaming by remember { mutableStateOf(false) }
         var forgetting by remember { mutableStateOf(false) }
+        var sharding by remember { mutableStateOf(false) }
 
         Card(
             Modifier.fillMaxWidth(),
@@ -294,6 +295,7 @@ class MainActivity : ComponentActivity() {
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                             DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; renaming = true })
                             DropdownMenuItem(text = { Text("Split profiles") }, onClick = { menu = false; route = Route.Splits(c.id) })
+                            DropdownMenuItem(text = { Text("Parallel connections (${c.shards})") }, onClick = { menu = false; sharding = true })
                             DropdownMenuItem(text = { Text("Forget") }, enabled = !mine, onClick = { menu = false; forgetting = true })
                         }
                     }
@@ -341,6 +343,37 @@ class MainActivity : ComponentActivity() {
                     }) { Text("Save") }
                 },
                 dismissButton = { TextButton(onClick = { renaming = false }) { Text("Cancel") } },
+            )
+        }
+        if (sharding) {
+            AlertDialog(
+                onDismissRequest = { sharding = false },
+                title = { Text("Parallel connections") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("More connections can raise speed on a fast link, at some battery cost.")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(1, 2, 4, 8).forEach { n ->
+                                FilterChip(
+                                    selected = n == c.shards,
+                                    onClick = {
+                                        store.update(c.copy(shards = n))
+                                        reload()
+                                        sharding = false
+                                        // Takes effect now if this is the running connection.
+                                        if (mine) connect(c.id)
+                                    },
+                                    label = { Text("$n") },
+                                    shape = pill,
+                                    colors = chipColors(),
+                                    border = chipBorder(n == c.shards),
+                                )
+                            }
+                        }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = { TextButton(onClick = { sharding = false }) { Text("Cancel") } },
             )
         }
         if (forgetting) {
