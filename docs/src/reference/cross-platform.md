@@ -37,3 +37,6 @@ cargo bench -p pqpn-proto --bench protocol
 # End-to-end HTTPS/2 + unprivileged proxy throughput
 cargo bench -p pqpn-transport --bench transport
 ```
+
+See [Performance and tuning](performance.md) for measured results and tuning
+guidance.

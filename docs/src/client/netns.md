@@ -64,6 +64,9 @@ Typical single-host 2-hop `iperf3` throughput on a 12-core Ryzen AI 9 HX 370
 - `MTU=1380`, `SHARDS=8`: ~11.3 Gbps (4 streams)
 - `MTU=9000`, `SHARDS=8`: ~14.7–15.1 Gbps (4 streams, 0 retransmits)
 
+See [Performance and tuning](../reference/performance.md) for microbenchmarks
+and dataplane tuning details.
+
 ## Notes
 
 - Requirements: `/dev/net/tun` and unprivileged user namespaces.

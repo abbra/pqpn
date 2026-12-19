@@ -50,6 +50,7 @@
 - [Commands](reference/commands.md)
 - [Configuration](reference/configuration.md)
 - [Gateway API and management](reference/gateway-api.md)
+- [Performance and tuning](reference/performance.md)
 - [Protocol and design](reference/design.md)
 - [Cross-platform and mobile](reference/cross-platform.md)
 
