@@ -198,6 +198,7 @@ class GtkAdminPane(Gtk.Box):
         self._history = StatsHistory(maxlen=60)
         self._poll_source: int | None = None
         self._busy = False
+        self._conn_gen = 0
         self._role: str | None = None
         self._snapshot: dict[str, Any] = {}
         self._session_rates: dict[str, tuple[float, float]] = {}
@@ -443,6 +444,7 @@ class GtkAdminPane(Gtk.Box):
             )
             return
         self._disconnect()
+        self._set_error("")
         self._profile = profile
         if profile is None:
             self._gw_label.set_text("No profile selected")
@@ -488,6 +490,8 @@ class GtkAdminPane(Gtk.Box):
             return
         self._set_error("")
         self._history.reset()
+        self._conn_gen += 1
+        gen = self._conn_gen
         self._connect_btn.set_sensitive(False)
         self._connect_btn.set_label("Connecting…")
         profile = self._profile
@@ -499,20 +503,25 @@ class GtkAdminPane(Gtk.Box):
                 snap = bridge.poll_snapshot()
             except Exception as exc:
                 bridge.close()
-                GLib.idle_add(self._on_connect_failed, str(exc))
+                GLib.idle_add(self._on_connect_failed, gen, str(exc))
                 return
-            GLib.idle_add(self._on_connected, bridge, snap)
+            GLib.idle_add(self._on_connected, gen, bridge, snap)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_connect_failed(self, err: str) -> bool:
+    def _on_connect_failed(self, gen: int, err: str) -> bool:
+        if gen != self._conn_gen:
+            return False
         self._connect_btn.set_sensitive(True)
         self._connect_btn.set_label("Connect")
         self._set_role(None)
         self._set_error(err)
         return False
 
-    def _on_connected(self, bridge: MgmtBridge, snap: dict[str, Any]) -> bool:
+    def _on_connected(self, gen: int, bridge: MgmtBridge, snap: dict[str, Any]) -> bool:
+        if gen != self._conn_gen:
+            bridge.close()
+            return False
         self._bridge = bridge
         self._connect_btn.set_sensitive(True)
         self._connect_btn.set_label("Disconnect")
@@ -524,6 +533,8 @@ class GtkAdminPane(Gtk.Box):
         return False
 
     def _disconnect(self) -> None:
+        self._conn_gen += 1
+        self._busy = False
         if self._poll_source is not None:
             GLib.source_remove(self._poll_source)
             self._poll_source = None
@@ -542,6 +553,15 @@ class GtkAdminPane(Gtk.Box):
         self._add_peer_btn.set_sensitive(False)
         self._mint_token_btn.set_sensitive(False)
         self._create_invite_btn.set_sensitive(False)
+        for v_lbl, s_lbl in self._stat_labels.values():
+            v_lbl.set_text("—")
+            s_lbl.set_text("")
+        for row in self._cfg_rows.values():
+            row.set_subtitle("—")
+        self._render_sessions()
+        self._render_peers()
+        self._render_tokens()
+        self._render_invites()
         self._chart.set_history(self._history)
 
     def _on_interval_changed(self, _drop: Gtk.DropDown, _pspec: Any) -> None:
@@ -567,24 +587,29 @@ class GtkAdminPane(Gtk.Box):
             return
         self._busy = True
         bridge = self._bridge
+        gen = self._conn_gen
 
         def worker() -> None:
             try:
                 snap = bridge.poll_snapshot()
             except Exception as exc:
-                GLib.idle_add(self._on_poll_error, str(exc))
+                GLib.idle_add(self._on_poll_error, gen, str(exc))
                 return
-            GLib.idle_add(self._on_poll_ok, snap)
+            GLib.idle_add(self._on_poll_ok, gen, snap)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_poll_ok(self, snap: dict[str, Any]) -> bool:
+    def _on_poll_ok(self, gen: int, snap: dict[str, Any]) -> bool:
+        if gen != self._conn_gen:
+            return False
         self._busy = False
         self._set_error("")
         self.apply_snapshot(snap)
         return False
 
-    def _on_poll_error(self, err: str) -> bool:
+    def _on_poll_error(self, gen: int, err: str) -> bool:
+        if gen != self._conn_gen:
+            return False
         self._busy = False
         self._set_error(err)
         if self._bridge is None or not self._bridge.is_connected:
@@ -769,28 +794,33 @@ class GtkAdminPane(Gtk.Box):
         if self._bridge is None or not self._bridge.is_connected:
             return
         bridge = self._bridge
+        gen = self._conn_gen
 
         def worker() -> None:
             try:
                 res = bridge.rpc(method, params)
                 snap = bridge.poll_snapshot()
             except Exception as exc:
-                GLib.idle_add(self._set_error_idle, str(exc))
+                GLib.idle_add(self._set_error_idle, gen, str(exc))
                 return
-            GLib.idle_add(self._after_admin_rpc, snap, res, on_result)
+            GLib.idle_add(self._after_admin_rpc, gen, snap, res, on_result)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _set_error_idle(self, msg: str) -> bool:
-        self._set_error(msg)
+    def _set_error_idle(self, gen: int, msg: str) -> bool:
+        if gen == self._conn_gen:
+            self._set_error(msg)
         return False
 
     def _after_admin_rpc(
         self,
+        gen: int,
         snap: dict[str, Any],
         res: Any,
         on_result: Callable[[Any], None] | None,
     ) -> bool:
+        if gen != self._conn_gen:
+            return False
         self._set_error("")
         self.apply_snapshot(snap)
         if on_result is not None:
@@ -865,7 +895,7 @@ class GtkAdminPane(Gtk.Box):
         self._invites_status_lbl.set_text(
             f"Invites: enabled ({count} pending)"
             if enabled
-            else "Invites: disabled (start gateway with --join-dir)"
+            else "Invites: disabled (configure join_dir in server.toml)"
         )
         self._create_invite_btn.set_sensitive(self._role == "admin" and enabled)
         items = inv_state.get("invites") or []

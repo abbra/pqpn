@@ -74,7 +74,7 @@ def build_invite_uri(profile: ClientProfile, token: str) -> str:
         f"peer={peer}",
         f"token={token}",
     ]
-    host = server.rsplit(":", 1)[0]
+    host = server.rsplit(":", 1)[0].strip("[]")
     sni = profile.sni.strip()
     if sni and sni != host:
         parts.append(f"sni={sni}")
@@ -340,6 +340,9 @@ class MgmtBridge:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=1.0)
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=0.5)
+            self._stderr_thread = None
         for pipe in (proc.stdout, proc.stderr):
             if pipe is not None:
                 try:
