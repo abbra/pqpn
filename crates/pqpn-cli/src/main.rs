@@ -4,6 +4,7 @@ mod config;
 mod init;
 mod join;
 mod kuipa_shim;
+mod mgmt_cli;
 #[cfg(target_os = "linux")]
 mod nm;
 
@@ -77,6 +78,8 @@ enum Command {
     Server(ServerArgs),
     /// Connect to a gateway (local SOCKS5/CONNECT proxy, or `--netns` rootless L3 mode).
     Connect(ConnectArgs),
+    /// Query or administer a running gateway over `@pqpn-mgmt`.
+    Manage(mgmt_cli::MgmtArgs),
     /// Manage Linux desktop `NetworkManager` VPN integration (`nm install|add|keyfile|list|remove`).
     #[cfg(target_os = "linux")]
     #[command(subcommand)]
@@ -175,9 +178,28 @@ struct ServerArgs {
     #[arg(long)]
     browser_proxy_tokens_file: Option<PathBuf>,
     #[command(flatten)]
+    mgmt: MgmtServerArgs,
+    #[command(flatten)]
     kuipa: KuipaServerArgs,
     #[command(flatten)]
     client_cert: ClientCertArgs,
+}
+
+/// `@pqpn-mgmt` access-control CLI flags for `pqpn server`.
+#[derive(Debug, clap::Args)]
+struct MgmtServerArgs {
+    /// Peer ID granted full read/write `@pqpn-mgmt` administration (repeatable).
+    #[arg(long = "admin-peer")]
+    admin_peers: Vec<String>,
+    /// Peer ID granted read-only `@pqpn-mgmt` observability (repeatable).
+    #[arg(long = "observer-peer")]
+    observer_peers: Vec<String>,
+    /// Allow any authenticated peer to use `@pqpn-mgmt` as admin (lab/demo only).
+    #[arg(long)]
+    allow_any_admin: bool,
+    /// Allow any authenticated peer to use `@pqpn-mgmt` as read-only observer (lab/demo only).
+    #[arg(long)]
+    allow_any_observer: bool,
 }
 
 /// `kuipa` relay and dynamic admission CLI flags for `pqpn server`.
@@ -406,6 +428,7 @@ struct ServerSettings {
     kuipa_relay: Option<KuipaRelayConfig>,
     client_cert: Option<ClientCertPolicy>,
     browser_proxy: BrowserProxySettings,
+    mgmt: pqpn_transport::MgmtConfig,
 }
 
 /// Fully resolved client settings.
@@ -433,13 +456,17 @@ struct ConnectSettings {
 }
 
 /// Pick `flag > config > default`, remembering the origin for `--check`.
-fn pick<T>(flag: Option<T>, file: Option<T>, default: Option<T>) -> Option<(T, &'static str)> {
+pub(crate) fn pick<T>(
+    flag: Option<T>,
+    file: Option<T>,
+    default: Option<T>,
+) -> Option<(T, &'static str)> {
     flag.map(|v| (v, "flag"))
         .or_else(|| file.map(|v| (v, "config")))
         .or_else(|| default.map(|v| (v, "default")))
 }
 
-fn missing(setting: &str, flag: &str, hint: &str) -> CliError {
+pub(crate) fn missing(setting: &str, flag: &str, hint: &str) -> CliError {
     format!(
         "missing required setting `{setting}`: set it in the config file or pass {flag}\n{hint}"
     )
@@ -449,7 +476,7 @@ fn missing(setting: &str, flag: &str, hint: &str) -> CliError {
 /// Why `path` is not a usable regular file: missing, unreadable (for
 /// example a private home directory seen by a confined service), or not a
 /// file. `None` when it is a regular file.
-fn file_problem(path: &Path) -> Option<String> {
+pub(crate) fn file_problem(path: &Path) -> Option<String> {
     match fs::metadata(path) {
         Ok(meta) if meta.is_file() => None,
         Ok(_) => Some("not a regular file".into()),
@@ -458,7 +485,7 @@ fn file_problem(path: &Path) -> Option<String> {
     }
 }
 
-fn require_file(label: &str, path: &Path) -> Result<(), CliError> {
+pub(crate) fn require_file(label: &str, path: &Path) -> Result<(), CliError> {
     match file_problem(path) {
         None => Ok(()),
         Some(why) => Err(format!("{label}: cannot use {}: {why}", path.display()).into()),
@@ -880,6 +907,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
     } = resolve_runtime(args, &file, &mut report)?;
 
     let browser_proxy = resolve_browser_proxy_tokens(args, &file, &mut report)?;
+    let mgmt = resolve_mgmt_config(args, &file, &mut report)?;
 
     let kuipa_relay = resolve_kuipa_relay(
         &args.kuipa,
@@ -916,9 +944,71 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             kuipa_relay,
             client_cert,
             browser_proxy,
+            mgmt,
         },
         report,
     ))
+}
+
+fn resolve_mgmt_config(
+    args: &ServerArgs,
+    file: &config::ServerFile,
+    report: &mut Report,
+) -> Result<pqpn_transport::MgmtConfig, CliError> {
+    let mut admin_peers = HashSet::new();
+    for raw in config::merge_lists(&file.admin_peers, &args.mgmt.admin_peers) {
+        let peer: PeerId = raw
+            .trim()
+            .parse()
+            .map_err(|e| format!("invalid admin_peer '{raw}': {e}"))?;
+        admin_peers.insert(peer);
+    }
+    let mut observer_peers = HashSet::new();
+    for raw in config::merge_lists(&file.observer_peers, &args.mgmt.observer_peers) {
+        let peer: PeerId = raw
+            .trim()
+            .parse()
+            .map_err(|e| format!("invalid observer_peer '{raw}': {e}"))?;
+        observer_peers.insert(peer);
+    }
+    if !admin_peers.is_empty() {
+        report.line(
+            "admin_peers",
+            admin_peers.len(),
+            if args.mgmt.admin_peers.is_empty() {
+                "config"
+            } else {
+                "flag"
+            },
+        );
+    }
+    if !observer_peers.is_empty() {
+        report.line(
+            "observer_peers",
+            observer_peers.len(),
+            if args.mgmt.observer_peers.is_empty() {
+                "config"
+            } else {
+                "flag"
+            },
+        );
+    }
+    if args.mgmt.allow_any_admin {
+        tracing::warn!(
+            "--allow-any-admin enabled: any authenticated peer has full gateway admin access"
+        );
+    }
+    if args.mgmt.allow_any_observer {
+        tracing::warn!(
+            "--allow-any-observer enabled: any authenticated peer has read-only gateway observability"
+        );
+    }
+    Ok(pqpn_transport::MgmtConfig {
+        admin_peers,
+        observer_peers,
+        allow_any_admin: args.mgmt.allow_any_admin,
+        allow_any_observer: args.mgmt.allow_any_observer,
+    })
 }
 
 fn read_browser_proxy_tokens_file(path: &Path) -> Result<Vec<[u8; 32]>, CliError> {
@@ -1406,7 +1496,7 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
 }
 
 /// Read a secret key file, warning if it is accessible to group or others.
-fn read_secret_file(path: &Path) -> Result<Vec<u8>, CliError> {
+pub(crate) fn read_secret_file(path: &Path) -> Result<Vec<u8>, CliError> {
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(path)
@@ -1499,6 +1589,7 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         dead_peer_timeout: args.dead_peer_timeout,
         shared_pool_dir: args.shared_pool_dir.clone(),
         browser_proxy,
+        mgmt: args.mgmt,
     };
 
     let gateway = Arc::new(Gateway::try_with_config(id, kem, allowlist, gw_cfg)?);
@@ -2222,6 +2313,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
             run_connect(settings).await?;
         }
+        Command::Manage(args) => mgmt_cli::run_mgmt(args).await?,
         #[cfg(target_os = "linux")]
         Command::Nm(cmd) => nm::nm_command(cmd).await?,
         Command::Completions { shell } => {
@@ -2329,5 +2421,27 @@ mod tests {
         let n = replay.read_packet(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], &[4, 4]);
         assert!(replay.try_read_packet(&mut buf).is_none());
+    }
+
+    #[test]
+    fn cli_parses_manage_subcommands() {
+        use clap::Parser;
+
+        let peer = "0".repeat(64);
+        let digest = format!("sha256:{}", "a".repeat(64));
+
+        assert!(super::Cli::try_parse_from(["pqpn", "manage", "info"]).is_ok());
+        assert!(
+            super::Cli::try_parse_from(["pqpn", "manage", "--json", "sessions", "list"]).is_ok()
+        );
+        assert!(
+            super::Cli::try_parse_from(["pqpn", "manage", "sessions", "kick", "--peer-id", &peer])
+                .is_ok()
+        );
+        assert!(super::Cli::try_parse_from(["pqpn", "manage", "peers", "add", &peer]).is_ok());
+        assert!(
+            super::Cli::try_parse_from(["pqpn", "manage", "tokens", "revoke", &digest]).is_ok()
+        );
+        assert!(super::Cli::try_parse_from(["pqpn", "manage", "raw", "gateway.info"]).is_ok());
     }
 }
