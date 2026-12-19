@@ -16,8 +16,11 @@ for _cand in (
     Path("/usr/share/pqpn"),
     Path("/usr/local/share/pqpn"),
 ):
-    if (_cand / "pqpn_gui").is_dir() and str(_cand) not in sys.path:
+    if (_cand / "pqpn_gui").is_dir():
+        if str(_cand) in sys.path:
+            sys.path.remove(str(_cand))
         sys.path.insert(0, str(_cand))
+        break
 
 
 def _prefer_qt() -> bool:

@@ -26,18 +26,22 @@ def config_dir() -> Path:
 
 
 def find_pqpn_bin() -> str:
-    """Locate the `pqpn` binary (env override, PATH, or local build tree)."""
+    """Locate the `pqpn` binary (env override, local build tree, or PATH)."""
     env_bin = os.environ.get("PQPN_BIN")
     if env_bin and Path(env_bin).is_file():
         return env_bin
+    repo_root = Path(__file__).resolve().parents[2]
+    local_cands = [
+        cand
+        for rel in ("target/debug/pqpn", "target/release/pqpn")
+        if (cand := repo_root / rel).is_file()
+    ]
+    if local_cands:
+        newest = max(local_cands, key=lambda p: p.stat().st_mtime)
+        return str(newest)
     found = shutil.which("pqpn")
     if found:
         return found
-    repo_root = Path(__file__).resolve().parents[2]
-    for rel in ("target/release/pqpn", "target/debug/pqpn"):
-        cand = repo_root / rel
-        if cand.is_file():
-            return str(cand)
     return "pqpn"
 
 
