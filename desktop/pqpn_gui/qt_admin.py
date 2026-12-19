@@ -144,12 +144,12 @@ class QtTrafficChart(QWidget):
 class QtAdminPane(QWidget):
     """Live gateway administration and observability pane for `pqpn-editor`."""
 
-    _connected_sig = pyqtSignal(object, dict)
-    _connect_failed_sig = pyqtSignal(str)
-    _poll_ok_sig = pyqtSignal(dict)
-    _poll_err_sig = pyqtSignal(str)
-    _admin_ok_sig = pyqtSignal(dict, object, object)
-    _admin_err_sig = pyqtSignal(str)
+    _connected_sig = pyqtSignal(int, object, dict)
+    _connect_failed_sig = pyqtSignal(int, str)
+    _poll_ok_sig = pyqtSignal(int, dict)
+    _poll_err_sig = pyqtSignal(int, str)
+    _admin_ok_sig = pyqtSignal(int, dict, object, object)
+    _admin_err_sig = pyqtSignal(int, str)
 
     def __init__(
         self,
@@ -162,6 +162,7 @@ class QtAdminPane(QWidget):
         self._bridge: MgmtBridge | None = None
         self._history = StatsHistory(maxlen=60)
         self._busy = False
+        self._conn_gen = 0
         self._role: str | None = None
         self._snapshot: dict[str, Any] = {}
         self._session_rates: dict[str, tuple[float, float]] = {}
@@ -174,7 +175,7 @@ class QtAdminPane(QWidget):
         self._poll_ok_sig.connect(self._on_poll_ok)
         self._poll_err_sig.connect(self._on_poll_error)
         self._admin_ok_sig.connect(self._on_admin_ok)
-        self._admin_err_sig.connect(self._set_error)
+        self._admin_err_sig.connect(self._on_admin_err)
 
         root = QVBoxLayout(self)
 
@@ -406,6 +407,7 @@ class QtAdminPane(QWidget):
             self._gw_label.setText(f"{profile.name} ({profile.server or 'unconfigured'})")
             return
         self._disconnect()
+        self._set_error("")
         self._profile = profile
         if profile is None:
             self._gw_label.setText("No profile selected")
@@ -453,6 +455,8 @@ class QtAdminPane(QWidget):
             return
         self._set_error("")
         self._history.reset()
+        self._conn_gen += 1
+        gen = self._conn_gen
         self._connect_btn.setEnabled(False)
         self._connect_btn.setText("Connecting…")
         profile = self._profile
@@ -464,19 +468,24 @@ class QtAdminPane(QWidget):
                 snap = bridge.poll_snapshot()
             except Exception as exc:
                 bridge.close()
-                self._connect_failed_sig.emit(str(exc))
+                self._connect_failed_sig.emit(gen, str(exc))
                 return
-            self._connected_sig.emit(bridge, snap)
+            self._connected_sig.emit(gen, bridge, snap)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_connect_failed(self, err: str) -> None:
+    def _on_connect_failed(self, gen: int, err: str) -> None:
+        if gen != self._conn_gen:
+            return
         self._connect_btn.setEnabled(True)
         self._connect_btn.setText("Connect")
         self._set_role(None)
         self._set_error(err)
 
-    def _on_connected(self, bridge: MgmtBridge, snap: dict[str, Any]) -> None:
+    def _on_connected(self, gen: int, bridge: MgmtBridge, snap: dict[str, Any]) -> None:
+        if gen != self._conn_gen:
+            bridge.close()
+            return
         self._bridge = bridge
         self._connect_btn.setEnabled(True)
         self._connect_btn.setText("Disconnect")
@@ -485,6 +494,8 @@ class QtAdminPane(QWidget):
         self._reschedule_timer()
 
     def _disconnect(self) -> None:
+        self._conn_gen += 1
+        self._busy = False
         self._poll_timer.stop()
         if self._bridge is not None:
             self._bridge.close()
@@ -499,6 +510,15 @@ class QtAdminPane(QWidget):
         self._add_peer_btn.setEnabled(False)
         self._mint_token_btn.setEnabled(False)
         self._create_invite_btn.setEnabled(False)
+        for v_lbl, s_lbl in self._stat_cards.values():
+            v_lbl.setText("—")
+            s_lbl.setText("")
+        for lbl in self._cfg_labels.values():
+            lbl.setText("—")
+        self._render_sessions()
+        self._render_peers()
+        self._render_tokens()
+        self._render_invites()
         self._chart.set_history(self._history)
 
     def _on_interval_changed(self, _idx: int) -> None:
@@ -516,23 +536,28 @@ class QtAdminPane(QWidget):
             return
         self._busy = True
         bridge = self._bridge
+        gen = self._conn_gen
 
         def worker() -> None:
             try:
                 snap = bridge.poll_snapshot()
             except Exception as exc:
-                self._poll_err_sig.emit(str(exc))
+                self._poll_err_sig.emit(gen, str(exc))
                 return
-            self._poll_ok_sig.emit(snap)
+            self._poll_ok_sig.emit(gen, snap)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_poll_ok(self, snap: dict[str, Any]) -> None:
+    def _on_poll_ok(self, gen: int, snap: dict[str, Any]) -> None:
+        if gen != self._conn_gen:
+            return
         self._busy = False
         self._set_error("")
         self.apply_snapshot(snap)
 
-    def _on_poll_error(self, err: str) -> None:
+    def _on_poll_error(self, gen: int, err: str) -> None:
+        if gen != self._conn_gen:
+            return
         self._busy = False
         self._set_error(err)
         if self._bridge is None or not self._bridge.is_connected:
@@ -708,24 +733,32 @@ class QtAdminPane(QWidget):
         if self._bridge is None or not self._bridge.is_connected:
             return
         bridge = self._bridge
+        gen = self._conn_gen
 
         def worker() -> None:
             try:
                 res = bridge.rpc(method, params)
                 snap = bridge.poll_snapshot()
             except Exception as exc:
-                self._admin_err_sig.emit(str(exc))
+                self._admin_err_sig.emit(gen, str(exc))
                 return
-            self._admin_ok_sig.emit(snap, res, on_result)
+            self._admin_ok_sig.emit(gen, snap, res, on_result)
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _on_admin_err(self, gen: int, err: str) -> None:
+        if gen == self._conn_gen:
+            self._set_error(err)
+
     def _on_admin_ok(
         self,
+        gen: int,
         snap: dict[str, Any],
         res: Any,
         on_result: Callable[[Any], None] | None,
     ) -> None:
+        if gen != self._conn_gen:
+            return
         self._set_error("")
         self.apply_snapshot(snap)
         if on_result is not None:
@@ -791,7 +824,7 @@ class QtAdminPane(QWidget):
         self._invites_status_lbl.setText(
             f"Invites: enabled ({count} pending)"
             if enabled
-            else "Invites: disabled (start gateway with --join-dir)"
+            else "Invites: disabled (configure join_dir in server.toml)"
         )
         self._create_invite_btn.setEnabled(is_admin and enabled)
 
