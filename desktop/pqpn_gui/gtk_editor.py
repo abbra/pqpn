@@ -13,6 +13,7 @@ from gi.repository import Adw, Gdk, Gio, Gtk  # noqa: E402
 
 from . import backend  # noqa: E402
 from .backend import ClientProfile  # noqa: E402
+from .gtk_admin import GtkAdminPane  # noqa: E402
 
 
 class PqpnGtkWindow(Adw.ApplicationWindow):
@@ -69,8 +70,23 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
 
         content_toolbar.add_top_bar(content_header)
 
+        self._view_stack = Adw.ViewStack()
         prefs = Adw.PreferencesPage()
-        content_toolbar.set_content(prefs)
+        self._view_stack.add_titled_with_icon(
+            prefs, "config", "Configuration", "preferences-system-symbolic"
+        )
+        self._admin_pane = GtkAdminPane(toast_cb=self._toast)
+        self._view_stack.add_titled_with_icon(
+            self._admin_pane, "admin", "Gateway Admin", "utilities-system-monitor-symbolic"
+        )
+
+        view_switcher = Adw.ViewSwitcher()
+        view_switcher.set_stack(self._view_stack)
+        view_switcher.set_policy(Adw.ViewSwitcherPolicy.WIDE)
+        content_header.set_title_widget(view_switcher)
+
+        content_toolbar.set_content(self._view_stack)
+        self.connect("close-request", lambda *_: (self._admin_pane.shutdown(), False)[1])
 
         # Group 1: Gateway
         gw_group = Adw.PreferencesGroup(
@@ -320,6 +336,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._loading = False
         self._refresh_client_peer_id()
         self._refresh_nm_status()
+        self._admin_pane.set_profile(prof)
 
     def _read_from_form(self) -> ClientProfile | None:
         if self._current is None:
@@ -442,6 +459,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             self._toast(errs[0])
             return False
         prof.save()
+        self._admin_pane.set_profile(prof)
         self._reload_profiles(select_name=prof.name)
         self._toast(f"Saved {prof.path}")
         return True
