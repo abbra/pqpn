@@ -6,12 +6,12 @@
 //!
 //! Authorization is fail-closed with two independent gates:
 //! - `observer_peers` / `allow_any_observer`: read-only observability
-//!   (`gateway.info`, `sessions.list`, `peers.list`, `router.status`,
-//!   `browser_tokens.list`).
+//!   (`gateway.info`, `gateway.stats`, `sessions.list`, `peers.list`,
+//!   `router.status`, `browser_tokens.list`, `invites.list`).
 //! - `admin_peers` / `allow_any_admin`: full read/write administration
 //!   (automatically includes all observability methods, plus `sessions.kick`,
 //!   `peers.add`, `peers.remove`, `browser_tokens.create`,
-//!   `browser_tokens.revoke`).
+//!   `browser_tokens.revoke`, `invites.create`, `invites.revoke`).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -39,11 +39,13 @@ const MAX_REQUEST_LINE: usize = 16 * 1024;
 /// Role granted to a peer opening [`MGMT_TARGET`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MgmtRole {
-    /// Read-only observability (`gateway.info`, `sessions.list`, `peers.list`,
-    /// `router.status`, `browser_tokens.list`).
+    /// Read-only observability (`gateway.info`, `gateway.stats`,
+    /// `sessions.list`, `peers.list`, `router.status`,
+    /// `browser_tokens.list`, `invites.list`).
     Observer,
     /// Full observability plus live mutations (`sessions.kick`, `peers.add`,
-    /// `peers.remove`, `browser_tokens.create`, `browser_tokens.revoke`).
+    /// `peers.remove`, `browser_tokens.create`, `browser_tokens.revoke`,
+    /// `invites.create`, `invites.revoke`).
     Admin,
 }
 
@@ -707,11 +709,16 @@ async fn handle_invites_create(
     const MAX_TTL_SECS: u64 = 30 * 86_400;
 
     let Some(join) = ctx.join.as_ref().map(Arc::clone) else {
-        return Err("invites are not enabled on this gateway (start with --join-dir)".to_owned());
+        return Err(
+            "invites are not enabled on this gateway (configure join_dir in server.toml)"
+                .to_owned(),
+        );
     };
     let label = params
         .get("label")
-        .map_or_else(|| "device".to_owned(), Clone::clone);
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| "device".to_owned(), str::to_owned);
     let ttl_secs = match params.get("ttl_secs") {
         Some(raw) => {
             let v: u64 = raw
@@ -742,7 +749,10 @@ async fn handle_invites_revoke(
     ctx: &MgmtContext,
 ) -> Result<String, String> {
     let Some(join) = ctx.join.as_ref().map(Arc::clone) else {
-        return Err("invites are not enabled on this gateway (start with --join-dir)".to_owned());
+        return Err(
+            "invites are not enabled on this gateway (configure join_dir in server.toml)"
+                .to_owned(),
+        );
     };
     let raw_hash = params
         .get("hash")
@@ -1295,8 +1305,7 @@ mod tests {
             &RpcRequest {
                 id: 4,
                 method: "invites.revoke".to_owned(),
-                params: HashMap::from([("hash".to_owned(), format!("sha256:{}", "AB".repeat(32)))])
-                    .into(),
+                params: HashMap::from([("hash".to_owned(), format!("sha256:{}", "AB".repeat(32)))]),
             },
             MgmtRole::Admin,
             &ctx,
@@ -1304,5 +1313,45 @@ mod tests {
         .await
         .expect("revoke");
         assert!(revoked.contains(r#""revoked":true"#), "{revoked}");
+
+        let disabled_ctx = MgmtContext { join: None, ..ctx };
+        let dis_list = dispatch_method(
+            &RpcRequest {
+                id: 5,
+                method: "invites.list".to_owned(),
+                params: HashMap::new(),
+            },
+            MgmtRole::Observer,
+            &disabled_ctx,
+        )
+        .await
+        .expect("disabled list");
+        assert!(dis_list.contains(r#""enabled":false"#), "{dis_list}");
+        assert!(
+            dispatch_method(
+                &RpcRequest {
+                    id: 6,
+                    method: "invites.create".to_owned(),
+                    params: HashMap::new(),
+                },
+                MgmtRole::Admin,
+                &disabled_ctx,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            dispatch_method(
+                &RpcRequest {
+                    id: 7,
+                    method: "invites.revoke".to_owned(),
+                    params: HashMap::from([("hash".to_owned(), "ab".repeat(32))]),
+                },
+                MgmtRole::Admin,
+                &disabled_ctx,
+            )
+            .await
+            .is_err()
+        );
     }
 }
