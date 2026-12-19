@@ -149,20 +149,6 @@ curl --proxy http://127.0.0.1:1080 https://example.com
 ssh -o ProxyCommand="nc -X connect -x 127.0.0.1:1080 %h %p" user@host.example
 ```
 
-## Measured Performance
-
-Benchmarked in release mode on Linux with OpenSSL 4.0.3 (`cargo bench`):
-
-| Operation | Suite / Payload | Median Latency | Throughput / Rate |
-|---|---|---:|---:|
-| Full 3-msg PQ handshake (dual ML-KEM + mutual ML-DSA) | `ML-KEM-768 / ML-DSA-65` | 1.65 ms | ~608 handshakes/s |
-| Full 3-msg PQ handshake (CNSA 2.0) | `ML-KEM-1024 / ML-DSA-87` | 2.05 ms | ~487 handshakes/s |
-| In-band ML-KEM epoch rekey | `ML-KEM-768` | 108.5 µs | ~9,214 rekeys/s |
-| Data-plane AEAD round-trip (`seal` + wire + `open`) | `1400 B` (MTU) | 1.10 µs | 1.18 GiB/s |
-| Data-plane AEAD round-trip (`seal` + wire + `open`) | `64 KiB` | 11.91 µs | 5.13 GiB/s |
-| End-to-end HTTP `CONNECT` → `h2` PQ tunnel → `Gateway` | `64 KiB` echo | 69.8 µs | 1.75 GiB/s |
-| End-to-end HTTP `CONNECT` → `h2` PQ tunnel → `Gateway` | `1 MiB` echo | 819.6 µs | 2.38 GiB/s |
-
 ## Documentation
 
 The documentation is built as an [mdBook](https://rust-lang.github.io/mdBook/)
@@ -186,6 +172,7 @@ Key chapters (source in `docs/src/`):
   unenrolled host bootstrapping
 - [Reference & Protocol Design](docs/src/reference/commands.md) — Complete CLI
   flags, TOML configuration, [Gateway API and management](docs/src/reference/gateway-api.md),
+  [Performance and tuning](docs/src/reference/performance.md),
   `pqpn/v1` handshake/typestate design, and cross-platform integration
 
 ## Workspace Crates
