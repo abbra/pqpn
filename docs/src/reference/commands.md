@@ -96,7 +96,8 @@ pqpn connect [PROFILE] [OPTIONS] [-- COMMAND...]
 Query or administer a running gateway over `@pqpn-mgmt` (`pqpn-mgmt/v1`).
 Read-only subcommands require the client's ML-DSA `PeerId` to be listed in
 `observer_peers` or `admin_peers` on the gateway; mutating subcommands require
-`admin_peers`.
+`admin_peers`. See [Gateway API and management](gateway-api.md) for the wire
+protocol and method reference.
 
 ```text
 pqpn manage [OPTIONS] <SUBCOMMAND>

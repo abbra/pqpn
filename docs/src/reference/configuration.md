@@ -23,6 +23,12 @@ tls_key = "/etc/pqpn/key.pem"
 
 allow_peers = []
 allow_peers_file = "/etc/pqpn/authorized_peers"
+admin_peers = []
+observer_peers = []
+browser_proxy_tokens = []
+# browser_proxy_tokens_file = "/etc/pqpn/browser_tokens"
+# join_dir = "/var/lib/pqpn/invites"
+# tun_ifname = "pqpn-gw0"
 
 # FreeIPA CA-signed ML-DSA client certificate authorization:
 client_ca = "/etc/ipa/ca.crt"
@@ -74,6 +80,12 @@ no open stream for 30 seconds.
 limit that peer's destinations (deny wins; both apply on top of the global ACL),
 `ip` pins its virtual address. Removing a line closes the peer's tunnel on
 reload. The gateway drops a tunnel that sends nothing for `dead_peer_timeout_secs` (default 90).
+
+`admin_peers` and `observer_peers` gate access to the in-band `@pqpn-mgmt`
+management stream (`pqpn-mgmt/v1`); see
+[Gateway API and management](gateway-api.md) for the protocol and method list.
+`--allow-any-admin` and `--allow-any-observer` are CLI-only flags on
+`pqpn server` for lab and demo use.
 
 ## Client profile (`client.toml`, `<name>.toml`)
 
