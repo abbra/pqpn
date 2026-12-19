@@ -8,6 +8,8 @@ PORT="${PQPN_DEMO_PORT:-8444}"
 
 RESET=false
 LAUNCH_FIREFOX=false
+LAUNCH_DESKTOP=false
+DESKTOP_ARGS=()
 ALLOW_LOOPBACK=false
 SETUP_ONLY=false
 ALLOW_ANY_ADMIN=false
@@ -18,6 +20,9 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --reset) RESET=true; shift ;;
     --firefox) LAUNCH_FIREFOX=true; shift ;;
+    --desktop|--editor) LAUNCH_DESKTOP=true; shift ;;
+    --gtk) LAUNCH_DESKTOP=true; DESKTOP_ARGS=(--gtk); shift ;;
+    --qt) LAUNCH_DESKTOP=true; DESKTOP_ARGS=(--qt); shift ;;
     --allow-loopback) ALLOW_LOOPBACK=true; shift ;;
     --admin) ALLOW_ANY_ADMIN=true; shift ;;
     --observer) ALLOW_ANY_OBSERVER=true; shift ;;
@@ -35,10 +40,13 @@ while [[ $# -gt 0 ]]; do
       cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Start a local PQPN Gateway for interactive browser-extension demos.
+Start a local PQPN Gateway for interactive browser-extension and desktop-editor demos.
 
 Options:
   --firefox                    Also launch Firefox with the extension via run-firefox.sh
+  --desktop, --editor          Also launch desktop pqpn-editor with pre-configured demo profiles
+  --gtk                        Launch pqpn-editor with --gtk (implies --desktop)
+  --qt                         Launch pqpn-editor with --qt (implies --desktop)
   --allow-loopback             Allow gateway egress to 127.0.0.0/8 (for local SSH/LDAP demos)
   --admin                      Enable --allow-any-admin on the demo gateway (for Gateway Management app)
   --observer                   Enable --allow-any-observer on the demo gateway (read-only Gateway Management)
@@ -67,6 +75,12 @@ find_pqpn() {
     echo "$PQPN_BIN"
     return
   fi
+  if command -v cargo >/dev/null 2>&1; then
+    echo "==> Building pqpn CLI..." >&2
+    (cd "$REPO_ROOT" && cargo build -p pqpn-cli >&2)
+    echo "$REPO_ROOT/target/debug/pqpn"
+    return
+  fi
   if [[ -x "$REPO_ROOT/target/debug/pqpn" ]]; then
     echo "$REPO_ROOT/target/debug/pqpn"
     return
@@ -75,17 +89,18 @@ find_pqpn() {
     echo "$REPO_ROOT/target/release/pqpn"
     return
   fi
-  echo "==> Building pqpn CLI..." >&2
-  (cd "$REPO_ROOT" && cargo build -p pqpn-cli >&2)
-  echo "$REPO_ROOT/target/debug/pqpn"
+  echo "Error: pqpn binary not found and cargo is unavailable" >&2
+  exit 1
 }
 
 PQPN="$(find_pqpn)"
+PQPN_DIR="$(cd -- "$(dirname -- "$PQPN")" && pwd)"
+export PATH="$PQPN_DIR:$PATH"
 
 if $RESET; then
   rm -rf "$DEMO_DIR"
 fi
-mkdir -p "$DEMO_DIR/keys" "$DEMO_DIR/admin-keys"
+mkdir -p "$DEMO_DIR/keys" "$DEMO_DIR/admin-keys" "$DEMO_DIR/observer-keys" "$DEMO_DIR/xdg-config/pqpn" "$DEMO_DIR/join"
 
 if [[ ! -f "$DEMO_DIR/keys/identity.json" || ! -f "$DEMO_DIR/keys/kem.json" ]]; then
   "$PQPN" keygen --dir "$DEMO_DIR/keys" >/dev/null
@@ -94,6 +109,11 @@ fi
 if [[ ! -f "$DEMO_DIR/admin-keys/identity.json" ]]; then
   "$PQPN" keygen --dir "$DEMO_DIR/admin-keys" >/dev/null
   chmod 600 "$DEMO_DIR/admin-keys/identity.json"
+fi
+
+if [[ ! -f "$DEMO_DIR/observer-keys/identity.json" ]]; then
+  "$PQPN" keygen --dir "$DEMO_DIR/observer-keys" >/dev/null
+  chmod 600 "$DEMO_DIR/observer-keys/identity.json"
 fi
 
 if [[ ! -f "$DEMO_DIR/ca.crt" || ! -f "$DEMO_DIR/tls.crt" || ! -f "$DEMO_DIR/tls.key" ]]; then
@@ -146,7 +166,13 @@ fi
 
 GW_PEER_ID="$("$PQPN" peer-id --identity "$DEMO_DIR/keys/identity.json")"
 ADMIN_PEER_ID="$("$PQPN" peer-id --identity "$DEMO_DIR/admin-keys/identity.json")"
+OBSERVER_PEER_ID="$("$PQPN" peer-id --identity "$DEMO_DIR/observer-keys/identity.json")"
 CERT_SHA256="$(openssl x509 -in "$DEMO_DIR/tls.crt" -outform DER | sha256sum | awk '{print $1}')"
+
+cat > "$DEMO_DIR/server.toml" <<EOF
+join_dir = "$DEMO_DIR/join"
+EOF
+chmod 600 "$DEMO_DIR/server.toml"
 
 cat > "$DEMO_DIR/admin.toml" <<EOF
 server = "127.0.0.1:$PORT"
@@ -157,7 +183,30 @@ ca_cert = "$DEMO_DIR/ca.crt"
 EOF
 chmod 600 "$DEMO_DIR/admin.toml"
 
-node --input-type=module -e '
+cat > "$DEMO_DIR/xdg-config/pqpn/demo-admin.toml" <<EOF
+server = "127.0.0.1:$PORT"
+sni = "localhost"
+server_peer_id = "$GW_PEER_ID"
+identity = "$DEMO_DIR/admin-keys/identity.json"
+ca_cert = "$DEMO_DIR/ca.crt"
+suite = "768"
+EOF
+chmod 600 "$DEMO_DIR/xdg-config/pqpn/demo-admin.toml"
+
+cat > "$DEMO_DIR/xdg-config/pqpn/demo-observer.toml" <<EOF
+server = "127.0.0.1:$PORT"
+sni = "localhost"
+server_peer_id = "$GW_PEER_ID"
+identity = "$DEMO_DIR/observer-keys/identity.json"
+ca_cert = "$DEMO_DIR/ca.crt"
+suite = "768"
+EOF
+chmod 600 "$DEMO_DIR/xdg-config/pqpn/demo-observer.toml"
+
+PROFILE_JSON_NOTE="$DEMO_DIR/profile.json (Local Demo Gateway + Local Demo Gateway (Admin))"
+MLDSA_MOD="$SCRIPT_DIR/node_modules/@webpqc/mldsa/esm/mod.js"
+if command -v node >/dev/null 2>&1 && [[ -f "$MLDSA_MOD" ]]; then
+  node --input-type=module -e '
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -198,28 +247,40 @@ const profiles = [
   },
 ];
 fs.writeFileSync(outPath, JSON.stringify(profiles, null, 2) + "\n", { mode: 0o600 });
-' "$DEMO_DIR/profile.json" "$PORT" "$RAW_TOKEN" "$CERT_SHA256" "$GW_PEER_ID" "${PQPN_DEMO_IPA_SERVER:-}" "$DEMO_DIR/admin-keys/identity.json" "$ADMIN_PEER_ID" "$SCRIPT_DIR/node_modules/@webpqc/mldsa/esm/mod.js"
-chmod 600 "$DEMO_DIR/profile.json"
+' "$DEMO_DIR/profile.json" "$PORT" "$RAW_TOKEN" "$CERT_SHA256" "$GW_PEER_ID" "${PQPN_DEMO_IPA_SERVER:-}" "$DEMO_DIR/admin-keys/identity.json" "$ADMIN_PEER_ID" "$MLDSA_MOD"
+  chmod 600 "$DEMO_DIR/profile.json"
+elif $LAUNCH_FIREFOX; then
+  echo "Error: Firefox demo requires Node.js and browser/node_modules (run: cd browser && npm install)" >&2
+  exit 1
+else
+  PROFILE_JSON_NOTE="(skipped: run 'cd browser && npm install' for Firefox profile.json)"
+fi
 
 cat <<EOF
 
 ====================================================================
-PQPN Browser Extension Demo Gateway
+PQPN Interactive Demo Gateway (Browser & Desktop)
 ====================================================================
-  Gateway host:    127.0.0.1
-  Gateway port:    $PORT
-  Access token:    $RAW_TOKEN
-  Gateway PeerId:  $GW_PEER_ID
-  Admin PeerId:    $ADMIN_PEER_ID
-  Admin profile:   $DEMO_DIR/admin.toml
-  TLS cert SHA256: $CERT_SHA256
-  Demo Root CA:    $DEMO_DIR/ca.crt
-  Profile JSON:    $DEMO_DIR/profile.json (Local Demo Gateway + Local Demo Gateway (Admin))
-  State dir:       $DEMO_DIR
+  Gateway host:     127.0.0.1
+  Gateway port:     $PORT
+  Access token:     $RAW_TOKEN
+  Gateway PeerId:   $GW_PEER_ID
+  Admin PeerId:     $ADMIN_PEER_ID
+  Observer PeerId:  $OBSERVER_PEER_ID
+  Admin profile:    $DEMO_DIR/admin.toml
+  Desktop profiles: $DEMO_DIR/xdg-config/pqpn/{demo-admin,demo-observer}.toml
+  TLS cert SHA256:  $CERT_SHA256
+  Demo Root CA:     $DEMO_DIR/ca.crt
+  Profile JSON:     $PROFILE_JSON_NOTE
+  State dir:        $DEMO_DIR
 $FF_TRUST_NOTE
 
 Manage the running demo gateway via CLI:
   $PQPN manage -c "$DEMO_DIR/admin.toml" info
+  $PQPN manage -c "$DEMO_DIR/admin.toml" stats
+
+In another terminal, launch the desktop editor + Gateway Admin pane:
+  PATH="$PQPN_DIR:\$PATH" PQPN_BIN="$PQPN" XDG_CONFIG_HOME="$DEMO_DIR/xdg-config" ./desktop/pqpn-editor
 
 In another terminal, launch Firefox with the pre-configured profile:
   ./browser/run-firefox.sh --seed-profile "$DEMO_DIR/profile.json" ${FF_PROFILE_ARGS[*]}
@@ -233,13 +294,16 @@ fi
 
 SERVER_ARGS=(
   server
+  --config "$DEMO_DIR/server.toml"
   --listen "127.0.0.1:$PORT"
   --identity "$DEMO_DIR/keys/identity.json"
   --kem "$DEMO_DIR/keys/kem.json"
   --tls-cert "$DEMO_DIR/tls.crt"
   --tls-key "$DEMO_DIR/tls.key"
-  --allow-any
+  --allow-peer "$ADMIN_PEER_ID"
+  --allow-peer "$OBSERVER_PEER_ID"
   --admin-peer "$ADMIN_PEER_ID"
+  --observer-peer "$OBSERVER_PEER_ID"
   --browser-proxy-tokens-file "$DEMO_DIR/browser-tokens.txt"
 )
 if $ALLOW_LOOPBACK; then
@@ -252,12 +316,27 @@ if $ALLOW_ANY_OBSERVER; then
   SERVER_ARGS+=(--allow-any-observer)
 fi
 
-if $LAUNCH_FIREFOX; then
+if $LAUNCH_FIREFOX || $LAUNCH_DESKTOP; then
   "$PQPN" "${SERVER_ARGS[@]}" &
   GW_PID=$!
-  trap 'kill "$GW_PID" 2>/dev/null || true' EXIT INT TERM
+  EDITOR_PID=""
+  cleanup() {
+    [[ -n "$EDITOR_PID" ]] && kill "$EDITOR_PID" 2>/dev/null || true
+    kill "$GW_PID" 2>/dev/null || true
+  }
+  trap cleanup EXIT INT TERM
   sleep 1
-  "$SCRIPT_DIR/run-firefox.sh" --apps "$APPS" --seed-profile "$DEMO_DIR/profile.json" "${FF_PROFILE_ARGS[@]}"
+  if $LAUNCH_FIREFOX && $LAUNCH_DESKTOP; then
+    PQPN_BIN="$PQPN" XDG_CONFIG_HOME="$DEMO_DIR/xdg-config" \
+      "$REPO_ROOT/desktop/pqpn-editor" "${DESKTOP_ARGS[@]}" &
+    EDITOR_PID=$!
+    "$SCRIPT_DIR/run-firefox.sh" --apps "$APPS" --seed-profile "$DEMO_DIR/profile.json" "${FF_PROFILE_ARGS[@]}"
+  elif $LAUNCH_DESKTOP; then
+    PQPN_BIN="$PQPN" XDG_CONFIG_HOME="$DEMO_DIR/xdg-config" \
+      "$REPO_ROOT/desktop/pqpn-editor" "${DESKTOP_ARGS[@]}"
+  else
+    "$SCRIPT_DIR/run-firefox.sh" --apps "$APPS" --seed-profile "$DEMO_DIR/profile.json" "${FF_PROFILE_ARGS[@]}"
+  fi
 else
   exec "$PQPN" "${SERVER_ARGS[@]}"
 fi
