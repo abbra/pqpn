@@ -885,11 +885,13 @@ fn spawn_mux_reader(
                     }
                 }
                 FrameKind::Keepalive => {
-                    let _ = ack_tx.try_send(PlainFrame {
-                        kind: FrameKind::Keepalive,
-                        stream_id: 0,
-                        payload: Vec::new(),
-                    });
+                    if plain.payload.is_empty() {
+                        let _ = ack_tx.try_send(PlainFrame {
+                            kind: FrameKind::Keepalive,
+                            stream_id: 0,
+                            payload: vec![0x01],
+                        });
+                    }
                 }
                 FrameKind::Close => break,
                 _ => {}
