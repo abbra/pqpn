@@ -31,6 +31,7 @@ from PyQt6.QtWidgets import (
 
 from . import backend
 from .backend import ClientProfile
+from .qt_admin import QtAdminPane
 
 
 class PqpnQtWindow(QMainWindow):
@@ -229,6 +230,11 @@ class PqpnQtWindow(QMainWindow):
         nm_layout.addStretch(1)
         tabs.addTab(nm_tab, "NetworkManager")
 
+        # Tab 5: Gateway Admin & Live Statistics
+        self._tabs = tabs
+        self._admin_pane = QtAdminPane(status_cb=self._status)
+        tabs.addTab(self._admin_pane, "Gateway Admin")
+
         # Bottom action bar
         bottom = QHBoxLayout()
         bottom.addStretch(1)
@@ -316,6 +322,7 @@ class PqpnQtWindow(QMainWindow):
         self._loading = False
         self._refresh_client_peer_id()
         self._refresh_nm_status()
+        self._admin_pane.set_profile(prof)
 
     def _read_from_form(self) -> ClientProfile | None:
         if self._current is None:
@@ -404,6 +411,7 @@ class PqpnQtWindow(QMainWindow):
             QMessageBox.warning(self, "Invalid Profile", "\n".join(errs))
             return False
         prof.save()
+        self._admin_pane.set_profile(prof)
         self._reload_profiles(select_name=prof.name)
         self._status(f"Saved {prof.path}")
         return True
@@ -491,6 +499,10 @@ class PqpnQtWindow(QMainWindow):
             self._status(f"Exported {path}")
         else:
             QMessageBox.warning(self, "Export Failed", out)
+
+    def closeEvent(self, event: object) -> None:
+        self._admin_pane.shutdown()
+        super().closeEvent(event)  # type: ignore[arg-type]
 
 
 def main(argv: list[str] | None = None) -> int:

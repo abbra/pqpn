@@ -1,0 +1,353 @@
+"""Shared persistent JSON-RPC client, stats history tracker, and formatters for PQPN GUIs."""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import subprocess
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+from typing import Any
+
+from .backend import ClientProfile, find_pqpn_bin
+
+
+class MgmtError(RuntimeError):
+    """Raised when a gateway management RPC or bridge session fails."""
+
+
+def format_bytes(n: int | float) -> str:
+    """Format a byte count using binary IEC units."""
+    val = float(max(0, n))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if val < 1024.0 or unit == "TiB":
+            if unit == "B":
+                return f"{int(val)} B"
+            return f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{int(val)} B"
+
+
+def format_rate(bps: float) -> str:
+    """Format a byte-per-second rate using binary IEC units."""
+    return f"{format_bytes(max(0.0, bps))}/s"
+
+
+def format_uptime(secs: int) -> str:
+    """Format seconds as a compact human-readable duration."""
+    secs = max(0, int(secs))
+    d, rem = divmod(secs, 86_400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    if d > 0:
+        return f"{d}d {h}h {m}m"
+    if h > 0:
+        return f"{h}h {m}m {s}s"
+    if m > 0:
+        return f"{m}m {s}s"
+    return f"{s}s"
+
+
+def short_hex(value: str, head: int = 12, tail: int = 6) -> str:
+    """Shorten a long hex identifier for compact table display."""
+    s = str(value or "")
+    if len(s) <= head + tail + 1:
+        return s
+    return f"{s[:head]}…{s[-tail:]}"
+
+
+_PEM_CERT_RE = re.compile(
+    r"-----BEGIN CERTIFICATE-----\s*(.*?)\s*-----END CERTIFICATE-----",
+    re.DOTALL,
+)
+
+
+def build_invite_uri(profile: ClientProfile, token: str) -> str:
+    """Build a `pqpn://join?...` invite URI matching `pqpn_client::Invite`."""
+    server = profile.server.strip()
+    peer = profile.server_peer_id.strip()
+    parts = [
+        f"server={server}",
+        f"peer={peer}",
+        f"token={token}",
+    ]
+    host = server.rsplit(":", 1)[0]
+    sni = profile.sni.strip()
+    if sni and sni != host:
+        parts.append(f"sni={sni}")
+    ca_path = profile.resolved_ca_cert()
+    if ca_path is not None and ca_path.is_file():
+        pem = ca_path.read_text(encoding="utf-8")
+        ca_b64: list[str] = []
+        for b64_body in _PEM_CERT_RE.findall(pem):
+            der = base64.b64decode("".join(b64_body.split()))
+            ca_b64.append(base64.urlsafe_b64encode(der).decode("ascii").rstrip("="))
+        if ca_b64:
+            parts.append("ca=" + ",".join(ca_b64))
+    return "pqpn://join?" + "&".join(parts)
+
+
+@dataclass(frozen=True)
+class StatsSample:
+    """One timestamped gateway telemetry sample."""
+
+    timestamp: float
+    rx_bps: float
+    tx_bps: float
+    active_sessions: int
+    active_leases: int
+    pool_capacity: int
+    rx_bytes: int
+    tx_bytes: int
+    dropped_packets: int
+
+
+class StatsHistory:
+    """Rolling ring buffer of gateway samples and per-session byte-rate calculator."""
+
+    def __init__(self, maxlen: int = 60) -> None:
+        self.samples: deque[StatsSample] = deque(maxlen=maxlen)
+        self._last_ts: float | None = None
+        self._last_rx: int | None = None
+        self._last_tx: int | None = None
+        self._session_prev: dict[str, tuple[int, int]] = {}
+
+    def reset(self) -> None:
+        """Clear all recorded samples and rate state."""
+        self.samples.clear()
+        self._last_ts = None
+        self._last_rx = None
+        self._last_tx = None
+        self._session_prev.clear()
+
+    def record(
+        self,
+        stats: dict[str, Any],
+        sessions: list[dict[str, Any]],
+        now: float | None = None,
+    ) -> tuple[StatsSample, dict[str, tuple[float, float]]]:
+        """Record one poll snapshot and return `(sample, per_session_rates)`."""
+        ts = time.monotonic() if now is None else float(now)
+        rx_bytes = int(stats.get("rx_bytes", 0) or 0)
+        tx_bytes = int(stats.get("tx_bytes", 0) or 0)
+
+        rx_bps = 0.0
+        tx_bps = 0.0
+        dt = (ts - self._last_ts) if self._last_ts is not None else 0.0
+        if dt > 0.0 and self._last_rx is not None and self._last_tx is not None:
+            drx = rx_bytes - self._last_rx
+            dtx = tx_bytes - self._last_tx
+            if drx >= 0:
+                rx_bps = drx / dt
+            if dtx >= 0:
+                tx_bps = dtx / dt
+
+        per_session: dict[str, tuple[float, float]] = {}
+        next_prev: dict[str, tuple[int, int]] = {}
+        for sess in sessions:
+            sid = str(sess.get("session_id", ""))
+            srx = int(sess.get("rx_bytes", 0) or 0)
+            stx = int(sess.get("tx_bytes", 0) or 0)
+            next_prev[sid] = (srx, stx)
+            srx_bps = 0.0
+            stx_bps = 0.0
+            if dt > 0.0 and sid in self._session_prev:
+                prx, ptx = self._session_prev[sid]
+                if srx >= prx:
+                    srx_bps = (srx - prx) / dt
+                if stx >= ptx:
+                    stx_bps = (stx - ptx) / dt
+            per_session[sid] = (srx_bps, stx_bps)
+
+        self._last_ts = ts
+        self._last_rx = rx_bytes
+        self._last_tx = tx_bytes
+        self._session_prev = next_prev
+
+        sample = StatsSample(
+            timestamp=ts,
+            rx_bps=rx_bps,
+            tx_bps=tx_bps,
+            active_sessions=int(stats.get("active_sessions", 0) or 0),
+            active_leases=int(stats.get("active_leases", 0) or 0),
+            pool_capacity=int(stats.get("pool_capacity", 0) or 0),
+            rx_bytes=rx_bytes,
+            tx_bytes=tx_bytes,
+            dropped_packets=int(stats.get("dropped_packets", 0) or 0),
+        )
+        self.samples.append(sample)
+        return sample, per_session
+
+
+class MgmtBridge:
+    """Persistent `pqpn manage stdio` JSON-RPC bridge over one authenticated tunnel."""
+
+    def __init__(
+        self,
+        profile: ClientProfile,
+        *,
+        pqpn_bin: str | None = None,
+        timeout: float = 10.0,
+        command_override: list[str] | None = None,
+    ) -> None:
+        self.profile = profile
+        self._pqpn_bin = pqpn_bin or find_pqpn_bin()
+        self._timeout = max(1.0, float(timeout))
+        self._command_override = command_override
+        self._proc: subprocess.Popen[str] | None = None
+        self._stderr_lines: deque[str] = deque(maxlen=40)
+        self._stderr_thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._next_id = 1
+
+    @property
+    def is_connected(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def _build_cmd(self) -> list[str]:
+        if self._command_override is not None:
+            return list(self._command_override)
+        return [
+            self._pqpn_bin,
+            "manage",
+            "--config",
+            str(self.profile.path),
+            "--timeout",
+            str(int(self._timeout)),
+            "stdio",
+        ]
+
+    def _drain_stderr(self, pipe: Any) -> None:
+        try:
+            for line in pipe:
+                text = line.rstrip()
+                if text:
+                    self._stderr_lines.append(text)
+        except Exception:
+            pass
+
+    def connect(self) -> None:
+        """Spawn the persistent `pqpn manage stdio` subprocess."""
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return
+            self._stderr_lines.clear()
+            cmd = self._build_cmd()
+            try:
+                self._proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    bufsize=1,
+                )
+            except OSError as exc:
+                raise MgmtError(f"Failed to launch `{cmd[0]}`: {exc}") from exc
+
+            if self._proc.stderr is not None:
+                self._stderr_thread = threading.Thread(
+                    target=self._drain_stderr,
+                    args=(self._proc.stderr,),
+                    daemon=True,
+                )
+                self._stderr_thread.start()
+
+    def rpc(self, method: str, params: dict[str, str] | None = None) -> Any:
+        """Send one JSON-RPC request over the open bridge and return its result."""
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                raise MgmtError(self._format_disconnect_error("Management bridge is not connected"))
+            assert self._proc.stdin is not None and self._proc.stdout is not None
+
+            req_id = self._next_id
+            self._next_id += 1
+            payload = json.dumps(
+                {
+                    "id": req_id,
+                    "method": method,
+                    "params": params or {},
+                },
+                separators=(",", ":"),
+            )
+            try:
+                self._proc.stdin.write(payload + "\n")
+                self._proc.stdin.flush()
+                raw_reply = self._proc.stdout.readline()
+            except OSError as exc:
+                self._close_locked()
+                raise MgmtError(self._format_disconnect_error(f"Bridge I/O error: {exc}")) from exc
+
+            if not raw_reply:
+                self._close_locked()
+                raise MgmtError(
+                    self._format_disconnect_error("Gateway management stream closed")
+                )
+
+            try:
+                resp = json.loads(raw_reply)
+            except json.JSONDecodeError as exc:
+                raise MgmtError(f"Malformed JSON from management bridge: {exc}") from exc
+
+            if not resp.get("ok"):
+                raise MgmtError(str(resp.get("error") or f"RPC `{method}` failed"))
+            return resp.get("result")
+
+    def poll_snapshot(self) -> dict[str, Any]:
+        """Fetch all observability views over the single persistent stream."""
+        info = self.rpc("gateway.info")
+        stats = self.rpc("gateway.stats")
+        router = self.rpc("router.status")
+        sessions = self.rpc("sessions.list")
+        peers = self.rpc("peers.list")
+        tokens = self.rpc("browser_tokens.list")
+        invites = self.rpc("invites.list")
+        return {
+            "info": info,
+            "stats": stats,
+            "router": router,
+            "sessions": sessions,
+            "peers": peers,
+            "tokens": tokens,
+            "invites": invites,
+        }
+
+    def close(self) -> None:
+        """Close the bridge subprocess cleanly."""
+        with self._lock:
+            self._close_locked()
+
+    def _close_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+    def _format_disconnect_error(self, fallback: str) -> str:
+        if self._stderr_lines:
+            return " | ".join(list(self._stderr_lines)[-4:])
+        return fallback
