@@ -86,7 +86,7 @@ mod tests {
 
     #[test]
     fn full_handshake_data_plane_replay_and_rekey() {
-        let (mut client, mut server) = run_handshake(CipherSuite::MlKem768MlDsa65Aes256Gcm);
+        let (client, mut server) = run_handshake(CipherSuite::MlKem768MlDsa65Aes256Gcm);
 
         // Client -> Server frame
         let msg = PlainFrame {
@@ -116,7 +116,7 @@ mod tests {
         assert_eq!(client.open_frame(&enc_reply).expect("open reply"), reply);
 
         // In-band ML-KEM epoch rekey (typestate Established -> Rekeying -> Established)
-        let (mut client_rekeying, rekey_init_enc) = client.initiate_rekey().expect("init rekey");
+        let (client_rekeying, rekey_init_enc) = client.initiate_rekey().expect("init rekey");
         assert_eq!(client_rekeying.state_name(), "Rekeying");
 
         // In-flight data sent before peer switches epoch still works
@@ -144,7 +144,7 @@ mod tests {
         let rekey_ack_plain = client_rekeying
             .open_frame(&rekey_ack_enc)
             .expect("open rekey ack");
-        let mut client_v1 = client_rekeying
+        let client_v1 = client_rekeying
             .complete_rekey(&rekey_ack_plain.payload)
             .expect("complete rekey");
         assert_eq!(client_v1.epoch(), 1);
@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn wire_seal_open_matches_frame_api() {
-        let (mut client, mut server) = run_handshake(CipherSuite::MlKem768MlDsa65Aes256Gcm);
+        let (client, server) = run_handshake(CipherSuite::MlKem768MlDsa65Aes256Gcm);
         let msg = PlainFrame {
             kind: FrameKind::IpPacketBatch,
             stream_id: 0,

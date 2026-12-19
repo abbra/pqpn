@@ -2,6 +2,8 @@
 //! in-band ML-KEM epoch rekeying.
 
 use std::marker::PhantomData;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pqpn_crypto::{
     CipherSuite, IV_PREFIX_LEN, IdentityKeyPair, IdentityPublicKey, KEY_LEN, KemKeyPair,
@@ -342,8 +344,8 @@ impl Session<Client, HelloSent> {
                     epoch: 0,
                     send_key: derived.send_key,
                     recv_key: derived.recv_key,
-                    send_counter: 0,
-                    recv_window: ReplayWindow::new(),
+                    send_counter: AtomicU64::new(0),
+                    recv_window: Mutex::new(ReplayWindow::new()),
                     rekey_secret: derived.rekey_secret,
                     prev_recv: None,
                 },
@@ -489,8 +491,8 @@ impl Session<Server, AwaitingFinish> {
                     epoch: 0,
                     send_key: derived.send_key,
                     recv_key: derived.recv_key,
-                    send_counter: 0,
-                    recv_window: ReplayWindow::new(),
+                    send_counter: AtomicU64::new(0),
+                    recv_window: Mutex::new(ReplayWindow::new()),
                     rekey_secret: derived.rekey_secret,
                     prev_recv: None,
                 },
@@ -510,15 +512,12 @@ impl<R: Role, S: TrafficState> Session<R, S> {
     /// Returns [`Error::FrameTooLarge`] if payload exceeds
     /// [`MAX_FRAME_PAYLOAD`], or [`Error::Crypto`] if the counter overflows or
     /// OpenSSL fails.
-    pub fn seal_frame(&mut self, frame: &PlainFrame) -> Result<EncryptedFrame> {
+    pub fn seal_frame(&self, frame: &PlainFrame) -> Result<EncryptedFrame> {
         if frame.payload.len() > MAX_FRAME_PAYLOAD {
             return Err(Error::FrameTooLarge(frame.payload.len()));
         }
-        let keys = self.state.keys_mut();
-        let counter = keys.send_counter;
-        keys.send_counter = counter
-            .checked_add(1)
-            .ok_or(pqpn_crypto::Error::CounterExhausted)?;
+        let keys = self.state.keys();
+        let counter = next_send_counter(&keys.send_counter)?;
 
         let expected_ct_len = u32::try_from(frame.payload.len() + pqpn_crypto::TAG_LEN)
             .map_err(|_| Error::FrameTooLarge(frame.payload.len()))?;
@@ -549,15 +548,12 @@ impl<R: Role, S: TrafficState> Session<R, S> {
     /// # Errors
     ///
     /// Same as [`seal_frame`](Self::seal_frame).
-    pub fn seal_frame_wire(&mut self, frame: &PlainFrame) -> Result<Vec<u8>> {
+    pub fn seal_frame_wire(&self, frame: &PlainFrame) -> Result<Vec<u8>> {
         if frame.payload.len() > MAX_FRAME_PAYLOAD {
             return Err(Error::FrameTooLarge(frame.payload.len()));
         }
-        let keys = self.state.keys_mut();
-        let counter = keys.send_counter;
-        keys.send_counter = counter
-            .checked_add(1)
-            .ok_or(pqpn_crypto::Error::CounterExhausted)?;
+        let keys = self.state.keys();
+        let counter = next_send_counter(&keys.send_counter)?;
         let ct_len = u32::try_from(frame.payload.len() + pqpn_crypto::TAG_LEN)
             .map_err(|_| Error::FrameTooLarge(frame.payload.len()))?;
         let hdr = EncryptedFrame::header_bytes(
@@ -584,7 +580,7 @@ impl<R: Role, S: TrafficState> Session<R, S> {
     ///
     /// Returns [`Error::SessionMismatch`], [`Error::UnknownEpoch`], or
     /// [`Error::Crypto`] (including replay or AEAD authentication failure).
-    pub fn open_frame(&mut self, frame: &EncryptedFrame) -> Result<PlainFrame> {
+    pub fn open_frame(&self, frame: &EncryptedFrame) -> Result<PlainFrame> {
         let hdr = FrameHeader {
             kind: frame.kind,
             epoch: frame.epoch,
@@ -602,48 +598,72 @@ impl<R: Role, S: TrafficState> Session<R, S> {
     ///
     /// Parse errors from [`FrameHeader::parse`] plus those of
     /// [`open_frame`](Self::open_frame).
-    pub fn open_wire(&mut self, wire: &[u8]) -> Result<PlainFrame> {
+    pub fn open_wire(&self, wire: &[u8]) -> Result<PlainFrame> {
         let (hdr, ciphertext) = FrameHeader::parse(wire)?;
         self.open_parts(&hdr, ciphertext)
     }
 
-    fn open_parts(&mut self, frame: &FrameHeader, ciphertext: &[u8]) -> Result<PlainFrame> {
-        let keys = self.state.keys_mut();
-        if frame.session_id != keys.session_id {
-            return Err(Error::SessionMismatch);
-        }
-        let ct_len =
-            u32::try_from(ciphertext.len()).map_err(|_| Error::FrameTooLarge(ciphertext.len()))?;
-        let aad = EncryptedFrame::header_bytes(
-            frame.kind,
-            frame.epoch,
-            frame.stream_id,
-            frame.counter,
-            frame.session_id,
-            ct_len,
-        );
+    /// Parse and decrypt a wire frame in place without allocating an
+    /// intermediate plaintext `Vec<u8>`.
+    ///
+    /// On success, the plaintext occupies
+    /// `&wire[FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len]`.
+    ///
+    /// # Errors
+    ///
+    /// Parse errors from [`FrameHeader::parse`] plus those of
+    /// [`open_frame`](Self::open_frame).
+    pub fn open_wire_in_place(&self, wire: &mut [u8]) -> Result<(FrameHeader, usize)> {
+        let (hdr, ct) = FrameHeader::parse(wire)?;
+        let ct_len = ct.len();
+        let sealed = &mut wire[crate::frame::FRAME_HEADER_LEN..];
+        let pt_len = self.open_with_epoch(&hdr, ct_len, |key, aad| {
+            key.open_in_place(hdr.counter, aad, sealed)
+        })?;
+        Ok((hdr, pt_len))
+    }
 
-        let payload = if frame.epoch == keys.epoch {
-            keys.recv_window.check(frame.counter)?;
-            let pt = keys.recv_key.open(frame.counter, &aad, ciphertext)?;
-            keys.recv_window.accept(frame.counter)?;
-            pt
-        } else if let Some((prev_epoch, prev_key, prev_window)) = &mut keys.prev_recv
-            && *prev_epoch == frame.epoch
-        {
-            prev_window.check(frame.counter)?;
-            let pt = prev_key.open(frame.counter, &aad, ciphertext)?;
-            prev_window.accept(frame.counter)?;
-            pt
-        } else {
-            return Err(Error::UnknownEpoch(frame.epoch));
-        };
-
+    fn open_parts(&self, frame: &FrameHeader, ciphertext: &[u8]) -> Result<PlainFrame> {
+        let payload = self.open_with_epoch(frame, ciphertext.len(), |key, aad| {
+            key.open(frame.counter, aad, ciphertext)
+        })?;
         Ok(PlainFrame {
             kind: frame.kind,
             stream_id: frame.stream_id,
             payload,
         })
+    }
+
+    fn open_with_epoch<T, F>(&self, hdr: &FrameHeader, ct_len: usize, decrypt: F) -> Result<T>
+    where
+        F: FnOnce(&TrafficKey, &[u8]) -> pqpn_crypto::Result<T>,
+    {
+        let keys = self.state.keys();
+        if hdr.session_id != keys.session_id {
+            return Err(Error::SessionMismatch);
+        }
+        let ct_len_u32 = u32::try_from(ct_len).map_err(|_| Error::FrameTooLarge(ct_len))?;
+        let aad = EncryptedFrame::header_bytes(
+            hdr.kind,
+            hdr.epoch,
+            hdr.stream_id,
+            hdr.counter,
+            hdr.session_id,
+            ct_len_u32,
+        );
+        let (recv_key, recv_window) = if hdr.epoch == keys.epoch {
+            (&keys.recv_key, &keys.recv_window)
+        } else if let Some((prev_epoch, prev_key, prev_window)) = &keys.prev_recv
+            && *prev_epoch == hdr.epoch
+        {
+            (prev_key, prev_window)
+        } else {
+            return Err(Error::UnknownEpoch(hdr.epoch));
+        };
+        check_window(recv_window, hdr.counter)?;
+        let out = decrypt(recv_key, &aad)?;
+        accept_window(recv_window, hdr.counter)?;
+        Ok(out)
     }
 
     /// Gracefully close the session, consuming `self` and wiping all key
@@ -677,7 +697,7 @@ where
     /// # Errors
     ///
     /// Returns [`Error::Crypto`] or [`Error::FrameTooLarge`].
-    pub fn initiate_rekey(mut self) -> Result<(Session<R, Rekeying>, EncryptedFrame)> {
+    pub fn initiate_rekey(self) -> Result<(Session<R, Rekeying>, EncryptedFrame)> {
         let suite = self.suite();
         let pending_kem = KemKeyPair::generate(suite.kem())?;
         let rekey_frame = self.seal_frame(&PlainFrame {
@@ -761,14 +781,41 @@ fn rotate_keys<R: Role>(keys: &mut ActiveKeys, fresh_ss: &[u8]) -> Result<()> {
 
     let old_epoch = keys.epoch;
     let old_recv = std::mem::replace(&mut keys.recv_key, derived.recv_key);
-    let old_window = std::mem::take(&mut keys.recv_window);
+    let old_window = std::mem::replace(&mut keys.recv_window, Mutex::new(ReplayWindow::new()));
 
     keys.prev_recv = Some((old_epoch, old_recv, old_window));
     keys.epoch = next_epoch;
     keys.send_key = derived.send_key;
-    keys.send_counter = 0;
+    keys.send_counter = AtomicU64::new(0);
     keys.rekey_secret = derived.rekey_secret;
     Ok(())
+}
+
+fn next_send_counter(counter: &AtomicU64) -> Result<u64> {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let next = cur
+            .checked_add(1)
+            .ok_or(pqpn_crypto::Error::CounterExhausted)?;
+        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(cur),
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+fn check_window(window: &Mutex<ReplayWindow>, counter: u64) -> Result<()> {
+    let guard = window
+        .lock()
+        .map_err(|_| Error::Crypto(pqpn_crypto::Error::DecryptionFailed))?;
+    Ok(guard.check(counter)?)
+}
+
+fn accept_window(window: &Mutex<ReplayWindow>, counter: u64) -> Result<()> {
+    let mut guard = window
+        .lock()
+        .map_err(|_| Error::Crypto(pqpn_crypto::Error::DecryptionFailed))?;
+    Ok(guard.accept(counter)?)
 }
 
 // Compile-time Send + Sync guarantees for async multi-threaded runtimes.

@@ -466,40 +466,55 @@ pub fn inspect_ip_packet(packet: &[u8]) -> Result<IpPacketMeta> {
     }
 }
 
-/// Stable per-flow hash (FNV-1a over addresses, protocol and, for unfragmented
-/// TCP/UDP, the ports) used to pin every packet of a flow to one tunnel shard
-/// so that a flow is never reordered by parallel connections.
+/// Stable per-flow hash (word-sized `SplitMix64` over addresses, protocol and,
+/// for unfragmented TCP/UDP, the ports) used to pin every packet of a flow to
+/// one tunnel shard so that a flow is never reordered by parallel connections.
 ///
 /// Malformed packets hash to `0`.
 #[must_use]
 pub fn flow_hash(packet: &[u8]) -> u32 {
-    fn fnv(mut h: u32, bytes: &[u8]) -> u32 {
-        for &b in bytes {
-            h ^= u32::from(b);
-            h = h.wrapping_mul(16_777_619);
-        }
-        h
+    #[inline]
+    fn mix64(state: u64, word: u64) -> u64 {
+        let mut x = state ^ word;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
     }
+    #[inline]
+    fn load_u64(bytes: &[u8]) -> u64 {
+        u64::from_ne_bytes(bytes.try_into().unwrap_or([0; 8]))
+    }
+
     let Ok(meta) = inspect_ip_packet(packet) else {
         return 0;
     };
-    let mut h = 2_166_136_261u32;
-    let (l4_off, fragmented) = if packet[0] >> 4 == 4 {
-        h = fnv(h, &packet[12..20]);
+    let (mut h, l4_off, fragmented) = if packet[0] >> 4 == 4 {
+        let addrs = load_u64(&packet[12..20]);
         let frag = u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff != 0;
-        (usize::from(packet[0] & 0x0f) * 4, frag)
+        (
+            mix64(0x9e37_79b9_7f4a_7c15, addrs),
+            usize::from(packet[0] & 0x0f) * 4,
+            frag,
+        )
     } else {
-        h = fnv(h, &packet[8..40]);
-        (40, false)
+        // Mix the four 64-bit IPv6 address words across two independent lanes
+        // to shorten the serial dependency chain.
+        let h0 = mix64(load_u64(&packet[8..16]), load_u64(&packet[16..24]));
+        let h1 = mix64(load_u64(&packet[24..32]), load_u64(&packet[32..40]));
+        (mix64(h0, h1), 40, false)
     };
-    h = fnv(h, &[meta.protocol]);
-    if matches!(meta.protocol, 6 | 17)
+    let ports = if matches!(meta.protocol, 6 | 17)
         && !fragmented
-        && let Some(ports) = packet.get(l4_off..l4_off + 4)
+        && let Some(p) = packet.get(l4_off..l4_off + 4)
     {
-        h = fnv(h, ports);
-    }
-    h
+        u32::from_ne_bytes(p.try_into().unwrap_or([0; 4]))
+    } else {
+        0
+    };
+    let tail = (u64::from(ports) << 8) | u64::from(meta.protocol);
+    h = mix64(h, tail);
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = h.to_ne_bytes();
+    u32::from_ne_bytes([b0 ^ b4, b1 ^ b5, b2 ^ b6, b3 ^ b7])
 }
 
 // ── Gateway Destination ACL & Client Split-Tunneling Policy ─────────────────
@@ -849,5 +864,22 @@ mod flow_hash_tests {
             buckets[(flow_hash(&p) % 4) as usize] += 1;
         }
         assert!(buckets.iter().all(|&n| n > 50), "{buckets:?}");
+    }
+
+    #[test]
+    fn ipv6_flow_hash_distinguishes_ports_and_is_stable() {
+        let make_v6 = |sport: u16| {
+            let mut p = vec![0u8; 60];
+            p[0] = 0x60;
+            p[4..6].copy_from_slice(&20u16.to_be_bytes());
+            p[6] = 6;
+            p[8..24].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
+            p[24..40].copy_from_slice(&Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 9).octets());
+            p[40..42].copy_from_slice(&sport.to_be_bytes());
+            p[42..44].copy_from_slice(&443u16.to_be_bytes());
+            p
+        };
+        assert_eq!(flow_hash(&make_v6(5000)), flow_hash(&make_v6(5000)));
+        assert_ne!(flow_hash(&make_v6(5000)), flow_hash(&make_v6(5001)));
     }
 }
