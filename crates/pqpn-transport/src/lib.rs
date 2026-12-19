@@ -1411,7 +1411,7 @@ mod tests {
             buf.extend_from_slice(&chunk);
         };
         let sh = pqpn_proto::ServerHello::from_bytes(&sh_bytes).expect("sh");
-        let (mut session, finish) = init.handle_server_hello(&peer_key, &sh).expect("finish");
+        let (session, finish) = init.handle_server_hello(&peer_key, &sh).expect("finish");
         let finish_ws = crate::ws::encode_client_masked(0x2, &finish.to_bytes().unwrap(), mask);
         tx.send_data(bytes::Bytes::from(finish_ws), false).unwrap();
 

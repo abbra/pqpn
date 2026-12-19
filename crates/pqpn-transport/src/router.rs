@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use bytes::Bytes;
 use pqpn_crypto::PeerId;
 use pqpn_proto::{
     DestinationAcl, IpNet, RouteAction, RoutingTable, SessionId, flow_hash, inspect_ip_packet,
@@ -289,11 +290,11 @@ pub struct PeerRouteHandle {
     /// Assigned virtual IPv6 address, when the gateway has an IPv6 prefix.
     pub assigned_ip6: Option<Ipv6Addr>,
     /// Channel delivering plaintext L3 packets to be encrypted and sent to this peer.
-    pub packet_tx: mpsc::Sender<Vec<u8>>,
+    pub packet_tx: mpsc::Sender<Bytes>,
     /// Additional connections ("shards") of the same peer. When non-empty,
     /// packets are spread over `packet_tx` and these by [`flow_hash`], so each
     /// flow stays on one connection while flows proceed in parallel.
-    pub shards: Arc<Vec<mpsc::Sender<Vec<u8>>>>,
+    pub shards: Arc<Vec<mpsc::Sender<Bytes>>>,
     /// Additional client-side subnets routed through this peer (site-to-site /
     /// legacy subnet gateway mode). Source IPs inside these CIDRs are accepted
     /// from this peer and return traffic for them is forwarded back to it.
@@ -301,7 +302,7 @@ pub struct PeerRouteHandle {
 }
 
 impl PeerRouteHandle {
-    fn sender_for(&self, packet: &[u8]) -> &mpsc::Sender<Vec<u8>> {
+    fn sender_for(&self, packet: &[u8]) -> &mpsc::Sender<Bytes> {
         if self.shards.is_empty() {
             return &self.packet_tx;
         }
@@ -374,7 +375,7 @@ pub struct L3Router {
     table: RwLock<RoutingTable<PeerRouteHandle>>,
     by_session: Mutex<HashMap<SessionId, Ipv4Addr>>,
     policies: std::sync::RwLock<HashMap<PeerId, PeerPolicy>>,
-    egress_tx: RwLock<Option<mpsc::Sender<Vec<u8>>>>,
+    egress_tx: RwLock<Option<mpsc::Sender<Bytes>>>,
     /// Optional IPv6 prefix (length <= 96): a peer with IPv4 address `a` also
     /// owns the IPv6 address whose low 32 bits are `a`.
     ipv6: Option<IpNet>,
@@ -461,7 +462,7 @@ impl L3Router {
 
     /// Attach an L3 egress packet sink (such as a gateway TUN interface) for
     /// packets destined outside the connected-peer table.
-    pub async fn set_egress(&self, tx: mpsc::Sender<Vec<u8>>) {
+    pub async fn set_egress(&self, tx: mpsc::Sender<Bytes>) {
         *self.egress_tx.write().await = Some(tx);
     }
 
@@ -520,7 +521,7 @@ impl L3Router {
         &self,
         session_id: SessionId,
         peer_id: PeerId,
-        packet_tx: mpsc::Sender<Vec<u8>>,
+        packet_tx: mpsc::Sender<Bytes>,
     ) -> Option<Ipv4Addr> {
         self.register_peer_with_subnets(session_id, peer_id, packet_tx, Vec::new())
             .await
@@ -541,7 +542,7 @@ impl L3Router {
         &self,
         session_id: SessionId,
         peer_id: PeerId,
-        packet_tx: mpsc::Sender<Vec<u8>>,
+        packet_tx: mpsc::Sender<Bytes>,
         routed_subnets: Vec<IpNet>,
     ) -> Result<Ipv4Addr, RegisterError> {
         let mut table = self.table.write().await;
@@ -590,7 +591,7 @@ impl L3Router {
         &self,
         primary: SessionId,
         peer_id: PeerId,
-        tx: mpsc::Sender<Vec<u8>>,
+        tx: mpsc::Sender<Bytes>,
     ) -> Option<Ipv4Addr> {
         let ip = *self
             .by_session
@@ -617,7 +618,7 @@ impl L3Router {
     }
 
     /// Remove a shard connection previously added with [`attach_shard`](Self::attach_shard).
-    pub async fn detach_shard(&self, ip: Ipv4Addr, tx: &mpsc::Sender<Vec<u8>>) {
+    pub async fn detach_shard(&self, ip: Ipv4Addr, tx: &mpsc::Sender<Bytes>) {
         let net = IpNet::host(IpAddr::V4(ip));
         let mut table = self.table.write().await;
         if let Some(mut handle) = table.remove(net) {
@@ -665,7 +666,12 @@ impl L3Router {
 
     /// Validate and forward a plaintext L3 IP packet originating from `sender_ip`
     /// (or from one of that peer's registered `routed_subnets`).
-    pub async fn route_packet(&self, sender_ip: Ipv4Addr, raw_packet: Vec<u8>) -> RouteOutcome {
+    pub async fn route_packet(
+        &self,
+        sender_ip: Ipv4Addr,
+        raw_packet: impl Into<Bytes>,
+    ) -> RouteOutcome {
+        let raw_packet = raw_packet.into();
         let Ok(meta) = inspect_ip_packet(&raw_packet) else {
             return RouteOutcome::Malformed;
         };
@@ -718,9 +724,81 @@ impl L3Router {
         }
     }
 
+    /// Validate and forward a batch of L3 packets sliced zero-copy from
+    /// `backing` under a single routing-table read lock.
+    ///
+    /// Returns `(packet_index, outcome)` only for packets that were not
+    /// delivered (`SpoofedSource`, `DeniedByAcl`, or `NoRoute`).
+    pub async fn route_batch(
+        &self,
+        sender_ip: Ipv4Addr,
+        backing: &Bytes,
+        packets: &[&[u8]],
+    ) -> Vec<(usize, RouteOutcome)> {
+        let mut issues = Vec::new();
+        let table = self.table.read().await;
+        let sender_handle = table.lookup(IpAddr::V4(sender_ip)).map(|(_, h)| h);
+        let sender_v6 = self.v6_of(sender_ip).map(IpAddr::V6);
+        let mut last_dst: Option<(IpAddr, Option<&PeerRouteHandle>)> = None;
+        let mut egress_guard: Option<
+            tokio::sync::RwLockReadGuard<'_, Option<mpsc::Sender<Bytes>>>,
+        > = None;
+
+        for (idx, pkt) in packets.iter().enumerate() {
+            let Ok(meta) = inspect_ip_packet(pkt) else {
+                issues.push((idx, RouteOutcome::Malformed));
+                continue;
+            };
+            let src_ok = meta.src == IpAddr::V4(sender_ip)
+                || sender_v6 == Some(meta.src)
+                || sender_handle
+                    .is_some_and(|h| h.routed_subnets.iter().any(|net| net.contains(meta.src)));
+            if !src_ok {
+                issues.push((idx, RouteOutcome::SpoofedSource));
+                continue;
+            }
+            let allowed = match sender_handle {
+                Some(h) => self.dest_allowed(h.peer_id, meta.dst, None),
+                None => self.acl.check(meta.dst, None) == RouteAction::Allow,
+            };
+            if !allowed {
+                issues.push((idx, RouteOutcome::DeniedByAcl));
+                continue;
+            }
+
+            let dst_handle = match last_dst {
+                Some((cached_dst, h)) if cached_dst == meta.dst => h,
+                _ => {
+                    let h = table.lookup(meta.dst).map(|(_, h)| h);
+                    last_dst = Some((meta.dst, h));
+                    h
+                }
+            };
+
+            if let Some(h) = dst_handle {
+                if h.sender_for(pkt).try_send(backing.slice_ref(pkt)).is_err() {
+                    issues.push((idx, RouteOutcome::NoRoute));
+                }
+            } else {
+                if egress_guard.is_none() {
+                    egress_guard = Some(self.egress_tx.read().await);
+                }
+                if let Some(tx) = egress_guard.as_ref().and_then(|g| g.as_ref()) {
+                    if tx.try_send(backing.slice_ref(pkt)).is_err() {
+                        issues.push((idx, RouteOutcome::NoRoute));
+                    }
+                } else {
+                    issues.push((idx, RouteOutcome::NoRoute));
+                }
+            }
+        }
+        issues
+    }
+
     /// Deliver an inbound L3 packet from the gateway's egress TUN interface to
     /// the destination peer whose assigned virtual IP matches `meta.dst`.
-    pub async fn deliver_from_egress(&self, raw_packet: Vec<u8>) -> RouteOutcome {
+    pub async fn deliver_from_egress(&self, raw_packet: impl Into<Bytes>) -> RouteOutcome {
+        let raw_packet = raw_packet.into();
         let Ok(meta) = inspect_ip_packet(&raw_packet) else {
             return RouteOutcome::Malformed;
         };

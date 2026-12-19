@@ -17,7 +17,7 @@ const OPCODE_PONG: u8 = 0xA;
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WsFrame {
     /// Complete binary message payload (unmasked).
-    Binary(Bytes),
+    Binary(BytesMut),
     /// Control ping payload.
     Ping(Bytes),
     /// Control pong.
@@ -87,17 +87,33 @@ pub(crate) fn try_decode_client_frame(
     let mask_bytes = buf.split_to(4);
     let mask = [mask_bytes[0], mask_bytes[1], mask_bytes[2], mask_bytes[3]];
     let mut payload = buf.split_to(payload_len);
-    for (idx, byte) in payload.iter_mut().enumerate() {
-        *byte ^= mask[idx & 3];
-    }
-    let payload = payload.freeze();
+    apply_ws_mask(&mut payload, mask);
 
     match opcode {
         OPCODE_BINARY => Ok(Some(WsFrame::Binary(payload))),
-        OPCODE_PING => Ok(Some(WsFrame::Ping(payload))),
+        OPCODE_PING => Ok(Some(WsFrame::Ping(payload.freeze()))),
         OPCODE_PONG => Ok(Some(WsFrame::Pong)),
         OPCODE_CLOSE => Ok(Some(WsFrame::Close)),
         _ => Err(Error::Protocol("unsupported WebSocket opcode")),
+    }
+}
+
+/// XOR `payload` in place with the 4-byte WebSocket mask, tiled to 32-byte
+/// blocks so LLVM lowers the bulk loop directly to wide SIMD (`vpxor`/`eor`).
+fn apply_ws_mask(payload: &mut [u8], mask: [u8; 4]) {
+    let [m0, m1, m2, m3] = mask;
+    let mask32 = [
+        m0, m1, m2, m3, m0, m1, m2, m3, m0, m1, m2, m3, m0, m1, m2, m3, m0, m1, m2, m3, m0, m1, m2,
+        m3, m0, m1, m2, m3, m0, m1, m2, m3,
+    ];
+    let (chunks, tail) = payload.as_chunks_mut::<32>();
+    for chunk in chunks {
+        for (dst, &m) in chunk.iter_mut().zip(&mask32) {
+            *dst ^= m;
+        }
+    }
+    for (idx, dst) in tail.iter_mut().enumerate() {
+        *dst ^= mask[idx & 3];
     }
 }
 
@@ -136,9 +152,9 @@ pub(crate) fn encode_client_masked(opcode: u8, payload: &[u8], mask: [u8; 4]) ->
         out.extend_from_slice(&u64::try_from(payload.len()).unwrap().to_be_bytes());
     }
     out.extend_from_slice(&mask);
-    for (idx, b) in payload.iter().enumerate() {
-        out.push(b ^ mask[idx & 3]);
-    }
+    let start = out.len();
+    out.extend_from_slice(payload);
+    apply_ws_mask(&mut out[start..], mask);
     out
 }
 
@@ -158,7 +174,7 @@ mod tests {
             let frame = try_decode_client_frame(&mut buf, 131_072)
                 .unwrap()
                 .expect("complete frame");
-            assert_eq!(frame, WsFrame::Binary(Bytes::from(payload)));
+            assert_eq!(frame, WsFrame::Binary(BytesMut::from(&payload[..])));
             assert!(buf.is_empty());
         }
     }
@@ -193,5 +209,20 @@ mod tests {
         encode_server_binary(&med, &mut dst).unwrap();
         assert_eq!(&dst[..4], &[0x82, 126, 0, 200]);
         assert_eq!(&dst[4..], &med[..]);
+    }
+
+    #[test]
+    fn ws_mask_matches_scalar_across_chunk_boundaries() {
+        let mask = [0x13, 0x37, 0xde, 0xad];
+        for size in [0usize, 1, 3, 4, 15, 16, 17, 31, 32, 33, 63, 64, 65, 1025] {
+            let input: Vec<u8> = (0..size).map(|i| u8::try_from(i & 0xff).unwrap()).collect();
+            let mut expected = input.clone();
+            for (idx, b) in expected.iter_mut().enumerate() {
+                *b ^= mask[idx & 3];
+            }
+            let mut actual = input;
+            apply_ws_mask(&mut actual, mask);
+            assert_eq!(actual, expected, "mismatch for size {size}");
+        }
     }
 }

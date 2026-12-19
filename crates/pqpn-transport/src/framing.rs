@@ -52,6 +52,19 @@ impl H2FrameReader {
     /// Returns [`Error::H2`] on HTTP/2 errors or [`Error::Protocol`] if a
     /// message exceeds [`MAX_H2_MESSAGE_LEN`] or is truncated at EOF.
     pub async fn read_message(&mut self) -> Result<Option<Bytes>> {
+        Ok(self.read_message_mut().await?.map(BytesMut::freeze))
+    }
+
+    /// Read the next length-prefixed message as a mutable [`BytesMut`] buffer
+    /// (suitable for in-place AEAD decryption without extra copies).
+    ///
+    /// Returns `Ok(None)` on clean EOF.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::H2`] on HTTP/2 errors or [`Error::Protocol`] if a
+    /// message exceeds [`MAX_H2_MESSAGE_LEN`] or is truncated at EOF.
+    pub async fn read_message_mut(&mut self) -> Result<Option<BytesMut>> {
         loop {
             match self.mode {
                 FrameMode::RawH2 => {
@@ -68,7 +81,7 @@ impl H2FrameReader {
                         if self.buf.len() >= 4 + len {
                             let _ = self.buf.split_to(4);
                             let msg = self.buf.split_to(len);
-                            return Ok(Some(msg.freeze()));
+                            return Ok(Some(msg));
                         }
                     }
                 }
