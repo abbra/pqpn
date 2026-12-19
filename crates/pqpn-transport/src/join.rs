@@ -53,7 +53,7 @@ pub struct PendingInvite {
 }
 
 /// A newly minted one-time invite returned by [`JoinAuthority::create_invite`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CreatedInvite {
     /// Raw one-time invite token (never stored in plaintext on the gateway).
     pub token: String,
@@ -63,6 +63,17 @@ pub struct CreatedInvite {
     pub expiry_unix: u64,
     /// Normalized device label.
     pub label: String,
+}
+
+impl fmt::Debug for CreatedInvite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedInvite")
+            .field("token", &"[REDACTED]")
+            .field("hash", &self.hash)
+            .field("expiry_unix", &self.expiry_unix)
+            .field("label", &self.label)
+            .finish()
+    }
 }
 
 /// Decides whether a token admits a new peer.
