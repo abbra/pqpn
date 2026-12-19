@@ -24,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use pqpn_client::Invite;
 use pqpn_crypto::{IdentityKeyPair, PeerId, kdf};
-use pqpn_transport::{JoinAuthority, JoinRefusal};
+use pqpn_transport::{CreatedInvite, JoinAuthority, JoinRefusal, PendingInvite};
 
 use crate::config::{self, CliError};
 
@@ -220,6 +220,77 @@ impl JoinAuthority for JoinStore {
         tracing::info!(%peer, %label, "device joined with an invite");
         Ok(())
     }
+
+    fn list_invites(&self) -> Result<Vec<PendingInvite>, JoinRefusal> {
+        let unavailable = |e: io::Error| {
+            tracing::error!(error = %e, dir = %self.dir.display(), "invite list failed");
+            JoinRefusal::Unavailable
+        };
+        let _lock = lock(&self.dir).map_err(unavailable)?;
+        let now = now();
+        let mut tokens = read_tokens(&self.dir).map_err(unavailable)?;
+        let before = tokens.len();
+        tokens.retain(|t| t.expiry > now);
+        if tokens.len() != before {
+            write_tokens(&self.dir, &tokens).map_err(unavailable)?;
+        }
+        Ok(tokens
+            .into_iter()
+            .map(|t| PendingInvite {
+                hash: t.hash,
+                expiry_unix: t.expiry,
+                label: t.label,
+            })
+            .collect())
+    }
+
+    fn create_invite(&self, ttl_secs: u64, label: &str) -> Result<CreatedInvite, JoinRefusal> {
+        let unavailable = |e: io::Error| {
+            tracing::error!(error = %e, dir = %self.dir.display(), "invite create failed");
+            JoinRefusal::Unavailable
+        };
+        let mut raw = [0u8; TOKEN_BYTES];
+        kdf::fill_random(&mut raw).map_err(|_| JoinRefusal::Unavailable)?;
+        let token = hex::encode(raw);
+        let hash = hash_token(&token).map_err(unavailable)?;
+        let clean = clean_label(label);
+        let _lock = lock(&self.dir).map_err(unavailable)?;
+        let now = now();
+        let expiry_unix = now.saturating_add(ttl_secs);
+        let mut tokens = read_tokens(&self.dir).map_err(unavailable)?;
+        tokens.retain(|t| t.expiry > now);
+        tokens.push(Pending {
+            hash: hash.clone(),
+            expiry: expiry_unix,
+            label: clean.clone(),
+        });
+        write_tokens(&self.dir, &tokens).map_err(unavailable)?;
+        Ok(CreatedInvite {
+            token,
+            hash,
+            expiry_unix,
+            label: clean,
+        })
+    }
+
+    fn revoke_invite(&self, hash: &str) -> Result<bool, JoinRefusal> {
+        let unavailable = |e: io::Error| {
+            tracing::error!(error = %e, dir = %self.dir.display(), "invite revoke failed");
+            JoinRefusal::Unavailable
+        };
+        let _lock = lock(&self.dir).map_err(unavailable)?;
+        let now = now();
+        let mut tokens = read_tokens(&self.dir).map_err(unavailable)?;
+        let before = tokens.len();
+        tokens.retain(|t| t.expiry > now);
+        let after_prune = tokens.len();
+        tokens.retain(|t| t.hash != hash);
+        let removed = tokens.len() != after_prune;
+        if removed || after_prune != before {
+            write_tokens(&self.dir, &tokens).map_err(unavailable)?;
+        }
+        Ok(removed)
+    }
 }
 
 /// Arguments of `pqpn invite`.
@@ -387,6 +458,25 @@ mod tests {
         let store = JoinStore::open(&d, None).unwrap();
         let tok = issue(&d, u64::MAX, "forever").unwrap();
         store.redeem(&tok, peer("33")).unwrap();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn create_list_and_revoke_invites_round_trips() {
+        let d = dir("mgmt");
+        let store = JoinStore::open(&d, None).unwrap();
+        let created = store.create_invite(600, "work laptop").unwrap();
+        assert_eq!(created.label, "work_laptop");
+        assert_eq!(created.hash.len(), 64);
+
+        let listed = store.list_invites().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].hash, created.hash);
+        assert_eq!(listed[0].label, "work_laptop");
+
+        assert!(store.revoke_invite(&created.hash).unwrap());
+        assert!(!store.revoke_invite(&created.hash).unwrap());
+        assert!(store.list_invites().unwrap().is_empty());
         let _ = fs::remove_dir_all(&d);
     }
 }
