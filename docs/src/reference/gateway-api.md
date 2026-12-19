@@ -7,13 +7,13 @@ flags, see [Commands](commands.md#pqpn-manage). For browser extension usage, see
 
 ## 1. HTTP endpoints
 
-All HTTP endpoints are served on the gateway's TLS 1.3 listener (HTTP/2 by
-default, plus HTTP/1.1 `Upgrade: websocket` on `/pqpn/v1/ws`).
+All HTTP endpoints are served on the gateway's TLS 1.3 HTTP/2 listener
+(including RFC 8441 Extended `CONNECT` for `/pqpn/v1/ws`).
 
 | Endpoint | Carrier / Auth | Purpose |
 | --- | --- | --- |
 | `POST /pqpn/v1/tunnel` | HTTP/2 (`application/octet-stream`) | Primary `pqpn/v1` binary tunnel (`u32be`-framed handshake and encrypted frames) |
-| `GET /pqpn/v1/ws` | HTTP/1.1 `Upgrade: websocket` | WebSocket carrier carrying the same `pqpn/v1` binary messages |
+| `CONNECT /pqpn/v1/ws` | HTTP/2 RFC 8441 (`:protocol = websocket`) | WebSocket carrier carrying the same `pqpn/v1` binary messages inside RFC 6455 frames |
 | `GET /pqpn/v1/proxy/status` | HTTP/2 (`Authorization: Bearer` or `Basic`) | Browser-proxy status and identity probe |
 | `CONNECT <host>:<port>` | HTTP/2 (`Proxy-Authorization: Basic` or `Bearer`) | Authenticated HTTPS/2 `CONNECT` proxy for browser traffic |
 | `POST /pqpn/v1/join` | HTTP/2 (UTF-8 `token\npeer_id`) | Optional one-time invite redemption (`204 No Content` when `join_dir` is configured) |
