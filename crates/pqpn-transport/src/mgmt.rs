@@ -179,7 +179,7 @@ async fn send_tcp_data(
     out_tx: &mpsc::Sender<Vec<u8>>,
 ) -> bool {
     let Ok(wire) = ({
-        let mut guard = session.lock().await;
+        let guard = session.read().await;
         guard
             .seal_frame(&PlainFrame {
                 kind: FrameKind::TcpData,
@@ -199,7 +199,7 @@ async fn send_tcp_close(
     out_tx: &mpsc::Sender<Vec<u8>>,
 ) {
     let Ok(wire) = ({
-        let mut guard = session.lock().await;
+        let guard = session.read().await;
         guard
             .seal_frame(&PlainFrame {
                 kind: FrameKind::TcpClose,

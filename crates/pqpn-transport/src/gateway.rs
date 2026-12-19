@@ -7,11 +7,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use http::{Method, Response, StatusCode};
 use pqpn_crypto::{ClientCertVerifier, IdentityKeyPair, KemKeyPair, PeerId};
 use pqpn_proto::{
-    ClientFinish, ClientHello, DEFAULT_MTU, DestinationAcl, FrameKind, IpNet, PeerAuthorizer,
-    PlainFrame, RouteConfig, Session, SessionId, pack_ip_batch, unpack_ip_batch,
+    ClientFinish, ClientHello, DEFAULT_MTU, DestinationAcl, FRAME_HEADER_LEN, FrameHeader,
+    FrameKind, IpNet, PeerAuthorizer, PlainFrame, RouteConfig, Session, SessionId, pack_ip_batch,
+    unpack_ip_batch,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
@@ -121,7 +123,7 @@ const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) type StreamMap = Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>;
 pub(crate) type SharedServerSession =
-    Arc<Mutex<Session<pqpn_proto::Server, pqpn_proto::Established>>>;
+    Arc<RwLock<Session<pqpn_proto::Server, pqpn_proto::Established>>>;
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -144,7 +146,7 @@ fn spawn_keepalive_probes(
         loop {
             tick.tick().await;
             let wire = {
-                let mut guard = session.lock().await;
+                let guard = session.read().await;
                 guard
                     .seal_frame(&PlainFrame {
                         kind: FrameKind::Keepalive,
@@ -172,8 +174,8 @@ struct TunnelSessionInit {
     assigned_ipv6: Option<std::net::Ipv6Addr>,
     connected_at: Instant,
     kick: Arc<tokio::sync::Notify>,
-    l3_tx: mpsc::Sender<Vec<u8>>,
-    l3_rx: mpsc::Receiver<Vec<u8>>,
+    l3_tx: mpsc::Sender<Bytes>,
+    l3_rx: mpsc::Receiver<Bytes>,
 }
 
 /// Per-stream runtime context for an authenticated gateway tunnel session.
@@ -185,7 +187,7 @@ struct TunnelSessionCtx {
     connected_at: Instant,
     kick: Arc<tokio::sync::Notify>,
     shard_of: Option<Ipv4Addr>,
-    l3_tx: mpsc::Sender<Vec<u8>>,
+    l3_tx: mpsc::Sender<Bytes>,
     session: SharedServerSession,
     out_tx: mpsc::Sender<Vec<u8>>,
     tcp_streams: StreamMap,
@@ -799,7 +801,7 @@ impl Gateway {
     /// handed to the gateway kernel and reply packets are routed back to peers.
     pub async fn attach_egress_device<D: PacketDevice + 'static>(&self, device: D) {
         let dev = Arc::new(device);
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(2048);
+        let (tx, mut rx) = mpsc::channel::<Bytes>(2048);
         self.router.set_egress(tx).await;
 
         let dev_w = Arc::clone(&dev);
@@ -954,9 +956,9 @@ impl Gateway {
     {
         let mut builder = h2::server::Builder::new();
         builder
-            .initial_window_size(4 * 1024 * 1024)
-            .initial_connection_window_size(8 * 1024 * 1024)
-            .max_frame_size(65_536)
+            .initial_window_size(8 * 1024 * 1024)
+            .initial_connection_window_size(16 * 1024 * 1024)
+            .max_frame_size(131_072)
             .max_concurrent_streams(MAX_H2_STREAMS)
             .enable_connect_protocol();
         let mut conn = timeout(CONNECT_TIMEOUT, builder.handshake(io))
@@ -1183,7 +1185,7 @@ impl Gateway {
         let peer_id = established.peer_id();
         // Certificate- or kuipa-admitted peers are not in the allowlist and
         // must not be closed by an allowlist reload.
-        let (l3_tx, l3_rx) = mpsc::channel::<Vec<u8>>(1024);
+        let (l3_tx, l3_rx) = mpsc::channel::<Bytes>(1024);
         let routed_subnets = self
             .peer_routes
             .read()
@@ -1250,7 +1252,7 @@ impl Gateway {
         writer: H2FrameWriter,
         init: TunnelSessionInit,
     ) -> Result<()> {
-        let session: SharedServerSession = Arc::new(Mutex::new(established));
+        let session: SharedServerSession = Arc::new(RwLock::new(established));
         let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(1024);
         let write_task = spawn_frame_writer(writer, out_rx);
         self.push_route_config(init.assigned_ip, &session, &out_tx)
@@ -1321,19 +1323,21 @@ impl Gateway {
             self.dead_peer_timeout / 3,
         );
         let _probe = AbortOnDrop(probe);
-        while let Some(wire) = timeout(self.dead_peer_timeout, reader.read_message())
+        while let Some(mut wire) = timeout(self.dead_peer_timeout, reader.read_message_mut())
             .await
             .map_err(|_| Error::Protocol("peer unresponsive"))??
         {
-            let plain = {
-                let mut guard = ctx.session.lock().await;
-                guard.open_wire(&wire)?
+            let (hdr, pt_len) = {
+                let guard = ctx.session.read().await;
+                guard.open_wire_in_place(&mut wire)?
             };
-            if plain.kind == FrameKind::ShardJoin {
-                self.handle_shard_join(&plain.payload, ctx).await?;
+            let wire = wire.freeze();
+            let payload = &wire[FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len];
+            if hdr.kind == FrameKind::ShardJoin {
+                self.handle_shard_join(payload, ctx).await?;
                 continue;
             }
-            if self.dispatch_frame(plain, ctx).await? {
+            if self.dispatch_frame(&hdr, &wire, pt_len, ctx).await? {
                 break;
             }
         }
@@ -1361,9 +1365,32 @@ impl Gateway {
         Ok(())
     }
 
-    async fn route_ip(&self, assigned_ip: Ipv4Addr, session_id: SessionId, packet: Vec<u8>) {
+    async fn route_ip(&self, assigned_ip: Ipv4Addr, session_id: SessionId, packet: Bytes) {
         let noise = is_link_noise(&packet, self.router.ipv6_prefix().is_some());
         let outcome = self.router.route_packet(assigned_ip, packet).await;
+        Self::log_route_outcome(assigned_ip, session_id, outcome, noise);
+    }
+
+    async fn route_ip_batch(
+        &self,
+        assigned_ip: Ipv4Addr,
+        session_id: SessionId,
+        backing: &Bytes,
+        packets: &[&[u8]],
+    ) {
+        let ipv6_enabled = self.router.ipv6_prefix().is_some();
+        for (idx, outcome) in self.router.route_batch(assigned_ip, backing, packets).await {
+            let noise = is_link_noise(packets[idx], ipv6_enabled);
+            Self::log_route_outcome(assigned_ip, session_id, outcome, noise);
+        }
+    }
+
+    fn log_route_outcome(
+        assigned_ip: Ipv4Addr,
+        session_id: SessionId,
+        outcome: RouteOutcome,
+        noise: bool,
+    ) {
         if outcome == RouteOutcome::NoRoute {
             tracing::debug!(%session_id, %assigned_ip, "no route for L3 packet");
         }
@@ -1395,7 +1422,7 @@ impl Gateway {
             mtu: self.mtu,
         };
         let cfg_wire = {
-            let mut guard = session.lock().await;
+            let guard = session.read().await;
             guard
                 .seal_frame(&PlainFrame {
                     kind: FrameKind::RouteConfig,
@@ -1476,40 +1503,52 @@ impl Gateway {
         );
     }
 
-    async fn dispatch_frame(&self, plain: PlainFrame, ctx: &TunnelSessionCtx) -> Result<bool> {
-        match plain.kind {
+    async fn dispatch_frame(
+        &self,
+        hdr: &FrameHeader,
+        wire: &Bytes,
+        pt_len: usize,
+        ctx: &TunnelSessionCtx,
+    ) -> Result<bool> {
+        let payload = &wire[FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len];
+        match hdr.kind {
             FrameKind::IpPacket => {
-                self.route_ip(ctx.assigned_ip, ctx.session_id, plain.payload)
-                    .await;
+                self.route_ip(
+                    ctx.assigned_ip,
+                    ctx.session_id,
+                    wire.slice(FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len),
+                )
+                .await;
             }
             FrameKind::IpPacketBatch => {
-                for pkt in unpack_ip_batch(&plain.payload) {
-                    let pkt = pkt?;
-                    self.route_ip(ctx.assigned_ip, ctx.session_id, pkt.to_vec())
-                        .await;
+                let mut pkts = Vec::with_capacity(64);
+                for pkt in unpack_ip_batch(payload) {
+                    pkts.push(pkt?);
                 }
+                self.route_ip_batch(ctx.assigned_ip, ctx.session_id, wire, &pkts)
+                    .await;
             }
             FrameKind::TcpOpen => {
-                let target = String::from_utf8(plain.payload)
+                let target = String::from_utf8(payload.to_vec())
                     .map_err(|_| Error::Protocol("invalid TcpOpen target"))?;
-                self.handle_tcp_open(plain.stream_id, target, ctx).await;
+                self.handle_tcp_open(hdr.stream_id, target, ctx).await;
             }
             FrameKind::TcpData => {
-                let tx = ctx.tcp_streams.lock().await.get(&plain.stream_id).cloned();
+                let tx = ctx.tcp_streams.lock().await.get(&hdr.stream_id).cloned();
                 if let Some(tx) = tx {
-                    let _ = tx.send(plain.payload).await;
+                    let _ = tx.send(payload.to_vec()).await;
                 }
             }
             FrameKind::TcpClose => {
-                let _ = ctx.tcp_streams.lock().await.remove(&plain.stream_id);
+                let _ = ctx.tcp_streams.lock().await.remove(&hdr.stream_id);
             }
             FrameKind::RekeyInit => {
                 // Enqueue the ack (sealed under the old epoch) while still
-                // holding the session lock so no frame sealed under the new
-                // epoch can be queued ahead of it.
+                // holding the session write lock so no frame sealed under the
+                // new epoch can be queued ahead of it.
                 let new_epoch = {
-                    let mut guard = ctx.session.lock().await;
-                    let ack = guard.respond_rekey(&plain.payload)?;
+                    let mut guard = ctx.session.write().await;
+                    let ack = guard.respond_rekey(payload)?;
                     let _ = ctx.out_tx.send(ack.to_bytes()?).await;
                     guard.epoch()
                 };
@@ -1535,9 +1574,9 @@ impl Gateway {
             FrameKind::Keepalive => {
                 // Empty payload = probe (reply once with [0x01] pong).
                 // Non-empty payload = pong (do not echo, avoiding a ping-pong storm).
-                if plain.payload.is_empty() {
+                if payload.is_empty() {
                     let pong_wire = {
-                        let mut guard = ctx.session.lock().await;
+                        let guard = ctx.session.read().await;
                         guard
                             .seal_frame(&PlainFrame {
                                 kind: FrameKind::Keepalive,
@@ -1587,12 +1626,12 @@ fn spawn_frame_writer(
 fn spawn_l3_sender(
     session: SharedServerSession,
     out_tx: mpsc::Sender<Vec<u8>>,
-    l3_rx: mpsc::Receiver<Vec<u8>>,
+    l3_rx: mpsc::Receiver<Bytes>,
 ) -> tokio::task::JoinHandle<()> {
     let mut rx = l3_rx;
     tokio::spawn(async move {
-        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(IP_BATCH_MAX);
-        let mut carry: Option<Vec<u8>> = None;
+        let mut batch: Vec<Bytes> = Vec::with_capacity(IP_BATCH_MAX);
+        let mut carry: Option<Bytes> = None;
         loop {
             let first = match carry.take() {
                 Some(p) => p,
@@ -1629,13 +1668,13 @@ fn spawn_l3_sender(
 async fn send_l3(
     session: &SharedServerSession,
     out_tx: &mpsc::Sender<Vec<u8>>,
-    mut packets: Vec<Vec<u8>>,
+    mut packets: Vec<Bytes>,
 ) -> bool {
     let frame = if packets.len() == 1 {
         PlainFrame {
             kind: FrameKind::IpPacket,
             stream_id: 0,
-            payload: packets.remove(0),
+            payload: packets.remove(0).to_vec(),
         }
     } else {
         match pack_ip_batch(&packets) {
@@ -1648,7 +1687,7 @@ async fn send_l3(
         }
     };
     let wire = {
-        let mut guard = session.lock().await;
+        let guard = session.read().await;
         guard.seal_frame_wire(&frame)
     };
     match wire {
@@ -1724,7 +1763,7 @@ async fn run_outbound_tcp(job: OutboundTcp) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let wire = {
-                        let mut guard = session.lock().await;
+                        let guard = session.read().await;
                         guard
                             .seal_frame(&PlainFrame {
                                 kind: FrameKind::TcpData,
@@ -1774,7 +1813,7 @@ async fn send_tcp_close(
     out_tx: &mpsc::Sender<Vec<u8>>,
 ) {
     let close_wire = {
-        let mut guard = session.lock().await;
+        let guard = session.read().await;
         guard
             .seal_frame(&PlainFrame {
                 kind: FrameKind::TcpClose,
