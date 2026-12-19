@@ -2156,6 +2156,7 @@ async fn run_netns(
         mtu: route.mtu,
         routes: tun_routes,
         dns: route.dns_servers.clone(),
+        queues: usize::from(args.shards),
     };
     let netns = pqpn_tun::spawn_netns(&spec, &command).await?;
     println!(
@@ -2171,7 +2172,8 @@ async fn run_netns(
         }
     );
     let mut child = netns.child;
-    let bridge = mux.bridge_packet_device(Arc::new(netns.device)).await?;
+    let devices: Vec<Arc<pqpn_tun::TunDevice>> = netns.devices.into_iter().map(Arc::new).collect();
+    let bridge = mux.bridge_packet_devices(devices).await?;
 
     let wait = tokio::task::spawn_blocking(move || {
         let status = child.wait();
@@ -2228,17 +2230,20 @@ async fn run_host_tun(
     let mut addrs = vec![(IpAddr::V4(addr), 32)];
     addrs.extend(route.assigned_ipv6.map(|a| (IpAddr::V6(a), 128)));
     let v4 = tunnel_routes(routes, route.assigned_ipv6.is_some());
-    let (fd, actual_name) = pqpn_tun::open_tun(&args.ifname)
+    let (fds, actual_name) = pqpn_tun::open_tun_queues(&args.ifname, usize::from(args.shards))
         .map_err(|e| format!("cannot open TUN `{}`: {e}", args.ifname))?;
     pqpn_tun::configure_tun(&actual_name, &addrs, route.mtu, &v4)
         .map_err(|e| format!("cannot configure TUN `{actual_name}`: {e}"))?;
-    let device = pqpn_tun::TunDevice::new(fd)?;
+    let devices = fds
+        .into_iter()
+        .map(|fd| pqpn_tun::TunDevice::new(fd).map(Arc::new))
+        .collect::<std::io::Result<Vec<_>>>()?;
     println!(
         "Host TUN ready: {actual_name} = {addr}/32, {} route(s) via the tunnel (MTU {})",
         v4.len(),
         route.mtu
     );
-    let bridge = mux.bridge_packet_device(Arc::new(device)).await?;
+    let bridge = mux.bridge_packet_devices(devices).await?;
 
     if !args.command.is_empty() {
         let mut child = std::process::Command::new(&args.command[0])
