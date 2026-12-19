@@ -28,7 +28,7 @@ flowchart LR
 | `pqpn-crypto` | OpenSSL-backed identities, KEM, hashes, HKDF, AEAD and replay window | `crates/pqpn-crypto/src/` |
 | `pqpn-proto` | I/O-free handshake, framing, rekey and route configuration | `crates/pqpn-proto/src/` |
 | `pqpn-transport` | TLS/HTTP/2 carrier, gateway, multiplexing and local proxy | `crates/pqpn-transport/src/` |
-| `pqpn-client`, `pqpn-tun`, `pqpn-android` | Client lifecycle and platform packet-device integration | `crates/` |
+| `pqpn-client`, `pqpn-tun`, `pqpn-android`, `pqpn-browser` | Client lifecycle, platform packet-device integration, and browser stream adapter | `crates/` |
 
 The local proxy is a separate process, not a browser extension's internal
 network stack. IP routing, proxy routing and browser proxy configuration have
@@ -65,7 +65,10 @@ certificate chain. See `crates/pqpn-crypto/src/alg.rs`, `keys.rs`, and
 ## 3. Carrier and framing
 
 The normal client opens TCP and TLS 1.3, negotiates HTTP/2, and sends
-`POST /pqpn/v1/tunnel` with `Content-Type: application/octet-stream`. The
+`POST /pqpn/v1/tunnel` with `Content-Type: application/octet-stream`.
+Browser clients can instead open an RFC 8441 Extended `CONNECT`
+(`:protocol = websocket`) stream to `/pqpn/v1/ws` carrying the same handshake
+and encrypted frames inside RFC 6455 binary messages. The
 gateway returns HTTP 200 before the inner handshake completes: HTTP 200 is
 **not** proof that a PQPN session is established. The client checks the
 configured gateway peer ID during the inner handshake. Outer TLS trust behavior
@@ -260,9 +263,13 @@ See [Certificate and dynamic admission](../kuipa/dynamic-admission.md) and
 
 An optional `POST /pqpn/v1/join` redeems a one-time invitation using a UTF-8
 `token\npeer_id` body; success returns HTTP 204. Optional
-`/pqpn/v1/kuipa/` endpoints relay a restricted set of kuipa operations. These
-are separate from the tunnel's handshake encoding and must be configured on
-the gateway. See `crates/pqpn-transport/src/join.rs` and `kuipa_relay.rs`, and
+`/pqpn/v1/kuipa/` endpoints relay a restricted set of kuipa operations. When
+configured, the gateway also serves `GET /pqpn/v1/proxy/status` and
+authenticated HTTP/2 `CONNECT <host>:<port>` for browser clients, and handles
+in-band `pqpn-mgmt/v1` management RPCs on virtual `TcpOpen` streams targeting
+`@pqpn-mgmt`. These are separate from the tunnel's handshake encoding and
+must be configured on the gateway. See `crates/pqpn-transport/src/join.rs`,
+`kuipa_relay.rs`, `browser_proxy.rs`, and `mgmt.rs`, and
 [Gateway API and management](gateway-api.md) for the full HTTP endpoint and
 `pqpn-mgmt/v1` management reference.
 
@@ -274,7 +281,7 @@ the gateway. See `crates/pqpn-transport/src/join.rs` and `kuipa_relay.rs`, and
 | Frame and routing tests | Batch parsing, wire handling and routing behavior | `crates/pqpn-proto/src/frame.rs`, `routing.rs` |
 | Transport integration tests | In-memory HTTP/2, route configuration, proxying, routing, admission and lifecycle cases | `crates/pqpn-transport/src/lib.rs` |
 | FreeIPA integration scenarios | Documented live deployment scenarios | [Testing and FreeIPA CI](../development/ci.md); not evidence of a particular run |
-| Formal verification | Symbolic handshake proofs and separate exploratory rekey and replay models | `contrib/tamarin/README.md`; rekey and replay proof obligations remain open, and implementation correspondence is not established |
+| Formal verification | Symbolic handshake, rekey, and replay models (28 lemmas total) | `contrib/tamarin/README.md`; all 5 handshake, 16 rekey, and 7 replay lemmas verified with Tamarin 1.12.0; cross-theory composition and implementation correspondence remain outside the models |
 
 Tests exercise particular implementations and inputs; they do not prove the
 security properties of the protocol or equivalence to a future implementation.
