@@ -210,11 +210,20 @@ if command -v node >/dev/null 2>&1 && [[ -f "$MLDSA_MOD" ]]; then
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 
-const [outPath, port, token, certSha256, serverPeerId, ipaServer, adminKeyPath, adminPeerId, mldsaModPath] =
+const [outPath, port, token, certSha256, serverPeerId, ipaServer, adminKeyPath, adminPeerId, observerKeyPath, observerPeerId, mldsaModPath] =
   process.argv.slice(1);
 const { deriveMlDsa65KeyPair } = await import(pathToFileURL(mldsaModPath).href);
-const adminKey = JSON.parse(fs.readFileSync(adminKeyPath, "utf8"));
-const [pk, sk] = await deriveMlDsa65KeyPair(Buffer.from(adminKey.seed_hex, "hex"));
+const deriveIdentity = async (keyPath, peerId) => {
+  const key = JSON.parse(fs.readFileSync(keyPath, "utf8"));
+  const [pk, sk] = await deriveMlDsa65KeyPair(Buffer.from(key.seed_hex, "hex"));
+  return {
+    suite: 1,
+    sigAlgId: 1,
+    pkHex: Buffer.from(pk).toString("hex"),
+    skHex: Buffer.from(sk).toString("hex"),
+    peerId,
+  };
+};
 
 const base = {
   host: "127.0.0.1",
@@ -230,24 +239,19 @@ const profiles = [
     id: "local-demo",
     name: "Local Demo Gateway",
     ...base,
+    clientIdentity: await deriveIdentity(observerKeyPath, observerPeerId),
     active: true,
   },
   {
     id: "local-demo-admin",
     name: "Local Demo Gateway (Admin)",
     ...base,
-    clientIdentity: {
-      suite: 1,
-      sigAlgId: 1,
-      pkHex: Buffer.from(pk).toString("hex"),
-      skHex: Buffer.from(sk).toString("hex"),
-      peerId: adminPeerId,
-    },
+    clientIdentity: await deriveIdentity(adminKeyPath, adminPeerId),
     active: false,
   },
 ];
 fs.writeFileSync(outPath, JSON.stringify(profiles, null, 2) + "\n", { mode: 0o600 });
-' "$DEMO_DIR/profile.json" "$PORT" "$RAW_TOKEN" "$CERT_SHA256" "$GW_PEER_ID" "${PQPN_DEMO_IPA_SERVER:-}" "$DEMO_DIR/admin-keys/identity.json" "$ADMIN_PEER_ID" "$MLDSA_MOD"
+' "$DEMO_DIR/profile.json" "$PORT" "$RAW_TOKEN" "$CERT_SHA256" "$GW_PEER_ID" "${PQPN_DEMO_IPA_SERVER:-}" "$DEMO_DIR/admin-keys/identity.json" "$ADMIN_PEER_ID" "$DEMO_DIR/observer-keys/identity.json" "$OBSERVER_PEER_ID" "$MLDSA_MOD"
   chmod 600 "$DEMO_DIR/profile.json"
 elif $LAUNCH_FIREFOX; then
   echo "Error: Firefox demo requires Node.js and browser/node_modules (run: cd browser && npm install)" >&2
