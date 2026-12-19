@@ -19,6 +19,7 @@ use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
+use crate::browser_proxy::{self, BrowserProxyConfig, BrowserProxyState, PROXY_STATUS_PATH};
 use crate::dataplane::PacketDevice;
 use crate::error::{Error, Result};
 use crate::framing::{H2FrameReader, H2FrameWriter};
@@ -316,6 +317,9 @@ pub struct GatewayConfig {
     /// sent nothing, not even an answer to the gateway's keepalive probes, for
     /// this long.
     pub dead_peer_timeout: Duration,
+    /// Optional authenticated HTTPS/2 `CONNECT` proxy configuration for the
+    /// self-contained browser extension.
+    pub browser_proxy: Option<BrowserProxyConfig>,
 }
 
 impl Default for GatewayConfig {
@@ -336,6 +340,7 @@ impl Default for GatewayConfig {
             peer_policies: HashMap::new(),
             proxy_protocol: false,
             dead_peer_timeout: DEFAULT_DEAD_PEER_TIMEOUT,
+            browser_proxy: None,
         }
     }
 }
@@ -395,6 +400,7 @@ pub struct Gateway {
     /// Peers whose `principal=` binding arrived by reload on a gateway that
     /// has no kuipa relay to verify it; they are refused (fail closed).
     unverifiable_peers: std::sync::RwLock<HashSet<PeerId>>,
+    browser_proxy: Option<Arc<BrowserProxyState>>,
 }
 
 struct ConnectionAuthorizer<'a> {
@@ -619,6 +625,10 @@ impl Gateway {
         }
         let router = Arc::new(router);
         router.set_peer_policies(config.peer_policies);
+        let browser_proxy = config
+            .browser_proxy
+            .map(BrowserProxyState::new)
+            .map(Arc::new);
         Ok(Self {
             identity: Arc::new(identity),
             kem: Arc::new(kem),
@@ -636,7 +646,15 @@ impl Gateway {
             dead_peer_timeout: config.dead_peer_timeout,
             peers_generation: tokio::sync::watch::channel(0).0,
             unverifiable_peers: std::sync::RwLock::default(),
+            browser_proxy,
         })
+    }
+
+    /// Replace the accepted browser-proxy token digests in place (e.g. on `SIGHUP`).
+    pub fn reload_browser_proxy_tokens(&self, hashes: Vec<[u8; 32]>) {
+        if let Some(bp) = &self.browser_proxy {
+            bp.reload_hashes(hashes);
+        }
     }
 
     /// Replace the dynamic peer allowlist and `kuipa` principal bindings in
@@ -755,6 +773,15 @@ impl Gateway {
         tls_cert_pem: &[u8],
         tls_key_pem: &[u8],
     ) -> Result<()> {
+        if let Some(bp) = &self.browser_proxy {
+            use rustls_pki_types::CertificateDer;
+            use rustls_pki_types::pem::PemObject as _;
+            if let Some(Ok(leaf)) = CertificateDer::pem_slice_iter(tls_cert_pem).next()
+                && let Ok(digest) = browser_proxy::cert_der_sha256(&leaf)
+            {
+                bp.set_tls_cert_sha256_if_unset(digest);
+            }
+        }
         let tls_cfg = server_config(tls_cert_pem, tls_key_pem)?;
         let acceptor = TlsAcceptor::from(tls_cfg);
         let listener = TcpListener::bind(bind_addr).await?;
@@ -906,6 +933,12 @@ impl Gateway {
                 });
                 continue;
             }
+            if req.method() == Method::CONNECT
+                || (req.method() == Method::GET && req.uri().path() == PROXY_STATUS_PATH)
+            {
+                self.dispatch_browser_proxy(req, respond, &activity)?;
+                continue;
+            }
             if req.method() != Method::POST || req.uri().path() != TUNNEL_PATH {
                 let resp = Response::builder().status(StatusCode::NOT_FOUND).body(())?;
                 let _ = respond.send_response(resp, true);
@@ -925,6 +958,42 @@ impl Gateway {
                 {
                     tracing::debug!(error = %err, "gateway tunnel stream ended");
                 }
+            });
+        }
+        Ok(())
+    }
+
+    fn dispatch_browser_proxy(
+        &self,
+        req: http::Request<h2::RecvStream>,
+        mut respond: h2::server::SendResponse<bytes::Bytes>,
+        activity: &Arc<ConnActivity>,
+    ) -> Result<()> {
+        let is_connect = req.method() == Method::CONNECT;
+        let Some(bp) = &self.browser_proxy else {
+            let status = if is_connect {
+                StatusCode::METHOD_NOT_ALLOWED
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            let resp = Response::builder().status(status).body(())?;
+            let _ = respond.send_response(resp, true);
+            return Ok(());
+        };
+        let bp = Arc::clone(bp);
+        let guard = StreamGuard::new(activity);
+        if is_connect {
+            let router = Arc::clone(&self.router);
+            tokio::spawn(async move {
+                let _guard = guard;
+                browser_proxy::handle_connect(bp, router, req, respond).await;
+            });
+        } else {
+            let gw_peer_id = self.identity.peer_id();
+            let proxy_protocol = self.proxy_protocol;
+            tokio::spawn(async move {
+                let _guard = guard;
+                browser_proxy::handle_status(bp, gw_peer_id, proxy_protocol, req, respond).await;
             });
         }
         Ok(())

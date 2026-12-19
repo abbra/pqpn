@@ -488,11 +488,18 @@ impl L3Router {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = policies;
     }
 
+    /// Whether `dst` is permitted by the global gateway ACL (for un-peered
+    /// browser proxy `CONNECT` streams).
+    #[must_use]
+    pub fn global_dest_allowed(&self, dst: IpAddr, port: Option<u16>) -> bool {
+        self.acl.check(dst, port) == RouteAction::Allow
+    }
+
     /// Whether `peer` may reach `dst`: the global ACL and the peer's policy
     /// must both allow it.
     #[must_use]
     pub fn dest_allowed(&self, peer: PeerId, dst: IpAddr, port: Option<u16>) -> bool {
-        self.acl.check(dst, port) == RouteAction::Allow
+        self.global_dest_allowed(dst, port)
             && self
                 .policies
                 .read()
