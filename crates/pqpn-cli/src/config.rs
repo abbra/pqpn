@@ -188,6 +188,11 @@ pub struct ServerFile {
     pub browser_proxy_tokens: Vec<String>,
     /// File of accepted browser-proxy tokens or `sha256:<hex>` digests (one per line).
     pub browser_proxy_tokens_file: Option<PathBuf>,
+    /// Peer IDs granted full read/write `@pqpn-mgmt` administration
+    /// (automatically includes read-only observability).
+    pub admin_peers: Vec<String>,
+    /// Peer IDs granted read-only `@pqpn-mgmt` observability.
+    pub observer_peers: Vec<String>,
 }
 
 /// Contents of a client profile (`client.toml`, `<name>.toml`).
