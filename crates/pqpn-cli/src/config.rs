@@ -183,6 +183,11 @@ pub struct ServerFile {
     /// When `kuipa` fresh unlock is enabled alongside `client_ca`, require the
     /// unlocked Kerberos principal to match the certificate's SAN/CN.
     pub require_cert_kuipa_match: bool,
+    /// Inline tokens or `sha256:<hex>` digests accepted by the HTTPS/2 `CONNECT`
+    /// browser-extension proxy.
+    pub browser_proxy_tokens: Vec<String>,
+    /// File of accepted browser-proxy tokens or `sha256:<hex>` digests (one per line).
+    pub browser_proxy_tokens_file: Option<PathBuf>,
 }
 
 /// Contents of a client profile (`client.toml`, `<name>.toml`).
@@ -274,6 +279,7 @@ impl Rebase for ServerFile {
             &mut self.client_ca,
             &mut self.client_crl,
             &mut self.shared_pool_dir,
+            &mut self.browser_proxy_tokens_file,
         ] {
             rebase_opt(p, base);
         }
