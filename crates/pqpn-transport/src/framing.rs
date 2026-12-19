@@ -4,14 +4,22 @@ use bytes::{BufMut, Bytes, BytesMut};
 use h2::{RecvStream, SendStream};
 
 use crate::error::{Error, Result};
+use crate::ws::{self, WsFrame};
 
 /// Maximum single message size on an HTTP/2 tunnel stream (128 KiB).
 pub const MAX_H2_MESSAGE_LEN: usize = 131_072;
+
+#[derive(Clone, Copy)]
+enum FrameMode {
+    RawH2,
+    WebSocket,
+}
 
 /// Buffered reader for 4-byte length-prefixed messages over an HTTP/2 [`RecvStream`].
 pub struct H2FrameReader {
     stream: RecvStream,
     buf: BytesMut,
+    mode: FrameMode,
 }
 
 impl H2FrameReader {
@@ -21,6 +29,17 @@ impl H2FrameReader {
         Self {
             stream,
             buf: BytesMut::with_capacity(8192),
+            mode: FrameMode::RawH2,
+        }
+    }
+
+    /// Wrap an RFC 8441 WebSocket-over-HTTP/2 receive stream.
+    #[must_use]
+    pub fn new_websocket(stream: RecvStream) -> Self {
+        Self {
+            stream,
+            buf: BytesMut::with_capacity(8192),
+            mode: FrameMode::WebSocket,
         }
     }
 
@@ -34,16 +53,35 @@ impl H2FrameReader {
     /// message exceeds [`MAX_H2_MESSAGE_LEN`] or is truncated at EOF.
     pub async fn read_message(&mut self) -> Result<Option<Bytes>> {
         loop {
-            if self.buf.len() >= 4 {
-                let len = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]])
-                    as usize;
-                if len > MAX_H2_MESSAGE_LEN {
-                    return Err(Error::Protocol("h2 message exceeds max length"));
+            match self.mode {
+                FrameMode::RawH2 => {
+                    if self.buf.len() >= 4 {
+                        let len = u32::from_be_bytes([
+                            self.buf[0],
+                            self.buf[1],
+                            self.buf[2],
+                            self.buf[3],
+                        ]) as usize;
+                        if len > MAX_H2_MESSAGE_LEN {
+                            return Err(Error::Protocol("h2 message exceeds max length"));
+                        }
+                        if self.buf.len() >= 4 + len {
+                            let _ = self.buf.split_to(4);
+                            let msg = self.buf.split_to(len);
+                            return Ok(Some(msg.freeze()));
+                        }
+                    }
                 }
-                if self.buf.len() >= 4 + len {
-                    let _ = self.buf.split_to(4);
-                    let msg = self.buf.split_to(len);
-                    return Ok(Some(msg.freeze()));
+                FrameMode::WebSocket => {
+                    while let Some(frame) =
+                        ws::try_decode_client_frame(&mut self.buf, MAX_H2_MESSAGE_LEN)?
+                    {
+                        match frame {
+                            WsFrame::Binary(payload) => return Ok(Some(payload)),
+                            WsFrame::Close => return Ok(None),
+                            WsFrame::Ping(_) | WsFrame::Pong => {}
+                        }
+                    }
                 }
             }
 
@@ -67,13 +105,26 @@ impl H2FrameReader {
 /// Writer for 4-byte length-prefixed messages over an HTTP/2 [`SendStream`].
 pub struct H2FrameWriter {
     stream: SendStream<Bytes>,
+    mode: FrameMode,
 }
 
 impl H2FrameWriter {
     /// Wrap an HTTP/2 send stream.
     #[must_use]
     pub fn new(stream: SendStream<Bytes>) -> Self {
-        Self { stream }
+        Self {
+            stream,
+            mode: FrameMode::RawH2,
+        }
+    }
+
+    /// Wrap an RFC 8441 WebSocket-over-HTTP/2 send stream.
+    #[must_use]
+    pub fn new_websocket(stream: SendStream<Bytes>) -> Self {
+        Self {
+            stream,
+            mode: FrameMode::WebSocket,
+        }
     }
 
     /// Write a single length-prefixed message, respecting HTTP/2 flow control.
@@ -98,17 +149,31 @@ impl H2FrameWriter {
     /// Returns [`Error::Protocol`] if any payload exceeds [`MAX_H2_MESSAGE_LEN`]
     /// or [`Error::H2`] on send failure.
     pub async fn write_messages<T: AsRef<[u8]>>(&mut self, payloads: &[T]) -> Result<()> {
-        let total: usize = payloads.iter().map(|p| 4 + p.as_ref().len()).sum();
+        let header_bytes = match self.mode {
+            FrameMode::RawH2 => 4,
+            FrameMode::WebSocket => 10,
+        };
+        let total: usize = payloads
+            .iter()
+            .map(|p| header_bytes + p.as_ref().len())
+            .sum();
         let mut framed = BytesMut::with_capacity(total);
         for payload in payloads {
             let payload = payload.as_ref();
             if payload.len() > MAX_H2_MESSAGE_LEN {
                 return Err(Error::Protocol("outgoing h2 message exceeds max length"));
             }
-            let len = u32::try_from(payload.len())
-                .map_err(|_| Error::Protocol("outgoing message too large"))?;
-            framed.put_u32(len);
-            framed.extend_from_slice(payload);
+            match self.mode {
+                FrameMode::RawH2 => {
+                    let len = u32::try_from(payload.len())
+                        .map_err(|_| Error::Protocol("outgoing message too large"))?;
+                    framed.put_u32(len);
+                    framed.extend_from_slice(payload);
+                }
+                FrameMode::WebSocket => {
+                    ws::encode_server_binary(payload, &mut framed)?;
+                }
+            }
         }
         let mut remaining = framed.freeze();
 
