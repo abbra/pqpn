@@ -19,6 +19,9 @@ pqpn [-v|-vv|-q] <COMMAND> [OPTIONS]
 | `pqpn keygen --dir <DIR> [--suite 768\|1024]` | Generate `identity.json` and `kem.json` (`0600`). |
 | `pqpn peer-id --identity <PATH>` | Print the 64-hex-char SHA-256 `PeerId` of an `identity.json` or PKCS#8 PEM ML-DSA key. |
 | `pqpn authorize <PEER_ID> [--name LABEL] [--principal P] [-c server.toml \| --file F]` | Append a peer (and optional `kuipa` principal binding) to `authorized_peers`. Live-reloaded by a running gateway. |
+| `pqpn invite [-c server.toml \| --server H:P --server-peer-id ID] [--ttl SECS] [--name LABEL]` | Mint a one-time invite link (and QR code) for a new device. |
+| `pqpn join <INVITE_URL> [--name N]` | Redeem a one-time invite link and write a client profile. |
+| `pqpn browser-token` | Generate a bearer token and `sha256:` digest for the PQPN browser extension. |
 | `pqpn nm install\|add\|keyfile\|list\|remove` | Manage Linux `NetworkManager` VPN plugin installation and connections. |
 | `pqpn completions <bash\|zsh\|fish\|...>` | Print shell completion script. |
 
@@ -37,14 +40,22 @@ Run the post-quantum HTTPS/2 VPN gateway. All options can also be set in
 | `--allow-peer <PEER_ID>` | `[]` | Authorized client `PeerId` (repeatable). |
 | `--allow-peers-file <PATH>` | none | Live-reloaded peer allowlist file (`SIGHUP` + 2 s `mtime` poll). |
 | `--allow-any` | `false` | Allow any valid ML-DSA peer (development only). |
+| `--proxy-protocol` | `false` | Expect a PROXY protocol v1/v2 header before TLS (behind a load balancer). |
+| `--dead-peer-timeout-secs <SECS>` | `90` | Drop a peer that sends nothing for this many seconds (`3`–`86400`). |
+| `--shared-pool-dir <PATH>` | none | Directory shared with other gateways serving the same `--subnet` for virtual-IP leases. |
 | `--client-ca <PATH>` | none | PEM CA bundle (e.g. `/etc/ipa/ca.crt`) for automatic ML-DSA client cert auth. |
+| `--client-crl <PATH>` | none | CRL (PEM or DER) for `--client-ca` certificates; fail closed, live-reloaded. |
 | `--allow-san-suffix <SUFFIX>` | `[]` | Allowed DNS SAN / CN suffix for `--client-ca` certs (repeatable). |
 | `--require-cert-kuipa-match` | `false` | Require `kuipa` unlocked principal to match verified client cert. |
 | `--subnet <CIDR>` | `10.100.0.0/16` | Virtual IPv4 pool. |
+| `--ipv6-subnet <CIDR>` | none | Optional IPv6 CIDR (`<= /96`) for dual-stack virtual addresses. |
 | `--push-route <CIDR>` | `--subnet` | Routes pushed to clients (repeatable). |
 | `--dns <IP>` | `[]` | DNS servers pushed to clients (repeatable). |
 | `--mtu <N>` | `1380` | Tunnel MTU (`576`–`65000`; `9000` recommended). |
 | `--deny-cidr`, `--allow-cidr` | anti-SSRF defaults | Egress destination ACL overrides (repeatable). |
+| `--tun-ifname <NAME>` | none | Optional Linux L3 egress TUN interface (e.g. `pqpn-gw0`). |
+| `--browser-proxy-token <TOKEN\|sha256:HEX>` | `[]` | Accepted browser-proxy token or `sha256:<hex>` digest (repeatable). |
+| `--browser-proxy-tokens-file <PATH>` | none | File of accepted browser-proxy tokens or `sha256:<hex>` digests (live-reloaded). |
 | `--kuipa-server NAME=URL` | `[]` | Allowlisted upstream `kuipad` (`https://`, `http://`, or `unix:`). |
 | `--kuipa-ca-cert <PATH>` | none | PEM CA bundle for upstream `https://` `kuipad`. |
 | `--kuipa-require-fresh-unlock` | `false` | Require same-connection `200 OK` `kuipa` unlock. |
@@ -73,6 +84,7 @@ pqpn connect [PROFILE] [OPTIONS] [-- COMMAND...]
 | `PROFILE` / `-c, --config <FILE>` | `~/.config/pqpn/client.toml` | Profile name or config path. |
 | `--check` | `false` | Validate profile and exit. |
 | `--server <HOST:PORT>` | required | Gateway address. |
+| `--fallback-server <HOST:PORT>` | `[]` | Fallback gateway(s) tried in order when `--server` fails (repeatable; shares pinned `PeerId`). |
 | `--sni <HOST>` | host of `--server` | TLS SNI / HTTP/2 `:authority`. |
 | `--server-peer-id <PEER_ID>` | required | Pinned gateway ML-DSA `PeerId`. |
 | `--identity <PATH>` | required (optional with `--kuipa-enrollment-file`) | Client `identity.json`, PKCS#8 PEM ML-DSA key, or `.sealed` file. |
@@ -81,15 +93,16 @@ pqpn connect [PROFILE] [OPTIONS] [-- COMMAND...]
 | `--suite <768\|1024>` | `768` | Post-quantum cipher suite. |
 | `--proxy-listen <ADDR>` | `127.0.0.1:1080` | Local SOCKS5 / HTTP `CONNECT` proxy address. |
 | `--route`, `--exclude-route` | `[]` | Extra tunneled or direct-bypass CIDRs. |
-| `--netns` / `--proxy` | proxy | Rootless L3 namespace mode (`--netns`) or force proxy mode (`--proxy`). |
+| `--netns` / `--tun` / `--proxy` | proxy | Rootless L3 namespace mode (`--netns`), host-wide L3 TUN (`--tun`, needs root/`CAP_NET_ADMIN`), or force proxy mode (`--proxy`). |
 | `--on-demand`, `--address <IPV4>` | off | With `--tun`: create the interface and routes now, open the tunnel on the first IPv4 packet, reopen it after it drops. Needs `--address` (the `ip=` the gateway pins for this peer), at least one `--route`, and no command. The packet that triggered the connect is delivered. Routes the gateway pushes are added once connected. |
-| `--ifname <NAME>` | `pqpn0` | TUN interface name (`--netns`). |
-| `--shards <1..16>` | `1` | Parallel tunnel connections (`--netns`). |
-| `--kuipa-bin`, `--kuipa-passphrase-file`, `--kuipa-passkey-pin-file`, `--kuipa-request` | — | Options forwarded to `kuipa seal open`. |
+| `--ifname <NAME>` | `pqpn0` | TUN interface name (`--netns` / `--tun`). |
+| `--shards <1..16>` | `1` | Parallel tunnel connections (`--netns` / `--tun`). |
+| `--kuipa-bin`, `--kuipa-passphrase-file`, `--kuipa-passkey-pin-file`, `--kuipa-request`, `--kuipa-host-keytab` | — | Options forwarded to `kuipa seal open` (including host keytab for shared host seals). |
 | `--kuipa-enrollment-file <PATH>` | none | Bootstrap an unenrolled host with a `kuipa` enrollment string file. |
 | `--kuipa-enroll-server <NAME>` | auto-discovered | Explicit gateway `kuipa` server name for enrollment. |
 | `--kuipa-enroll-hostname <FQDN>` | system hostname | Hostname override for `kuipa enroll --hostname`. |
 | `--kuipa-voucher-file <PATH>` | none | ML-DSA enrollment voucher file (`ipa-ku-voucher1:...`). |
+| `--kuipa-ephemeral-key <PATH>` | none | Ephemeral key from `kuipa voucher-key` (binds voucher to this host key). |
 
 ## `pqpn manage`
 
