@@ -1,0 +1,205 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>PQPN options</title>
+    <link rel="stylesheet" href="../ui.css" />
+    <style>
+      body {
+        max-width: 620px;
+        margin: 28px auto;
+        padding: 0 16px 32px;
+      }
+      .page {
+        display: grid;
+        gap: 18px;
+      }
+      .page-title {
+        font-size: 20px;
+        font-weight: 700;
+        margin: 0;
+      }
+      .subtitle {
+        margin: 2px 0 0;
+        font-size: 13px;
+      }
+      .form-title {
+        font-size: 15px;
+        font-weight: 600;
+        margin: 0;
+      }
+      .two-col {
+        display: grid;
+        grid-template-columns: 1fr 120px;
+        gap: 10px;
+      }
+      details {
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 8px 10px;
+        background: var(--surface-subtle);
+      }
+      summary {
+        cursor: pointer;
+        font-weight: 600;
+        font-size: 12px;
+        color: var(--text-muted);
+      }
+      details[open] summary {
+        margin-bottom: 10px;
+      }
+      .check-row {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        font-size: 13px;
+      }
+      .check-row input {
+        margin-top: 3px;
+      }
+      .profile-list {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+        display: grid;
+        gap: 8px;
+      }
+      .profile-item {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .profile-item label {
+        flex: 1;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        cursor: pointer;
+      }
+      .profile-meta {
+        display: grid;
+        gap: 2px;
+      }
+      .profile-badges {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+        margin-top: 2px;
+      }
+      .section-title {
+        font-size: 15px;
+        font-weight: 600;
+        margin: 0 0 8px;
+      }
+      pre {
+        margin: 6px 0 0;
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: var(--surface-subtle);
+        border: 1px solid var(--border);
+        overflow-x: auto;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="page">
+      <div class="header">
+        <div class="brand">
+          <img src="../icons/icon48.png" alt="PQPN" style="width:28px;height:28px" />
+          <div>
+            <h1 class="page-title">PQPN Gateway Profiles</h1>
+            <p class="subtitle muted">Connect directly to your PQPN HTTPS/2 gateway.</p>
+          </div>
+        </div>
+      </div>
+
+      <form id="profile-form" class="card stack">
+        <input type="hidden" name="id" />
+        <h2 id="form-title" class="form-title">Add gateway profile</h2>
+
+        <label class="field">
+          <span class="field-label">Profile name</span>
+          <input name="name" required placeholder="Corporate Gateway" />
+        </label>
+
+        <div class="two-col">
+          <label class="field">
+            <span class="field-label">Gateway host (or host:port)</span>
+            <input name="host" required placeholder="vpn.example.com" />
+          </label>
+          <label class="field">
+            <span class="field-label">Port</span>
+            <input name="port" type="number" value="8444" min="1" max="65535" required />
+          </label>
+        </div>
+
+        <label class="field">
+          <span class="field-label">Access token</span>
+          <div class="input-group">
+            <input name="token" type="password" required placeholder="From pqpn browser-token" />
+            <button id="toggle-token" class="btn" type="button">Show</button>
+          </div>
+        </label>
+
+        <details id="advanced-section">
+          <summary>Advanced security</summary>
+          <div class="stack">
+            <label class="check-row">
+              <input name="httpsOnly" type="checkbox" checked />
+              <span>
+                <strong>Enforce HTTPS-only</strong><br />
+                <span class="muted">Upgrade plain http:// requests to https:// before they leave the browser.</span>
+              </span>
+            </label>
+            <label class="field">
+              <span class="field-label">TLS leaf cert SHA-256 (optional, verified on Firefox)</span>
+              <input name="tlsCertSha256" class="mono" placeholder="64-hex fingerprint" />
+            </label>
+            <label class="field">
+              <span class="field-label">FreeIPA server URL (optional, for FreeIPA Console)</span>
+              <input name="ipaServer" placeholder="https://ipa.example.test" />
+            </label>
+            <label class="field">
+              <span class="field-label">Gateway PeerId (optional, 64-hex for /pqpn/v1/ws tunnel)</span>
+              <input name="serverPeerId" class="mono" placeholder="64-hex gateway PeerId" />
+            </label>
+          </div>
+        </details>
+
+        <div class="row">
+          <button id="submit-btn" class="btn btn-primary" type="submit">Save profile</button>
+          <button id="test-btn" class="btn" type="button">Test connection</button>
+          <button id="cancel-btn" class="btn btn-ghost" type="button" hidden>Cancel</button>
+        </div>
+
+        <div id="feedback" role="status" hidden></div>
+        <p id="error" class="alert alert-err" role="alert" hidden></p>
+      </form>
+
+      <section>
+        <h2 class="section-title">Saved profiles</h2>
+        <ul id="profile-list" class="profile-list"></ul>
+      </section>
+
+      <aside class="card stack">
+        <div>
+          <strong style="font-size:12px">Client ML-DSA Identity (for <code class="mono">/pqpn/v1/ws</code>)</strong>
+          <p class="muted" style="margin:4px 0 0;font-size:12px">
+            Authorize this PeerId on the gateway with <code class="mono">pqpn authorize &lt;peer-id&gt;</code>:
+          </p>
+          <pre id="client-peer-id" class="mono">Loading…</pre>
+        </div>
+        <div>
+          <strong style="font-size:12px">Gateway setup tip</strong>
+          <p class="muted" style="margin:4px 0 0;font-size:12px">
+            Run <code class="mono">pqpn browser-token</code> on your server and add the
+            <code class="mono">sha256:</code> digest to <code class="mono">server.toml</code>:
+          </p>
+          <pre class="mono">browser_proxy_tokens = ["sha256:&lt;digest&gt;"]</pre>
+        </div>
+      </aside>
+    </div>
+    <script type="module" src="options.js"></script>
+  </body>
+</html>

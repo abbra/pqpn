@@ -1,0 +1,20 @@
+{
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "pqpn-browser-vpn@vda.li",
+      "strict_min_version": "115.0"
+    }
+  },
+  "permissions": [
+    "proxy",
+    "storage",
+    "notifications",
+    "webRequest",
+    "declarativeNetRequest"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "type": "module",
+    "service_worker": null
+  }
+}
