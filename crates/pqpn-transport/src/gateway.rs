@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -174,6 +174,8 @@ struct TunnelSessionInit {
     assigned_ipv6: Option<std::net::Ipv6Addr>,
     connected_at: Instant,
     kick: Arc<tokio::sync::Notify>,
+    counters: Arc<SessionCounters>,
+    tcp_budget: Arc<AtomicUsize>,
     l3_tx: mpsc::Sender<Bytes>,
     l3_rx: mpsc::Receiver<Bytes>,
 }
@@ -186,6 +188,7 @@ struct TunnelSessionCtx {
     assigned_ipv6: Option<std::net::Ipv6Addr>,
     connected_at: Instant,
     kick: Arc<tokio::sync::Notify>,
+    counters: Arc<SessionCounters>,
     shard_of: Option<Ipv4Addr>,
     l3_tx: mpsc::Sender<Bytes>,
     session: SharedServerSession,
@@ -232,6 +235,29 @@ pub struct ClientCertPolicy {
     pub crl_file: Option<std::path::PathBuf>,
 }
 
+/// Lock-free per-session traffic and rekey counters.
+#[derive(Debug, Default)]
+pub(crate) struct SessionCounters {
+    pub(crate) rx_bytes: AtomicU64,
+    pub(crate) tx_bytes: AtomicU64,
+    pub(crate) rx_packets: AtomicU64,
+    pub(crate) tx_packets: AtomicU64,
+    pub(crate) rekeys: AtomicU64,
+}
+
+/// Lock-free gateway-wide traffic, handshake, and drop counters.
+#[derive(Debug, Default)]
+pub(crate) struct GatewayCounters {
+    pub(crate) rx_bytes: AtomicU64,
+    pub(crate) tx_bytes: AtomicU64,
+    pub(crate) rx_packets: AtomicU64,
+    pub(crate) tx_packets: AtomicU64,
+    pub(crate) dropped_packets: AtomicU64,
+    pub(crate) handshakes_ok: AtomicU64,
+    pub(crate) handshakes_failed: AtomicU64,
+    pub(crate) rekeys: AtomicU64,
+}
+
 /// Metadata tracked per active session in the sharded [`SessionTable`].
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
@@ -246,6 +272,8 @@ pub struct SessionInfo {
     /// Timestamp when the session completed handshake.
     pub connected_at: Instant,
     pub(crate) kick: Arc<tokio::sync::Notify>,
+    pub(crate) counters: Arc<SessionCounters>,
+    pub(crate) tcp_budget: Arc<AtomicUsize>,
 }
 
 /// Sharded concurrent table of active VPN sessions keyed by [`SessionId`].
@@ -470,6 +498,7 @@ pub struct Gateway {
     unverifiable_peers: Arc<std::sync::RwLock<HashSet<PeerId>>>,
     browser_proxy: Option<Arc<BrowserProxyState>>,
     mgmt: MgmtConfig,
+    counters: Arc<GatewayCounters>,
     started_at: Instant,
 }
 
@@ -718,6 +747,7 @@ impl Gateway {
             unverifiable_peers: Arc::default(),
             browser_proxy,
             mgmt: config.mgmt,
+            counters: Arc::new(GatewayCounters::default()),
             started_at: Instant::now(),
         })
     }
@@ -1179,7 +1209,13 @@ impl Gateway {
         .await
         .map_err(|_| Error::Protocol("PQPN handshake timed out"))
         .and_then(|r| r)
-        .inspect_err(|err| tracing::info!(error = %err, "client handshake refused"))?;
+        .inspect_err(|err| {
+            self.counters
+                .handshakes_failed
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::info!(error = %err, "client handshake refused");
+        })?;
+        self.counters.handshakes_ok.fetch_add(1, Ordering::Relaxed);
 
         let session_id = established.session_id();
         let peer_id = established.peer_id();
@@ -1211,6 +1247,8 @@ impl Gateway {
         let assigned_ipv6 = self.router.v6_of(assigned_ip);
         let connected_at = Instant::now();
         let kick = Arc::new(tokio::sync::Notify::new());
+        let counters = Arc::new(SessionCounters::default());
+        let tcp_budget = Arc::new(AtomicUsize::new(0));
         let session_info = SessionInfo {
             peer_id,
             epoch: established.epoch(),
@@ -1218,6 +1256,8 @@ impl Gateway {
             assigned_ipv6,
             connected_at,
             kick: Arc::clone(&kick),
+            counters: Arc::clone(&counters),
+            tcp_budget: Arc::clone(&tcp_budget),
         };
         self.sessions.insert(session_id, session_info).await;
         tracing::info!(
@@ -1237,6 +1277,8 @@ impl Gateway {
                 assigned_ipv6,
                 connected_at,
                 kick,
+                counters,
+                tcp_budget,
                 l3_tx,
                 l3_rx,
             },
@@ -1257,7 +1299,13 @@ impl Gateway {
         let write_task = spawn_frame_writer(writer, out_rx);
         self.push_route_config(init.assigned_ip, &session, &out_tx)
             .await?;
-        let l3_task = spawn_l3_sender(Arc::clone(&session), out_tx.clone(), init.l3_rx);
+        let l3_task = spawn_l3_sender(
+            Arc::clone(&session),
+            out_tx.clone(),
+            init.l3_rx,
+            Arc::clone(&init.counters),
+            Arc::clone(&self.counters),
+        );
 
         let mut ctx = TunnelSessionCtx {
             session_id: init.session_id,
@@ -1266,12 +1314,13 @@ impl Gateway {
             assigned_ipv6: init.assigned_ipv6,
             connected_at: init.connected_at,
             kick: Arc::clone(&init.kick),
+            counters: init.counters,
             shard_of: None,
             l3_tx: init.l3_tx,
             session,
             out_tx,
             tcp_streams: Arc::new(Mutex::new(HashMap::new())),
-            tcp_budget: Arc::new(AtomicUsize::new(0)),
+            tcp_budget: init.tcp_budget,
         };
         let loop_result = tokio::select! {
             r = self.run_session_loop(&mut reader, &mut ctx) => r,
@@ -1368,7 +1417,7 @@ impl Gateway {
     async fn route_ip(&self, assigned_ip: Ipv4Addr, session_id: SessionId, packet: Bytes) {
         let noise = is_link_noise(&packet, self.router.ipv6_prefix().is_some());
         let outcome = self.router.route_packet(assigned_ip, packet).await;
-        Self::log_route_outcome(assigned_ip, session_id, outcome, noise);
+        self.log_route_outcome(assigned_ip, session_id, outcome, noise);
     }
 
     async fn route_ip_batch(
@@ -1381,16 +1430,25 @@ impl Gateway {
         let ipv6_enabled = self.router.ipv6_prefix().is_some();
         for (idx, outcome) in self.router.route_batch(assigned_ip, backing, packets).await {
             let noise = is_link_noise(packets[idx], ipv6_enabled);
-            Self::log_route_outcome(assigned_ip, session_id, outcome, noise);
+            self.log_route_outcome(assigned_ip, session_id, outcome, noise);
         }
     }
 
     fn log_route_outcome(
+        &self,
         assigned_ip: Ipv4Addr,
         session_id: SessionId,
         outcome: RouteOutcome,
         noise: bool,
     ) {
+        if matches!(
+            outcome,
+            RouteOutcome::NoRoute | RouteOutcome::SpoofedSource | RouteOutcome::DeniedByAcl
+        ) {
+            self.counters
+                .dropped_packets
+                .fetch_add(1, Ordering::Relaxed);
+        }
         if outcome == RouteOutcome::NoRoute {
             tracing::debug!(%session_id, %assigned_ip, "no route for L3 packet");
         }
@@ -1466,7 +1524,7 @@ impl Gateway {
                     dead_peer_timeout: self.dead_peer_timeout,
                     proxy_protocol: self.proxy_protocol,
                     kuipa_relay_enabled: self.kuipa_relay.is_some(),
-                    join_enabled: self.join.is_some(),
+                    join: self.join.clone(),
                     allowlist: Arc::clone(&self.allowlist),
                     unverifiable_peers: Arc::clone(&self.unverifiable_peers),
                     peer_routes: Arc::clone(&self.peer_routes),
@@ -1474,6 +1532,7 @@ impl Gateway {
                     sessions: Arc::clone(&self.sessions),
                     router: Arc::clone(&self.router),
                     browser_proxy: self.browser_proxy.clone(),
+                    counters: Arc::clone(&self.counters),
                 },
             });
             return;
@@ -1498,9 +1557,24 @@ impl Gateway {
                 session: Arc::clone(&ctx.session),
                 out_tx: ctx.out_tx.clone(),
                 tcp_streams: Arc::clone(&ctx.tcp_streams),
+                session_counters: Arc::clone(&ctx.counters),
+                gateway_counters: Arc::clone(&self.counters),
             },
             Arc::clone(&ctx.tcp_budget),
         );
+    }
+
+    fn record_rx(&self, ctx: &TunnelSessionCtx, packets: u64, bytes: u64) {
+        if packets > 0 {
+            ctx.counters
+                .rx_packets
+                .fetch_add(packets, Ordering::Relaxed);
+            self.counters
+                .rx_packets
+                .fetch_add(packets, Ordering::Relaxed);
+        }
+        ctx.counters.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.counters.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
     async fn dispatch_frame(
@@ -1513,6 +1587,7 @@ impl Gateway {
         let payload = &wire[FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len];
         match hdr.kind {
             FrameKind::IpPacket => {
+                self.record_rx(ctx, 1, pt_len as u64);
                 self.route_ip(
                     ctx.assigned_ip,
                     ctx.session_id,
@@ -1525,6 +1600,8 @@ impl Gateway {
                 for pkt in unpack_ip_batch(payload) {
                     pkts.push(pkt?);
                 }
+                let byte_count: u64 = pkts.iter().map(|p| p.len() as u64).sum();
+                self.record_rx(ctx, pkts.len() as u64, byte_count);
                 self.route_ip_batch(ctx.assigned_ip, ctx.session_id, wire, &pkts)
                     .await;
             }
@@ -1534,6 +1611,7 @@ impl Gateway {
                 self.handle_tcp_open(hdr.stream_id, target, ctx).await;
             }
             FrameKind::TcpData => {
+                self.record_rx(ctx, 0, payload.len() as u64);
                 let tx = ctx.tcp_streams.lock().await.get(&hdr.stream_id).cloned();
                 if let Some(tx) = tx {
                     let _ = tx.send(payload.to_vec()).await;
@@ -1552,6 +1630,8 @@ impl Gateway {
                     let _ = ctx.out_tx.send(ack.to_bytes()?).await;
                     guard.epoch()
                 };
+                ctx.counters.rekeys.fetch_add(1, Ordering::Relaxed);
+                self.counters.rekeys.fetch_add(1, Ordering::Relaxed);
                 self.sessions
                     .insert(
                         ctx.session_id,
@@ -1562,6 +1642,8 @@ impl Gateway {
                             assigned_ipv6: ctx.assigned_ipv6,
                             connected_at: ctx.connected_at,
                             kick: Arc::clone(&ctx.kick),
+                            counters: Arc::clone(&ctx.counters),
+                            tcp_budget: Arc::clone(&ctx.tcp_budget),
                         },
                     )
                     .await;
@@ -1627,6 +1709,8 @@ fn spawn_l3_sender(
     session: SharedServerSession,
     out_tx: mpsc::Sender<Vec<u8>>,
     l3_rx: mpsc::Receiver<Bytes>,
+    session_counters: Arc<SessionCounters>,
+    gateway_counters: Arc<GatewayCounters>,
 ) -> tokio::task::JoinHandle<()> {
     let mut rx = l3_rx;
     tokio::spawn(async move {
@@ -1656,7 +1740,15 @@ fn spawn_l3_sender(
                     Err(_) => break,
                 }
             }
-            if !send_l3(&session, &out_tx, std::mem::take(&mut batch)).await {
+            if !send_l3(
+                &session,
+                &out_tx,
+                std::mem::take(&mut batch),
+                &session_counters,
+                &gateway_counters,
+            )
+            .await
+            {
                 break;
             }
         }
@@ -1669,7 +1761,11 @@ async fn send_l3(
     session: &SharedServerSession,
     out_tx: &mpsc::Sender<Vec<u8>>,
     mut packets: Vec<Bytes>,
+    session_counters: &SessionCounters,
+    gateway_counters: &GatewayCounters,
 ) -> bool {
+    let pkt_count = packets.len() as u64;
+    let byte_count: u64 = packets.iter().map(|p| p.len() as u64).sum();
     let frame = if packets.len() == 1 {
         PlainFrame {
             kind: FrameKind::IpPacket,
@@ -1691,7 +1787,25 @@ async fn send_l3(
         guard.seal_frame_wire(&frame)
     };
     match wire {
-        Ok(w) => out_tx.send(w).await.is_ok(),
+        Ok(w) => {
+            if out_tx.send(w).await.is_ok() {
+                session_counters
+                    .tx_packets
+                    .fetch_add(pkt_count, Ordering::Relaxed);
+                session_counters
+                    .tx_bytes
+                    .fetch_add(byte_count, Ordering::Relaxed);
+                gateway_counters
+                    .tx_packets
+                    .fetch_add(pkt_count, Ordering::Relaxed);
+                gateway_counters
+                    .tx_bytes
+                    .fetch_add(byte_count, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        }
         Err(_) => true,
     }
 }
@@ -1706,6 +1820,8 @@ struct OutboundTcp {
     session: SharedServerSession,
     out_tx: mpsc::Sender<Vec<u8>>,
     tcp_streams: StreamMap,
+    session_counters: Arc<SessionCounters>,
+    gateway_counters: Arc<GatewayCounters>,
 }
 
 fn spawn_outbound_tcp(job: OutboundTcp, tcp_budget: Arc<AtomicUsize>) {
@@ -1725,6 +1841,8 @@ async fn run_outbound_tcp(job: OutboundTcp) {
         session,
         out_tx,
         tcp_streams,
+        session_counters,
+        gateway_counters,
     } = job;
     let (session, out_tx, tcp_streams) = (&session, &out_tx, &tcp_streams);
     {
@@ -1777,6 +1895,13 @@ async fn run_outbound_tcp(job: OutboundTcp) {
                             if out_tx.send(w).await.is_err() {
                                 break;
                             }
+                            let bytes = n as u64;
+                            session_counters
+                                .tx_bytes
+                                .fetch_add(bytes, Ordering::Relaxed);
+                            gateway_counters
+                                .tx_bytes
+                                .fetch_add(bytes, Ordering::Relaxed);
                         }
                         Err(_) => break,
                     }
