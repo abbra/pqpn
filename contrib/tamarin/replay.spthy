@@ -1,0 +1,136 @@
+// One-direction symbolic abstraction of PQPN receive replay protection.
+// Bootstrap gives the honest sender and receiver one fresh shared traffic key;
+// it does not compose with handshake.spthy or prove key establishment/rekey.
+// At most two rotations are modeled. Each atomically advances both modeled
+// peers and installs an independent fresh key. Previously emitted packets remain
+// under adversarial network control.
+// No key compromise is modeled. AEAD authenticity is idealized by a fresh
+// unforgeable packet handle and a persistent binding to its session, epoch,
+// counter and payload. The network can replay handles but cannot forge bindings;
+// encryption, header encoding, nonce construction and confidentiality are not
+// modeled. Authentication is therefore an explicit primitive assumption.
+//
+// Each epoch has exactly two counters, low=0 and high=1, initially 'open'.
+// They represent two distinct counters within one 128-entry window. Linear
+// CurSlot*/PrevSlot* tokens ('open' -> 'used') model check plus recording,
+// not the bitmap or its arithmetic: shifts, the 127/128 boundary, stale
+// packets, 64-bit overflow and more than two packets per epoch are NOT verified.
+// RotateSecond drops the displaced previous epoch's slots, retiring it.
+// RejectInvalid represents a failed authentication for a known epoch and never
+// changes receive state. It does not characterize all AEAD failures or a
+// separate check/decrypt/accept interleaving.
+// The real open_parts performs those steps synchronously under mutable access.
+// No restrictions or reusable lemmas assume the claimed security properties.
+
+theory pqpn_replay
+begin
+
+rule Bootstrap:
+  [ Fr(~sid), Fr(~epoch), Fr(~key) ]
+  --[ Bootstrapped(~sid,~epoch) ]->
+  [ Phase0(~sid,~epoch),
+    CurSlotLow(~sid,~epoch,'open'),
+    CurSlotHigh(~sid,~epoch,'open'),
+    Sender(~sid,~epoch,~key,'low'),
+    !Epoch(~sid,~epoch),
+    Out(<~sid,~epoch>) ]
+
+// Fresh payloads abstract application data; the network may reorder packets.
+rule SendLow:
+  [ Sender(s,e,k,'low'), Fr(~m), Fr(~packet) ]
+  --[ Sent(s,e,'low',~m) ]->
+  [ Sender(s,e,k,'high'), !Packet(s,e,'low',~m,~packet), Out(~packet) ]
+
+rule SendHigh:
+  [ Sender(s,e,k,'high'), Fr(~m), Fr(~packet) ]
+  --[ Sent(s,e,'high',~m) ]->
+  [ Sender(s,e,k,'done'), !Packet(s,e,'high',~m,~packet), Out(~packet) ]
+
+// A fresh current window replaces the old one; the old current window becomes
+// previous, and the former previous epoch is retired on RotateSecond.
+rule RotateFirst:
+  [ Phase0(s,e),
+    CurSlotLow(s,e,l), CurSlotHigh(s,e,h),
+    Sender(s,e,k,next), Fr(~new_epoch), Fr(~new_key) ]
+  --[ Rotated(s,e,~new_epoch) ]->
+  [ Phase1(s,~new_epoch,e),
+    PrevSlotLow(s,e,l), PrevSlotHigh(s,e,h),
+    CurSlotLow(s,~new_epoch,'open'), CurSlotHigh(s,~new_epoch,'open'),
+    Sender(s,~new_epoch,~new_key,'low'),
+    !Epoch(s,~new_epoch),
+    Out(~new_epoch) ]
+
+rule RotateSecond:
+  [ Phase1(s,e,pe),
+    PrevSlotLow(s,pe,pl), PrevSlotHigh(s,pe,ph),
+    CurSlotLow(s,e,l), CurSlotHigh(s,e,h),
+    Sender(s,e,k,next), Fr(~new_epoch), Fr(~new_key) ]
+  --[ Rotated(s,e,~new_epoch), Retired(s,pe) ]->
+  [ Phase2(s,~new_epoch,e),
+    PrevSlotLow(s,e,l), PrevSlotHigh(s,e,h),
+    CurSlotLow(s,~new_epoch,'open'), CurSlotHigh(s,~new_epoch,'open'),
+    Sender(s,~new_epoch,~new_key,'low'),
+    !Epoch(s,~new_epoch),
+    Out(~new_epoch) ]
+
+rule ReceiveCurrentLow:
+  [ CurSlotLow(s,e,'open'), !Packet(s,e,'low',m,packet), In(packet) ]
+  --[ Accepted(s,e,'low',m), AcceptedCurrent(s,e,'low'), Authenticated(s,e,'low',m) ]->
+  [ CurSlotLow(s,e,'used') ]
+
+rule ReceiveCurrentHigh:
+  [ CurSlotHigh(s,e,'open'), !Packet(s,e,'high',m,packet), In(packet) ]
+  --[ Accepted(s,e,'high',m), AcceptedCurrent(s,e,'high'), Authenticated(s,e,'high',m) ]->
+  [ CurSlotHigh(s,e,'used') ]
+
+rule ReceivePreviousLow:
+  [ PrevSlotLow(s,e,'open'), !Packet(s,e,'low',m,packet), In(packet) ]
+  --[ Accepted(s,e,'low',m), AcceptedPrevious(s,e,'low'), Authenticated(s,e,'low',m) ]->
+  [ PrevSlotLow(s,e,'used') ]
+
+rule ReceivePreviousHigh:
+  [ PrevSlotHigh(s,e,'open'), !Packet(s,e,'high',m,packet), In(packet) ]
+  --[ Accepted(s,e,'high',m), AcceptedPrevious(s,e,'high'), Authenticated(s,e,'high',m) ]->
+  [ PrevSlotHigh(s,e,'used') ]
+
+// The invalid marker is only a representative failed authentication attempt.
+rule RejectInvalid:
+  [ !Epoch(s,e), In(<'invalid',s,e,c>) ]
+  --[ AuthFailed(s,e,c) ]->
+  []
+
+lemma acceptance_reachable: exists-trace
+  "Ex s e c m #i. Accepted(s,e,c,m) @i"
+
+// Non-vacuity: both counters are sent in order but accepted out of order.
+lemma out_of_order_witness: exists-trace
+  "Ex s e ml mh #b #sl #sh #rh #rl.
+    Bootstrapped(s,e) @b & Sent(s,e,'low',ml) @sl & Sent(s,e,'high',mh) @sh &
+    Accepted(s,e,'high',mh) @rh & Accepted(s,e,'low',ml) @rl &
+    #sl < #sh & #sh < #rh & #rh < #rl"
+
+// An accepted current-epoch packet survives rotation as recorded; the other
+// packet is accepted in the retained previous window, before retirement.
+lemma previous_epoch_witness: exists-trace
+  "Ex s e n n2 #b #a #r #p #t.
+    Bootstrapped(s,e) @b & AcceptedCurrent(s,e,'low') @a & Rotated(s,e,n) @r &
+    AcceptedPrevious(s,e,'high') @p & Rotated(s,n,n2) @t &
+    #a < #r & #r < #p & #p < #t"
+
+lemma failed_auth_witness: exists-trace
+  "Ex s e m #b #f #a. Bootstrapped(s,e) @b & AuthFailed(s,e,'low') @f &
+    Accepted(s,e,'low',m) @a & #f < #a"
+
+// A given epoch/counter can be accepted at most once, even across rotation.
+lemma replay_exclusion:
+  "All s e c m1 m2 #i #j. Accepted(s,e,c,m1) @i & Accepted(s,e,c,m2) @j ==> #i = #j"
+
+// Acceptance requires an honest sender's matching authenticated packet.
+lemma acceptance_authenticity:
+  "All s e c m #i. Accepted(s,e,c,m) @i ==> (Ex #j. Sent(s,e,c,m) @j & #j < #i)"
+
+// An epoch ceases to be usable once it has been displaced from previous.
+lemma retired_epoch_exclusion:
+  "All s e c m #r #i. Retired(s,e) @r & Accepted(s,e,c,m) @i ==> #i < #r"
+
+end
