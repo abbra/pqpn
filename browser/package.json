@@ -1,0 +1,19 @@
+{
+  "name": "pqpn-browser-extension",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:pqc": "esbuild lib/pqc-entry.js --bundle --format=esm --platform=browser --outfile=lib/pqc.bundle.js",
+    "build:xterm": "esbuild lib/xterm-entry.js --bundle --format=esm --platform=browser --outfile=lib/xterm.bundle.js && cp node_modules/@xterm/xterm/css/xterm.css lib/xterm.css"
+  },
+  "dependencies": {
+    "@webpqc/mldsa": "^0.1.0",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/xterm": "^5.5.0",
+    "mlkem": "^3.0.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

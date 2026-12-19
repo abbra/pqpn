@@ -1,0 +1,174 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>PQPN SSH Terminal</title>
+    <link rel="stylesheet" href="../ui.css" />
+    <link rel="stylesheet" href="../lib/xterm.css" />
+    <style>
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+      body {
+        display: flex;
+        flex-direction: column;
+        padding: 14px 16px;
+        gap: 10px;
+      }
+      .ssh-form {
+        display: grid;
+        grid-template-columns: 1.6fr 80px 1fr 1.1fr 1.3fr auto;
+        gap: 8px;
+        align-items: end;
+      }
+      .ssh-auth-detail {
+        grid-column: 1 / -1;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+      }
+      .ssh-auth-detail[hidden] {
+        display: none;
+      }
+      .ssh-pem-box {
+        width: 100%;
+        min-height: 68px;
+        resize: vertical;
+        font-size: 11px;
+      }
+      .term-shell {
+        flex: 1;
+        min-height: 360px;
+        display: flex;
+        flex-direction: column;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        overflow: hidden;
+        background: #0b1120;
+        box-shadow: var(--shadow);
+      }
+      .term-chrome {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 6px 12px;
+        background: #111827;
+        border-bottom: 1px solid #1f2937;
+        color: #94a3b8;
+        font-size: 11px;
+      }
+      #term-wrap {
+        flex: 1;
+        padding: 8px 10px;
+        overflow: hidden;
+      }
+      #terminal {
+        width: 100%;
+        height: 100%;
+      }
+      @media (max-width: 900px) {
+        .ssh-form {
+          grid-template-columns: 1fr 1fr;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <nav class="app-nav">
+      <div class="row" style="gap:14px">
+        <div class="brand">
+          <img src="../icons/icon48.png" alt="PQPN" />
+          <strong style="font-size:14px">PQPN Admin</strong>
+        </div>
+        <div class="nav-links">
+          <a class="nav-link" data-app="ipa" href="../ipa/ipa.html">FreeIPA</a>
+          <a class="nav-link" data-app="ldap" href="../ldap/ldap.html">LDAP</a>
+          <a class="nav-link active" data-app="ssh" href="../ssh/ssh.html">SSH</a>
+          <button id="open-options" class="nav-link" type="button">Settings</button>
+        </div>
+      </div>
+      <span id="ssh-pill" class="pill pill-muted"><span class="pill-dot"></span>Disconnected</span>
+    </nav>
+
+    <div id="session-bar" class="session-bar" hidden>
+      <div class="row">
+        <span id="session-target" class="mono"></span>
+        <button id="host-key-chip" class="code-chip" type="button" title="Click to copy host key fingerprint" hidden></button>
+      </div>
+      <div class="row">
+        <button id="clear-btn" class="btn" type="button">Clear</button>
+        <button id="disconnect-btn" class="btn btn-danger" type="button">Disconnect</button>
+      </div>
+    </div>
+
+    <form id="ssh-form" class="card ssh-form">
+      <label class="field">
+        <span class="field-label">Host</span>
+        <input name="host" required placeholder="ipa.example.test" />
+      </label>
+      <label class="field">
+        <span class="field-label">Port</span>
+        <input name="port" type="number" value="22" min="1" max="65535" required />
+      </label>
+      <label class="field">
+        <span class="field-label">Username</span>
+        <input name="username" required placeholder="root" />
+      </label>
+      <label class="field">
+        <span class="field-label">Auth</span>
+        <select name="authMode">
+          <option value="password">Password</option>
+          <option value="browser-key">Browser Ed25519 Key</option>
+          <option value="pem-key">OpenSSH Private Key</option>
+        </select>
+      </label>
+      <label class="field">
+        <span class="field-label">Host key pin (optional)</span>
+        <input name="pinnedFingerprint" class="mono" placeholder="SHA256:..." />
+      </label>
+      <button id="connect-btn" class="btn btn-primary" type="submit">Connect</button>
+
+      <div id="auth-password-wrap" class="ssh-auth-detail">
+        <label class="field" style="flex:1;min-width:220px">
+          <span class="field-label">Password</span>
+          <input name="password" type="password" required placeholder="Password" />
+        </label>
+      </div>
+
+      <div id="auth-browser-key-wrap" class="ssh-auth-detail" hidden>
+        <span class="field-label" style="margin:0">Browser Key:</span>
+        <span id="browser-key-fp" class="code-chip mono">No key generated yet</span>
+        <button id="gen-key-btn" class="btn" type="button">Generate Ed25519 Key</button>
+        <button id="copy-pubkey-btn" class="btn" type="button" hidden>Copy authorized_keys</button>
+        <button id="reset-key-btn" class="btn" type="button" hidden>Reset</button>
+      </div>
+
+      <div id="auth-pem-key-wrap" class="ssh-auth-detail" hidden>
+        <textarea
+          name="privateKeyPem"
+          class="mono ssh-pem-box"
+          placeholder="-----BEGIN OPENSSH PRIVATE KEY----- (unencrypted Ed25519 or ECDSA P-256)"
+        ></textarea>
+        <div class="row" style="width:100%;justify-content:space-between">
+          <input id="key-file" type="file" style="font-size:12px" />
+          <span class="muted" style="font-size:11px">Cleared from form immediately after connecting.</span>
+        </div>
+      </div>
+    </form>
+
+    <div id="ssh-error" class="alert alert-err" hidden></div>
+
+    <div class="term-shell">
+      <div class="term-chrome">
+        <span id="term-kex" class="mono">SSH2 · mlkem768x25519-sha256 / curve25519-sha256 · aes256-gcm@openssh.com</span>
+        <span id="term-size" class="mono">xterm-256color</span>
+      </div>
+      <div id="term-wrap"><div id="terminal"></div></div>
+    </div>
+
+    <script type="module" src="ssh.js"></script>
+  </body>
+</html>
