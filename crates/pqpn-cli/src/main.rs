@@ -71,6 +71,8 @@ enum Command {
         #[arg(long)]
         identity: PathBuf,
     },
+    /// Generate a bearer token and `sha256:` digest for the PQPN browser extension.
+    BrowserToken,
     /// Run the scalable HTTPS/2 post-quantum VPN gateway.
     Server(ServerArgs),
     /// Connect to a gateway (local SOCKS5/CONNECT proxy, or `--netns` rootless L3 mode).
@@ -166,6 +168,12 @@ struct ServerArgs {
     /// client traffic for non-peer destinations through the gateway kernel.
     #[arg(long)]
     tun_ifname: Option<String>,
+    /// Accepted browser-proxy token or `sha256:<hex>` digest (repeatable).
+    #[arg(long = "browser-proxy-token")]
+    browser_proxy_tokens: Vec<String>,
+    /// File of accepted browser-proxy tokens or `sha256:<hex>` digests (one per line).
+    #[arg(long)]
+    browser_proxy_tokens_file: Option<PathBuf>,
     #[command(flatten)]
     kuipa: KuipaServerArgs,
     #[command(flatten)]
@@ -363,6 +371,13 @@ enum DataplaneMode {
     Tun,
 }
 
+struct BrowserProxySettings {
+    enabled: bool,
+    static_tokens: Vec<[u8; 32]>,
+    tokens: Vec<[u8; 32]>,
+    tokens_file: Option<PathBuf>,
+}
+
 /// Fully resolved gateway settings.
 struct ServerSettings {
     listen: String,
@@ -390,6 +405,7 @@ struct ServerSettings {
     peer_policies: HashMap<PeerId, PeerPolicy>,
     kuipa_relay: Option<KuipaRelayConfig>,
     client_cert: Option<ClientCertPolicy>,
+    browser_proxy: BrowserProxySettings,
 }
 
 /// Fully resolved client settings.
@@ -863,6 +879,8 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
         tun_ifname,
     } = resolve_runtime(args, &file, &mut report)?;
 
+    let browser_proxy = resolve_browser_proxy_tokens(args, &file, &mut report)?;
+
     let kuipa_relay = resolve_kuipa_relay(
         &args.kuipa,
         file.kuipa.unwrap_or_default(),
@@ -897,9 +915,85 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             peer_policies: peers.peer_policies,
             kuipa_relay,
             client_cert,
+            browser_proxy,
         },
         report,
     ))
+}
+
+fn read_browser_proxy_tokens_file(path: &Path) -> Result<Vec<[u8; 32]>, CliError> {
+    let text = fs::read_to_string(path).map_err(|e| {
+        format!(
+            "cannot read browser_proxy_tokens_file {}: {e}",
+            path.display()
+        )
+    })?;
+    let mut hashes = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let hash = pqpn_transport::parse_token_or_hash(trimmed).map_err(|e| {
+            format!(
+                "{}:{}: invalid browser proxy token: {e}",
+                path.display(),
+                idx + 1
+            )
+        })?;
+        hashes.push(hash);
+    }
+    Ok(hashes)
+}
+
+fn resolve_browser_proxy_tokens(
+    args: &ServerArgs,
+    file: &config::ServerFile,
+    report: &mut Report,
+) -> Result<BrowserProxySettings, CliError> {
+    let mut static_hashes = Vec::new();
+    for entry in config::merge_lists(&file.browser_proxy_tokens, &args.browser_proxy_tokens) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        static_hashes.push(
+            pqpn_transport::parse_token_or_hash(trimmed)
+                .map_err(|e| format!("invalid browser_proxy_token: {e}"))?,
+        );
+    }
+    let tokens_file = args
+        .browser_proxy_tokens_file
+        .clone()
+        .or_else(|| file.browser_proxy_tokens_file.clone());
+    let mut all_hashes = static_hashes.clone();
+    if let Some(ref path) = tokens_file {
+        require_file("browser_proxy_tokens_file", path)?;
+        all_hashes.extend(read_browser_proxy_tokens_file(path)?);
+        report.line(
+            "browser_proxy_tokens_file",
+            path.display(),
+            if args.browser_proxy_tokens_file.is_some() {
+                "flag"
+            } else {
+                "config"
+            },
+        );
+    }
+    let enabled = !all_hashes.is_empty() || tokens_file.is_some();
+    if enabled {
+        report.line(
+            "browser_proxy",
+            format!("{} token(s)", all_hashes.len()),
+            "config+flag",
+        );
+    }
+    Ok(BrowserProxySettings {
+        enabled,
+        static_tokens: static_hashes,
+        tokens: all_hashes,
+        tokens_file,
+    })
 }
 
 fn load_client_profile(args: &ConnectArgs) -> Result<(config::ClientFile, String), CliError> {
@@ -1385,6 +1479,10 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         args.push_routes
     };
     let _ = IpPool::new_v4(args.subnet);
+    let browser_proxy = args
+        .browser_proxy
+        .enabled
+        .then(|| pqpn_transport::BrowserProxyConfig::from_hashes(args.browser_proxy.tokens));
     let gw_cfg = GatewayConfig {
         subnet: args.subnet,
         ipv6_subnet: args.ipv6_subnet,
@@ -1400,25 +1498,25 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         proxy_protocol: args.proxy_protocol,
         dead_peer_timeout: args.dead_peer_timeout,
         shared_pool_dir: args.shared_pool_dir.clone(),
+        browser_proxy,
     };
 
     let gateway = Arc::new(Gateway::try_with_config(id, kem, allowlist, gw_cfg)?);
     if let Some(ref ifname) = args.tun_ifname {
         attach_gateway_tun(&gateway, ifname, args.subnet, args.mtu, &args.peer_routes).await?;
     }
-    let peers_files: Vec<PathBuf> = args
-        .allow_peers_file
-        .into_iter()
-        .chain(args.join_dir.as_deref().map(join::peers_file))
-        .collect();
-    if !args.allow_any && !peers_files.is_empty() {
-        spawn_peers_reloader(
-            Arc::clone(&gateway),
-            peers_files,
-            args.static_allow_peers,
-            args.tun_ifname.clone(),
-        );
-    }
+    spawn_server_reloaders(
+        &gateway,
+        ServerReloadConfig {
+            allow_any: args.allow_any,
+            allow_peers_file: args.allow_peers_file,
+            join_dir: args.join_dir.as_deref(),
+            static_allow_peers: args.static_allow_peers,
+            tun_ifname: args.tun_ifname,
+            browser_tokens_file: args.browser_proxy.tokens_file,
+            static_browser_tokens: args.browser_proxy.static_tokens,
+        },
+    );
     println!(
         "PQPN gateway PeerId: {} (subnet {})",
         gateway.peer_id(),
@@ -1470,6 +1568,35 @@ async fn attach_gateway_tun(
     {
         let _ = (gateway, ifname, subnet, mtu, peer_routes);
         Err("--tun-ifname is only supported on Linux".into())
+    }
+}
+
+struct ServerReloadConfig<'a> {
+    allow_any: bool,
+    allow_peers_file: Option<PathBuf>,
+    join_dir: Option<&'a Path>,
+    static_allow_peers: Vec<PeerId>,
+    tun_ifname: Option<String>,
+    browser_tokens_file: Option<PathBuf>,
+    static_browser_tokens: Vec<[u8; 32]>,
+}
+
+fn spawn_server_reloaders(gateway: &Arc<Gateway>, cfg: ServerReloadConfig<'_>) {
+    let peers_files: Vec<PathBuf> = cfg
+        .allow_peers_file
+        .into_iter()
+        .chain(cfg.join_dir.map(join::peers_file))
+        .collect();
+    if !cfg.allow_any && !peers_files.is_empty() {
+        spawn_peers_reloader(
+            Arc::clone(gateway),
+            peers_files,
+            cfg.static_allow_peers,
+            cfg.tun_ifname,
+        );
+    }
+    if let Some(tokens_file) = cfg.browser_tokens_file {
+        spawn_browser_tokens_reloader(Arc::clone(gateway), tokens_file, cfg.static_browser_tokens);
     }
 }
 
@@ -1567,6 +1694,69 @@ fn spawn_peers_reloader(
                     tracing::warn!(
                         error = %err,
                         "failed to reload authorized peers; keeping previous list"
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Reload `browser_proxy_tokens_file` into the running gateway on `SIGHUP` or
+/// whenever the file's mtime changes.
+fn spawn_browser_tokens_reloader(
+    gateway: Arc<Gateway>,
+    tokens_file: PathBuf,
+    static_tokens: Vec<[u8; 32]>,
+) {
+    tokio::spawn(async move {
+        let mut last_mtime = fs::metadata(&tokens_file).and_then(|m| m.modified()).ok();
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        interval.tick().await;
+        #[cfg(unix)]
+        let mut sighup =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+
+        loop {
+            let forced = {
+                #[cfg(unix)]
+                {
+                    if let Some(sig) = sighup.as_mut() {
+                        tokio::select! {
+                            _ = sig.recv() => true,
+                            _ = interval.tick() => false,
+                        }
+                    } else {
+                        interval.tick().await;
+                        false
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    interval.tick().await;
+                    false
+                }
+            };
+            let current_mtime = fs::metadata(&tokens_file).and_then(|m| m.modified()).ok();
+            if !forced && current_mtime == last_mtime {
+                continue;
+            }
+            last_mtime = current_mtime;
+            match read_browser_proxy_tokens_file(&tokens_file) {
+                Ok(file_hashes) => {
+                    let mut all = static_tokens.clone();
+                    all.extend(file_hashes);
+                    let count = all.len();
+                    gateway.reload_browser_proxy_tokens(all);
+                    tracing::info!(
+                        file = %tokens_file.display(),
+                        tokens = count,
+                        "reloaded browser proxy tokens"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to reload browser proxy tokens; keeping previous list"
                     );
                 }
             }
@@ -2004,6 +2194,13 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 .map_err(|e| format!("cannot read {}: {e}", identity.display()))?;
             let id = IdentityKeyPair::from_key_bytes(&bytes)?;
             println!("{}", id.peer_id());
+        }
+        Command::BrowserToken => {
+            let secret = pqpn_crypto::kdf::random_secret(32)?;
+            let token = hex::encode(secret.as_ref());
+            let digest = pqpn_transport::hash_browser_proxy_token(&token)?;
+            println!("Token (extension): {token}");
+            println!("Digest (server):   sha256:{}", hex::encode(digest));
         }
         Command::Server(args) => {
             let check = args.check;
