@@ -65,6 +65,8 @@ pub(crate) struct MgmtArgs {
 enum MgmtCommand {
     /// Show gateway overview, role, uptime, and configuration.
     Info,
+    /// Show live gateway traffic, handshake, and pool statistics.
+    Stats,
     /// Inspect or disconnect active client sessions.
     Sessions {
         #[command(subcommand)]
@@ -83,6 +85,11 @@ enum MgmtCommand {
         #[command(subcommand)]
         command: TokensCommand,
     },
+    /// Inspect, mint, or revoke one-time device invites.
+    Invites {
+        #[command(subcommand)]
+        command: InvitesCommand,
+    },
     /// Send a raw `pqpn-mgmt/v1` RPC method with optional `KEY=VALUE` params.
     Raw {
         /// RPC method name (e.g. `gateway.info`).
@@ -90,6 +97,8 @@ enum MgmtCommand {
         /// Optional `KEY=VALUE` string parameters.
         params: Vec<String>,
     },
+    /// Bridge newline-delimited JSON-RPC requests over stdin/stdout on one persistent stream.
+    Stdio,
 }
 
 #[derive(Debug, Subcommand)]
@@ -145,6 +154,26 @@ enum TokensCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum InvitesCommand {
+    /// List pending one-time device invites.
+    List,
+    /// Mint a new one-time device invite on the running gateway.
+    Create {
+        /// Label recorded next to the device when it joins.
+        #[arg(long, default_value = "device")]
+        name: String,
+        /// Minutes the invite stays valid (1-43200) [default: 60].
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=43200))]
+        ttl: u64,
+    },
+    /// Revoke a pending invite by its SHA-256 hash.
+    Revoke {
+        /// 64-hex SHA-256 hash (optional `sha256:` prefix).
+        hash: String,
+    },
+}
+
 struct MgmtSettings {
     server: String,
     sni: String,
@@ -180,7 +209,12 @@ pub(crate) async fn run_mgmt(args: MgmtArgs) -> Result<(), CliError> {
     let settings = resolve_mgmt_settings(&args)?;
     let timeout = Duration::from_secs(args.timeout);
     let mux = open_mgmt_mux(&settings).await?;
-    let res = dispatch_command(&mux, &args.command, args.json, timeout).await;
+    if matches!(args.command, MgmtCommand::Stdio) {
+        let res = run_stdio_bridge(&mux, timeout).await;
+        drop(mux);
+        return res;
+    }
+    let res = dispatch_command(&mux, &args.command, Some(&settings), args.json, timeout).await;
     drop(mux);
     let output = res?;
     println!("{output}");
@@ -318,12 +352,14 @@ async fn open_mgmt_mux(settings: &MgmtSettings) -> Result<TunnelMux, CliError> {
 async fn dispatch_command(
     mux: &TunnelMux,
     command: &MgmtCommand,
+    settings: Option<&MgmtSettings>,
     json_output: bool,
     timeout: Duration,
 ) -> Result<String, CliError> {
     type Formatter = fn(&Value) -> String;
     let (method, params, formatter): (&str, Map<String, Value>, Formatter) = match command {
         MgmtCommand::Info => ("gateway.info", Map::new(), format_info),
+        MgmtCommand::Stats => ("gateway.stats", Map::new(), format_stats),
         MgmtCommand::Sessions { command } => match command {
             SessionsCommand::List => ("sessions.list", Map::new(), format_sessions),
             SessionsCommand::Kick(kick) => {
@@ -360,11 +396,34 @@ async fn dispatch_command(
                 ("browser_tokens.revoke", p, format_token_revoke)
             }
         },
+        MgmtCommand::Invites { command } => match command {
+            InvitesCommand::List => ("invites.list", Map::new(), format_invites_list),
+            InvitesCommand::Create { name, ttl } => {
+                let mut p = Map::new();
+                p.insert("label".into(), Value::String(name.clone()));
+                p.insert("ttl_secs".into(), Value::String((ttl * 60).to_string()));
+                let val = mgmt_rpc_call(mux, "invites.create", &p, timeout).await?;
+                if json_output {
+                    return Ok(serde_json::to_string_pretty(&val)
+                        .map_err(|e| format!("JSON formatting error: {e}"))?);
+                }
+                return Ok(format_invite_create(&val, settings));
+            }
+            InvitesCommand::Revoke { hash } => {
+                let norm = normalize_digest(hash)?;
+                let mut p = Map::new();
+                p.insert("hash".into(), Value::String(norm));
+                ("invites.revoke", p, format_invite_revoke)
+            }
+        },
         MgmtCommand::Raw { method, params } => {
             let p = parse_kv_params(params)?;
             let val = mgmt_rpc_call(mux, method, &p, timeout).await?;
             return Ok(serde_json::to_string_pretty(&val)
                 .map_err(|e| format!("JSON formatting error: {e}"))?);
+        }
+        MgmtCommand::Stdio => {
+            return Err("stdio bridge must be started via `pqpn manage stdio`".into());
         }
     };
 
@@ -444,6 +503,104 @@ pub(crate) async fn mgmt_rpc_call(
         return Err(format!("gateway management error: {msg}").into());
     }
     Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+}
+
+async fn run_stdio_bridge(mux: &TunnelMux, timeout: Duration) -> Result<(), CliError> {
+    use std::io::{BufRead as _, Write as _};
+
+    let (sid, mut rx) = mux.open_tcp_stream(MGMT_TARGET).await?;
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<Result<String, String>>();
+    std::thread::Builder::new()
+        .name("pqpn-mgmt-stdin".to_owned())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            let mut reader = std::io::BufReader::new(stdin.lock());
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                match reader.read_line(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if line_tx.send(Ok(std::mem::take(&mut buf))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = line_tx.send(Err(e.to_string()));
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("failed to spawn stdin reader thread: {e}"))?;
+
+    let mut recv_buf: Vec<u8> = Vec::new();
+    let write_stdout = |bytes: &[u8]| -> Result<(), CliError> {
+        let mut out = std::io::stdout().lock();
+        out.write_all(bytes)
+            .map_err(|e| format!("stdout write failed: {e}"))?;
+        out.flush()
+            .map_err(|e| format!("stdout flush failed: {e}"))?;
+        Ok(())
+    };
+
+    loop {
+        let Some(raw_res) = line_rx.recv().await else {
+            mux.close_tcp_stream(sid).await;
+            return Ok(());
+        };
+        let raw_line = raw_res.map_err(|e| format!("stdin read failed: {e}"))?;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if serde_json::from_str::<Value>(trimmed).is_err() {
+            write_stdout(b"{\"id\":0,\"ok\":false,\"error\":\"invalid JSON request\"}\n")?;
+            continue;
+        }
+        let mut payload = trimmed.as_bytes().to_vec();
+        payload.push(b'\n');
+        if let Err(err) = mux.send_tcp_data(sid, payload).await {
+            mux.close_tcp_stream(sid).await;
+            return Err(err.into());
+        }
+
+        let resp_line = tokio::time::timeout(timeout, async {
+            loop {
+                if let Some(nl) = recv_buf.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = recv_buf.drain(..=nl).collect();
+                    return Ok(line);
+                }
+                let Some(chunk) = rx.recv().await else {
+                    return Err(CliError::from(
+                        "gateway refused or closed @pqpn-mgmt stream (check observer_peers / admin_peers on the gateway)",
+                    ));
+                };
+                recv_buf.extend_from_slice(&chunk);
+                if recv_buf.len() > MAX_RESPONSE_BYTES {
+                    return Err(CliError::from(
+                        "management RPC response exceeded 1 MiB limit",
+                    ));
+                }
+            }
+        })
+        .await;
+
+        let line = match resp_line {
+            Ok(Ok(line)) => line,
+            Ok(Err(err)) => {
+                mux.close_tcp_stream(sid).await;
+                return Err(err);
+            }
+            Err(_) => {
+                mux.close_tcp_stream(sid).await;
+                return Err(
+                    format!("management RPC timed out after {}s", timeout.as_secs()).into(),
+                );
+            }
+        };
+        write_stdout(&line)?;
+    }
 }
 
 fn parse_kv_params(pairs: &[String]) -> Result<Map<String, Value>, CliError> {
@@ -662,11 +819,16 @@ fn format_peer_remove(v: &Value) -> String {
 
 fn format_router(v: &Value) -> String {
     let leases = v.get("active_leases").and_then(Value::as_u64).unwrap_or(0);
+    let capacity = v.get("pool_capacity").and_then(Value::as_u64).unwrap_or(0);
     let routes = str_array(v, "pushed_routes");
     let mut out = String::new();
     let _ = writeln!(out, "Subnet:        {}", str_field(v, "subnet"));
     let _ = writeln!(out, "IPv6 subnet:   {}", str_field(v, "ipv6_subnet"));
-    let _ = writeln!(out, "Active leases: {leases}");
+    if capacity > 0 {
+        let _ = writeln!(out, "Active leases: {leases} / {capacity}");
+    } else {
+        let _ = writeln!(out, "Active leases: {leases}");
+    }
     let _ = write!(
         out,
         "Pushed routes: {}",
@@ -676,6 +838,35 @@ fn format_router(v: &Value) -> String {
             routes.join(", ")
         }
     );
+    out
+}
+
+fn format_stats(v: &Value) -> String {
+    let u64_f = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let uptime = format_uptime(u64_f("uptime_secs"));
+    let sessions = u64_f("active_sessions");
+    let streams = u64_f("active_tcp_streams");
+    let leases = u64_f("active_leases");
+    let cap = u64_f("pool_capacity");
+    let rx_b = u64_f("rx_bytes");
+    let tx_b = u64_f("tx_bytes");
+    let rx_p = u64_f("rx_packets");
+    let tx_p = u64_f("tx_packets");
+    let drops = u64_f("dropped_packets");
+    let hs_ok = u64_f("handshakes_ok");
+    let hs_err = u64_f("handshakes_failed");
+    let rekeys = u64_f("rekeys");
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Uptime:             {uptime}");
+    let _ = writeln!(out, "Active sessions:    {sessions}");
+    let _ = writeln!(out, "Active TCP streams: {streams}");
+    let _ = writeln!(out, "IP pool leases:     {leases} / {cap}");
+    let _ = writeln!(out, "RX traffic:         {rx_b} bytes ({rx_p} packets)");
+    let _ = writeln!(out, "TX traffic:         {tx_b} bytes ({tx_p} packets)");
+    let _ = writeln!(out, "Dropped packets:    {drops}");
+    let _ = writeln!(out, "Handshakes:         {hs_ok} ok, {hs_err} failed");
+    let _ = write!(out, "Rekeys:             {rekeys}");
     out
 }
 
@@ -708,6 +899,58 @@ fn format_token_revoke(v: &Value) -> String {
         format!("Revoked token sha256:{digest}.")
     } else {
         format!("Token sha256:{digest} not found.")
+    }
+}
+
+fn format_invites_list(v: &Value) -> String {
+    let enabled = v.get("enabled").and_then(Value::as_bool) == Some(true);
+    let count = v.get("count").and_then(Value::as_u64).unwrap_or(0);
+    let mut out = format!(
+        "Invites: {} ({count} pending)",
+        if enabled { "enabled" } else { "disabled" }
+    );
+    if let Some(arr) = v.get("invites").and_then(Value::as_array) {
+        for item in arr {
+            let label = str_field(item, "label");
+            let hash = str_field(item, "hash");
+            let exp_in = item
+                .get("expires_in_secs")
+                .and_then(Value::as_u64)
+                .map_or_else(|| "-".to_owned(), format_uptime);
+            let _ = write!(out, "\n  {label:<18} expires in {exp_in:<10} sha256:{hash}");
+        }
+    }
+    out
+}
+
+fn format_invite_create(v: &Value, settings: Option<&MgmtSettings>) -> String {
+    let token = str_field(v, "token");
+    let hash = str_field(v, "hash");
+    let label = str_field(v, "label");
+    let uri = settings.and_then(|s| {
+        let ca_pem = s.ca_cert.as_ref().and_then(|p| fs::read(p).ok());
+        let sni = (s.sni != config::host_of(&s.server)).then_some(s.sni.as_str());
+        pqpn_client::Invite::new(&s.server, s.server_peer_id, token, sni, ca_pem)
+            .ok()
+            .map(|inv| inv.to_string())
+    });
+    let mut out = String::new();
+    if let Some(u) = uri {
+        let _ = writeln!(out, "Invite URI (one-time): {u}");
+    }
+    let _ = writeln!(out, "Token (one-time):      {token}");
+    let _ = writeln!(out, "Hash:                  sha256:{hash}");
+    let _ = write!(out, "Label:                 {label}");
+    out
+}
+
+fn format_invite_revoke(v: &Value) -> String {
+    let revoked = v.get("revoked").and_then(Value::as_bool) == Some(true);
+    let hash = str_field(v, "hash");
+    if revoked {
+        format!("Revoked invite sha256:{hash}.")
+    } else {
+        format!("Invite sha256:{hash} not found.")
     }
 }
 
@@ -755,6 +998,65 @@ mod tests {
         assert_eq!(format_uptime(65), "1m 5s");
         assert_eq!(format_uptime(3661), "1h 1m 1s");
         assert_eq!(format_uptime(90_061), "1d 1h 1m");
+    }
+
+    #[test]
+    fn format_stats_renders_all_counters() {
+        let val = serde_json::json!({
+            "uptime_secs": 3661,
+            "active_sessions": 3,
+            "active_tcp_streams": 7,
+            "active_leases": 3,
+            "pool_capacity": 253,
+            "rx_bytes": 1024,
+            "tx_bytes": 2048,
+            "rx_packets": 10,
+            "tx_packets": 20,
+            "dropped_packets": 1,
+            "handshakes_ok": 5,
+            "handshakes_failed": 2,
+            "rekeys": 4,
+        });
+        let text = format_stats(&val);
+        assert!(text.contains("Uptime:             1h 1m 1s"), "{text}");
+        assert!(text.contains("Active sessions:    3"), "{text}");
+        assert!(text.contains("Active TCP streams: 7"), "{text}");
+        assert!(text.contains("IP pool leases:     3 / 253"), "{text}");
+        assert!(
+            text.contains("RX traffic:         1024 bytes (10 packets)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("TX traffic:         2048 bytes (20 packets)"),
+            "{text}"
+        );
+        assert!(text.contains("Dropped packets:    1"), "{text}");
+        assert!(
+            text.contains("Handshakes:         5 ok, 2 failed"),
+            "{text}"
+        );
+        assert!(text.contains("Rekeys:             4"), "{text}");
+    }
+
+    #[test]
+    fn format_invites_helpers_render_expected_text() {
+        let list_val = serde_json::json!({
+            "enabled": true,
+            "count": 1,
+            "invites": [{
+                "hash": "aa".repeat(32),
+                "expiry_unix": 2000,
+                "expires_in_secs": 300,
+                "label": "laptop",
+            }],
+        });
+        let listed = format_invites_list(&list_val);
+        assert!(listed.contains("Invites: enabled (1 pending)"), "{listed}");
+        assert!(listed.contains("laptop"), "{listed}");
+        assert!(listed.contains("5m 0s"), "{listed}");
+
+        let rev_val = serde_json::json!({ "revoked": true, "hash": "bb".repeat(32) });
+        assert!(format_invite_revoke(&rev_val).contains("Revoked invite sha256:"));
     }
 
     #[tokio::test]
@@ -826,7 +1128,7 @@ mod tests {
         assert!(unauth.is_err(), "unauthorized peer must fail");
 
         // Observer can read observability endpoints, but is forbidden from mutations.
-        let obs_info = dispatch_command(&obs_mux, &MgmtCommand::Info, false, timeout)
+        let obs_info = dispatch_command(&obs_mux, &MgmtCommand::Info, None, false, timeout)
             .await
             .expect("obs info");
         assert!(
@@ -842,6 +1144,7 @@ mod tests {
                     peer_id: Some(plain_peer),
                 }),
             },
+            None,
             false,
             timeout,
         )
@@ -854,6 +1157,7 @@ mod tests {
             &MgmtCommand::Tokens {
                 command: TokensCommand::Create,
             },
+            None,
             true,
             timeout,
         )
@@ -867,6 +1171,7 @@ mod tests {
             &MgmtCommand::Tokens {
                 command: TokensCommand::List,
             },
+            None,
             false,
             timeout,
         )
@@ -881,6 +1186,7 @@ mod tests {
                     digest: format!("sha256:{digest}"),
                 },
             },
+            None,
             false,
             timeout,
         )
@@ -895,6 +1201,7 @@ mod tests {
                     peer_id: extra_peer,
                 },
             },
+            None,
             false,
             timeout,
         )
@@ -909,6 +1216,7 @@ mod tests {
                     peer_id: extra_peer,
                 },
             },
+            None,
             false,
             timeout,
         )
@@ -924,6 +1232,7 @@ mod tests {
                     peer_id: Some(plain_peer),
                 }),
             },
+            None,
             false,
             timeout,
         )
