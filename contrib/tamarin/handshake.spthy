@@ -1,0 +1,64 @@
+// PQPN v1 initial handshake, symbolic model. See README.md for scope.
+theory pqpn_handshake
+begin
+builtins: signing, hashing
+functions: kem_pk/1, kem_ct/2, kem_dec/2, kdf/4
+equations: kem_dec(kem_ct(kem_pk(sk), r), sk) = r
+
+restriction Equality:
+  "All x y #i. Eq(x,y) @i ==> x = y"
+
+// Identities and pin/authorization are provisioned together, out of band.
+rule Provision:
+  [ Fr(~csk), Fr(~ssk), Fr(~ksk) ]
+  --[ Provisioned(pk(~csk), pk(~ssk)) ]->
+  [ !ClientKey(~csk, pk(~csk), pk(~ssk)),
+    !ServerKey(~ssk, pk(~ssk), ~ksk, kem_pk(~ksk), pk(~csk)),
+    Out(<pk(~csk), pk(~ssk), kem_pk(~ksk)>) ]
+
+rule RevealClient:
+  [ !ClientKey(csk, cpk, spk) ]
+  --[ RevealClient(cpk) ]-> [ Out(csk) ]
+rule RevealServer:
+  [ !ServerKey(ssk, spk, ksk, kpk, cpk) ]
+  --[ RevealServer(spk) ]-> [ Out(<ssk, ksk>) ]
+
+rule ClientHello:
+  [ !ClientKey(csk, cpk, spk), Fr(~eph), Fr(~nc), In(suite) ]
+  --[ ClientStarted(cpk, spk, ~nc) ]->
+  [ ClientWait(csk, cpk, spk, ~eph, ~nc, suite),
+    Out(<'ch', suite, ~nc, cpk, kem_pk(~eph)>) ]
+
+rule ServerHello:
+  [ !ServerKey(ssk, spk, ksk, kpk, cpk),
+    In(<'ch', suite, nc, cpk, epk>), Fr(~sid), Fr(~ns), Fr(~r1) ]
+  --[ ServerSent(cpk, spk, ~sid, h(<'h1', <'ch', suite, nc, cpk, epk>, ~sid, ~ns, spk, kpk, kem_ct(epk, ~r1)>)) ]->
+  [ ServerWait(cpk, spk, ksk, suite, ~sid, ~r1,
+      h(<'h1', <'ch', suite, nc, cpk, epk>, ~sid, ~ns, spk, kpk, kem_ct(epk, ~r1)>)),
+    Out(<'sh', suite, ~sid, ~ns, spk, kpk, kem_ct(epk, ~r1),
+      sign(<'server', h(<'h1', <'ch', suite, nc, cpk, epk>, ~sid, ~ns, spk, kpk, kem_ct(epk, ~r1)>)>, ssk)>) ]
+
+rule ClientFinish:
+  [ ClientWait(csk, cpk, spk, eph, nc, suite),
+    In(<'sh', suite, sid, ns, spk, kpk, ct1, sig>), Fr(~r2) ]
+  --[ Eq(verify(sig, <'server', h(<'h1', <'ch', suite, nc, cpk, kem_pk(eph)>, sid, ns, spk, kpk, ct1>)>, spk), true),
+      ClientAccepted(cpk, spk, sid, h(<'h1', <'ch', suite, nc, cpk, kem_pk(eph)>, sid, ns, spk, kpk, ct1>),
+        kdf(kem_dec(ct1, eph), ~r2, suite, <sid, h(<'h2', h(<'h1', <'ch', suite, nc, cpk, kem_pk(eph)>, sid, ns, spk, kpk, ct1>), kem_ct(kpk, ~r2)>)>)) ]->
+  [ Out(<'cf', sid, kem_ct(kpk, ~r2), sign(<'client', h(<'h2', h(<'h1', <'ch', suite, nc, cpk, kem_pk(eph)>, sid, ns, spk, kpk, ct1>), kem_ct(kpk, ~r2)>)>, csk)>) ]
+
+rule ServerFinish:
+  [ ServerWait(cpk, spk, ksk, suite, sid, ss1, h1), In(<'cf', sid, ct2, sig>) ]
+  --[ Eq(verify(sig, <'client', h(<'h2', h1, ct2>)>, cpk), true),
+      ServerAccepted(cpk, spk, sid, h1, kdf(ss1, kem_dec(ct2, ksk), suite, <sid, h(<'h2', h1, ct2>)>)) ]-> []
+
+lemma honest_handshake: exists-trace
+  "Ex c s sid h1 k #i #j. ClientAccepted(c,s,sid,h1,k) @i & ServerAccepted(c,s,sid,h1,k) @j & #i < #j & not (Ex #r. RevealClient(c) @r) & not (Ex #r. RevealServer(s) @r)"
+lemma client_authenticates_server:
+  "All c s sid h1 k #i. ClientAccepted(c,s,sid,h1,k) @i ==> (Ex #j. ServerSent(c,s,sid,h1) @j & #j < #i) | (Ex #r. RevealServer(s) @r & #r < #i)"
+lemma server_authenticates_client:
+  "All c s sid h1 k #i. ServerAccepted(c,s,sid,h1,k) @i ==> (Ex #j. ClientAccepted(c,s,sid,h1,k) @j & #j < #i) | (Ex #r. RevealClient(c) @r & #r < #i)"
+lemma client_key_secrecy:
+  "All c s sid h1 k #i. ClientAccepted(c,s,sid,h1,k) @i & not (Ex #r. RevealServer(s) @r) ==> not (Ex #j. K(k) @j)"
+lemma server_key_secrecy:
+  "All c s sid h1 k #i. ServerAccepted(c,s,sid,h1,k) @i & not (Ex #r. RevealClient(c) @r) & not (Ex #r. RevealServer(s) @r) ==> not (Ex #j. K(k) @j)"
+end

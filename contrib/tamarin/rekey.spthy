@@ -1,0 +1,210 @@
+// PQPN v1 in-band rekey, symbolic abstraction of session.rs and transport.
+// Bootstrap assumes an already authenticated, shared suite, session ID and epoch-0
+// material; this theory is not composed with handshake.spthy. Ideal AEAD
+// authenticity (modeled as a one-way authenticated envelope aead(msg, key) with
+// public KEM public keys/ciphertexts), KEM and KDF are assumed, not verified or
+// related to concrete encodings.
+// Either endpoint may initiate. Init and ack use opposite directional keys of
+// the old epoch; the responder rotates when emitting the ack, independently of
+// delivery, and the initiator rotates only after accepting it. KDF input includes
+// the previous rekey secret, fresh KEM secret, suite, session ID and next epoch.
+// Linear ClientState/ServerState thread facts permit arbitrary repetitions and
+// simultaneous initiation; a pending endpoint cannot respond, as in the typestate
+// API. The synchronous transport rekey loop discards non-ack frames, so
+// simultaneous initiation may stall; this model does not assert liveness or model
+// that loop's exact I/O.
+// Current-epoch messages only: previous receive keys, counters, replay windows,
+// retransmission, malformed encodings, counter/epoch overflow, packet data,
+// close, failures, shards and outer TLS are omitted. No replay-resistance or
+// implementation-correspondence claim follows. Epoch successors are unbounded.
+// Reveal exposes current/installed traffic keys and rekey secret, but not
+// pending KEM private keys or endpoint memory. Secrecy excludes all session
+// reveals, including later ones; no forward/post-compromise secrecy is claimed.
+theory pqpn_rekey
+begin
+functions: aead/2, kem_pk/1, kem_ct/2, kem_dec/2, epoch/1, derive/5, c2s/1, s2c/1, secret/1
+equations: kem_dec(kem_ct(kem_pk(sk), r), sk) = r
+
+tactic: secrecy_tactic
+presort: s
+prio:
+  regex "last\("
+  regex "Installed\("
+prio:
+  regex "!KU\( (secret|c2s|s2c)\(derive\("
+  regex "!KU\( (secret|c2s|s2c)\(~"
+  regex "!KU\( derive\("
+prio:
+  regex "!Material\("
+prio:
+  regex "!KU\( (secret|c2s|s2c)\("
+deprio:
+  regex "!KU\( aead\("
+  regex "ClientState\("
+  regex "ServerState\("
+  regex "!Session\("
+  regex "splitEqs"
+
+tactic: auth_tactic
+presort: s
+prio:
+  regex "Responded\("
+  regex "Completed\("
+prio:
+  regex "!KU\( aead\("
+prio:
+  regex "!Material\("
+  regex "!KU\( c2s\("
+  regex "!KU\( s2c\("
+deprio:
+  regex "ClientState\("
+  regex "ServerState\("
+  regex "!Session\("
+  regex "splitEqs"
+
+tactic: epoch_tactic
+presort: s
+prio:
+  regex "last\("
+prio:
+  regex "(Client|Server)Epoch\(.*#j"
+prio:
+  regex "(Client|Server)State\(.*#j"
+prio:
+  regex "(Client|Server)Epoch\("
+deprio:
+  regex "!KU\("
+  regex "!Material\("
+  regex "!Session\("
+
+tactic: agreement_tactic
+presort: s
+prio:
+  regex "Completed\("
+  regex "Started\("
+prio:
+  regex "!KU\( aead\(<'ack'"
+prio:
+  regex "ClientState\(.*#i"
+  regex "ServerState\(.*#i"
+prio:
+  regex "!Session\("
+  regex "!Material\("
+  regex "!KU\( c2s\("
+  regex "!KU\( s2c\("
+deprio:
+  regex "ClientState\("
+  regex "ServerState\("
+  regex "!KU\( aead\(<'init'"
+  regex "splitEqs"
+
+tactic: witness_tactic
+presort: s
+prio:
+  regex "Completed\("
+  regex "ClientState\("
+  regex "ServerState\("
+prio:
+  regex "!KU\( aead\("
+deprio:
+  regex "!Material\("
+  regex "Reveal"
+
+rule Bootstrap:
+  [ Fr(~sid), Fr(~material), Fr(~suite), Fr(~cid), Fr(~tid) ]
+  --[ Boot(~sid), Installed(~sid, ~material),
+      ClientEpoch(~cid, ~sid, 'zero'), ServerEpoch(~tid, ~sid, 'zero') ]->
+  [ ClientState(~cid, ~sid, ~suite, 'zero', ~material, 'ready'),
+    ServerState(~tid, ~sid, ~suite, 'zero', ~material, 'ready'),
+    !Session(~sid, ~suite, ~cid, ~tid),
+    !Material(~sid, ~material),
+    Out(<~sid, ~suite>) ]
+
+// The sender's role selects its traffic key, independently of the rekey role.
+rule ClientStart:
+  [ ClientState(cid, sid, suite, e, m, 'ready'), Fr(~sk) ]
+  --[ Started('client', 'server', sid, e, kem_pk(~sk)) ]->
+  [ ClientState(cid, sid, suite, e, m, <'pending', ~sk>),
+    Out(<aead(<'init', sid, e, kem_pk(~sk)>, c2s(m)), kem_pk(~sk)>) ]
+rule ServerStart:
+  [ ServerState(tid, sid, suite, e, m, 'ready'), Fr(~sk) ]
+  --[ Started('server', 'client', sid, e, kem_pk(~sk)) ]->
+  [ ServerState(tid, sid, suite, e, m, <'pending', ~sk>),
+    Out(<aead(<'init', sid, e, kem_pk(~sk)>, s2c(m)), kem_pk(~sk)>) ]
+
+rule ServerRespond:
+  let next = derive(secret(m), ~ss, suite, sid, epoch(e)) in
+  [ ServerState(tid, sid, suite, e, m, 'ready'), !Session(sid, suite, cid, tid), !Material(sid, m),
+    In(<aead(<'init', sid, e, epk>, c2s(m)), epk>), Fr(~ss) ]
+  --[ Responded('client', 'server', sid, e, epk, next), Installed(sid, next),
+      ServerEpoch(tid, sid, epoch(e)) ]->
+  [ ServerState(tid, sid, suite, epoch(e), next, 'ready'),
+    !Material(sid, next),
+    Out(<aead(<'ack', sid, e, kem_ct(epk, ~ss)>, s2c(m)), kem_ct(epk, ~ss)>) ]
+rule ClientRespond:
+  let next = derive(secret(m), ~ss, suite, sid, epoch(e)) in
+  [ ClientState(cid, sid, suite, e, m, 'ready'), !Session(sid, suite, cid, tid), !Material(sid, m),
+    In(<aead(<'init', sid, e, epk>, s2c(m)), epk>), Fr(~ss) ]
+  --[ Responded('server', 'client', sid, e, epk, next), Installed(sid, next),
+      ClientEpoch(cid, sid, epoch(e)) ]->
+  [ ClientState(cid, sid, suite, epoch(e), next, 'ready'),
+    !Material(sid, next),
+    Out(<aead(<'ack', sid, e, kem_ct(epk, ~ss)>, c2s(m)), kem_ct(epk, ~ss)>) ]
+
+rule ClientComplete:
+  let next = derive(secret(m), kem_dec(ct, sk), suite, sid, epoch(e)) in
+  [ ClientState(cid, sid, suite, e, m, <'pending', sk>), !Session(sid, suite, cid, tid), !Material(sid, m),
+    In(<aead(<'ack', sid, e, ct>, s2c(m)), ct>) ]
+  --[ Completed('client', 'server', sid, e, kem_pk(sk), next), Installed(sid, next),
+      ClientEpoch(cid, sid, epoch(e)) ]->
+  [ ClientState(cid, sid, suite, epoch(e), next, 'ready'),
+    !Material(sid, next) ]
+rule ServerComplete:
+  let next = derive(secret(m), kem_dec(ct, sk), suite, sid, epoch(e)) in
+  [ ServerState(tid, sid, suite, e, m, <'pending', sk>), !Session(sid, suite, cid, tid), !Material(sid, m),
+    In(<aead(<'ack', sid, e, ct>, c2s(m)), ct>) ]
+  --[ Completed('server', 'client', sid, e, kem_pk(sk), next), Installed(sid, next),
+      ServerEpoch(tid, sid, epoch(e)) ]->
+  [ ServerState(tid, sid, suite, epoch(e), next, 'ready'),
+    !Material(sid, next) ]
+
+rule RevealMaterial:
+  [ !Material(sid, m) ]
+  --[ Reveal(sid) ]->
+  [ Out(<c2s(m), s2c(m), secret(m)>) ]
+
+lemma secret_secrecy [reuse, use_induction, heuristic={secrecy_tactic}]:
+  "All sid m #i #k. Installed(sid, m) @i & KU(secret(m)) @k ==> Ex #r. Reveal(sid) @r & #r < #k"
+lemma c2s_secrecy [reuse, heuristic={secrecy_tactic}]:
+  "All sid m #i #k. Installed(sid, m) @i & KU(c2s(m)) @k ==> Ex #r. Reveal(sid) @r & #r < #k"
+lemma s2c_secrecy [reuse, heuristic={secrecy_tactic}]:
+  "All sid m #i #k. Installed(sid, m) @i & KU(s2c(m)) @k ==> Ex #r. Reveal(sid) @r & #r < #k"
+
+lemma client_epoch_strict [reuse, use_induction, heuristic={epoch_tactic}]:
+  "All cid sid e1 e2 #i #j. ClientEpoch(cid, sid, e1) @i & ClientEpoch(cid, sid, e2) @j & #i < #j ==> e1 << e2"
+lemma server_epoch_strict [reuse, use_induction, heuristic={epoch_tactic}]:
+  "All tid sid e1 e2 #i #j. ServerEpoch(tid, sid, e1) @i & ServerEpoch(tid, sid, e2) @j & #i < #j ==> e1 << e2"
+lemma started_unique_per_epoch [reuse, heuristic={epoch_tactic}]:
+  "All a b sid e pk1 pk2 #i #j. Started(a, b, sid, e, pk1) @i & Started(a, b, sid, e, pk2) @j ==> #i = #j & pk1 = pk2"
+
+lemma responder_reachable: exists-trace
+  "Ex sid pk m #i. Responded('client','server',sid,'zero',pk,m) @i & not (Ex #r. Reveal(sid) @r)"
+lemma completion_reachable: exists-trace
+  "Ex sid pk m #i. Completed('client','server',sid,'zero',pk,m) @i & not (Ex #r. Reveal(sid) @r)"
+lemma honest_client_rekey: exists-trace
+  "Ex sid pk m #i #j #k. Started('client','server',sid,'zero',pk) @i & Responded('client','server',sid,'zero',pk,m) @j & Completed('client','server',sid,'zero',pk,m) @k & #i < #j & #j < #k & not (Ex #r. Reveal(sid) @r)"
+lemma honest_server_rekey: exists-trace
+  "Ex sid pk m #i #j #k. Started('server','client',sid,'zero',pk) @i & Responded('server','client',sid,'zero',pk,m) @j & Completed('server','client',sid,'zero',pk,m) @k & #i < #j & #j < #k & not (Ex #r. Reveal(sid) @r)"
+lemma repeated_rekey [heuristic={witness_tactic}]: exists-trace
+  "Ex sid pk1 pk2 m1 m2 #i #j. Completed('client','server',sid,'zero',pk1,m1) @i & Completed('server','client',sid,epoch('zero'),pk2,m2) @j & #i < #j & not (Ex #r. Reveal(sid) @r)"
+lemma simultaneous_initiation: exists-trace
+  "Ex sid e pk1 pk2 #i #j. Started('client','server',sid,e,pk1) @i & Started('server','client',sid,e,pk2) @j & #i < #j & not (Ex #r. Reveal(sid) @r)"
+lemma responder_authentication [reuse, heuristic={auth_tactic}]:
+  "All a b sid e pk m #i. Responded(a,b,sid,e,pk,m) @i ==> (Ex #j. Started(a,b,sid,e,pk) @j & #j < #i) | (Ex #r. Reveal(sid) @r & #r < #i)"
+lemma initiator_agreement [heuristic={agreement_tactic}]:
+  "All a b sid e pk m #i. Completed(a,b,sid,e,pk,m) @i ==> (Ex #j. Responded(a,b,sid,e,pk,m) @j & #j < #i) | (Ex #r. Reveal(sid) @r & #r < #i)"
+lemma next_material_secrecy:
+  "All a b sid e pk m #i. Completed(a,b,sid,e,pk,m) @i & not (Ex #r. Reveal(sid) @r) ==> not (Ex #j. K(secret(m)) @j)"
+lemma reveal_control: exists-trace
+  "Ex sid pk m #i #j #k. Completed('client','server',sid,'zero',pk,m) @i & Reveal(sid) @j & K(secret(m)) @k & #i < #j"
+end
