@@ -3,50 +3,66 @@
 PQPN meets browsers at two layers:
 
 - **Self-contained browser extension** (`browser/`) — connects directly to a
-  PQPN Gateway over **HTTPS/2 (`CONNECT`)** using a bearer token, with no local
-  `pqpn connect` process required. See `browser/README.md`.
+  PQPN Gateway with no local `pqpn connect` process required, combining an
+  authenticated **HTTPS/2 (`CONNECT`)** proxy for web traffic with an
+  in-browser **`pqpn/v1` WebSocket client** (`/pqpn/v1/ws`) for
+  extension-native admin and infrastructure apps. See
+  [browser/README.md](../../../browser/README.md).
 - **`pqpn-browser` crate** (`crates/pqpn-browser`) — a protected-context TCP
   stream adapter for embedding PQPN into a Chromium-based browser engine. It
   verifies the destination address space and drives a fail-closed stream
   lifecycle before any data flows.
 
-This page documents both layers: the self-contained extension and how it pairs
-with the gateway's `CONNECT` proxy, and the adapter crate and how it maps onto
-Chromium's network stack (`ConnectJobFactory` and `HttpStreamPool`).
+This page documents both layers: the self-contained extension and its
+extension-native apps, and the `pqpn-browser` adapter crate.
 
 ## Browser extension
 
-The extension (`browser/`) is a self-contained browser client for PQPN. It
-points the browser's proxy API directly at a PQPN Gateway's authenticated
-**HTTPS/2 `CONNECT`** endpoint (`BrowserProxyConfig` in
-`crates/pqpn-transport/src/browser_proxy.rs`), while modern Chrome and Firefox
-negotiate post-quantum **TLS 1.3 (`X25519MLKEM768`)** with the OpenSSL-backed
-gateway.
+The extension (`browser/`) runs in Chrome MV3 and Firefox without any native
+messaging helper or local daemon. Modern Chrome and Firefox negotiate
+post-quantum **TLS 1.3 (`X25519MLKEM768`)** with OpenSSL 3.5+/4.0 gateways out
+of the box, while extension-native apps that need raw TCP streams or
+gateway-level administration run full **post-quantum `pqpn/v1` (ML-KEM-768 +
+ML-DSA-65 + AES-256-GCM)** inside an RFC 8441 WebSocket-over-HTTP/2 carrier.
 
-### Architecture
+### Two-plane architecture
 
 ```mermaid
 flowchart LR
     subgraph Browser["Browser (Chrome MV3 / Firefox)"]
-        Popup["Popup<br/>connect · disconnect · status"]
-        Options["Options<br/>gateway profiles"]
+        Popup["Popup &amp; Options<br/>profiles · container sessions"]
         SW["Background worker<br/>background.js"]
-        DNR["declarativeNetRequest<br/>HTTPS-only upgrade"]
-        Store[("storage.local<br/>profiles + tokens")]
+        DNR["declarativeNetRequest<br/>HTTPS-only + FreeIPA Referer"]
+        IPA["FreeIPA Console<br/>ipa/"]
+        Apps["Native TCP/RPC Apps<br/>ldap/ · ssh/ · mgmt/"]
+        PQ["pqpn-proto.js + pqpn-ws.js<br/>webpqc ML-KEM/ML-DSA + AES-GCM"]
+        Store[("storage.local<br/>profiles · tokens · ML-DSA keys")]
     end
     Popup -->|"runtime.sendMessage"| SW
-    Options -->|"store.js"| Store
-    SW -->|"proxy.settings / proxy.onRequest"| ProxyAPI["Browser proxy API"]
-    SW -->|"onAuthRequired / proxyAuthorizationHeader"| ProxyAPI
+    Store --> SW
+    SW -->|"proxy.settings / proxy.onRequest"| ProxyAPI["Browser Proxy API"]
     SW -->|"updateDynamicRules"| DNR
+    IPA -->|"fetch /ipa/session/*"| ProxyAPI
+    Apps -->|"TcpOpen streams"| PQ
     SW -->|"GET /pqpn/v1/proxy/status"| GW["PQPN Gateway<br/>(TLS 1.3 X25519MLKEM768 + H2)"]
     ProxyAPI -->|"HTTPS/2 CONNECT"| GW
-    GW -->|"DestinationAcl"| Net["Destinations"]
+    PQ -->|"RFC 8441 CONNECT /pqpn/v1/ws"| GW
+    GW -->|"DestinationAcl"| Net["Web &amp; FreeIPA HTTPS"]
+    GW -->|"TcpOpen egress / @pqpn-mgmt"| Int["LDAP · SSH · @pqpn-mgmt"]
 ```
+
+- **Proxy plane (HTTPS/2 `CONNECT`):** Browser tabs and the FreeIPA Console
+  route HTTP/HTTPS traffic through `BrowserProxyConfig` on the gateway.
+- **In-browser `pqpn/v1` WebSocket plane (`/pqpn/v1/ws`):** Extension-native
+  apps that require raw TCP sockets (`ldap/`, `ssh/`) or authenticated
+  in-band gateway RPCs (`mgmt/`) establish a full `pqpn/v1` session using
+  `webpqc` (`lib/pqc.bundle.js`) over an RFC 8441 Extended `CONNECT`
+  (`:protocol = websocket`) stream.
 
 ### Gateway configuration and CDN protection
 
-Generate a bearer token and its `sha256:` digest with:
+Generate a bearer token and its `sha256:` digest for the HTTPS/2 `CONNECT`
+proxy:
 
 ```sh
 pqpn browser-token
@@ -60,6 +76,21 @@ browser_proxy_tokens = ["sha256:<digest>"]
 # Or a file reloaded on SIGHUP / mtime change:
 # browser_proxy_tokens_file = "/etc/pqpn/browser-tokens"
 ```
+
+If you use the extension-native **LDAP**, **SSH**, or **Gateway Management**
+apps (`/pqpn/v1/ws`), the extension generates an **ML-DSA-65 identity** per
+profile (displayed in **Options** and in the **Gateway Management** header
+bar). Authorize that `PeerId` on the gateway:
+
+- Add it to `authorized_peers` (or `allow_peers`) so `/pqpn/v1/ws` admits the
+  `pqpn/v1` handshake.
+- Add it to `observer_peers` or `admin_peers` if the profile should access
+  `@pqpn-mgmt` (see [Gateway API and management](../reference/gateway-api.md)).
+- If LDAP or SSH targets internal/private RFC 1918 addresses, add those
+  destinations to `allow_cidrs` in `server.toml` so `DestinationAcl` permits
+  them.
+
+Additional transport hardening:
 
 - **Browser-trusted TLS certificate:** The gateway must use a TLS certificate
   trusted by the browser (WebPKI or enterprise CA).
@@ -76,7 +107,7 @@ browser_proxy_tokens = ["sha256:<digest>"]
 - **HTTPS-only enforcement:** When enabled per profile, `declarativeNetRequest`
   upgrades `http://` requests to `https://` before they leave the browser.
 
-### Connect flow
+### Connect flow, lifecycle, and container tabs
 
 ```mermaid
 sequenceDiagram
@@ -103,8 +134,6 @@ sequenceDiagram
 Disconnect clears the session, removes the `declarativeNetRequest` rule, and
 clears the proxy setting.
 
-### Lifecycle
-
 ```mermaid
 stateDiagram-v2
     [*] --> Disconnected
@@ -124,60 +153,141 @@ stateDiagram-v2
 | `connected` | Gateway reachable and token accepted; polling every second. |
 | `failed` | Probe, auth, cert-pin, or proxy-setting error; retries with `min(2^attempt, 30)` s backoff, reset on success. |
 
-The session is persisted before the proxy is applied, so a service-worker
-restart (MV3 workers can be killed while idle) rebuilds state from storage and
-resumes polling if a connection was wanted. On Firefox, connection state and
-proxy routing are keyed by `cookieStoreId` (`pqpn-sessions`), allowing
-different container tabs to connect to different gateway profiles
-simultaneously and opening native app tabs in the active container.
+The session is persisted in `storage.local` before the proxy is applied, so a
+service-worker restart rebuilds state from storage and resumes polling if a
+connection was wanted.
 
-### Files
+**Per-container profiles (Firefox):** On Firefox, connection state,
+`proxy.onRequest` routing, and active `pqpn/v1` identities are keyed by
+`cookieStoreId` (`pqpn-sessions`). Different container tabs can connect to
+different gateway profiles simultaneously (for example, a normal user profile in
+one container and an `admin_peers` profile in another), and launching any
+extension-native app from the popup opens its tab inside the active container.
 
-| File | Role |
+## Extension-native apps
+
+Extension-native apps run inside extension-owned pages linked from the popup
+header (`FreeIPA`, `LDAP`, `SSH`, `Gateway`). They require no external binaries
+or native messaging hosts.
+
+### Building with optional apps (`--apps`)
+
+Native apps are modular at staging time via `browser/build.sh` (or `--apps` on
+`browser/run-firefox.sh` and `browser/demo.sh`):
+
+```sh
+# Full build with all four native apps (default)
+./browser/build.sh --target firefox --apps all
+
+# Core VPN proxy only (omits ipa/, ldap/, ssh/, mgmt/, pqc.bundle.js, xterm.bundle.js)
+./browser/build.sh --target firefox --apps none
+./browser/build.sh --target chrome --apps none
+
+# Select a subset (e.g. FreeIPA console + LDAP browser only)
+./browser/run-firefox.sh --apps ipa,ldap
+```
+
+`build.sh` generates `lib/features.js` so disabled apps are hidden from the UI
+and their assets (including the `webpqc` and `xterm.js` bundles when neither
+`ldap`, `ssh`, nor `mgmt` is selected) are omitted from the staged package.
+
+### FreeIPA Management Console (`ipa/`, `lib/freeipa.js`)
+
+An extension-owned FreeIPA administration UI communicating with FreeIPA's
+HTTPS JSON-RPC API (`/ipa/session/login_password`, `/ipa/session/json`) over
+the gateway's `CONNECT` proxy:
+
+- **Automatic CSRF handling:** `background.js` installs a scoped
+  `declarativeNetRequest` `Referer` rule for the configured FreeIPA origin so
+  FreeIPA's `/ipa/session/*` referrer checks pass from extension pages.
+- **Built-in views:** Cluster overview (`ping`, `server_find`,
+  `topologysegment_find`, `ca_find`), user lifecycle
+  (`user_find`, `user_add`, `user_enable`, `user_disable`), host enrollment
+  (`host_find`, `host_add` with random OTP, `host_del`), groups, HBAC rules,
+  DNS zones, and a raw JSON-RPC console.
+
+### FreeIPA LDAPv3 Directory Browser (`ldap/`, `lib/ldap.js`)
+
+A pure-JavaScript ASN.1 BER + LDAPv3 client that opens a TCP stream to port
+`389` via `pqpn/v1` `TcpOpen` over `/pqpn/v1/ws` — giving direct directory
+access encrypted end-to-end inside the PQPN tunnel without exposing LDAP to the
+public network:
+
+- **Bind modes:** Anonymous bind or simple DN + password bind.
+- **Search & inspection:** Configurable Base DN, scope (`base`, `one`, `sub`),
+  LDAP filter, requested attributes, size limit, and expandable entry cards.
+
+### In-Browser SSH Terminal (`ssh/`, `lib/ssh-client.js`)
+
+A full-screen `xterm.js` terminal backed by a pure-JavaScript WebCrypto SSH2
+client (`SSH-2.0-PQPN_Browser_0.2`) running over a `pqpn/v1` `TcpOpen` stream:
+
+- **Post-quantum key exchange:** Prefers **`mlkem768x25519-sha256`** (via
+  `webpqc` + WebCrypto X25519), falling back to `curve25519-sha256` /
+  `curve25519-sha256@libssh.org`.
+- **Host key & cipher:** `ssh-ed25519` host key verification (TOFU/known-hosts
+  in `storage.local`) and `aes256-gcm@openssh.com` transport encryption.
+- **Authentication:** `publickey` (OpenSSH Ed25519 private keys pasted or
+  loaded in the UI) as well as `password` and `keyboard-interactive`, with
+  interactive PTY and window-resize (`window-change`) support.
+
+### Gateway Management & Observability Console (`mgmt/`, `lib/mgmt.js`)
+
+An in-browser administration console speaking `pqpn-mgmt/v1` NDJSON-RPC over a
+virtual `TcpOpen` stream to `@pqpn-mgmt` (port `0`) inside `/pqpn/v1/ws`:
+
+- **Identity & role display:** Shows the profile's ML-DSA-65 `PeerId` as a
+  click-to-copy chip (ready to paste into `observer_peers` or `admin_peers` in
+  `server.toml`) and a live role badge (`Observer` vs `Admin`).
+- **Four views:**
+  - **Overview:** Gateway `PeerId`, version, uptime, MTU, IPv4/IPv6 subnets,
+    pushed routes, DNS servers, and enabled optional endpoints.
+  - **Sessions:** Active authenticated sessions with IP assignments, epoch,
+    duration, and one-click `sessions.kick` (admin only).
+  - **Peers:** Allowlist mode (`allow_any` / `static` / `dynamic`), peer list,
+    per-peer routes, and live `peers.add` / `peers.remove` in `dynamic` mode
+    (admin only).
+  - **Tokens:** Registered browser-proxy SHA-256 token digests with one-click
+    `browser_tokens.create` (revealing the raw token once) and
+    `browser_tokens.revoke` (admin only).
+
+See [Gateway API and management](../reference/gateway-api.md) for the underlying
+`pqpn-mgmt/v1` wire protocol and `pqpn manage` CLI equivalents.
+
+## Quick interactive demo (`browser/demo.sh`)
+
+To spin up a local demo gateway (with generated keys, Demo CA, self-signed TLS
+cert, bearer token, and both a normal user profile and an `--admin-peer`
+profile) and launch Firefox:
+
+```sh
+./browser/demo.sh --firefox --allow-loopback --admin
+```
+
+Use `--observer` instead of `--admin` to test read-only observability, or pass
+`--apps ipa,ldap` to stage a subset of native apps. The script also writes
+`/tmp/pqpn-browser-demo/admin.toml` for CLI testing (`pqpn manage -c
+/tmp/pqpn-browser-demo/admin.toml info`).
+
+## Files
+
+| File / Directory | Role |
 | --- | --- |
 | `manifest.json` | Chrome MV3 base (`proxy`, `webRequestAuthProvider`, `declarativeNetRequest`) |
-| `manifest.firefox.json` | Firefox overlay (gecko id, `background.scripts`, Firefox permissions) |
-| `background.js` | Proxy config, auth handler, cert check, DNR HTTPS-only, status poll |
+| `manifest.firefox.json` | Firefox overlay (gecko id, `background.scripts`, container permissions) |
+| `background.js` | Per-container proxy config, auth handler, cert check, DNR rules, status poll |
 | `lib/features.js` | Feature flags for optional native apps (generated by `build.sh --apps`) |
-| `lib/store.js` | Local-only profile storage (`storage.local`) |
-| `lib/pqpn-proto.js` | JS `pqpn/v1` handshake, AEAD framing, and rekey using `webpqc` |
-| `lib/pqpn-ws.js` | WebSocket carrier (`/pqpn/v1/ws`) and virtual `TcpOpen` stream muxer |
-| `lib/freeipa.js` | FreeIPA JSON-RPC client (`/ipa/session/*`) (optional: `ipa`) |
-| `lib/ldap.js` | Pure-JS ASN.1 BER + LDAPv3 client over `pqpn/v1` `TcpOpen` (optional: `ldap`) |
-| `lib/ssh-client.js` | Pure-JS WebCrypto SSH2 client (`mlkem768x25519-sha256`, `curve25519-sha256`, `publickey`, `aes256-gcm@openssh.com`) (optional: `ssh`) |
-| `lib/mgmt.js` | NDJSON `pqpn-mgmt/v1` RPC client for `@pqpn-mgmt` (optional: `mgmt`) |
-| `ipa/` | Extension-native FreeIPA Management Console (optional: `ipa`) |
-| `ldap/` | Extension-native FreeIPA LDAPv3 Directory Browser (optional: `ldap`) |
-| `ssh/` | Extension-native `xterm.js` SSH Terminal (optional: `ssh`) |
-| `mgmt/` | Extension-native Gateway Management & Observability console (optional: `mgmt`) |
-| `popup/` | Connect/disconnect/status UI |
-| `options/` | Gateway profile editor |
-| `build.sh` | Stage Firefox or Chrome build with `--apps all\|none\|ipa,ldap,ssh,mgmt` |
-| `demo.sh` | Spin up a local demo gateway with Demo CA, admin/normal profiles, and Firefox launcher |
-
-### Extension-native FreeIPA console & RFC 8441 WebSocket carrier
-
-- **FreeIPA Management Console (`browser/ipa/`):** An extension-owned tab
-  providing cluster overview (`ping`, `server_find`, `topologysegment_find`,
-  `ca_find`), user lifecycle (`user_find`/`user_add`/`user_enable`/`user_disable`),
-  host enrollment (`host_find`/`host_add` with random OTP/`host_del`),
-  groups/HBAC/DNS views, and a raw JSON-RPC console. `background.js` installs a
-  scoped `declarativeNetRequest` `Referer` rule for the configured FreeIPA
-  origin so `/ipa/session/*` CSRF checks pass cleanly.
-- **RFC 8441 WebSocket carrier (`WS_TUNNEL_PATH = "/pqpn/v1/ws"`):** Alongside
-  `POST /pqpn/v1/tunnel`, `Gateway` also accepts RFC 8441 Extended `CONNECT`
-  (`:protocol = websocket`) on `/pqpn/v1/ws` and runs the same `pqpn/v1`
-  handshake and multiplexed frames inside RFC 6455 binary frames.
-- **Gateway Management Protocol (`pqpn-mgmt/v1` over `@pqpn-mgmt`):**
-  Authenticated `pqpn/v1` peers can open a `TcpOpen` stream to the reserved
-  target `@pqpn-mgmt` (port `0`) to exchange newline-delimited JSON RPC frames.
-  Access is gated by the client's ML-DSA-65 `PeerId`: `observer_peers` (or
-  `--observer-peer` / `--allow-any-observer`) grants read-only observability
-  (`gateway.info`, `sessions.list`, `peers.list`, `router.status`,
-  `browser_tokens.list`), while `admin_peers` (or `--admin-peer` /
-  `--allow-any-admin`) grants both observability and live mutations
-  (`sessions.kick`, `peers.add`, `peers.remove`, `browser_tokens.create`,
-  `browser_tokens.revoke`).
+| `lib/store.js` | Local-only profile, token, and ML-DSA key storage (`storage.local`) |
+| `lib/pqc-entry.js`, `lib/pqc.bundle.js` | Bundled `webpqc` ML-KEM-768/1024 and ML-DSA-65/87 primitives |
+| `lib/pqpn-proto.js` | JS `pqpn/v1` handshake, AES-256-GCM framing, and rekey using `webpqc` |
+| `lib/pqpn-ws.js` | RFC 8441 WebSocket carrier (`/pqpn/v1/ws`) and virtual `TcpOpen` stream muxer |
+| `lib/freeipa.js`, `ipa/` | Extension-native FreeIPA Management Console (optional: `ipa`) |
+| `lib/ldap.js`, `ldap/` | Extension-native ASN.1 BER + LDAPv3 Directory Browser (optional: `ldap`) |
+| `lib/ssh-client.js`, `lib/xterm.bundle.js`, `ssh/` | Extension-native PQ SSH2 + `xterm.js` Terminal (optional: `ssh`) |
+| `lib/mgmt.js`, `mgmt/` | Extension-native `@pqpn-mgmt` Gateway Management Console (optional: `mgmt`) |
+| `popup/`, `options/`, `ui.css` | Connect/disconnect/status popup, app launcher, and gateway profile editor |
+| `build.sh`, `run-firefox.sh` | Extension staging and Firefox `web-ext` launcher |
+| `demo.sh` | Local demo gateway + Demo CA + normal/admin profile generator |
 
 ## The `pqpn-browser` adapter
 
