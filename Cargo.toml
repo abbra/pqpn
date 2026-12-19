@@ -66,6 +66,10 @@ ring = { path = "shims/ring" }
 
 # Size- and battery-oriented build of the Android library
 # (contrib/ci/android-build.sh).
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
 [profile.android]
 inherits = "release"
 opt-level = "z"
