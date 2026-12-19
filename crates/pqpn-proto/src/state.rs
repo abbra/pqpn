@@ -14,6 +14,8 @@
 //!   `Session<R, Closed>`, wiping all key material.
 
 use std::fmt;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
 
 use pqpn_crypto::{
     CipherSuite, IdentityPublicKey, KemKeyPair, PeerId, ReplayWindow, SecretBuf, TrafficKey,
@@ -106,12 +108,12 @@ pub struct ActiveKeys {
     pub(crate) epoch: u32,
     pub(crate) send_key: TrafficKey,
     pub(crate) recv_key: TrafficKey,
-    pub(crate) send_counter: u64,
-    pub(crate) recv_window: ReplayWindow,
+    pub(crate) send_counter: AtomicU64,
+    pub(crate) recv_window: Mutex<ReplayWindow>,
     pub(crate) rekey_secret: SecretBuf,
     /// Previous epoch receive key kept briefly so in-flight frames during
     /// epoch rotation are decrypted cleanly without drops.
-    pub(crate) prev_recv: Option<(u32, TrafficKey, ReplayWindow)>,
+    pub(crate) prev_recv: Option<(u32, TrafficKey, Mutex<ReplayWindow>)>,
 }
 
 impl fmt::Debug for ActiveKeys {
