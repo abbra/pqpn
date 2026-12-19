@@ -1,0 +1,181 @@
+// PQPN v1 WebSocket client over RFC 8441 (/pqpn/v1/ws).
+// Drives the post-quantum handshake and multiplexes TcpOpen/TcpData/TcpClose streams.
+
+import { FRAME_KIND, SUITE_768, startClientHandshake } from "./pqpn-proto.js";
+
+const ENC = new TextEncoder();
+
+export class PqpnWsClient {
+  constructor({ host, port, identity, serverPeerId, suite = SUITE_768, keepaliveIntervalMs = 25_000 }) {
+    this.host = host;
+    this.port = port;
+    this.identity = identity;
+    this.serverPeerId = serverPeerId;
+    this.suite = suite;
+    this.keepaliveIntervalMs = keepaliveIntervalMs;
+    this.keepaliveTimer = null;
+    this.ws = null;
+    this.session = null;
+    this.gatewayPeerId = null;
+    this.nextStreamId = 1;
+    this.streams = new Map();
+  }
+
+  _stopKeepalive() {
+    if (this.keepaliveTimer !== null) {
+      clearInterval(this.keepaliveTimer);
+      this.keepaliveTimer = null;
+    }
+  }
+
+  _startKeepalive() {
+    this._stopKeepalive();
+    if (!(this.keepaliveIntervalMs > 0)) return;
+    this.keepaliveTimer = setInterval(() => {
+      if (!this.session || this.ws?.readyState !== WebSocket.OPEN) {
+        this._stopKeepalive();
+        return;
+      }
+      this.session
+        .sealFrame(FRAME_KIND.Keepalive, 0, new Uint8Array(0))
+        .then((wire) => {
+          if (this.ws?.readyState === WebSocket.OPEN) {
+            this.ws.send(wire);
+          }
+        })
+        .catch(() => {
+          this._stopKeepalive();
+        });
+    }, this.keepaliveIntervalMs);
+  }
+
+  async connect(timeoutMs = 10000) {
+    const urlHost = this.host.includes(":") && !this.host.startsWith("[") ? `[${this.host}]` : this.host;
+    const url = `wss://${urlHost}:${this.port}/pqpn/v1/ws`;
+    const handshake = await startClientHandshake(this.suite, this.identity, this.serverPeerId);
+
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(url);
+      ws.binaryType = "arraybuffer";
+      this.ws = ws;
+      let phase = "server_hello";
+      const timer = setTimeout(() => {
+        ws.close();
+        reject(new Error("PQPN WebSocket handshake timed out"));
+      }, timeoutMs);
+
+      ws.onopen = () => {
+        ws.send(handshake.clientHelloBytes);
+      };
+
+      ws.onerror = () => {
+        clearTimeout(timer);
+        this._stopKeepalive();
+        reject(new Error("PQPN WebSocket connection failed"));
+      };
+
+      ws.onclose = () => {
+        clearTimeout(timer);
+        this._stopKeepalive();
+        for (const s of this.streams.values()) s.onClose?.();
+        this.streams.clear();
+        if (phase !== "established") {
+          reject(new Error("PQPN WebSocket closed before session established"));
+        }
+      };
+
+      ws.onmessage = async (event) => {
+        const bytes = new Uint8Array(event.data);
+        try {
+          if (phase === "server_hello") {
+            const done = await handshake.finishHandshake(bytes);
+            this.session = done.session;
+            this.gatewayPeerId = done.gatewayPeerId;
+            ws.send(done.clientFinishBytes);
+            phase = "established";
+            clearTimeout(timer);
+            this._startKeepalive();
+            resolve({ gatewayPeerId: this.gatewayPeerId });
+            return;
+          }
+          const frame = await this.session.openFrame(bytes);
+          if (frame.kind === FRAME_KIND.Keepalive) {
+            // Incoming keepalive (gateway probe or pong) is a no-op; never echo
+            // it back, because the gateway echoes client probes and echoing
+            // both ways creates an infinite Keepalive storm.
+          } else if (frame.kind === FRAME_KIND.TcpData) {
+            this.streams.get(frame.streamId)?.onData?.(frame.payload);
+          } else if (frame.kind === FRAME_KIND.TcpClose) {
+            const s = this.streams.get(frame.streamId);
+            this.streams.delete(frame.streamId);
+            s?.onClose?.();
+          }
+        } catch (err) {
+          clearTimeout(timer);
+          this._stopKeepalive();
+          ws.close();
+          if (phase !== "established") reject(err);
+        }
+      };
+    });
+  }
+
+  async openTcpStream(targetHost, targetPort) {
+    if (!this.session || this.ws?.readyState !== WebSocket.OPEN) {
+      throw new Error("PQPN WebSocket session is not established");
+    }
+    const streamId = this.nextStreamId++;
+    const target = `${targetHost}:${targetPort}`;
+    const entry = { onData: null, onClose: null };
+    this.streams.set(streamId, entry);
+    const wire = await this.session.sealFrame(FRAME_KIND.TcpOpen, streamId, ENC.encode(target));
+    this.ws.send(wire);
+
+    return {
+      streamId,
+      setHandlers({ onData, onClose }) {
+        entry.onData = onData;
+        entry.onClose = onClose;
+      },
+      send: async (data) => {
+        const payload = data instanceof Uint8Array ? data : ENC.encode(String(data));
+        const msg = await this.session.sealFrame(FRAME_KIND.TcpData, streamId, payload);
+        this.ws.send(msg);
+      },
+      close: async () => {
+        this.streams.delete(streamId);
+        if (this.ws?.readyState === WebSocket.OPEN) {
+          const msg = await this.session.sealFrame(FRAME_KIND.TcpClose, streamId, new Uint8Array(0));
+          this.ws.send(msg);
+        }
+      },
+    };
+  }
+
+  async probeTcpPort(targetHost, targetPort, timeoutMs = 1500) {
+    const start = Date.now();
+    const stream = await this.openTcpStream(targetHost, targetPort);
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (open) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        void stream.close();
+        resolve({ port: targetPort, open, latencyMs: Date.now() - start });
+      };
+      // Gateway sends TcpClose immediately if outbound dial fails or is blocked by ACL.
+      stream.setHandlers({
+        onData: () => finish(true),
+        onClose: () => finish(false),
+      });
+      // If the gateway doesn't close the stream within timeoutMs, the outbound TCP dial succeeded.
+      const timer = setTimeout(() => finish(true), timeoutMs);
+    });
+  }
+
+  close() {
+    this._stopKeepalive();
+    this.ws?.close();
+  }
+}
