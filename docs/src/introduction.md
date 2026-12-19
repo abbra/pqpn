@@ -17,9 +17,16 @@ system crypto policy and FIPS provider.
 - **Unprivileged by default** — clients run as ordinary users with an embedded
   SOCKS5 + HTTP `CONNECT` proxy, or in **rootless L3 mode**
   (`pqpn connect --netns -- <cmd>`) inside a private user + network namespace.
-- **Linux desktop integration** — native `NetworkManager` VPN plugin
-  (`nm-pqpn-service`), GTK3/GTK4 `libnm` editor plugin, and a standalone
-  GTK4/Qt6 desktop profile manager.
+- **Linux desktop & mobile integration** — native `NetworkManager` VPN plugin
+  (`nm-pqpn-service`), GTK3/GTK4 `libnm` editor plugin, a standalone GTK4/Qt6
+  desktop profile manager, and an Android `VpnService` app (`android/`).
+- **Self-contained browser extension & native apps (`browser/`)** — Chrome MV3
+  and Firefox extension with HTTPS/2 `CONNECT` proxy, RFC 8441 WebSocket
+  `pqpn/v1` client, Firefox container-tab profiles, and optional extension-native
+  FreeIPA, LDAPv3, PQ SSH, and Gateway Management consoles.
+- **In-band gateway management (`pqpn manage` / `pqpn-mgmt/v1`)** — fail-closed
+  read-only observability (`observer_peers`) and live administration
+  (`admin_peers`) over `@pqpn-mgmt`.
 - **Zero-restart authorization** — static allowlists hot-reloaded on `SIGHUP`
   or file modification, automatic FreeIPA CA-signed ML-DSA-65/87 client
   certificate authorization, dynamic `kuipa` seal/realm admission, and

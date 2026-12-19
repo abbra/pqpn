@@ -45,6 +45,18 @@ RustCrypto or BoringSSL/`ring` dependencies.
 - **Android app** (`android/`): join with a one-time invite link or QR code,
   several saved gateways, per-app split tunnel, Quick Settings tile (see
   [Android app](docs/src/client/android.md)).
+- **Self-contained browser extension & optional native apps** (`browser/`):
+  Chrome MV3 and Firefox extension using the gateway's authenticated HTTPS/2
+  `CONNECT` proxy and RFC 8441 WebSocket (`pqpn/v1`) tunnel, Firefox
+  container-tab profiles, and optional FreeIPA, LDAPv3, PQ SSH, and Gateway
+  Management consoles (see [Browser integration](docs/src/client/browser.md)).
+- **In-band gateway management & observability** (`pqpn manage`,
+  `pqpn-mgmt/v1`): fail-closed `observer_peers` / `admin_peers` access over
+  `@pqpn-mgmt` for live session, peer, router, and browser-token management
+  (see [Gateway API and management](docs/src/reference/gateway-api.md)).
+- **Formal verification** (`contrib/tamarin/`): Tamarin symbolic models
+  verifying all 28 lemmas across `handshake.spthy`, `rekey.spthy`, and
+  `replay.spthy` (`contrib/tamarin/prove.sh`).
 - **Cross-platform & mobile ready**: Pure I/O-free protocol core (`pqpn-proto`)
   and `PacketDevice` abstraction for Linux TUN FDs, Android `VpnService`,
   iOS `NEPacketTunnelProvider`, Windows Wintun, and macOS `utun`.
@@ -168,13 +180,13 @@ Key chapters (source in `docs/src/`):
 - [Gateway Administrators](docs/src/gateway/deploy.md) — Systemd deployment,
   zero-restart authorization, routing/ACLs, RPM packaging & SELinux (`pqpn_t`)
 - [Client Users](docs/src/client/connect.md) — Proxy mode, rootless L3
-  (`--netns`), NetworkManager, and GTK4/Qt6 desktop GUI
+  (`--netns`), browser extension (`browser/`), NetworkManager, and Android app
 - [FreeIPA & `kuipa` Integration](docs/src/kuipa/overview.md) — Sealed client
   identities, ML-DSA client certificates, dynamic seal/realm admission, and
   unenrolled host bootstrapping
 - [Reference & Protocol Design](docs/src/reference/commands.md) — Complete CLI
-  flags, TOML configuration, `pqpn/v1` handshake/typestate design, and
-  cross-platform integration
+  flags, TOML configuration, [Gateway API and management](docs/src/reference/gateway-api.md),
+  `pqpn/v1` handshake/typestate design, and cross-platform integration
 
 ## Workspace Crates
 
@@ -182,8 +194,12 @@ Key chapters (source in `docs/src/`):
 |---|---|
 | `crates/pqpn-crypto` | OpenSSL-backed ML-KEM, ML-DSA, HKDF, AES-256-GCM, `PeerId`, `ReplayWindow` |
 | `crates/pqpn-proto` | I/O-free typestate protocol state machine, CIDR routing, ACLs, wire codec |
-| `crates/pqpn-transport` | Async HTTPS/2 transport, typestate `Tunnel`, `Gateway`, `L3Router`, SOCKS5/CONNECT proxy |
-| `crates/pqpn-cli` | Unprivileged `pqpn` CLI and gateway binary |
+| `crates/pqpn-transport` | Async HTTPS/2 + WebSocket transport, typestate `Tunnel`, `Gateway`, `L3Router`, `@pqpn-mgmt`, SOCKS5/CONNECT & browser proxy |
+| `crates/pqpn-client` | Shared client lifecycle, `kuipa` seal unlock, and multi-gateway failover |
+| `crates/pqpn-tun` | Rootless Linux TUN (`IFF_MULTI_QUEUE` / `IFF_VNET_HDR` GSO) and user/netns dataplane |
+| `crates/pqpn-android` | UniFFI bindings over `pqpn-client` for the Android `VpnService` app |
+| `crates/pqpn-browser` | Protected-context browser TCP stream adapter with fail-closed address-space checks |
+| `crates/pqpn-cli` | Unprivileged `pqpn` CLI (`server`, `connect`, `manage`, `init`, `nm`) |
 
 ## License
 
