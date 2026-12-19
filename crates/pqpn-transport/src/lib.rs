@@ -8,6 +8,7 @@ mod framing;
 mod gateway;
 mod join;
 mod kuipa_relay;
+mod mgmt;
 mod options;
 mod proxy_protocol;
 mod router;
@@ -27,6 +28,7 @@ pub use gateway::{
 };
 pub use join::{JOIN_PATH, JoinAuthority, JoinRefusal};
 pub use kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelayConfig};
+pub use mgmt::{MGMT_TARGET, MgmtConfig, MgmtRole};
 pub use options::{Liveness, SocketHook};
 pub use router::{IpPool, L3Router, PeerPolicy, PeerRouteHandle, RegisterError, RouteOutcome};
 pub use tls::TlsCertPolicy;
@@ -1426,5 +1428,155 @@ mod tests {
         drop(send_req);
         srv.abort();
         h2_task.abort();
+    }
+
+    async fn mgmt_rpc_call(
+        mux: &TunnelMux,
+        req_line: &str,
+    ) -> std::result::Result<String, &'static str> {
+        let (stream_id, mut rx) = mux.open_tcp_stream(MGMT_TARGET).await.expect("open mgmt");
+        mux.send_tcp_data(stream_id, req_line.as_bytes().to_vec())
+            .await
+            .expect("send mgmt req");
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("mgmt reply timeout");
+        mux.close_tcp_stream(stream_id).await;
+        match chunk {
+            Some(bytes) => Ok(String::from_utf8(bytes).expect("utf8")),
+            None => Err("closed"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mgmt_protocol_enforces_observer_and_admin_gates() {
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let gw_id = IdentityKeyPair::generate(suite.sig()).expect("gw id");
+        let gw_kem = KemKeyPair::generate(suite.kem()).expect("gw kem");
+        let gw_peer = gw_id.peer_id();
+
+        let admin_id = IdentityKeyPair::generate(suite.sig()).expect("admin id");
+        let observer_id = IdentityKeyPair::generate(suite.sig()).expect("observer id");
+        let plain_id = IdentityKeyPair::generate(suite.sig()).expect("plain id");
+        let extra_id = IdentityKeyPair::generate(suite.sig()).expect("extra id");
+
+        let admin_peer = admin_id.peer_id();
+        let observer_peer = observer_id.peer_id();
+        let plain_peer = plain_id.peer_id();
+        let extra_peer = extra_id.peer_id();
+
+        let dyn_peers = Arc::new(std::sync::RwLock::new(
+            [admin_peer, observer_peer, plain_peer]
+                .into_iter()
+                .collect::<HashSet<_>>(),
+        ));
+        let gateway = Arc::new(
+            Gateway::try_with_config(
+                gw_id,
+                gw_kem,
+                PeerAllowlist::Dynamic(Arc::clone(&dyn_peers)),
+                GatewayConfig {
+                    browser_proxy: Some(BrowserProxyConfig::from_hashes(Vec::new())),
+                    mgmt: MgmtConfig {
+                        admin_peers: [admin_peer].into(),
+                        observer_peers: [observer_peer].into(),
+                        allow_any_admin: false,
+                        allow_any_observer: false,
+                    },
+                    ..GatewayConfig::default()
+                },
+            )
+            .expect("gateway"),
+        );
+
+        let connect_mux = |client_id: IdentityKeyPair| {
+            let gw = Arc::clone(&gateway);
+            async move {
+                let (c_stream, s_stream) = tokio::io::duplex(65_536);
+                let srv = tokio::spawn(gw.serve_h2_io(s_stream));
+                let mux = Tunnel::new()
+                    .connect_over_io(c_stream, "gw.test")
+                    .await
+                    .expect("h2")
+                    .handshake(suite, &client_id, gw_peer)
+                    .await
+                    .expect("hs")
+                    .into_multiplexed();
+                (mux, srv)
+            }
+        };
+
+        let (plain_mux, plain_srv) = connect_mux(plain_id).await;
+        let (obs_mux, obs_srv) = connect_mux(observer_id).await;
+        let (admin_mux, admin_srv) = connect_mux(admin_id).await;
+
+        // 1. Unauthorized peer is refused with TcpClose.
+        let (_sid, mut unauth_rx) = plain_mux.open_tcp_stream(MGMT_TARGET).await.expect("open");
+        assert!(
+            unauth_rx.recv().await.is_none(),
+            "unauthorized peer must get TcpClose"
+        );
+
+        // 2. Observer can read gateway.info / sessions.list / peers.list / router.status / browser_tokens.list
+        //    but is forbidden from mutations.
+        let obs_info = mgmt_rpc_call(&obs_mux, "{\"id\":1,\"method\":\"gateway.info\"}\n")
+            .await
+            .expect("obs info");
+        assert!(obs_info.contains("\"ok\":true"), "{obs_info}");
+        assert!(obs_info.contains("\"role\":\"observer\""), "{obs_info}");
+
+        let obs_kick = mgmt_rpc_call(
+            &obs_mux,
+            &format!("{{\"id\":2,\"method\":\"sessions.kick\",\"params\":{{\"peer_id\":\"{plain_peer}\"}}}}\n"),
+        )
+        .await
+        .expect("obs kick");
+        assert!(
+            obs_kick.contains("\"ok\":false") && obs_kick.contains("forbidden"),
+            "{obs_kick}"
+        );
+
+        // 3. Admin can inspect, mint/revoke browser tokens, add/remove peers, and kick sessions.
+        let admin_info = mgmt_rpc_call(&admin_mux, "{\"id\":1,\"method\":\"gateway.info\"}\n")
+            .await
+            .expect("admin info");
+        assert!(admin_info.contains("\"role\":\"admin\""), "{admin_info}");
+
+        let tok_res = mgmt_rpc_call(
+            &admin_mux,
+            "{\"id\":2,\"method\":\"browser_tokens.create\"}\n",
+        )
+        .await
+        .expect("create token");
+        assert!(
+            tok_res.contains("\"ok\":true") && tok_res.contains("\"digest\":\""),
+            "{tok_res}"
+        );
+
+        let add_res = mgmt_rpc_call(
+            &admin_mux,
+            &format!("{{\"id\":3,\"method\":\"peers.add\",\"params\":{{\"peer_id\":\"{extra_peer}\"}}}}\n"),
+        )
+        .await
+        .expect("peers.add");
+        assert!(add_res.contains("\"added\":true"), "{add_res}");
+        assert!(dyn_peers.read().unwrap().contains(&extra_peer));
+
+        let kick_res = mgmt_rpc_call(
+            &admin_mux,
+            &format!("{{\"id\":4,\"method\":\"sessions.kick\",\"params\":{{\"peer_id\":\"{plain_peer}\"}}}}\n"),
+        )
+        .await
+        .expect("sessions.kick");
+        assert!(kick_res.contains("\"kicked\":1"), "{kick_res}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            plain_mux.send_ip_packet(vec![0x45]).await.is_err(),
+            "kicked session must close"
+        );
+
+        plain_srv.abort();
+        obs_srv.abort();
+        admin_srv.abort();
     }
 }

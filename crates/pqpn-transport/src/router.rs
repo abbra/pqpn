@@ -412,6 +412,12 @@ impl L3Router {
         }
     }
 
+    /// Number of currently active peer leases.
+    #[must_use]
+    pub fn active_lease_count(&self) -> usize {
+        self.by_session.lock().map_or(0, |g| g.len())
+    }
+
     /// The IPv6 prefix, if enabled.
     #[must_use]
     pub const fn ipv6_prefix(&self) -> Option<IpNet> {
