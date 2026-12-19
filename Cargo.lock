@@ -843,6 +843,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pqpn-browser"
+version = "0.1.0"
+dependencies = [
+ "pqpn-proto",
+ "pqpn-transport",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "pqpn-cli"
 version = "0.1.0"
 dependencies = [

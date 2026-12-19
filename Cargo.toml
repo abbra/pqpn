@@ -3,6 +3,7 @@ members = [
     "crates/pqpn-crypto",
     "crates/pqpn-proto",
     "crates/pqpn-transport",
+    "crates/pqpn-browser",
     "crates/pqpn-client",
     "crates/pqpn-tun",
     "crates/pqpn-cli",
