@@ -1378,17 +1378,21 @@ impl Gateway {
                 );
             }
             FrameKind::Keepalive => {
-                let pong_wire = {
-                    let mut guard = ctx.session.lock().await;
-                    guard
-                        .seal_frame(&PlainFrame {
-                            kind: FrameKind::Keepalive,
-                            stream_id: 0,
-                            payload: Vec::new(),
-                        })?
-                        .to_bytes()?
-                };
-                let _ = ctx.out_tx.send(pong_wire).await;
+                // Empty payload = probe (reply once with [0x01] pong).
+                // Non-empty payload = pong (do not echo, avoiding a ping-pong storm).
+                if plain.payload.is_empty() {
+                    let pong_wire = {
+                        let mut guard = ctx.session.lock().await;
+                        guard
+                            .seal_frame(&PlainFrame {
+                                kind: FrameKind::Keepalive,
+                                stream_id: 0,
+                                payload: vec![0x01],
+                            })?
+                            .to_bytes()?
+                    };
+                    let _ = ctx.out_tx.send(pong_wire).await;
+                }
             }
             FrameKind::Close => return Ok(true),
             FrameKind::UdpDatagram
