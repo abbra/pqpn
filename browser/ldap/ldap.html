@@ -1,0 +1,149 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>PQPN FreeIPA LDAP Browser</title>
+    <link rel="stylesheet" href="../ui.css" />
+    <style>
+      body {
+        max-width: 1020px;
+        margin: 20px auto;
+        padding: 0 16px 40px;
+      }
+      .shell {
+        display: grid;
+        gap: 14px;
+      }
+      .conn-grid {
+        display: grid;
+        grid-template-columns: 2fr 90px 2fr 1.5fr;
+        gap: 10px;
+      }
+      .search-grid {
+        display: grid;
+        grid-template-columns: 2fr 100px 2fr 1.5fr 85px auto;
+        gap: 10px;
+        align-items: end;
+      }
+      details.entry {
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 10px 12px;
+        background: var(--surface);
+        box-shadow: var(--shadow);
+      }
+      details.entry summary {
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      details.entry table {
+        margin-top: 10px;
+      }
+      details.entry th {
+        width: 220px;
+      }
+      @media (max-width: 820px) {
+        .conn-grid,
+        .search-grid {
+          grid-template-columns: 1fr;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <nav class="app-nav">
+        <div class="row" style="gap:14px">
+          <div class="brand">
+            <img src="../icons/icon48.png" alt="PQPN" />
+            <strong style="font-size:14px">PQPN Admin</strong>
+          </div>
+          <div class="nav-links">
+            <a class="nav-link" data-app="ipa" href="../ipa/ipa.html">FreeIPA</a>
+            <a class="nav-link active" data-app="ldap" href="../ldap/ldap.html">LDAP</a>
+            <a class="nav-link" data-app="ssh" href="../ssh/ssh.html">SSH</a>
+            <button id="open-options" class="nav-link" type="button">Settings</button>
+          </div>
+        </div>
+        <span id="vpn-pill" class="pill pill-muted"><span class="pill-dot"></span>PQPN</span>
+      </nav>
+
+      <form id="ldap-form" class="card stack">
+        <div class="conn-grid">
+          <label class="field">
+            <span class="field-label">LDAP Host</span>
+            <input name="host" required placeholder="ipa.example.test" />
+          </label>
+          <label class="field">
+            <span class="field-label">Port</span>
+            <input name="port" type="number" value="389" min="1" max="65535" required />
+          </label>
+          <label class="field">
+            <span class="field-label">Bind DN (empty = Anonymous)</span>
+            <input name="bindDn" placeholder="uid=admin,cn=users,cn=accounts,dc=example,dc=test" />
+          </label>
+          <label class="field">
+            <span class="field-label">Password</span>
+            <input name="password" type="password" placeholder="Optional" />
+          </label>
+        </div>
+
+        <div class="chip-bar">
+          <span class="field-label" style="margin-right:4px">Presets:</span>
+          <button class="chip" type="button" data-preset="rootdse">RootDSE</button>
+          <button class="chip" type="button" data-preset="users">Users</button>
+          <button class="chip" type="button" data-preset="groups">Groups</button>
+          <button class="chip" type="button" data-preset="hosts">Hosts</button>
+          <button class="chip" type="button" data-preset="repl">Replication</button>
+          <button class="chip" type="button" data-preset="hbac">HBAC</button>
+        </div>
+
+        <div class="search-grid">
+          <label class="field">
+            <span class="field-label">Base DN</span>
+            <input name="baseDn" placeholder="dc=example,dc=test (or empty for RootDSE)" />
+          </label>
+          <label class="field">
+            <span class="field-label">Scope</span>
+            <select name="scope">
+              <option value="sub">sub</option>
+              <option value="one">one</option>
+              <option value="base">base</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="field-label">Filter</span>
+            <input name="filter" value="(objectClass=*)" required />
+          </label>
+          <label class="field">
+            <span class="field-label">Attributes</span>
+            <input name="attributes" value="*" />
+          </label>
+          <label class="field">
+            <span class="field-label">Limit</span>
+            <input name="sizeLimit" type="number" value="50" min="1" max="1000" />
+          </label>
+          <button id="search-btn" class="btn btn-primary" type="submit">Search</button>
+        </div>
+        <div id="ldap-error" class="alert alert-err" hidden></div>
+      </form>
+
+      <div id="results-toolbar" class="toolbar" hidden>
+        <div class="row">
+          <span id="results-meta" class="muted"></span>
+          <input id="filter-results" placeholder="Filter returned entries…" style="width:220px" />
+        </div>
+        <div class="row">
+          <button id="expand-all" class="btn" type="button">Expand all</button>
+          <button id="collapse-all" class="btn" type="button">Collapse all</button>
+          <button id="copy-all-ldif" class="btn" type="button">Copy all LDIF</button>
+        </div>
+      </div>
+      <div id="results" class="stack"></div>
+    </div>
+    <script type="module" src="ldap.js"></script>
+  </body>
+</html>
