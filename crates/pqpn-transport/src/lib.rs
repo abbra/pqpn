@@ -1,6 +1,7 @@
 //! Async HTTPS/2 transport, typestate [`Tunnel`], scalable [`Gateway`], and
 //! unprivileged SOCKS5 / HTTP `CONNECT` proxy for PQPN.
 
+mod browser_proxy;
 mod dataplane;
 mod error;
 mod framing;
@@ -13,6 +14,10 @@ mod router;
 pub mod tls;
 mod tunnel;
 
+pub use browser_proxy::{
+    BrowserProxyConfig, DEFAULT_MAX_BROWSER_PROXY_STREAMS, PROXY_STATUS_PATH, cert_der_sha256,
+    hash_browser_proxy_token, parse_token_or_hash,
+};
 pub use dataplane::{PacketDevice, ProxyServer};
 pub use error::{Error, Result};
 pub use gateway::{
@@ -1156,5 +1161,195 @@ mod tests {
 
         srv.abort();
         kuipad_task.abort();
+    }
+
+    #[tokio::test]
+    async fn browser_proxy_disabled_rejects_connect_and_status() {
+        let gw_id = IdentityKeyPair::generate(pqpn_crypto::SigAlg::MlDsa65).expect("id");
+        let gw_kem = KemKeyPair::generate(pqpn_crypto::KemAlg::MlKem768).expect("kem");
+        let gw = Arc::new(Gateway::new(gw_id, gw_kem, PeerAllowlist::AllowAny));
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(Arc::clone(&gw).serve_h2_io(server_io));
+        let (mut send_req, conn) = h2::client::handshake(client_io).await.expect("h2");
+        let h2_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let status_req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(PROXY_STATUS_PATH)
+            .body(())
+            .unwrap();
+        let (resp, _) = send_req.send_request(status_req, true).unwrap();
+        let resp = resp.await.unwrap();
+        assert_eq!(resp.status(), http::StatusCode::NOT_FOUND);
+
+        let connect_req = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri("127.0.0.1:443")
+            .body(())
+            .unwrap();
+        let (resp, _) = send_req.send_request(connect_req, true).unwrap();
+        let resp = resp.await.unwrap();
+        assert_eq!(resp.status(), http::StatusCode::METHOD_NOT_ALLOWED);
+
+        drop(send_req);
+        srv.abort();
+        h2_task.abort();
+    }
+
+    #[tokio::test]
+    async fn browser_proxy_status_and_connect_enforce_auth_acl_and_relay() {
+        let gw_id = IdentityKeyPair::generate(pqpn_crypto::SigAlg::MlDsa65).expect("id");
+        let gw_peer_id = gw_id.peer_id();
+        let gw_kem = KemKeyPair::generate(pqpn_crypto::KemAlg::MlKem768).expect("kem");
+
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.expect("echo bind");
+        let echo_addr = echo_listener.local_addr().expect("echo addr");
+        let echo_task = tokio::spawn(async move {
+            let (mut sock, _) = echo_listener.accept().await.expect("accept echo");
+            let mut buf = [0u8; 64];
+            let n = sock.read(&mut buf).await.expect("read echo");
+            sock.write_all(&buf[..n]).await.expect("write echo");
+        });
+
+        // Allow only the echo port in loopback for the positive CONNECT test,
+        // and verify another loopback port is blocked with 403.
+        let mut acl = DestinationAcl::default_secure();
+        acl.add_rule(pqpn_proto::AclRule {
+            net: IpNet::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 32).unwrap(),
+            port_range: Some((echo_addr.port(), echo_addr.port())),
+            action: pqpn_proto::RouteAction::Allow,
+        });
+        let mut bp = BrowserProxyConfig::from_tokens(&["test-browser-token"]).expect("bp");
+        bp.tls_cert_sha256 = Some([0xab; 32]);
+        let cfg = GatewayConfig {
+            acl,
+            browser_proxy: Some(bp),
+            ..GatewayConfig::default()
+        };
+        let gw = Arc::new(Gateway::with_config(
+            gw_id,
+            gw_kem,
+            PeerAllowlist::AllowAny,
+            cfg,
+        ));
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(Arc::clone(&gw).serve_h2_io(server_io));
+        let (mut send_req, conn) = h2::client::handshake(client_io).await.expect("h2");
+        let h2_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        // 1. Unauthenticated status -> 401.
+        let unauth_status = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(PROXY_STATUS_PATH)
+            .body(())
+            .unwrap();
+        let (resp, _) = send_req.send_request(unauth_status, true).unwrap();
+        assert_eq!(resp.await.unwrap().status(), http::StatusCode::UNAUTHORIZED);
+
+        // 2. Authenticated status -> 200 JSON with gateway_peer_id and cert hash.
+        let auth_status = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(PROXY_STATUS_PATH)
+            .header(http::header::AUTHORIZATION, "Bearer test-browser-token")
+            .body(())
+            .unwrap();
+        let (resp, _) = send_req.send_request(auth_status, true).unwrap();
+        let resp = resp.await.unwrap();
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let mut body_stream = resp.into_body();
+        let mut body = Vec::new();
+        while let Some(chunk) = body_stream.data().await {
+            body.extend_from_slice(&chunk.unwrap());
+        }
+        let body_str = String::from_utf8(body).unwrap();
+        assert!(body_str.contains(&gw_peer_id.to_string()));
+        assert!(body_str.contains(&"ab".repeat(32)));
+
+        // 3. Unauthenticated CONNECT -> 407 Proxy-Authenticate: Basic.
+        let unauth_connect = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri(echo_addr.to_string())
+            .body(())
+            .unwrap();
+        let (resp, _) = send_req.send_request(unauth_connect, true).unwrap();
+        let resp = resp.await.unwrap();
+        assert_eq!(
+            resp.status(),
+            http::StatusCode::PROXY_AUTHENTICATION_REQUIRED
+        );
+        assert!(
+            resp.headers()
+                .contains_key(http::header::PROXY_AUTHENTICATE)
+        );
+
+        // 4. Authenticated CONNECT with Bearer token -> 200 and bidirectional echo.
+        let connect_req = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri(echo_addr.to_string())
+            .header(
+                http::header::PROXY_AUTHORIZATION,
+                "Bearer test-browser-token",
+            )
+            .body(())
+            .unwrap();
+        let (resp, mut tx) = send_req.send_request(connect_req, false).unwrap();
+        let resp = resp.await.unwrap();
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        tx.send_data(bytes::Bytes::from_static(b"hello-pqpn-browser"), true)
+            .unwrap();
+        let mut rx = resp.into_body();
+        let mut echoed = Vec::new();
+        while let Some(chunk) = rx.data().await {
+            echoed.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(echoed, b"hello-pqpn-browser");
+
+        drop(send_req);
+        srv.abort();
+        h2_task.abort();
+        echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn browser_proxy_connect_enforces_default_acl() {
+        let gw_id = IdentityKeyPair::generate(pqpn_crypto::SigAlg::MlDsa65).expect("id");
+        let gw_kem = KemKeyPair::generate(pqpn_crypto::KemAlg::MlKem768).expect("kem");
+        let bp = BrowserProxyConfig::from_tokens(&["tok"]).expect("bp");
+        let cfg = GatewayConfig {
+            browser_proxy: Some(bp),
+            ..GatewayConfig::default()
+        };
+        let gw = Arc::new(Gateway::with_config(
+            gw_id,
+            gw_kem,
+            PeerAllowlist::AllowAny,
+            cfg,
+        ));
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(Arc::clone(&gw).serve_h2_io(server_io));
+        let (mut send_req, conn) = h2::client::handshake(client_io).await.expect("h2");
+        let h2_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let connect_req = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri("127.0.0.1:443")
+            .header(http::header::PROXY_AUTHORIZATION, "Bearer tok")
+            .body(())
+            .unwrap();
+        let (resp, _) = send_req.send_request(connect_req, true).unwrap();
+        assert_eq!(resp.await.unwrap().status(), http::StatusCode::FORBIDDEN);
+
+        drop(send_req);
+        srv.abort();
+        h2_task.abort();
     }
 }
