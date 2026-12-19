@@ -1,0 +1,16 @@
+[package]
+name = "pqpn-browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Protected-context TCP stream adapter, fail-closed lifecycle transitions, and address-space verification for browser (Chromium-first) PQPN integration"
+
+[dependencies]
+pqpn-proto.workspace = true
+pqpn-transport.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
