@@ -29,6 +29,7 @@
 
 mod creds;
 mod fdpass;
+mod gso;
 mod netlink;
 mod netns;
 mod pty;
@@ -39,7 +40,7 @@ use std::net::IpAddr;
 pub use creds::{effective_uid, run_as};
 pub use netns::{HELPER_ARG, NetnsChild, NetnsSpec, helper_main, spawn_netns};
 pub use pty::{Pty, open_pty};
-pub use tun::{TunDevice, open_tun};
+pub use tun::{TunDevice, open_tun, open_tun_queues};
 
 /// Install each `(network, prefix_len)` route via an existing interface,
 /// ignoring routes that already exist. Used to pick up new site-to-site

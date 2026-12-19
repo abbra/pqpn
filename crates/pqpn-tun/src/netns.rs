@@ -12,7 +12,7 @@ use std::process::{Child, Command};
 
 use crate::fdpass::{recv_fd, send_fd};
 use crate::netlink::{Netlink, if_index};
-use crate::tun::{TunDevice, open_tun};
+use crate::tun::{TunDevice, open_tun_queues};
 
 /// First argument that makes the `pqpn` binary act as the in-namespace helper.
 pub const HELPER_ARG: &str = "__netns-exec";
@@ -35,15 +35,17 @@ pub struct NetnsSpec {
     pub routes: Vec<(IpAddr, u8)>,
     /// Resolvers written to a private `/etc/resolv.conf` (mount namespace).
     pub dns: Vec<IpAddr>,
+    /// Number of `IFF_MULTI_QUEUE` TUN queues to open (`<= 1` uses one fd).
+    pub queues: usize,
 }
 
-/// A running namespaced command plus the TUN device carrying its traffic.
+/// A running namespaced command plus the TUN device queues carrying its traffic.
 #[derive(Debug)]
 pub struct NetnsChild {
     /// The user's command (already `exec`ed inside the namespace).
     pub child: Child,
-    /// Packet device attached to the namespace's interface.
-    pub device: TunDevice,
+    /// Packet device queues attached to the namespace's interface.
+    pub devices: Vec<TunDevice>,
 }
 
 /// Re-execute the current binary as the namespace helper, wait for it to hand
@@ -80,6 +82,7 @@ pub async fn spawn_netns(spec: &NetnsSpec, command: &[OsString]) -> io::Result<N
                 .collect(),
         ))
         .arg(join(spec.dns.iter().map(ToString::to_string).collect()))
+        .arg(spec.queues.max(1).to_string())
         .arg("--")
         .args(command);
     // SAFETY: the closure runs between fork and exec and only calls the
@@ -95,11 +98,22 @@ pub async fn spawn_netns(spec: &NetnsSpec, command: &[OsString]) -> io::Result<N
     let mut child = cmd.spawn()?;
     drop(theirs); // so that a failing helper yields EOF rather than a hang
 
-    let received = tokio::task::spawn_blocking(move || recv_fd(&ours))
-        .await
-        .map_err(io::Error::other)?;
-    let tun_fd = match received {
-        Ok(fd) => fd,
+    let received = tokio::task::spawn_blocking(move || {
+        let mut fds = Vec::new();
+        loop {
+            match recv_fd(&ours) {
+                Ok(fd) => fds.push(fd),
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof && !fds.is_empty() => {
+                    return Ok(fds);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    })
+    .await
+    .map_err(io::Error::other)?;
+    let tun_fds = match received {
+        Ok(fds) => fds,
         Err(err) => {
             let _ = child.wait();
             return Err(io::Error::new(
@@ -108,10 +122,11 @@ pub async fn spawn_netns(spec: &NetnsSpec, command: &[OsString]) -> io::Result<N
             ));
         }
     };
-    Ok(NetnsChild {
-        child,
-        device: TunDevice::new(tun_fd)?,
-    })
+    let devices = tun_fds
+        .into_iter()
+        .map(TunDevice::new)
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(NetnsChild { child, devices })
 }
 
 /// Entry point of the helper process (`pqpn __netns-exec ...`).
@@ -169,19 +184,22 @@ fn helper(args: &[OsString]) -> io::Result<std::convert::Infallible> {
             .iter()
             .map(|d| d.parse().map_err(|_| bad("bad dns address")))
             .collect::<io::Result<_>>()?,
+        queues: text(6)?.parse().map_err(|_| bad("bad queue count"))?,
     };
-    if text(6)? != "--" || args.len() < 8 {
+    if text(7)? != "--" || args.len() < 9 {
         return Err(bad("missing command"));
     }
-    let command = &args[7..];
+    let command = &args[8..];
 
     // SAFETY: the parent passed this fd to us (CLOEXEC cleared) and nothing
     // else in this process owns it.
     let sock = unsafe { UnixStream::from_raw_fd(sock_fd) };
 
-    let tun = enter_and_configure(&spec)?;
-    send_fd(&sock, tun.as_raw_fd())?;
-    drop(tun);
+    let tuns = enter_and_configure(&spec)?;
+    for tun in &tuns {
+        send_fd(&sock, tun.as_raw_fd())?;
+    }
+    drop(tuns);
     drop(sock);
 
     let mut cmd = Command::new(&command[0]);
@@ -195,7 +213,7 @@ fn helper(args: &[OsString]) -> io::Result<std::convert::Infallible> {
 
 /// Create the user/net(/mount) namespaces, then bring up loopback, the TUN
 /// device, its address and routes. Returns the TUN fd.
-fn enter_and_configure(spec: &NetnsSpec) -> io::Result<OwnedFd> {
+fn enter_and_configure(spec: &NetnsSpec) -> io::Result<Vec<OwnedFd>> {
     // SAFETY: `getuid`/`getgid` are infallible.
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     let mut flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNET;
@@ -226,7 +244,7 @@ fn enter_and_configure(spec: &NetnsSpec) -> io::Result<OwnedFd> {
     let mut nl = Netlink::open()?;
     nl.link_up(if_index("lo")?, None)?;
 
-    let (tun, name) = open_tun(&spec.ifname)?;
+    let (tuns, name) = open_tun_queues(&spec.ifname, spec.queues.max(1))?;
     let idx = if_index(&name)?;
     for &addr in &spec.addrs {
         nl.addr_add(idx, addr, if addr.is_ipv4() { 32 } else { 128 })?;
@@ -243,7 +261,7 @@ fn enter_and_configure(spec: &NetnsSpec) -> io::Result<OwnedFd> {
     for &(net, prefix) in &spec.routes {
         nl.route_add_dev(idx, net, prefix)?;
     }
-    Ok(tun)
+    Ok(tuns)
 }
 
 fn annotate(err: &io::Error, ctx: &str) -> io::Error {
