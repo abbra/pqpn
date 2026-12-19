@@ -125,7 +125,7 @@ export class PqpnWsClient {
       throw new Error("PQPN WebSocket session is not established");
     }
     const streamId = this.nextStreamId++;
-    const target = `${targetHost}:${targetPort}`;
+    const target = targetHost.startsWith("@") ? targetHost : `${targetHost}:${targetPort}`;
     const entry = { onData: null, onClose: null };
     this.streams.set(streamId, entry);
     const wire = await this.session.sealFrame(FRAME_KIND.TcpOpen, streamId, ENC.encode(target));

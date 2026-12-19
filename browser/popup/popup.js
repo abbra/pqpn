@@ -10,6 +10,7 @@ const openOptionsBtn = document.getElementById("open-options");
 const openIpaBtn = document.getElementById("open-ipa");
 const openLdapBtn = document.getElementById("open-ldap");
 const openSshBtn = document.getElementById("open-ssh");
+const openMgmtBtn = document.getElementById("open-mgmt");
 
 applyAppVisibility(document);
 if (toolsSection) {
@@ -20,6 +21,8 @@ let profiles = [];
 let busy = false;
 let localError = null;
 let lastView = "";
+let activeCookieStoreId = null;
+let containerInfo = null;
 
 function esc(s) {
   return String(s).replace(
@@ -43,37 +46,59 @@ if (openOptionsBtn) {
   openOptionsBtn.onclick = openOptions;
 }
 
+function ctxFromUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return null;
+  if (!rawUrl.startsWith("moz-extension:") && !rawUrl.startsWith("chrome-extension:")) {
+    return null;
+  }
+  try {
+    const ctx = new URL(rawUrl).searchParams.get("ctx")?.trim();
+    return ctx || null;
+  } catch {
+    return null;
+  }
+}
+
+function openAppTab(path) {
+  let url = api.runtime?.getURL?.(path);
+  if (!url || !api.tabs?.create) return;
+  if (activeCookieStoreId && activeCookieStoreId !== "firefox-default") {
+    const sep = url.includes("?") ? "&" : "?";
+    url = `${url}${sep}ctx=${encodeURIComponent(activeCookieStoreId)}`;
+  }
+  void api.tabs.create({ url });
+}
+
 if (openIpaBtn) {
-  openIpaBtn.onclick = () => {
-    const url = api.runtime?.getURL?.("ipa/ipa.html");
-    if (url && api.tabs?.create) {
-      void api.tabs.create({ url });
-    }
-  };
+  openIpaBtn.onclick = () => openAppTab("ipa/ipa.html");
 }
 
 if (openLdapBtn) {
-  openLdapBtn.onclick = () => {
-    const url = api.runtime?.getURL?.("ldap/ldap.html");
-    if (url && api.tabs?.create) {
-      void api.tabs.create({ url });
-    }
-  };
+  openLdapBtn.onclick = () => openAppTab("ldap/ldap.html");
 }
 
 if (openSshBtn) {
-  openSshBtn.onclick = () => {
-    const url = api.runtime?.getURL?.("ssh/ssh.html");
-    if (url && api.tabs?.create) {
-      void api.tabs.create({ url });
-    }
-  };
+  openSshBtn.onclick = () => openAppTab("ssh/ssh.html");
 }
 
-function render({ state, profile, gatewayPeerId, message }) {
-  const view = JSON.stringify([state, profile, gatewayPeerId, message, profiles]);
+if (openMgmtBtn) {
+  openMgmtBtn.onclick = () => openAppTab("mgmt/mgmt.html");
+}
+
+function render({ state, profile, gatewayPeerId, message, activeConnections }) {
+  const view = JSON.stringify([state, profile, gatewayPeerId, message, profiles, containerInfo, activeConnections]);
   if (view === lastView) return;
   lastView = view;
+  const currentCtx = activeCookieStoreId || "firefox-default";
+  const otherCount = Array.isArray(activeConnections)
+    ? activeConnections.filter((c) => c.cookieStoreId && c.cookieStoreId !== currentCtx).length
+    : 0;
+  const otherNote = otherCount > 0
+    ? `<div class="muted" style="font-size:11px">Other active containers: ${otherCount}</div>`
+    : "";
+  const containerBanner = containerInfo
+    ? `<div class="meta-row"><span class="muted">Container</span><span class="pill pill-muted">${esc(containerInfo.name)}</span></div>`
+    : "";
   if (state === "connected" && profile) {
     const peerLabel = gatewayPeerId ? `Gateway ${esc(gatewayPeerId.slice(0, 12))}…` : "PQPN Gateway";
     const peerTitle = gatewayPeerId ? ` title="${esc(gatewayPeerId)}"` : "";
@@ -84,12 +109,14 @@ function render({ state, profile, gatewayPeerId, message }) {
           <p class="profile-title">${esc(profile.name)}</p>
           <span class="pill pill-ok">Connected</span>
         </div>
+        ${containerBanner}
         <div class="mono muted">${esc(profile.host)}:${esc(profile.port)}</div>
         <div class="meta-row">
           <span class="muted"${peerTitle}>${peerLabel}</span>
           <span class="pill pill-muted">${modeLabel}</span>
         </div>
         <button id="disconnect" class="btn btn-danger btn-full" type="button">Disconnect</button>
+        ${otherNote}
       </div>`;
     ui.querySelector("#disconnect").onclick = disconnect;
     return;
@@ -101,6 +128,7 @@ function render({ state, profile, gatewayPeerId, message }) {
           <p class="profile-title">${esc(profile?.name ?? "Gateway")}</p>
           <span class="pill pill-warn"><span class="spinner"></span>Connecting…</span>
         </div>
+        ${containerBanner}
         <button id="disconnect" class="btn btn-full" type="button">Disconnect</button>
       </div>`;
     ui.querySelector("#disconnect").onclick = disconnect;
@@ -113,6 +141,7 @@ function render({ state, profile, gatewayPeerId, message }) {
           <p class="profile-title">${esc(profile?.name ?? "Gateway")}</p>
           <span class="pill pill-err">Error</span>
         </div>
+        ${containerBanner}
         <div class="alert alert-err">${esc(message ?? "Connection failed")}</div>
         <div class="row">
           <button id="retry" class="btn btn-primary" style="flex:1" type="button">Retry</button>
@@ -145,8 +174,10 @@ function render({ state, profile, gatewayPeerId, message }) {
         <span class="field-label">Gateway profile</span>
         <span class="pill pill-muted">Disconnected</span>
       </div>
+      ${containerBanner}
       <select id="profile">${options}</select>
       <button id="connect" class="btn btn-primary btn-full" type="button">Connect</button>
+      ${otherNote}
     </div>`;
   ui.querySelector("#connect").onclick = () =>
     connect(ui.querySelector("#profile").value);
@@ -158,7 +189,7 @@ async function connect(profileId) {
   busy = true;
   localError = null;
   try {
-    const result = await send({ type: "connect", profileId });
+    const result = await send({ type: "connect", profileId, cookieStoreId: activeCookieStoreId });
     if (!result.ok) throw new Error(result.error);
   } catch (err) {
     localError = { state: "failed", profile, message: err instanceof Error ? err.message : String(err) };
@@ -173,7 +204,7 @@ async function disconnect() {
   busy = true;
   localError = null;
   try {
-    const result = await send({ type: "disconnect" });
+    const result = await send({ type: "disconnect", cookieStoreId: activeCookieStoreId });
     if (!result?.ok) throw new Error(result?.error ?? "Disconnect failed");
   } catch (err) {
     localError = { state: "failed", message: err instanceof Error ? err.message : String(err) };
@@ -187,7 +218,7 @@ async function refresh() {
   if (busy) return;
   try {
     profiles = await list();
-    const res = await send({ type: "status" });
+    const res = await send({ type: "status", cookieStoreId: activeCookieStoreId });
     if (!res?.ok) throw new Error(res?.error ?? "Status unavailable");
     if (!busy) render(localError ?? res);
   } catch (err) {
@@ -195,7 +226,27 @@ async function refresh() {
   }
 }
 
+async function resolveActiveContainer() {
+  try {
+    const tabs = await api.tabs?.query?.({ active: true, currentWindow: true });
+    activeCookieStoreId = ctxFromUrl(tabs?.[0]?.url) ?? tabs?.[0]?.cookieStoreId ?? null;
+    if (
+      activeCookieStoreId &&
+      activeCookieStoreId !== "firefox-default" &&
+      api.contextualIdentities?.get
+    ) {
+      const ci = await api.contextualIdentities.get(activeCookieStoreId);
+      if (ci?.name) {
+        containerInfo = { name: ci.name, colorCode: ci.colorCode ?? null };
+      }
+    }
+  } catch {
+    // Non-Firefox or contextualIdentities unavailable; fall back to default context.
+  }
+}
+
 async function init() {
+  await resolveActiveContainer();
   await refresh();
   setInterval(refresh, 1000);
 }

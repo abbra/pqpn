@@ -52,10 +52,10 @@ Usage: $(basename "$0") [OPTIONS]
 Stage a self-contained PQPN browser extension build with optional native apps.
 
 Options:
-  --target <firefox|chrome>       Target browser manifest (default: firefox)
-  --out-dir <path>                Output directory (default: /tmp/pqpn-browser-<target>)
-  --apps <all|none|ipa,ldap,ssh>  Comma-separated native apps to include (default: all)
-  --seed-profile <path>           Stage a pre-configured demo-profile.json
+  --target <firefox|chrome>          Target browser manifest (default: firefox)
+  --out-dir <path>                   Output directory (default: /tmp/pqpn-browser-<target>)
+  --apps <all|none|ipa,ldap,ssh,mgmt> Comma-separated native apps to include (default: all)
+  --seed-profile <path>              Stage a pre-configured demo-profile.json
   -h, --help                      Show this help
 
 Environment:
@@ -86,12 +86,14 @@ fi
 APP_IPA=false
 APP_LDAP=false
 APP_SSH=false
+APP_MGMT=false
 
 case "$APPS" in
   all)
     APP_IPA=true
     APP_LDAP=true
     APP_SSH=true
+    APP_MGMT=true
     ;;
   none|"")
     ;;
@@ -102,9 +104,10 @@ case "$APPS" in
         ipa) APP_IPA=true ;;
         ldap) APP_LDAP=true ;;
         ssh) APP_SSH=true ;;
+        mgmt) APP_MGMT=true ;;
         "") ;;
         *)
-          echo "Unknown app in --apps: '$item' (expected ipa, ldap, ssh, all, or none)" >&2
+          echo "Unknown app in --apps: '$item' (expected ipa, ldap, ssh, mgmt, all, or none)" >&2
           exit 1
           ;;
       esac
@@ -142,7 +145,12 @@ if $APP_SSH; then
   cp "$SCRIPT_DIR/lib/xterm.bundle.js" "$SCRIPT_DIR/lib/xterm.css" "$OUT_DIR/lib/"
 fi
 
-if $APP_IPA || $APP_LDAP || $APP_SSH; then
+if $APP_MGMT; then
+  cp -r "$SCRIPT_DIR/mgmt" "$OUT_DIR/"
+  cp "$SCRIPT_DIR/lib/mgmt.js" "$OUT_DIR/lib/"
+fi
+
+if $APP_IPA || $APP_LDAP || $APP_SSH || $APP_MGMT; then
   cp "$SCRIPT_DIR/lib/pqc.bundle.js" "$SCRIPT_DIR/lib/pqpn-proto.js" "$SCRIPT_DIR/lib/pqpn-ws.js" "$OUT_DIR/lib/"
 fi
 
@@ -152,10 +160,11 @@ export const ENABLED_APPS = Object.freeze({
   ipa: $APP_IPA,
   ldap: $APP_LDAP,
   ssh: $APP_SSH,
+  mgmt: $APP_MGMT,
 });
 
 export function hasAnyNativeApp() {
-  return Boolean(ENABLED_APPS.ipa || ENABLED_APPS.ldap || ENABLED_APPS.ssh);
+  return Boolean(ENABLED_APPS.ipa || ENABLED_APPS.ldap || ENABLED_APPS.ssh || ENABLED_APPS.mgmt);
 }
 
 export function applyAppVisibility(root = globalThis.document) {
@@ -164,6 +173,16 @@ export function applyAppVisibility(root = globalThis.document) {
     const app = el.getAttribute("data-app");
     if (app && !ENABLED_APPS[app]) {
       el.hidden = true;
+    }
+  }
+  const ctx = new URLSearchParams(globalThis.location?.search ?? "").get("ctx")?.trim();
+  if (ctx) {
+    for (const link of root.querySelectorAll("a.nav-link[href]")) {
+      const href = link.getAttribute("href");
+      if (href && !href.includes("ctx=")) {
+        const sep = href.includes("?") ? "&" : "?";
+        link.setAttribute("href", \`\${href}\${sep}ctx=\${encodeURIComponent(ctx)}\`);
+      }
     }
   }
 }

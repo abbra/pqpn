@@ -1,0 +1,87 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>PQPN Gateway Management</title>
+    <link rel="stylesheet" href="../ui.css" />
+    <style>
+      .tabs {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        border-bottom: 1px solid var(--border);
+        padding-bottom: 8px;
+      }
+      .tab-btn {
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--text-muted);
+        border-radius: 7px;
+        padding: 6px 12px;
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .tab-btn:hover {
+        background: var(--surface-subtle);
+        color: var(--text);
+      }
+      .tab-btn.active {
+        background: var(--primary-soft);
+        color: var(--primary);
+        border-color: rgba(37, 99, 235, 0.25);
+        font-weight: 600;
+      }
+      .inline-form {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        align-items: end;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <nav class="app-nav">
+        <div class="row" style="gap:14px">
+          <div class="brand">
+            <img src="../icons/icon48.png" alt="PQPN" />
+            <strong style="font-size:14px">PQPN Admin</strong>
+          </div>
+          <div class="nav-links">
+            <a class="nav-link" data-app="ipa" href="../ipa/ipa.html">FreeIPA</a>
+            <a class="nav-link" data-app="ldap" href="../ldap/ldap.html">LDAP</a>
+            <a class="nav-link" data-app="ssh" href="../ssh/ssh.html">SSH</a>
+            <a class="nav-link active" data-app="mgmt" href="../mgmt/mgmt.html">Gateway</a>
+            <button id="open-options" class="nav-link" type="button">Settings</button>
+          </div>
+        </div>
+        <div class="row">
+          <span id="role-pill" class="pill pill-muted"><span class="pill-dot"></span>Disconnected</span>
+          <button id="refresh-btn" class="btn" type="button">Refresh</button>
+        </div>
+      </nav>
+
+      <div class="session-bar">
+        <div class="row" style="flex-wrap:wrap">
+          <span class="muted">Gateway:</span>
+          <span id="gw-label" class="mono">—</span>
+          <span class="muted" style="margin-left:8px">My PeerId:</span>
+          <button id="my-peer-chip" class="code-chip mono" type="button" title="Click to copy your ML-DSA PeerId for admin_peers / observer_peers">Loading…</button>
+        </div>
+      </div>
+
+      <div id="mgmt-error" class="alert alert-err" hidden></div>
+
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="overview" type="button">Overview</button>
+        <button class="tab-btn" data-tab="sessions" type="button">Sessions</button>
+        <button class="tab-btn" data-tab="peers" type="button">Peers</button>
+        <button class="tab-btn" data-tab="tokens" type="button">Tokens</button>
+      </div>
+
+      <div id="tab-panel" class="stack"></div>
+    </div>
+    <script type="module" src="mgmt.js"></script>
+  </body>
+</html>

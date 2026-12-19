@@ -218,3 +218,48 @@ test('seedDefault loads demo-profile.json when present without stealing active p
     globalThis.fetch = origFetch;
   }
 });
+
+test('seedDefault seeds an array of normal and admin profiles with clientIdentity', async () => {
+  for (const p of await store.list()) await store.remove(p.id);
+  const origGetUrl = globalThis.browser.runtime.getURL;
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.browser.runtime.getURL = (p) => `moz-extension://test/${p}`;
+    const seeds = [
+      {
+        id: 'local-demo',
+        name: 'Local Demo Gateway',
+        host: '127.0.0.1',
+        port: 8444,
+        token: 'demo-token',
+        active: true,
+      },
+      {
+        id: 'local-demo-admin',
+        name: 'Local Demo Gateway (Admin)',
+        host: '127.0.0.1',
+        port: 8444,
+        token: 'demo-token',
+        clientIdentity: {
+          suite: 1,
+          sigAlgId: 1,
+          pkHex: 'aa'.repeat(16),
+          skHex: 'bb'.repeat(32),
+          peerId: 'cc'.repeat(32),
+        },
+        active: false,
+      },
+    ];
+    globalThis.fetch = async () => ({ ok: true, async json() { return seeds; } });
+    await store.seedDefault();
+    const normal = await store.get('local-demo');
+    const admin = await store.get('local-demo-admin');
+    assert.equal(normal.active, true);
+    assert.equal(normal.clientIdentity, undefined);
+    assert.equal(admin.active, false);
+    assert.equal(admin.clientIdentity.peerId, 'cc'.repeat(32));
+  } finally {
+    globalThis.browser.runtime.getURL = origGetUrl;
+    globalThis.fetch = origFetch;
+  }
+});

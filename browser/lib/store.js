@@ -5,6 +5,7 @@ const api = globalThis.browser ?? globalThis.chrome;
 
 const KEY = "pqpn-profiles";
 const SESSION_KEY = "pqpn-session";
+const SESSIONS_KEY = "pqpn-sessions";
 const IDENTITY_KEY = "pqpn-identity";
 const SSH_KEY = "pqpn-ssh-key";
 
@@ -89,24 +90,38 @@ export async function seedDefault() {
   } catch {
     return;
   }
-  if (!seed || typeof seed !== "object" || !seed.host || !seed.port || !seed.token) {
-    return;
-  }
-  const id = String(seed.id || "local-demo");
+  const entries = (Array.isArray(seed) ? seed : [seed]).filter(
+    (entry) => entry && typeof entry === "object" && entry.host && entry.port && entry.token,
+  );
+  if (entries.length === 0) return;
+
   const existing = await readAll();
-  const hasOtherActive = existing.some((p) => p.active && p.id !== id);
-  await save({
-    id,
-    name: String(seed.name || "Local Demo Gateway"),
-    host: String(seed.host),
-    port: Number(seed.port),
-    token: String(seed.token),
-    tlsCertSha256: String(seed.tlsCertSha256 || ""),
-    httpsOnly: seed.httpsOnly !== false,
-    ipaServer: String(seed.ipaServer || ""),
-    serverPeerId: String(seed.serverPeerId || ""),
-    active: !hasOtherActive && seed.active !== false,
-  });
+  const seededIds = new Set(entries.map((entry, idx) => String(entry.id || (idx === 0 ? "local-demo" : `local-demo-${idx + 1}`))));
+  const hasOtherActive = existing.some((p) => p.active && !seededIds.has(p.id));
+  let activated = hasOtherActive;
+
+  for (let idx = 0; idx < entries.length; idx += 1) {
+    const entry = entries[idx];
+    const id = String(entry.id || (idx === 0 ? "local-demo" : `local-demo-${idx + 1}`));
+    const shouldActivate = !activated && entry.active !== false;
+    if (shouldActivate) activated = true;
+    const saved = {
+      id,
+      name: String(entry.name || "Local Demo Gateway"),
+      host: String(entry.host),
+      port: Number(entry.port),
+      token: String(entry.token),
+      tlsCertSha256: String(entry.tlsCertSha256 || ""),
+      httpsOnly: entry.httpsOnly !== false,
+      ipaServer: String(entry.ipaServer || ""),
+      serverPeerId: String(entry.serverPeerId || ""),
+      active: shouldActivate,
+    };
+    if (entry.clientIdentity && typeof entry.clientIdentity === "object") {
+      saved.clientIdentity = entry.clientIdentity;
+    }
+    await save(saved);
+  }
 }
 
 // --- session state (survives service-worker restarts) ---
@@ -120,6 +135,17 @@ export async function saveSession(wanted, profileId) {
 export async function loadSession() {
   const data = await storageArea().get(SESSION_KEY);
   return data[SESSION_KEY] ?? null;
+}
+
+/** Persist per-container session map `{ [cookieStoreId]: { wanted, profileId } }`. */
+export async function saveContextSessions(sessions) {
+  await storageArea().set({ [SESSIONS_KEY]: sessions });
+}
+
+/** Read per-container session map, or `{}`. */
+export async function loadContextSessions() {
+  const data = await storageArea().get(SESSIONS_KEY);
+  return data[SESSIONS_KEY] ?? {};
 }
 
 // --- ML-DSA client identity (stored locally) ---
