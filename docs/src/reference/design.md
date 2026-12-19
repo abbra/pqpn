@@ -262,7 +262,9 @@ An optional `POST /pqpn/v1/join` redeems a one-time invitation using a UTF-8
 `token\npeer_id` body; success returns HTTP 204. Optional
 `/pqpn/v1/kuipa/` endpoints relay a restricted set of kuipa operations. These
 are separate from the tunnel's handshake encoding and must be configured on
-the gateway. See `crates/pqpn-transport/src/join.rs` and `kuipa_relay.rs`.
+the gateway. See `crates/pqpn-transport/src/join.rs` and `kuipa_relay.rs`, and
+[Gateway API and management](gateway-api.md) for the full HTTP endpoint and
+`pqpn-mgmt/v1` management reference.
 
 ## 10. Validation and limits
 
