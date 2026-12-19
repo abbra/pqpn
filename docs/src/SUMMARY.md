@@ -16,6 +16,7 @@
 # Client users
 
 - [Connecting](client/connect.md)
+- [Browser integration](client/browser.md)
 - [Rootless L3 mode](client/netns.md)
 - [NetworkManager and desktop GUI](client/networkmanager.md)
 - [Android app](client/android.md)

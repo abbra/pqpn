@@ -40,6 +40,12 @@ pqpn connect \
   ```sh
   chromium --proxy-server="socks5://127.0.0.1:1080"
   ```
+  For embedding PQPN into a Chromium-based engine (the `pqpn-browser`
+  adapter and its `ConnectJobFactory` / `HttpStreamPool` integration), see
+  [Browser integration](browser.md).
+- **Browser extension (Chrome / Firefox):** the PQPN extension in `browser/`
+  can set the browser proxy to `127.0.0.1:1080` and provides a
+  connect/disconnect popup with listener status. See `browser/README.md`.
 - **SSH (`~/.ssh/config`):**
   ```sshconfig
   Host *.internal.example
