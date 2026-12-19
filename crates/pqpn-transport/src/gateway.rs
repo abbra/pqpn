@@ -25,6 +25,7 @@ use crate::error::{Error, Result};
 use crate::framing::{H2FrameReader, H2FrameWriter};
 use crate::join::{self, JOIN_PATH, JoinAuthority};
 use crate::kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelay, KuipaRelayConfig, UnlockedPrincipals};
+use crate::mgmt::{MGMT_TARGET, MgmtConfig, MgmtContext, MgmtStreamParams, spawn_mgmt_stream};
 use crate::proxy_protocol;
 use crate::router::{IpPool, L3Router, PeerPolicy, RegisterError, RouteOutcome};
 use crate::tls::server_config;
@@ -118,8 +119,9 @@ const MAX_TCP_STREAMS_PER_SESSION: usize = 256;
 /// Deadline for resolving and connecting an outbound `TcpOpen` target.
 const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-type StreamMap = Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>;
-type SharedServerSession = Arc<Mutex<Session<pqpn_proto::Server, pqpn_proto::Established>>>;
+pub(crate) type StreamMap = Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>;
+pub(crate) type SharedServerSession =
+    Arc<Mutex<Session<pqpn_proto::Server, pqpn_proto::Established>>>;
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -163,11 +165,25 @@ fn spawn_keepalive_probes(
     })
 }
 
+struct TunnelSessionInit {
+    session_id: SessionId,
+    peer_id: PeerId,
+    assigned_ip: Ipv4Addr,
+    assigned_ipv6: Option<std::net::Ipv6Addr>,
+    connected_at: Instant,
+    kick: Arc<tokio::sync::Notify>,
+    l3_tx: mpsc::Sender<Vec<u8>>,
+    l3_rx: mpsc::Receiver<Vec<u8>>,
+}
+
 /// Per-stream runtime context for an authenticated gateway tunnel session.
 struct TunnelSessionCtx {
     session_id: SessionId,
     peer_id: PeerId,
     assigned_ip: Ipv4Addr,
+    assigned_ipv6: Option<std::net::Ipv6Addr>,
+    connected_at: Instant,
+    kick: Arc<tokio::sync::Notify>,
     shard_of: Option<Ipv4Addr>,
     l3_tx: mpsc::Sender<Vec<u8>>,
     session: SharedServerSession,
@@ -221,6 +237,13 @@ pub struct SessionInfo {
     pub peer_id: PeerId,
     /// Current key epoch.
     pub epoch: u32,
+    /// Assigned virtual IPv4 address.
+    pub assigned_ipv4: Ipv4Addr,
+    /// Derived virtual IPv6 address, if IPv6 is enabled.
+    pub assigned_ipv6: Option<std::net::Ipv6Addr>,
+    /// Timestamp when the session completed handshake.
+    pub connected_at: Instant,
+    pub(crate) kick: Arc<tokio::sync::Notify>,
 }
 
 /// Sharded concurrent table of active VPN sessions keyed by [`SessionId`].
@@ -268,6 +291,44 @@ impl SessionTable {
     /// Returns `true` if no sessions are currently active.
     pub async fn is_empty(&self) -> bool {
         self.len().await == 0
+    }
+
+    /// Snapshot all active sessions for observability.
+    pub async fn snapshot(&self) -> Vec<(SessionId, SessionInfo)> {
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            let guard = shard.read().await;
+            for (sid, info) in guard.iter() {
+                out.push((*sid, info.clone()));
+            }
+        }
+        out
+    }
+
+    /// Signal a specific session to disconnect.
+    pub async fn kick_session(&self, id: SessionId) -> bool {
+        let guard = self.shard_for(id).read().await;
+        if let Some(info) = guard.get(&id) {
+            info.kick.notify_waiters();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Signal all sessions belonging to `peer_id` to disconnect.
+    pub async fn kick_peer(&self, peer_id: PeerId) -> usize {
+        let mut count = 0;
+        for shard in &self.shards {
+            let guard = shard.read().await;
+            for info in guard.values() {
+                if info.peer_id == peer_id {
+                    info.kick.notify_waiters();
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 }
 
@@ -321,6 +382,9 @@ pub struct GatewayConfig {
     /// Optional authenticated HTTPS/2 `CONNECT` proxy configuration for the
     /// self-contained browser extension.
     pub browser_proxy: Option<BrowserProxyConfig>,
+    /// Access control for the in-band `pqpn-mgmt/v1` management & observability
+    /// protocol (`@pqpn-mgmt`).
+    pub mgmt: MgmtConfig,
 }
 
 impl Default for GatewayConfig {
@@ -342,6 +406,7 @@ impl Default for GatewayConfig {
             proxy_protocol: false,
             dead_peer_timeout: DEFAULT_DEAD_PEER_TIMEOUT,
             browser_proxy: None,
+            mgmt: MgmtConfig::default(),
         }
     }
 }
@@ -393,15 +458,17 @@ pub struct Gateway {
     kuipa_relay: Option<Arc<KuipaRelay>>,
     join: Option<Arc<dyn JoinAuthority>>,
     client_cert: Option<Arc<ActiveClientCertPolicy>>,
-    peer_routes: std::sync::RwLock<HashMap<PeerId, Vec<IpNet>>>,
+    peer_routes: Arc<std::sync::RwLock<HashMap<PeerId, Vec<IpNet>>>>,
     proxy_protocol: bool,
     dead_peer_timeout: Duration,
     /// Bumped on every allowlist reload so live sessions re-check admission.
     peers_generation: tokio::sync::watch::Sender<u64>,
     /// Peers whose `principal=` binding arrived by reload on a gateway that
     /// has no kuipa relay to verify it; they are refused (fail closed).
-    unverifiable_peers: std::sync::RwLock<HashSet<PeerId>>,
+    unverifiable_peers: Arc<std::sync::RwLock<HashSet<PeerId>>>,
     browser_proxy: Option<Arc<BrowserProxyState>>,
+    mgmt: MgmtConfig,
+    started_at: Instant,
 }
 
 struct ConnectionAuthorizer<'a> {
@@ -642,12 +709,14 @@ impl Gateway {
             kuipa_relay,
             join: config.join,
             client_cert,
-            peer_routes: std::sync::RwLock::new(config.peer_routes),
+            peer_routes: Arc::new(std::sync::RwLock::new(config.peer_routes)),
             proxy_protocol: config.proxy_protocol,
             dead_peer_timeout: config.dead_peer_timeout,
             peers_generation: tokio::sync::watch::channel(0).0,
-            unverifiable_peers: std::sync::RwLock::default(),
+            unverifiable_peers: Arc::default(),
             browser_proxy,
+            mgmt: config.mgmt,
+            started_at: Instant::now(),
         })
     }
 
@@ -1137,34 +1206,66 @@ impl Gateway {
                 }
             })?;
 
-        self.sessions
-            .insert(
-                session_id,
-                SessionInfo {
-                    peer_id,
-                    epoch: established.epoch(),
-                },
-            )
-            .await;
+        let assigned_ipv6 = self.router.v6_of(assigned_ip);
+        let connected_at = Instant::now();
+        let kick = Arc::new(tokio::sync::Notify::new());
+        let session_info = SessionInfo {
+            peer_id,
+            epoch: established.epoch(),
+            assigned_ipv4: assigned_ip,
+            assigned_ipv6,
+            connected_at,
+            kick: Arc::clone(&kick),
+        };
+        self.sessions.insert(session_id, session_info).await;
         tracing::info!(
             %session_id, %peer_id, %assigned_ip,
             suite = ?established.suite(),
             "client authenticated"
         );
+        self.run_authenticated_session(
+            established,
+            admitted_by_allowlist,
+            reader,
+            writer,
+            TunnelSessionInit {
+                session_id,
+                peer_id,
+                assigned_ip,
+                assigned_ipv6,
+                connected_at,
+                kick,
+                l3_tx,
+                l3_rx,
+            },
+        )
+        .await
+    }
 
+    async fn run_authenticated_session(
+        self: Arc<Self>,
+        established: Session<pqpn_proto::Server, pqpn_proto::Established>,
+        admitted_by_allowlist: bool,
+        mut reader: H2FrameReader,
+        writer: H2FrameWriter,
+        init: TunnelSessionInit,
+    ) -> Result<()> {
         let session: SharedServerSession = Arc::new(Mutex::new(established));
         let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(1024);
         let write_task = spawn_frame_writer(writer, out_rx);
-        self.push_route_config(assigned_ip, &session, &out_tx)
+        self.push_route_config(init.assigned_ip, &session, &out_tx)
             .await?;
-        let l3_task = spawn_l3_sender(Arc::clone(&session), out_tx.clone(), l3_rx);
+        let l3_task = spawn_l3_sender(Arc::clone(&session), out_tx.clone(), init.l3_rx);
 
         let mut ctx = TunnelSessionCtx {
-            session_id,
-            peer_id,
-            assigned_ip,
+            session_id: init.session_id,
+            peer_id: init.peer_id,
+            assigned_ip: init.assigned_ip,
+            assigned_ipv6: init.assigned_ipv6,
+            connected_at: init.connected_at,
+            kick: Arc::clone(&init.kick),
             shard_of: None,
-            l3_tx,
+            l3_tx: init.l3_tx,
             session,
             out_tx,
             tcp_streams: Arc::new(Mutex::new(HashMap::new())),
@@ -1174,12 +1275,16 @@ impl Gateway {
             r = self.run_session_loop(&mut reader, &mut ctx) => r,
             () = async {
                 if admitted_by_allowlist {
-                    self.wait_revoked(peer_id).await;
+                    self.wait_revoked(init.peer_id).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
             } => {
-                tracing::info!(%session_id, %peer_id, "peer removed from allowlist, closing tunnel");
+                tracing::info!(session_id = %init.session_id, peer_id = %init.peer_id, "peer removed from allowlist, closing tunnel");
+                Ok(())
+            }
+            () = init.kick.notified() => {
+                tracing::info!(session_id = %init.session_id, peer_id = %init.peer_id, "session kicked by management");
                 Ok(())
             }
         };
@@ -1303,6 +1408,74 @@ impl Gateway {
         Ok(())
     }
 
+    async fn handle_tcp_open(&self, stream_id: u32, target: String, ctx: &TunnelSessionCtx) {
+        if target == MGMT_TARGET {
+            let Some(role) = self.mgmt.role_for(ctx.peer_id) else {
+                tracing::warn!(session_id = %ctx.session_id, peer_id = %ctx.peer_id, "unauthorized @pqpn-mgmt stream refused");
+                send_tcp_close(&ctx.session, stream_id, &ctx.out_tx).await;
+                return;
+            };
+            if ctx.tcp_budget.fetch_add(1, Ordering::AcqRel) >= MAX_TCP_STREAMS_PER_SESSION {
+                ctx.tcp_budget.fetch_sub(1, Ordering::AcqRel);
+                send_tcp_close(&ctx.session, stream_id, &ctx.out_tx).await;
+                return;
+            }
+            let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+            ctx.tcp_streams.lock().await.insert(stream_id, tx);
+            spawn_mgmt_stream(MgmtStreamParams {
+                stream_id,
+                role,
+                rx,
+                session: Arc::clone(&ctx.session),
+                out_tx: ctx.out_tx.clone(),
+                tcp_streams: Arc::clone(&ctx.tcp_streams),
+                tcp_budget: Arc::clone(&ctx.tcp_budget),
+                ctx: MgmtContext {
+                    gateway_peer_id: self.identity.peer_id(),
+                    started_at: self.started_at,
+                    mtu: self.mtu,
+                    pushed_routes: self.pushed_routes.clone(),
+                    dns_servers: self.dns_servers.clone(),
+                    dead_peer_timeout: self.dead_peer_timeout,
+                    proxy_protocol: self.proxy_protocol,
+                    kuipa_relay_enabled: self.kuipa_relay.is_some(),
+                    join_enabled: self.join.is_some(),
+                    allowlist: Arc::clone(&self.allowlist),
+                    unverifiable_peers: Arc::clone(&self.unverifiable_peers),
+                    peer_routes: Arc::clone(&self.peer_routes),
+                    peers_generation: self.peers_generation.clone(),
+                    sessions: Arc::clone(&self.sessions),
+                    router: Arc::clone(&self.router),
+                    browser_proxy: self.browser_proxy.clone(),
+                },
+            });
+            return;
+        }
+        if ctx.tcp_budget.fetch_add(1, Ordering::AcqRel) >= MAX_TCP_STREAMS_PER_SESSION {
+            ctx.tcp_budget.fetch_sub(1, Ordering::AcqRel);
+            tracing::warn!(session_id = %ctx.session_id, "per-session TCP stream limit reached");
+            send_tcp_close(&ctx.session, stream_id, &ctx.out_tx).await;
+            return;
+        }
+        // Register before the dial so client data that follows the open is
+        // queued instead of dropped.
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+        ctx.tcp_streams.lock().await.insert(stream_id, tx);
+        spawn_outbound_tcp(
+            OutboundTcp {
+                stream_id,
+                target,
+                rx,
+                peer_id: ctx.peer_id,
+                router: Arc::clone(&self.router),
+                session: Arc::clone(&ctx.session),
+                out_tx: ctx.out_tx.clone(),
+                tcp_streams: Arc::clone(&ctx.tcp_streams),
+            },
+            Arc::clone(&ctx.tcp_budget),
+        );
+    }
+
     async fn dispatch_frame(&self, plain: PlainFrame, ctx: &TunnelSessionCtx) -> Result<bool> {
         match plain.kind {
             FrameKind::IpPacket => {
@@ -1319,29 +1492,7 @@ impl Gateway {
             FrameKind::TcpOpen => {
                 let target = String::from_utf8(plain.payload)
                     .map_err(|_| Error::Protocol("invalid TcpOpen target"))?;
-                if ctx.tcp_budget.fetch_add(1, Ordering::AcqRel) >= MAX_TCP_STREAMS_PER_SESSION {
-                    ctx.tcp_budget.fetch_sub(1, Ordering::AcqRel);
-                    tracing::warn!(session_id = %ctx.session_id, "per-session TCP stream limit reached");
-                    send_tcp_close(&ctx.session, plain.stream_id, &ctx.out_tx).await;
-                } else {
-                    // Register before the dial so client data that follows the
-                    // open is queued instead of dropped.
-                    let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
-                    ctx.tcp_streams.lock().await.insert(plain.stream_id, tx);
-                    spawn_outbound_tcp(
-                        OutboundTcp {
-                            stream_id: plain.stream_id,
-                            target,
-                            rx,
-                            peer_id: ctx.peer_id,
-                            router: Arc::clone(&self.router),
-                            session: Arc::clone(&ctx.session),
-                            out_tx: ctx.out_tx.clone(),
-                            tcp_streams: Arc::clone(&ctx.tcp_streams),
-                        },
-                        Arc::clone(&ctx.tcp_budget),
-                    );
-                }
+                self.handle_tcp_open(plain.stream_id, target, ctx).await;
             }
             FrameKind::TcpData => {
                 let tx = ctx.tcp_streams.lock().await.get(&plain.stream_id).cloned();
@@ -1368,6 +1519,10 @@ impl Gateway {
                         SessionInfo {
                             peer_id: ctx.peer_id,
                             epoch: new_epoch,
+                            assigned_ipv4: ctx.assigned_ip,
+                            assigned_ipv6: ctx.assigned_ipv6,
+                            connected_at: ctx.connected_at,
+                            kick: Arc::clone(&ctx.kick),
                         },
                     )
                     .await;

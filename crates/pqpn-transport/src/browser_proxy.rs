@@ -206,6 +206,31 @@ impl BrowserProxyState {
         self.config.reload_hashes(hashes);
     }
 
+    pub(crate) fn list_digests(&self) -> Vec<[u8; 32]> {
+        self.config
+            .tokens
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn add_digest(&self, digest: [u8; 32]) {
+        if let Ok(mut guard) = self.config.tokens.write()
+            && !guard.contains(&digest)
+        {
+            guard.push(digest);
+        }
+    }
+
+    pub(crate) fn remove_digest(&self, digest: [u8; 32]) -> bool {
+        let Ok(mut guard) = self.config.tokens.write() else {
+            return false;
+        };
+        let before = guard.len();
+        guard.retain(|d| *d != digest);
+        guard.len() < before
+    }
+
     fn verify_header(&self, headers: &HeaderMap, name: &HeaderName) -> bool {
         let Some(token) = extract_auth_token(headers, name) else {
             return false;
