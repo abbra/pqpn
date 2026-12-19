@@ -10,7 +10,9 @@
     "storage",
     "notifications",
     "webRequest",
-    "declarativeNetRequest"
+    "declarativeNetRequest",
+    "contextualIdentities",
+    "cookies"
   ],
   "background": {
     "scripts": ["background.js"],

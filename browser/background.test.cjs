@@ -32,10 +32,13 @@ function setup({
   failFirstSet = false,
   fetch: fetchImpl,
   securityCertSha256 = null,
-  enabledApps = { ipa: true, ldap: true, ssh: true },
+  enabledApps = { ipa: true, ldap: true, ssh: true, mgmt: true },
+  extraProfiles = [],
 } = {}) {
   const profiles = new Map([[first.id, { ...first }], [second.id, { ...second }]]);
+  for (const p of extraProfiles) profiles.set(p.id, { ...p });
   let listener, authListener, firefoxProxyListener, headersListener, nextTimer = 0;
+  let contextSessions = {};
   const timers = new Map();
   const calls = [];
   const dnrCalls = [];
@@ -114,6 +117,8 @@ function setup({
     get: async (id) => profiles.get(id),
     loadSession: async () => session,
     saveSession: async (wanted, profileId) => { session = { wanted, profileId }; },
+    loadContextSessions: async () => contextSessions,
+    saveContextSessions: async (s) => { contextSessions = s; },
     loadIdentity: async () => null,
     saveIdentity: async () => {},
     seedDefault: async () => {},
@@ -130,7 +135,7 @@ function setup({
     clearTimeout(id) { timers.delete(id); },
   };
   vm.runInNewContext(source, context);
-  function send(msg) { return new Promise((resolve) => listener(msg, {}, resolve)); }
+  function send(msg, sender = {}) { return new Promise((resolve) => listener(msg, sender, resolve)); }
   async function fire(ms) {
     const entry = [...timers].find(([, timer]) => timer.ms === ms);
     assert.ok(entry, `no timer for ${ms}ms`);
@@ -316,7 +321,7 @@ test('configureIpaOrigin installs and clears FreeIPA Referer DNR rule', async ()
 });
 
 test('disabled native apps return clear error while core VPN continues to work', async () => {
-  const b = setup({ enabledApps: { ipa: false, ldap: false, ssh: false } });
+  const b = setup({ enabledApps: { ipa: false, ldap: false, ssh: false, mgmt: false } });
   const conn = await b.send({ type: 'connect', profileId: 'one' });
   assert.equal(conn.ok, true);
   const ipaRes = await b.send({ type: 'configureIpaOrigin', serverUrl: 'https://ipa.example.test' });
@@ -328,7 +333,129 @@ test('disabled native apps return clear error while core VPN continues to work',
   const ldapRes = await b.send({ type: 'ldapQuery', host: 'ipa.example.test' });
   assert.equal(ldapRes.ok, false);
   assert.match(ldapRes.error, /not included/);
+  const mgmtRes = await b.send({ type: 'mgmtRpc', method: 'gateway.info' });
+  assert.equal(mgmtRes.ok, false);
+  assert.match(mgmtRes.error, /not included/);
   const idRes = await b.send({ type: 'getIdentity' });
   assert.equal(idRes.ok, false);
   assert.match(idRes.error, /not included/);
+});
+
+test('getIdentity honors active profile clientIdentity and switches back to default identity', async () => {
+  const adminProfile = {
+    id: 'admin-demo',
+    name: 'Local Demo Gateway (Admin)',
+    host: 'gw.example.com',
+    port: 443,
+    token: 'tok',
+    tlsCertSha256: '',
+    httpsOnly: true,
+    clientIdentity: {
+      suite: 1,
+      sigAlgId: 1,
+      pkHex: '11'.repeat(32),
+      skHex: '22'.repeat(32),
+      peerId: 'aa'.repeat(32),
+    },
+    active: false,
+  };
+  const b = setup({
+    extraProfiles: [adminProfile],
+  });
+
+  const normalId = await b.send({ type: 'getIdentity' });
+  assert.equal(normalId.ok, true);
+  assert.equal(normalId.peerId, 'ee'.repeat(32));
+
+  await b.send({ type: 'connect', profileId: 'admin-demo' });
+  const adminId = await b.send({ type: 'getIdentity' });
+  assert.equal(adminId.ok, true);
+  assert.equal(adminId.peerId, 'aa'.repeat(32));
+
+  await b.send({ type: 'connect', profileId: 'one' });
+  const switchedBack = await b.send({ type: 'getIdentity' });
+  assert.equal(switchedBack.ok, true);
+  assert.equal(switchedBack.peerId, 'ee'.repeat(32));
+});
+
+test('Firefox container tabs maintain independent gateway connections and proxy routing', async () => {
+  const adminProfile = {
+    id: 'admin-demo',
+    name: 'Local Demo Gateway (Admin)',
+    host: 'admin-gw.example.com',
+    port: 8444,
+    token: 'tok-one',
+    tlsCertSha256: '',
+    httpsOnly: false,
+    clientIdentity: {
+      suite: 1,
+      sigAlgId: 1,
+      pkHex: '11'.repeat(32),
+      skHex: '22'.repeat(32),
+      peerId: 'aa'.repeat(32),
+    },
+    active: false,
+  };
+  const b = setup({ firefox: true, extraProfiles: [adminProfile] });
+
+  // Connect default container to profile 'one' and container-1 to 'admin-demo'.
+  const c1 = await b.send({ type: 'connect', profileId: 'one', cookieStoreId: 'firefox-default' });
+  assert.equal(c1.ok, true);
+  const c2 = await b.send({ type: 'connect', profileId: 'admin-demo', cookieStoreId: 'firefox-container-1' });
+  assert.equal(c2.ok, true);
+  await b.fire(0);
+  await b.fire(0);
+
+  // Proxy routing is isolated per cookieStoreId; unconnected container-2 stays direct.
+  const proxyFn = b.getFirefoxProxyListener();
+  const defProxy = proxyFn({ url: 'https://example.org/', cookieStoreId: 'firefox-default' });
+  assert.equal(defProxy.host, 'vpn.example.com');
+  assert.equal(defProxy.port, 8444);
+
+  const c1Proxy = proxyFn({ url: 'https://example.org/', cookieStoreId: 'firefox-container-1' });
+  assert.equal(c1Proxy.host, 'admin-gw.example.com');
+  assert.equal(c1Proxy.port, 8444);
+
+  const c2Proxy = proxyFn({ url: 'https://example.org/', cookieStoreId: 'firefox-container-2' });
+  assert.equal(c2Proxy.type, 'direct');
+
+  // getIdentity resolves per-container profile identity.
+  const defId = await b.send({ type: 'getIdentity' }, { tab: { cookieStoreId: 'firefox-default' } });
+  assert.equal(defId.ok, true);
+  assert.equal(defId.peerId, 'ee'.repeat(32));
+
+  const c1Id = await b.send({ type: 'getIdentity' }, { tab: { cookieStoreId: 'firefox-container-1' } });
+  assert.equal(c1Id.ok, true);
+  assert.equal(c1Id.peerId, 'aa'.repeat(32));
+
+  // Background probe for container-1's gateway URL stays direct even from firefox-default.
+  assert.equal(
+    proxyFn({ url: 'https://admin-gw.example.com:8444/pqpn/v1/proxy/status', cookieStoreId: 'firefox-default' }).type,
+    'direct',
+  );
+
+  // Extension tab with ?ctx=firefox-container-1 resolves to container-1 even though tab cookieStoreId is firefox-default.
+  const extSender = {
+    url: 'moz-extension://ext/mgmt/mgmt.html?ctx=firefox-container-1',
+    tab: { cookieStoreId: 'firefox-default', url: 'moz-extension://ext/mgmt/mgmt.html?ctx=firefox-container-1' },
+  };
+  const extStatus = await b.send({ type: 'status' }, extSender);
+  assert.equal(extStatus.state, 'connected');
+  assert.equal(extStatus.profile.id, 'admin-demo');
+  assert.equal(extStatus.activeConnections.length, 2);
+  const extId = await b.send({ type: 'getIdentity' }, extSender);
+  assert.equal(extId.ok, true);
+  assert.equal(extId.peerId, 'aa'.repeat(32));
+
+  // Disconnecting default container leaves container-1 connected and proxied.
+  const disc = await b.send({ type: 'disconnect', cookieStoreId: 'firefox-default' });
+  assert.equal(disc.ok, true);
+  assert.equal(
+    b.getFirefoxProxyListener()({ url: 'https://example.org/', cookieStoreId: 'firefox-default' }).type,
+    'direct',
+  );
+  assert.equal(
+    b.getFirefoxProxyListener()({ url: 'https://example.org/', cookieStoreId: 'firefox-container-1' }).host,
+    'admin-gw.example.com',
+  );
 });
