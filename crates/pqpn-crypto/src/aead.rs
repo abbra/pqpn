@@ -1,6 +1,7 @@
 //! AES-256-GCM traffic encryption with monotonic 64-bit packet counters.
 
 use std::fmt;
+use std::sync::OnceLock;
 
 use native_ossl::cipher::{AeadDecryptCtx, AeadEncryptCtx, CipherAlg};
 use native_ossl::util::SecretBuf;
@@ -16,8 +17,14 @@ pub const IV_PREFIX_LEN: usize = 4;
 /// AES-256-GCM authentication tag length in bytes.
 pub const TAG_LEN: usize = 16;
 
-fn aes_256_gcm() -> Result<CipherAlg> {
-    Ok(CipherAlg::fetch(c"AES-256-GCM", None)?)
+static AES_256_GCM: OnceLock<CipherAlg> = OnceLock::new();
+
+fn aes_256_gcm() -> Result<&'static CipherAlg> {
+    if let Some(alg) = AES_256_GCM.get() {
+        return Ok(alg);
+    }
+    let alg = CipherAlg::fetch(c"AES-256-GCM", None)?;
+    Ok(AES_256_GCM.get_or_init(|| alg))
 }
 
 fn make_nonce(prefix: [u8; IV_PREFIX_LEN], counter: u64) -> [u8; 12] {
@@ -55,7 +62,7 @@ impl TrafficKey {
     /// Returns [`Error::OpenSsl`] if encryption fails.
     pub fn seal(&self, counter: u64, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
         let nonce = make_nonce(self.iv_prefix, counter);
-        let mut ctx = AeadEncryptCtx::new(&aes_256_gcm()?, self.key.as_ref(), &nonce, None)?;
+        let mut ctx = AeadEncryptCtx::new(aes_256_gcm()?, self.key.as_ref(), &nonce, None)?;
         if !aad.is_empty() {
             ctx.set_aad(aad)?;
         }
@@ -81,7 +88,7 @@ impl TrafficKey {
         out: &mut Vec<u8>,
     ) -> Result<()> {
         let nonce = make_nonce(self.iv_prefix, counter);
-        let mut ctx = AeadEncryptCtx::new(&aes_256_gcm()?, self.key.as_ref(), &nonce, None)?;
+        let mut ctx = AeadEncryptCtx::new(aes_256_gcm()?, self.key.as_ref(), &nonce, None)?;
         if !aad.is_empty() {
             ctx.set_aad(aad)?;
         }
@@ -118,7 +125,7 @@ impl TrafficKey {
         }
         let (ct, tag) = sealed.split_at(sealed.len() - TAG_LEN);
         let nonce = make_nonce(self.iv_prefix, counter);
-        let mut ctx = AeadDecryptCtx::new(&aes_256_gcm()?, self.key.as_ref(), &nonce, None)?;
+        let mut ctx = AeadDecryptCtx::new(aes_256_gcm()?, self.key.as_ref(), &nonce, None)?;
         if !aad.is_empty() {
             ctx.set_aad(aad)?;
         }
@@ -133,10 +140,59 @@ impl TrafficKey {
         out.truncate(n + final_n);
         Ok(out)
     }
+
+    /// Open `sealed` (`ciphertext || tag`) in place under `counter` and `aad`,
+    /// returning the plaintext length at the start of `sealed`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DecryptionFailed`] if the ciphertext is truncated or
+    /// authentication fails.
+    pub fn open_in_place(&self, counter: u64, aad: &[u8], sealed: &mut [u8]) -> Result<usize> {
+        if sealed.len() < TAG_LEN {
+            return Err(Error::DecryptionFailed);
+        }
+        let ct_len = sealed.len() - TAG_LEN;
+        let (ct, tag) = sealed.split_at_mut(ct_len);
+        let nonce = make_nonce(self.iv_prefix, counter);
+        let mut ctx = AeadDecryptCtx::new(aes_256_gcm()?, self.key.as_ref(), &nonce, None)?;
+        if !aad.is_empty() {
+            ctx.set_aad(aad)?;
+        }
+        ctx.set_tag(tag)?;
+        let n = ctx
+            .update_in_place(ct)
+            .map_err(|_| Error::DecryptionFailed)?;
+        let final_n = ctx.finalize(&mut []).map_err(|_| Error::DecryptionFailed)?;
+        Ok(n + final_n)
+    }
 }
 
 impl fmt::Debug for TrafficKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TrafficKey").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_in_place_matches_open_and_rejects_tampering() {
+        let key = SecretBuf::from_slice(&[0x11; KEY_LEN]);
+        let tk = TrafficKey::try_new(key, [1, 2, 3, 4]).expect("key");
+        let aad = b"header";
+        let pt = b"post-quantum dataplane payload";
+        let sealed = tk.seal(7, aad, pt).expect("seal");
+        assert_eq!(tk.open(7, aad, &sealed).expect("open"), pt);
+
+        let mut buf = sealed.clone();
+        let n = tk.open_in_place(7, aad, &mut buf).expect("open_in_place");
+        assert_eq!(&buf[..n], pt);
+
+        let mut bad = sealed;
+        bad[0] ^= 1;
+        assert!(tk.open_in_place(7, aad, &mut bad).is_err());
     }
 }
