@@ -57,6 +57,10 @@ Run the post-quantum HTTPS/2 VPN gateway. All options can also be set in
 | `--kuipa-allow-enrollment-realm <REALM>` | `[]` | Bootstrap admission for `200 OK` `POST /ipa/ku/join/{kid}` in realm. |
 | `--kuipa-allow-enrollment-suffix <SUFFIX>` | `[]` | Allowed FQDN suffix for enrollment bootstrap. |
 | `--kuipa-allow-enrollment-auth <TYPE>` | `otp,voucher` | Allowed `IPJQ` auth types (`otp`, `voucher`, `kerberos`). |
+| `--admin-peer <PEER_ID>` | `[]` | Peer ID granted full read/write `@pqpn-mgmt` administration (repeatable). |
+| `--observer-peer <PEER_ID>` | `[]` | Peer ID granted read-only `@pqpn-mgmt` observability (repeatable). |
+| `--allow-any-admin` | `false` | Allow any authenticated peer to use `@pqpn-mgmt` as admin (lab/demo only). |
+| `--allow-any-observer` | `false` | Allow any authenticated peer to use `@pqpn-mgmt` as read-only observer (lab/demo only). |
 
 ## `pqpn connect`
 
@@ -86,3 +90,41 @@ pqpn connect [PROFILE] [OPTIONS] [-- COMMAND...]
 | `--kuipa-enroll-server <NAME>` | auto-discovered | Explicit gateway `kuipa` server name for enrollment. |
 | `--kuipa-enroll-hostname <FQDN>` | system hostname | Hostname override for `kuipa enroll --hostname`. |
 | `--kuipa-voucher-file <PATH>` | none | ML-DSA enrollment voucher file (`ipa-ku-voucher1:...`). |
+
+## `pqpn manage`
+
+Query or administer a running gateway over `@pqpn-mgmt` (`pqpn-mgmt/v1`).
+Read-only subcommands require the client's ML-DSA `PeerId` to be listed in
+`observer_peers` or `admin_peers` on the gateway; mutating subcommands require
+`admin_peers`.
+
+```text
+pqpn manage [OPTIONS] <SUBCOMMAND>
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `-p, --profile <PROFILE>` / `-c, --config <FILE>` | `~/.config/pqpn/client.toml` | Client profile name or TOML config path. |
+| `--server <HOST:PORT>` | from profile | Gateway address. |
+| `--sni <HOST>` | host of `--server` | TLS SNI / HTTP/2 `:authority`. |
+| `--server-peer-id <PEER_ID>` | from profile | Pinned gateway ML-DSA `PeerId`. |
+| `--identity <PATH>` | from profile | Client `identity.json`, PKCS#8 PEM key, or `.sealed` file. |
+| `--client-cert <PATH>` | none | PEM X.509 ML-DSA client certificate chain. |
+| `--ca-cert <PATH>` | inner pin only | Outer TLS CA bundle. |
+| `--suite <768\|1024>` | `768` | Post-quantum cipher suite. |
+| `--timeout <SECS>` | `10` | Management RPC timeout in seconds (`1`–`300`). |
+| `--json` | `false` | Print raw pretty-printed JSON from the gateway. |
+
+| Subcommand | Role | Description |
+|---|---|---|
+| `info` | observer | Show gateway overview, role, uptime, and configuration. |
+| `sessions list` | observer | List active authenticated sessions. |
+| `sessions kick --session-id <HEX> \| --peer-id <PEER_ID>` | admin | Disconnect matching active session(s). |
+| `peers list` | observer | List allowlist mode, authorized peers, and per-peer routes. |
+| `peers add <PEER_ID>` | admin | Add a peer ID to the gateway's dynamic allowlist. |
+| `peers remove <PEER_ID>` | admin | Remove a peer ID from the gateway's dynamic allowlist. |
+| `router` | observer | Show L3 router subnet, active leases, and pushed routes. |
+| `tokens list` | observer | List registered browser-proxy token SHA-256 digests (`browser-tokens` alias). |
+| `tokens create` | admin | Mint a new browser-proxy bearer token on the running gateway. |
+| `tokens revoke <DIGEST>` | admin | Revoke a browser-proxy token by SHA-256 digest (optional `sha256:` prefix). |
+| `raw <METHOD> [KEY=VALUE]...` | varies | Send a raw `pqpn-mgmt/v1` RPC call and print pretty JSON. |
