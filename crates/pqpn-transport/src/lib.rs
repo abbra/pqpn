@@ -13,6 +13,7 @@ mod proxy_protocol;
 mod router;
 pub mod tls;
 mod tunnel;
+mod ws;
 
 pub use browser_proxy::{
     BrowserProxyConfig, DEFAULT_MAX_BROWSER_PROXY_STREAMS, PROXY_STATUS_PATH, cert_der_sha256,
@@ -33,6 +34,7 @@ pub use tunnel::{
     Active, ActiveTunnelState, Closed, Disconnected, H2Connection, H2Ready, TUNNEL_PATH, Tunnel,
     TunnelMux, TunnelState,
 };
+pub use ws::WS_TUNNEL_PATH;
 
 #[cfg(test)]
 mod tests {
@@ -1347,6 +1349,79 @@ mod tests {
             .unwrap();
         let (resp, _) = send_req.send_request(connect_req, true).unwrap();
         assert_eq!(resp.await.unwrap().status(), http::StatusCode::FORBIDDEN);
+
+        drop(send_req);
+        srv.abort();
+        h2_task.abort();
+    }
+
+    #[tokio::test]
+    async fn websocket_rfc8441_tunnel_completes_pqpn_handshake_and_keepalive() {
+        let gw_id = IdentityKeyPair::generate(pqpn_crypto::SigAlg::MlDsa65).expect("id");
+        let gw_peer_id = gw_id.peer_id();
+        let gw_kem = KemKeyPair::generate(pqpn_crypto::KemAlg::MlKem768).expect("kem");
+        let peer_key = IdentityKeyPair::generate(pqpn_crypto::SigAlg::MlDsa65).expect("cid");
+        let gw = Arc::new(Gateway::new(gw_id, gw_kem, PeerAllowlist::AllowAny));
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(Arc::clone(&gw).serve_h2_io(server_io));
+        let (mut send_req, conn) = h2::client::handshake(client_io).await.expect("h2");
+        let h2_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let mut req = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri(format!("https://localhost{WS_TUNNEL_PATH}"))
+            .body(())
+            .unwrap();
+        req.extensions_mut()
+            .insert(h2::ext::Protocol::from_static("websocket"));
+        let (resp, mut tx) = send_req.send_request(req, false).unwrap();
+        let resp = resp.await.unwrap();
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let mut rx = resp.into_body();
+
+        let (init, client_hello) = pqpn_proto::Session::new_client()
+            .start_handshake(CipherSuite::MlKem768MlDsa65Aes256Gcm, &peer_key, gw_peer_id)
+            .expect("start_handshake");
+        let mask = [0xaa, 0xbb, 0xcc, 0xdd];
+        let hello_ws =
+            crate::ws::encode_client_masked(0x2, &client_hello.to_bytes().unwrap(), mask);
+        tx.send_data(bytes::Bytes::from(hello_ws), false).unwrap();
+
+        let mut buf = bytes::BytesMut::new();
+        let sh_bytes = loop {
+            if buf.len() >= 2 {
+                let len7 = buf[1] & 0x7f;
+                let (hlen, plen) = if len7 <= 125 {
+                    (2usize, usize::from(len7))
+                } else {
+                    (4usize, usize::from(u16::from_be_bytes([buf[2], buf[3]])))
+                };
+                if buf.len() >= hlen + plen {
+                    let _ = buf.split_to(hlen);
+                    break buf.split_to(plen).freeze();
+                }
+            }
+            let chunk = rx.data().await.unwrap().unwrap();
+            let _ = rx.flow_control().release_capacity(chunk.len());
+            buf.extend_from_slice(&chunk);
+        };
+        let sh = pqpn_proto::ServerHello::from_bytes(&sh_bytes).expect("sh");
+        let (mut session, finish) = init.handle_server_hello(&peer_key, &sh).expect("finish");
+        let finish_ws = crate::ws::encode_client_masked(0x2, &finish.to_bytes().unwrap(), mask);
+        tx.send_data(bytes::Bytes::from(finish_ws), false).unwrap();
+
+        let keepalive = session
+            .seal_frame_wire(&PlainFrame {
+                kind: FrameKind::Keepalive,
+                stream_id: 0,
+                payload: Vec::new(),
+            })
+            .unwrap();
+        let ka_ws = crate::ws::encode_client_masked(0x2, &keepalive, mask);
+        tx.send_data(bytes::Bytes::from(ka_ws), true).unwrap();
 
         drop(send_req);
         srv.abort();

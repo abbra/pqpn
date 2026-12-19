@@ -29,6 +29,7 @@ use crate::proxy_protocol;
 use crate::router::{IpPool, L3Router, PeerPolicy, RegisterError, RouteOutcome};
 use crate::tls::server_config;
 use crate::tunnel::TUNNEL_PATH;
+use crate::ws::WS_TUNNEL_PATH;
 
 /// Number of independent shards in [`SessionTable`] to avoid global lock contention.
 const SESSION_SHARDS: usize = 16;
@@ -887,7 +888,8 @@ impl Gateway {
             .initial_window_size(4 * 1024 * 1024)
             .initial_connection_window_size(8 * 1024 * 1024)
             .max_frame_size(65_536)
-            .max_concurrent_streams(MAX_H2_STREAMS);
+            .max_concurrent_streams(MAX_H2_STREAMS)
+            .enable_connect_protocol();
         let mut conn = timeout(CONNECT_TIMEOUT, builder.handshake(io))
             .await
             .map_err(|_| Error::Protocol("HTTP/2 handshake timed out"))??;
@@ -934,6 +936,16 @@ impl Gateway {
                 continue;
             }
             if req.method() == Method::CONNECT
+                && req
+                    .extensions()
+                    .get::<h2::ext::Protocol>()
+                    .is_some_and(|p| p.as_str() == "websocket")
+                && req.uri().path() == WS_TUNNEL_PATH
+            {
+                self.spawn_websocket_tunnel(req, respond, &unlocked, &activity)?;
+                continue;
+            }
+            if req.method() == Method::CONNECT
                 || (req.method() == Method::GET && req.uri().path() == PROXY_STATUS_PATH)
             {
                 self.dispatch_browser_proxy(req, respond, &activity)?;
@@ -960,6 +972,35 @@ impl Gateway {
                 }
             });
         }
+        Ok(())
+    }
+
+    fn spawn_websocket_tunnel(
+        self: &Arc<Self>,
+        req: http::Request<h2::RecvStream>,
+        mut respond: h2::server::SendResponse<bytes::Bytes>,
+        unlocked: &Arc<UnlockedPrincipals>,
+        activity: &Arc<ConnActivity>,
+    ) -> Result<()> {
+        let resp = Response::builder().status(StatusCode::OK).body(())?;
+        let send_stream = respond.send_response(resp, false)?;
+        let recv_stream = req.into_body();
+        let gw = Arc::clone(self);
+        let unlocked = Arc::clone(unlocked);
+        let guard = StreamGuard::new(activity);
+        tokio::spawn(async move {
+            let _guard = guard;
+            if let Err(err) = gw
+                .handle_tunnel_frames(
+                    H2FrameReader::new_websocket(recv_stream),
+                    H2FrameWriter::new_websocket(send_stream),
+                    unlocked,
+                )
+                .await
+            {
+                tracing::debug!(error = %err, "gateway websocket tunnel stream ended");
+            }
+        });
         Ok(())
     }
 
@@ -1046,8 +1087,20 @@ impl Gateway {
         send_stream: h2::SendStream<bytes::Bytes>,
         unlocked: Arc<UnlockedPrincipals>,
     ) -> Result<()> {
-        let mut reader = H2FrameReader::new(recv_stream);
-        let mut writer = H2FrameWriter::new(send_stream);
+        self.handle_tunnel_frames(
+            H2FrameReader::new(recv_stream),
+            H2FrameWriter::new(send_stream),
+            unlocked,
+        )
+        .await
+    }
+
+    async fn handle_tunnel_frames(
+        self: Arc<Self>,
+        mut reader: H2FrameReader,
+        mut writer: H2FrameWriter,
+        unlocked: Arc<UnlockedPrincipals>,
+    ) -> Result<()> {
         let (established, admitted_by_allowlist) = timeout(
             PQ_HANDSHAKE_TIMEOUT,
             self.handshake_tunnel(&mut reader, &mut writer, &unlocked),
