@@ -18,14 +18,17 @@ use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pqpn_crypto::PeerId;
 use pqpn_proto::{FrameKind, IpNet, PlainFrame, SessionId};
 use tokio::sync::mpsc;
 
 use crate::browser_proxy::{BrowserProxyState, hash_browser_proxy_token};
-use crate::gateway::{PeerAllowlist, SessionTable, SharedServerSession, StreamMap};
+use crate::gateway::{
+    GatewayCounters, PeerAllowlist, SessionTable, SharedServerSession, StreamMap,
+};
+use crate::join::JoinAuthority;
 use crate::router::L3Router;
 
 /// Virtual `TcpOpen` destination intercepted by [`crate::Gateway`] for management.
@@ -92,7 +95,7 @@ pub(crate) struct MgmtContext {
     pub(crate) dead_peer_timeout: Duration,
     pub(crate) proxy_protocol: bool,
     pub(crate) kuipa_relay_enabled: bool,
-    pub(crate) join_enabled: bool,
+    pub(crate) join: Option<Arc<dyn JoinAuthority>>,
     pub(crate) allowlist: Arc<PeerAllowlist>,
     pub(crate) unverifiable_peers: Arc<std::sync::RwLock<HashSet<PeerId>>>,
     pub(crate) peer_routes: Arc<std::sync::RwLock<HashMap<PeerId, Vec<IpNet>>>>,
@@ -100,6 +103,7 @@ pub(crate) struct MgmtContext {
     pub(crate) sessions: Arc<SessionTable>,
     pub(crate) router: Arc<L3Router>,
     pub(crate) browser_proxy: Option<Arc<BrowserProxyState>>,
+    pub(crate) counters: Arc<GatewayCounters>,
 }
 
 pub(crate) struct MgmtStreamParams {
@@ -242,10 +246,12 @@ async fn dispatch_method(
 ) -> Result<String, String> {
     match req.method.as_str() {
         "gateway.info" => Ok(handle_gateway_info(role, ctx).await),
+        "gateway.stats" => Ok(handle_gateway_stats(ctx).await),
         "sessions.list" => Ok(handle_sessions_list(ctx).await),
         "peers.list" => Ok(handle_peers_list(ctx)),
         "router.status" => Ok(handle_router_status(ctx)),
         "browser_tokens.list" => Ok(handle_browser_tokens_list(ctx)),
+        "invites.list" => handle_invites_list(ctx).await,
         "sessions.kick" => {
             require_admin(role)?;
             handle_sessions_kick(&req.params, ctx).await
@@ -265,6 +271,14 @@ async fn dispatch_method(
         "browser_tokens.revoke" => {
             require_admin(role)?;
             handle_browser_tokens_revoke(&req.params, ctx)
+        }
+        "invites.create" => {
+            require_admin(role)?;
+            handle_invites_create(&req.params, ctx).await
+        }
+        "invites.revoke" => {
+            require_admin(role)?;
+            handle_invites_revoke(&req.params, ctx).await
         }
         _ => Err(format!("unknown method: {}", req.method)),
     }
@@ -313,8 +327,77 @@ async fn handle_gateway_info(role: MgmtRole, ctx: &MgmtContext) -> String {
         ctx.kuipa_relay_enabled,
         false,
     );
-    push_kv_bool(&mut out, "join_enabled", ctx.join_enabled, false);
+    push_kv_bool(&mut out, "join_enabled", ctx.join.is_some(), false);
     push_kv_u64(&mut out, "active_sessions", active_sessions as u64, false);
+    out.push('}');
+    out
+}
+
+async fn handle_gateway_stats(ctx: &MgmtContext) -> String {
+    let entries = ctx.sessions.snapshot().await;
+    let active_sessions = entries.len() as u64;
+    let active_tcp_streams: u64 = entries
+        .iter()
+        .map(|(_, info)| info.tcp_budget.load(Ordering::Relaxed) as u64)
+        .sum();
+    let uptime_secs = ctx.started_at.elapsed().as_secs();
+    let active_leases = ctx.router.active_lease_count() as u64;
+    let pool_capacity = ctx.router.pool_capacity();
+
+    let mut out = String::from("{");
+    push_kv_u64(&mut out, "uptime_secs", uptime_secs, true);
+    push_kv_u64(&mut out, "active_sessions", active_sessions, false);
+    push_kv_u64(&mut out, "active_tcp_streams", active_tcp_streams, false);
+    push_kv_u64(&mut out, "active_leases", active_leases, false);
+    push_kv_u64(&mut out, "pool_capacity", pool_capacity, false);
+    push_kv_u64(
+        &mut out,
+        "rx_bytes",
+        ctx.counters.rx_bytes.load(Ordering::Relaxed),
+        false,
+    );
+    push_kv_u64(
+        &mut out,
+        "tx_bytes",
+        ctx.counters.tx_bytes.load(Ordering::Relaxed),
+        false,
+    );
+    push_kv_u64(
+        &mut out,
+        "rx_packets",
+        ctx.counters.rx_packets.load(Ordering::Relaxed),
+        false,
+    );
+    push_kv_u64(
+        &mut out,
+        "tx_packets",
+        ctx.counters.tx_packets.load(Ordering::Relaxed),
+        false,
+    );
+    push_kv_u64(
+        &mut out,
+        "dropped_packets",
+        ctx.counters.dropped_packets.load(Ordering::Relaxed),
+        false,
+    );
+    push_kv_u64(
+        &mut out,
+        "handshakes_ok",
+        ctx.counters.handshakes_ok.load(Ordering::Relaxed),
+        false,
+    );
+    push_kv_u64(
+        &mut out,
+        "handshakes_failed",
+        ctx.counters.handshakes_failed.load(Ordering::Relaxed),
+        false,
+    );
+    push_kv_u64(
+        &mut out,
+        "rekeys",
+        ctx.counters.rekeys.load(Ordering::Relaxed),
+        false,
+    );
     out.push('}');
     out
 }
@@ -342,6 +425,42 @@ async fn handle_sessions_list(ctx: &MgmtContext) -> String {
             &mut out,
             "connected_secs",
             info.connected_at.elapsed().as_secs(),
+            false,
+        );
+        push_kv_u64(
+            &mut out,
+            "rx_bytes",
+            info.counters.rx_bytes.load(Ordering::Relaxed),
+            false,
+        );
+        push_kv_u64(
+            &mut out,
+            "tx_bytes",
+            info.counters.tx_bytes.load(Ordering::Relaxed),
+            false,
+        );
+        push_kv_u64(
+            &mut out,
+            "rx_packets",
+            info.counters.rx_packets.load(Ordering::Relaxed),
+            false,
+        );
+        push_kv_u64(
+            &mut out,
+            "tx_packets",
+            info.counters.tx_packets.load(Ordering::Relaxed),
+            false,
+        );
+        push_kv_u64(
+            &mut out,
+            "active_tcp_streams",
+            info.tcp_budget.load(Ordering::Relaxed) as u64,
+            false,
+        );
+        push_kv_u64(
+            &mut out,
+            "rekeys",
+            info.counters.rekeys.load(Ordering::Relaxed),
             false,
         );
         out.push('}');
@@ -402,6 +521,7 @@ fn handle_peers_list(ctx: &MgmtContext) -> String {
 
 fn handle_router_status(ctx: &MgmtContext) -> String {
     let active_leases = ctx.router.active_lease_count();
+    let pool_capacity = ctx.router.pool_capacity();
     let subnet = ctx.router.subnet().to_string();
     let ipv6_subnet = ctx.router.ipv6_prefix().map(|n| n.to_string());
     let routes: Vec<String> = ctx.pushed_routes.iter().map(ToString::to_string).collect();
@@ -409,6 +529,7 @@ fn handle_router_status(ctx: &MgmtContext) -> String {
     push_kv_str(&mut out, "subnet", &subnet, true);
     push_kv_opt_str(&mut out, "ipv6_subnet", ipv6_subnet.as_deref(), false);
     push_kv_u64(&mut out, "active_leases", active_leases as u64, false);
+    push_kv_u64(&mut out, "pool_capacity", pool_capacity, false);
     push_kv_str_array(&mut out, "pushed_routes", &routes, false);
     out.push('}');
     out
@@ -535,6 +656,113 @@ fn handle_browser_tokens_revoke(
     let mut out = String::from("{");
     push_kv_bool(&mut out, "revoked", revoked, true);
     push_kv_str(&mut out, "digest", &encode_hex(&digest), false);
+    out.push('}');
+    Ok(out)
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+async fn handle_invites_list(ctx: &MgmtContext) -> Result<String, String> {
+    let Some(join) = ctx.join.as_ref().map(Arc::clone) else {
+        return Ok(String::from(r#"{"enabled":false,"count":0,"invites":[]}"#));
+    };
+    let invites = tokio::task::spawn_blocking(move || join.list_invites())
+        .await
+        .map_err(|_| "invite listing task failed".to_owned())?
+        .map_err(|_| "invite store unavailable".to_owned())?;
+    let now = unix_now_secs();
+    let mut out = String::from("{");
+    push_kv_bool(&mut out, "enabled", true, true);
+    push_kv_u64(&mut out, "count", invites.len() as u64, false);
+    out.push_str(",\"invites\":[");
+    for (idx, inv) in invites.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        push_kv_str(&mut out, "hash", &inv.hash, true);
+        push_kv_u64(&mut out, "expiry_unix", inv.expiry_unix, false);
+        push_kv_u64(
+            &mut out,
+            "expires_in_secs",
+            inv.expiry_unix.saturating_sub(now),
+            false,
+        );
+        push_kv_str(&mut out, "label", &inv.label, false);
+        out.push('}');
+    }
+    out.push_str("]}");
+    Ok(out)
+}
+
+async fn handle_invites_create(
+    params: &HashMap<String, String>,
+    ctx: &MgmtContext,
+) -> Result<String, String> {
+    const DEFAULT_TTL_SECS: u64 = 3600;
+    const MAX_TTL_SECS: u64 = 30 * 86_400;
+
+    let Some(join) = ctx.join.as_ref().map(Arc::clone) else {
+        return Err("invites are not enabled on this gateway (start with --join-dir)".to_owned());
+    };
+    let label = params
+        .get("label")
+        .map_or_else(|| "device".to_owned(), Clone::clone);
+    let ttl_secs = match params.get("ttl_secs") {
+        Some(raw) => {
+            let v: u64 = raw
+                .parse()
+                .map_err(|_| format!("invalid ttl_secs `{raw}`"))?;
+            if v == 0 || v > MAX_TTL_SECS {
+                return Err(format!("ttl_secs must be between 1 and {MAX_TTL_SECS}"));
+            }
+            v
+        }
+        None => DEFAULT_TTL_SECS,
+    };
+    let created = tokio::task::spawn_blocking(move || join.create_invite(ttl_secs, &label))
+        .await
+        .map_err(|_| "invite creation task failed".to_owned())?
+        .map_err(|_| "invite store unavailable".to_owned())?;
+    let mut out = String::from("{");
+    push_kv_str(&mut out, "token", &created.token, true);
+    push_kv_str(&mut out, "hash", &created.hash, false);
+    push_kv_u64(&mut out, "expiry_unix", created.expiry_unix, false);
+    push_kv_str(&mut out, "label", &created.label, false);
+    out.push('}');
+    Ok(out)
+}
+
+async fn handle_invites_revoke(
+    params: &HashMap<String, String>,
+    ctx: &MgmtContext,
+) -> Result<String, String> {
+    let Some(join) = ctx.join.as_ref().map(Arc::clone) else {
+        return Err("invites are not enabled on this gateway (start with --join-dir)".to_owned());
+    };
+    let raw_hash = params
+        .get("hash")
+        .ok_or_else(|| "missing required param: hash".to_owned())?;
+    let trimmed = raw_hash
+        .trim()
+        .strip_prefix("sha256:")
+        .or_else(|| raw_hash.trim().strip_prefix("SHA256:"))
+        .unwrap_or(raw_hash.trim());
+    let hash_bytes =
+        decode_hex_array::<32>(trimmed).map_err(|e| format!("invalid invite hash: {e}"))?;
+    let norm_hash = encode_hex(&hash_bytes);
+    let hash_for_job = norm_hash.clone();
+    let revoked = tokio::task::spawn_blocking(move || join.revoke_invite(&hash_for_job))
+        .await
+        .map_err(|_| "invite revoke task failed".to_owned())?
+        .map_err(|_| "invite store unavailable".to_owned())?;
+    let mut out = String::from("{");
+    push_kv_bool(&mut out, "revoked", revoked, true);
+    push_kv_str(&mut out, "hash", &norm_hash, false);
     out.push('}');
     Ok(out)
 }
@@ -848,5 +1076,233 @@ mod tests {
 
         assert!(parse_request(r#"{"id":1}"#).is_err());
         assert!(parse_request(r#"{"id":1,"method":"x"} trailing"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn gateway_stats_sessions_and_router_expose_telemetry() {
+        use std::net::Ipv4Addr;
+
+        use pqpn_proto::{DestinationAcl, IpNet};
+
+        use crate::gateway::SessionInfo;
+
+        let subnet = IpNet::V4 {
+            network: Ipv4Addr::new(10, 42, 0, 0),
+            prefix_len: 24,
+        };
+        let router = Arc::new(L3Router::new(subnet, DestinationAcl::allow_all()));
+        let sessions = Arc::new(SessionTable::new());
+        let counters = Arc::new(GatewayCounters::default());
+        counters.rx_bytes.store(1234, Ordering::Relaxed);
+        counters.tx_bytes.store(5678, Ordering::Relaxed);
+        counters.rx_packets.store(10, Ordering::Relaxed);
+        counters.tx_packets.store(20, Ordering::Relaxed);
+        counters.dropped_packets.store(2, Ordering::Relaxed);
+        counters.handshakes_ok.store(3, Ordering::Relaxed);
+        counters.handshakes_failed.store(1, Ordering::Relaxed);
+        counters.rekeys.store(4, Ordering::Relaxed);
+
+        let sc = Arc::new(crate::gateway::SessionCounters::default());
+        sc.rx_bytes.store(100, Ordering::Relaxed);
+        sc.tx_bytes.store(200, Ordering::Relaxed);
+        sc.rx_packets.store(5, Ordering::Relaxed);
+        sc.tx_packets.store(6, Ordering::Relaxed);
+        sc.rekeys.store(1, Ordering::Relaxed);
+        let tcp_budget = Arc::new(AtomicUsize::new(2));
+
+        sessions
+            .insert(
+                SessionId::from_bytes([0x11; 16]),
+                SessionInfo {
+                    peer_id: PeerId::from_bytes([0x22; 32]),
+                    epoch: 1,
+                    assigned_ipv4: Ipv4Addr::new(10, 42, 0, 2),
+                    assigned_ipv6: None,
+                    connected_at: Instant::now(),
+                    kick: Arc::new(tokio::sync::Notify::new()),
+                    counters: sc,
+                    tcp_budget,
+                },
+            )
+            .await;
+
+        let ctx = MgmtContext {
+            gateway_peer_id: PeerId::from_bytes([0xaa; 32]),
+            started_at: Instant::now(),
+            mtu: 1400,
+            pushed_routes: Vec::new(),
+            dns_servers: Vec::new(),
+            dead_peer_timeout: Duration::from_secs(90),
+            proxy_protocol: false,
+            kuipa_relay_enabled: false,
+            join: None,
+            allowlist: Arc::new(PeerAllowlist::AllowAny),
+            unverifiable_peers: Arc::default(),
+            peer_routes: Arc::default(),
+            peers_generation: tokio::sync::watch::channel(0).0,
+            sessions,
+            router,
+            browser_proxy: None,
+            counters,
+        };
+
+        let stats = handle_gateway_stats(&ctx).await;
+        assert!(stats.contains(r#""active_sessions":1"#), "{stats}");
+        assert!(stats.contains(r#""active_tcp_streams":2"#), "{stats}");
+        assert!(stats.contains(r#""pool_capacity":253"#), "{stats}");
+        assert!(stats.contains(r#""rx_bytes":1234"#), "{stats}");
+        assert!(stats.contains(r#""tx_bytes":5678"#), "{stats}");
+        assert!(stats.contains(r#""dropped_packets":2"#), "{stats}");
+        assert!(stats.contains(r#""handshakes_ok":3"#), "{stats}");
+        assert!(stats.contains(r#""handshakes_failed":1"#), "{stats}");
+        assert!(stats.contains(r#""rekeys":4"#), "{stats}");
+
+        let sess_json = handle_sessions_list(&ctx).await;
+        assert!(sess_json.contains(r#""rx_bytes":100"#), "{sess_json}");
+        assert!(sess_json.contains(r#""tx_bytes":200"#), "{sess_json}");
+        assert!(
+            sess_json.contains(r#""active_tcp_streams":2"#),
+            "{sess_json}"
+        );
+        assert!(sess_json.contains(r#""rekeys":1"#), "{sess_json}");
+
+        let router_json = handle_router_status(&ctx);
+        assert!(
+            router_json.contains(r#""pool_capacity":253"#),
+            "{router_json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn invites_rpc_handles_observer_admin_and_disabled_gateway() {
+        use std::net::Ipv4Addr;
+        use std::sync::Mutex;
+
+        use pqpn_proto::{DestinationAcl, IpNet};
+
+        use crate::join::{CreatedInvite, JoinRefusal, PendingInvite};
+
+        #[derive(Debug, Default)]
+        struct MemJoin {
+            items: Mutex<Vec<PendingInvite>>,
+        }
+
+        impl JoinAuthority for MemJoin {
+            fn redeem(&self, _token: &str, _peer: PeerId) -> Result<(), JoinRefusal> {
+                Err(JoinRefusal::Rejected)
+            }
+
+            fn list_invites(&self) -> Result<Vec<PendingInvite>, JoinRefusal> {
+                Ok(self.items.lock().unwrap().clone())
+            }
+
+            fn create_invite(
+                &self,
+                ttl_secs: u64,
+                label: &str,
+            ) -> Result<CreatedInvite, JoinRefusal> {
+                let hash = "ab".repeat(32);
+                let expiry_unix = unix_now_secs().saturating_add(ttl_secs);
+                self.items.lock().unwrap().push(PendingInvite {
+                    hash: hash.clone(),
+                    expiry_unix,
+                    label: label.to_owned(),
+                });
+                Ok(CreatedInvite {
+                    token: "deadbeef".repeat(4),
+                    hash,
+                    expiry_unix,
+                    label: label.to_owned(),
+                })
+            }
+
+            fn revoke_invite(&self, hash: &str) -> Result<bool, JoinRefusal> {
+                let mut g = self.items.lock().unwrap();
+                let before = g.len();
+                g.retain(|i| i.hash != hash);
+                Ok(g.len() != before)
+            }
+        }
+
+        let subnet = IpNet::V4 {
+            network: Ipv4Addr::new(10, 42, 0, 0),
+            prefix_len: 24,
+        };
+        let ctx = MgmtContext {
+            gateway_peer_id: PeerId::from_bytes([0xaa; 32]),
+            started_at: Instant::now(),
+            mtu: 1400,
+            pushed_routes: Vec::new(),
+            dns_servers: Vec::new(),
+            dead_peer_timeout: Duration::from_secs(90),
+            proxy_protocol: false,
+            kuipa_relay_enabled: false,
+            join: Some(Arc::new(MemJoin::default())),
+            allowlist: Arc::new(PeerAllowlist::AllowAny),
+            unverifiable_peers: Arc::default(),
+            peer_routes: Arc::default(),
+            peers_generation: tokio::sync::watch::channel(0).0,
+            sessions: Arc::new(SessionTable::new()),
+            router: Arc::new(L3Router::new(subnet, DestinationAcl::allow_all())),
+            browser_proxy: None,
+            counters: Arc::new(GatewayCounters::default()),
+        };
+
+        let obs_create = dispatch_method(
+            &RpcRequest {
+                id: 1,
+                method: "invites.create".to_owned(),
+                params: HashMap::new(),
+            },
+            MgmtRole::Observer,
+            &ctx,
+        )
+        .await;
+        assert!(obs_create.is_err());
+
+        let created = dispatch_method(
+            &RpcRequest {
+                id: 2,
+                method: "invites.create".to_owned(),
+                params: HashMap::from([
+                    ("label".to_owned(), "laptop".to_owned()),
+                    ("ttl_secs".to_owned(), "600".to_owned()),
+                ]),
+            },
+            MgmtRole::Admin,
+            &ctx,
+        )
+        .await
+        .expect("create");
+        assert!(created.contains(r#""label":"laptop""#), "{created}");
+
+        let listed = dispatch_method(
+            &RpcRequest {
+                id: 3,
+                method: "invites.list".to_owned(),
+                params: HashMap::new(),
+            },
+            MgmtRole::Observer,
+            &ctx,
+        )
+        .await
+        .expect("list");
+        assert!(listed.contains(r#""enabled":true"#), "{listed}");
+        assert!(listed.contains(r#""count":1"#), "{listed}");
+        assert!(listed.contains(r#""label":"laptop""#), "{listed}");
+
+        let revoked = dispatch_method(
+            &RpcRequest {
+                id: 4,
+                method: "invites.revoke".to_owned(),
+                params: HashMap::from([("hash".to_owned(), format!("sha256:{}", "AB".repeat(32)))])
+                    .into(),
+            },
+            MgmtRole::Admin,
+            &ctx,
+        )
+        .await
+        .expect("revoke");
+        assert!(revoked.contains(r#""revoked":true"#), "{revoked}");
     }
 }

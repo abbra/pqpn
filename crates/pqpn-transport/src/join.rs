@@ -41,6 +41,30 @@ pub enum JoinRefusal {
     Unavailable,
 }
 
+/// A pending one-time invite tracked by a [`JoinAuthority`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingInvite {
+    /// Lowercase hex SHA-256 digest of the invite token.
+    pub hash: String,
+    /// Unix timestamp (seconds) when the invite expires.
+    pub expiry_unix: u64,
+    /// Human-readable device label.
+    pub label: String,
+}
+
+/// A newly minted one-time invite returned by [`JoinAuthority::create_invite`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedInvite {
+    /// Raw one-time invite token (never stored in plaintext on the gateway).
+    pub token: String,
+    /// Lowercase hex SHA-256 digest of the invite token.
+    pub hash: String,
+    /// Unix timestamp (seconds) when the invite expires.
+    pub expiry_unix: u64,
+    /// Normalized device label.
+    pub label: String,
+}
+
 /// Decides whether a token admits a new peer.
 pub trait JoinAuthority: Send + Sync + fmt::Debug {
     /// Redeem `token` for `peer`. A successful redemption consumes the token
@@ -51,6 +75,36 @@ pub trait JoinAuthority: Send + Sync + fmt::Debug {
     /// [`JoinRefusal::Rejected`] if the token is not redeemable,
     /// [`JoinRefusal::Unavailable`] if the outcome could not be stored.
     fn redeem(&self, token: &str, peer: PeerId) -> Result<(), JoinRefusal>;
+
+    /// List all non-expired pending invites.
+    ///
+    /// # Errors
+    ///
+    /// [`JoinRefusal::Unavailable`] if listing is unsupported or the store
+    /// cannot be read.
+    fn list_invites(&self) -> Result<Vec<PendingInvite>, JoinRefusal> {
+        Err(JoinRefusal::Unavailable)
+    }
+
+    /// Mint a new one-time invite valid for `ttl_secs` with `label`.
+    ///
+    /// # Errors
+    ///
+    /// [`JoinRefusal::Unavailable`] if creation is unsupported or the store
+    /// cannot be updated.
+    fn create_invite(&self, _ttl_secs: u64, _label: &str) -> Result<CreatedInvite, JoinRefusal> {
+        Err(JoinRefusal::Unavailable)
+    }
+
+    /// Revoke a pending invite by its lowercase hex SHA-256 `hash`.
+    ///
+    /// # Errors
+    ///
+    /// [`JoinRefusal::Unavailable`] if revocation is unsupported or the store
+    /// cannot be updated.
+    fn revoke_invite(&self, _hash: &str) -> Result<bool, JoinRefusal> {
+        Err(JoinRefusal::Unavailable)
+    }
 }
 
 fn parse_body(body: &[u8]) -> Option<(&str, PeerId)> {

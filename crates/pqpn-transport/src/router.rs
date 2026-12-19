@@ -276,6 +276,12 @@ impl IpPool {
             shared.release(ip.to_bits());
         }
     }
+
+    /// Total number of allocatable host addresses in this pool.
+    #[must_use]
+    pub const fn capacity(&self) -> u64 {
+        (self.last_host as u64) - (self.first_host as u64) + 1
+    }
 }
 
 /// Active peer registration in [`L3Router`].
@@ -417,6 +423,12 @@ impl L3Router {
     #[must_use]
     pub fn active_lease_count(&self) -> usize {
         self.by_session.lock().map_or(0, |g| g.len())
+    }
+
+    /// Total number of allocatable virtual IPv4 addresses in the pool.
+    #[must_use]
+    pub const fn pool_capacity(&self) -> u64 {
+        self.pool.capacity()
     }
 
     /// The IPv6 prefix, if enabled.
