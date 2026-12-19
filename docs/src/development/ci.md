@@ -19,7 +19,19 @@ cargo test --workspace --lib --bins
 ```
 
 The repository enforces zero `#[allow(clippy::...)]` suppressions in
-`crates/` and `unsafe_code = "forbid"` in every crate except `pqpn-tun`.
+`crates/` and `unsafe_code = "forbid"` in the core crates (`pqpn-crypto`,
+`pqpn-proto`, `pqpn-transport`, `pqpn-client`, `pqpn-browser`); `pqpn-tun`,
+`pqpn-android`, and `pqpn-cli` wrap narrow OS/FFI syscalls with `SAFETY:`
+comments.
+
+## Browser, Android, and formal verification suites
+
+- **Browser extension tests** (`browser/tests/`, `browser/background.test.cjs`):
+  run via `node --test` (plus `./browser/demo.sh` for interactive local demos).
+- **Android APK & emulator E2E**: `./contrib/ci/android-build.sh apk|release`
+  and `./contrib/ci/android-emulator-test.sh` (plus `android-iperf.sh`).
+- **Tamarin symbolic proofs**: `./contrib/tamarin/prove.sh` (28 lemmas across
+  `handshake.spthy`, `rekey.spthy`, and `replay.spthy`).
 
 ## Live FreeIPA integration testing (`ci-freeipa`)
 
