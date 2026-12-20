@@ -1,0 +1,572 @@
+#!/bin/sh
+# rpcd ubus plugin for luci-app-pqpn (/usr/libexec/rpcd/luci.pqpn).
+
+set -eu
+
+. /lib/functions.sh
+. /usr/share/libubox/jshn.sh
+
+PQPN_BIN="${PQPN_BIN:-/usr/bin/pqpn}"
+RENDER="${RENDER:-/usr/libexec/pqpn-render}"
+RUNTIME_DIR="/var/etc/pqpn"
+
+is_hex_64() {
+	printf '%s' "$1" | grep -Eq '^[0-9a-fA-F]{64}$'
+}
+
+is_hex_32() {
+	printf '%s' "$1" | grep -Eq '^[0-9a-fA-F]{32}$'
+}
+
+is_safe_label() {
+	printf '%s' "$1" | grep -Eq '^[a-zA-Z0-9._-]{1,64}$'
+}
+
+is_section_name() {
+	printf '%s' "$1" | grep -Eq '^[a-zA-Z0-9_]{1,32}$'
+}
+
+is_uint() {
+	printf '%s' "$1" | grep -Eq '^[0-9]+$'
+}
+
+default_client_dir() {
+	if [ "$1" = "client" ]; then
+		printf '/etc/pqpn/client'
+	else
+		printf '/etc/pqpn/clients/%s' "$1"
+	fi
+}
+
+default_client_ifname() {
+	if [ "$1" = "client" ]; then
+		printf 'pqpn0'
+	else
+		printf '%.15s' "pqpn-$1"
+	fi
+}
+
+load_uci_paths() {
+	config_load pqpn
+	config_get GW_LISTEN gateway listen "0.0.0.0:8444"
+	config_get GW_HOST gateway hostname "home.vpn.local"
+	config_get GW_PUBLIC gateway public_endpoint ""
+	config_get GW_IFNAME gateway tun_ifname "pqpn-gw0"
+	config_get GW_DIR gateway data_dir "/etc/pqpn/gateway"
+	config_get GW_JOIN gateway join_dir "/etc/pqpn/gateway/join"
+}
+
+service_running() {
+	instance="$1"
+	ubus call service list '{"name":"pqpn"}' 2>/dev/null \
+		| jsonfilter -e "@.pqpn.instances.${instance}.running" 2>/dev/null \
+		| grep -q '^true$'
+}
+
+mgmt_call() {
+	subcmd="$1"
+	shift || true
+	port="${GW_LISTEN##*:}"
+	gw_peer_id="$("$PQPN_BIN" peer-id --identity "$GW_DIR/identity.json" 2>/dev/null || true)"
+	[ -n "$gw_peer_id" ] || return 1
+	[ -f "$GW_DIR/admin-identity.json" ] || return 1
+	[ -f "$GW_DIR/cert.pem" ] || return 1
+
+	"$PQPN_BIN" manage --json \
+		--server "127.0.0.1:${port}" \
+		--sni "$GW_HOST" \
+		--server-peer-id "$gw_peer_id" \
+		--identity "$GW_DIR/admin-identity.json" \
+		--ca-cert "$GW_DIR/cert.pem" \
+		"$subcmd" "$@" 2>/dev/null
+}
+
+json_err() {
+	json_init
+	json_add_boolean ok 0
+	json_add_string error "$1"
+	json_dump
+}
+
+parse_peers_file() {
+	file="$1"
+	source_name="$2"
+	[ -f "$file" ] || return 0
+	while IFS= read -r line || [ -n "$line" ]; do
+		trimmed="$(printf '%s' "$line" | sed 's/^[[:space:]]*//')"
+		case "$trimmed" in
+			""|\#*) continue ;;
+		esac
+		pid="$(printf '%s' "$trimmed" | awk '{print $1}')"
+		is_hex_64 "$pid" || continue
+		comment=""
+		case "$trimmed" in
+			*\#*)
+				comment="$(printf '%s' "$trimmed" | sed 's/^[^#]*#[[:space:]]*//')"
+				;;
+		esac
+		json_add_object ""
+		json_add_string peer_id "$pid"
+		json_add_string name "$comment"
+		json_add_string source "$source_name"
+		json_close_object
+	done < "$file"
+}
+
+remove_peer_from_file() {
+	file="$1"
+	target="$2"
+	[ -f "$file" ] || return 0
+	tmp="${file}.tmp.$$"
+	awk -v pid="$target" '
+		{
+			line = $0
+			sub(/^[[:space:]]+/, "", line)
+			if (line == "" || substr(line, 1, 1) == "#") {
+				print $0
+				next
+			}
+			split(line, f, /[[:space:]]+/)
+			if (tolower(f[1]) != tolower(pid)) {
+				print $0
+			}
+		}
+	' "$file" > "$tmp"
+	mv "$tmp" "$file"
+	chmod 600 "$file"
+}
+
+collect_client_status() {
+	section="$1"
+	def_dir="$(default_client_dir "$section")"
+	def_ifname="$(default_client_ifname "$section")"
+
+	config_get_bool c_enabled "$section" enabled 0
+	config_get c_server "$section" server ""
+	config_get c_mode "$section" mode "tun"
+	config_get c_ifname "$section" ifname "$def_ifname"
+	config_get c_dir "$section" data_dir "$def_dir"
+
+	c_running=0
+	c_init=0
+	c_pid=""
+	if service_running "client_${section}"; then c_running=1; fi
+	if [ -f "$c_dir/identity.json" ]; then
+		c_init=1
+		c_pid="$("$PQPN_BIN" peer-id --identity "$c_dir/identity.json" 2>/dev/null || true)"
+	fi
+
+	json_add_object ""
+	json_add_string name "$section"
+	json_add_boolean enabled "$c_enabled"
+	json_add_boolean running "$c_running"
+	json_add_boolean initialized "$c_init"
+	json_add_string peer_id "$c_pid"
+	json_add_string server "$c_server"
+	json_add_string mode "$c_mode"
+	json_add_string ifname "$c_ifname"
+	json_close_object
+}
+
+toml_get_str() {
+	file="$1"
+	key="$2"
+	sed -n "s/^${key} = \"\\([^\"]*\\)\"\$/\\1/p" "$file" | head -n 1
+}
+
+set_pqpn_zone_masq() {
+	val="$1"
+	idx="$(uci show firewall 2>/dev/null | sed -n "s/^firewall\.\(@zone\[[0-9]*\]\)\.name='pqpn'$/\1/p" | head -n 1)"
+	[ -n "$idx" ] || return 0
+	uci set "firewall.${idx}.masq=${val}"
+	uci commit firewall
+	/etc/init.d/firewall reload >/dev/null 2>&1 || true
+}
+
+case "${1:-}" in
+	list)
+		cat <<'EOF'
+{
+	"status": {},
+	"init_gateway": {},
+	"init_client": { "section": "string" },
+	"client_join": { "name": "string", "invite_url": "string" },
+	"peers_list": {},
+	"peer_add": { "peer_id": "string", "name": "string" },
+	"peer_remove": { "peer_id": "string" },
+	"invite_create": { "name": "string", "ttl": 60 },
+	"session_kick": { "session_id": "string" },
+	"service_action": { "action": "string", "target": "string" },
+	"logs": { "lines": 200 },
+	"apply_preset": { "preset": "string" }
+}
+EOF
+		;;
+	call)
+		read -r input || input="{}"
+		load_uci_paths
+
+		case "${2:-}" in
+			status)
+				gw_running=0
+				gw_init=0
+				gw_pid=""
+
+				if service_running gateway; then gw_running=1; fi
+				if [ -f "$GW_DIR/identity.json" ]; then
+					gw_init=1
+					gw_pid="$("$PQPN_BIN" peer-id --identity "$GW_DIR/identity.json" 2>/dev/null || true)"
+				fi
+
+				stats_json="null"
+				sessions_json="[]"
+				if [ "$gw_running" -eq 1 ]; then
+					s_out="$(mgmt_call stats || true)"
+					[ -n "$s_out" ] && stats_json="$s_out"
+					sess_out="$(mgmt_call sessions list || true)"
+					[ -n "$sess_out" ] && sessions_json="$sess_out"
+				fi
+
+				json_init
+				json_add_boolean gateway_running "$gw_running"
+				json_add_boolean gateway_initialized "$gw_init"
+				json_add_string gateway_peer_id "$gw_pid"
+				json_add_string gateway_ifname "$GW_IFNAME"
+				json_add_array clients
+				config_foreach collect_client_status client
+				json_close_array
+				base_json="$(json_dump)"
+				printf '%s' "$base_json" | sed 's/}$//'
+				printf ',"stats":%s,"sessions":%s}\n' "$stats_json" "$sessions_json"
+				;;
+
+			init_gateway)
+				"$RENDER" init-gateway
+				gw_pid="$("$PQPN_BIN" peer-id --identity "$GW_DIR/identity.json")"
+				json_init
+				json_add_boolean ok 1
+				json_add_string peer_id "$gw_pid"
+				json_dump
+				;;
+
+			init_client)
+				json_load "$input"
+				json_get_var section section "client"
+				if ! is_section_name "$section"; then
+					json_err "invalid client profile name"
+					exit 0
+				fi
+				"$RENDER" init-client "$section"
+				def_dir="$(default_client_dir "$section")"
+				config_get c_dir "$section" data_dir "$def_dir"
+				cl_pid="$("$PQPN_BIN" peer-id --identity "$c_dir/identity.json")"
+				json_init
+				json_add_boolean ok 1
+				json_add_string section "$section"
+				json_add_string peer_id "$cl_pid"
+				json_dump
+				;;
+
+			client_join)
+				json_load "$input"
+				json_get_var name name ""
+				json_get_var invite_url invite_url ""
+				if ! is_section_name "$name"; then
+					json_err "invalid profile name (use [a-zA-Z0-9_], max 32 chars)"
+					exit 0
+				fi
+				case "$invite_url" in
+					pqpn://*) ;;
+					*)
+						json_err "invite_url must start with pqpn://"
+						exit 0
+						;;
+				esac
+				if printf '%s' "$invite_url" | grep -q '[[:space:]]'; then
+					json_err "invite_url must not contain whitespace"
+					exit 0
+				fi
+
+				join_base="/etc/pqpn/clients"
+				mkdir -p "$join_base"
+				chmod 700 "$join_base"
+
+				if ! "$PQPN_BIN" join "$invite_url" --name "$name" --dir "$join_base" --force >/dev/null 2>&1; then
+					json_err "failed to redeem invite (check URL, expiry, and network connectivity)"
+					exit 0
+				fi
+
+				prof_toml="${join_base}/${name}.toml"
+				[ -f "$prof_toml" ] || {
+					json_err "join did not produce profile config"
+					exit 0
+				}
+
+				j_server="$(toml_get_str "$prof_toml" "server")"
+				j_sni="$(toml_get_str "$prof_toml" "sni")"
+				j_peer_id="$(toml_get_str "$prof_toml" "server_peer_id")"
+				j_ca="$(toml_get_str "$prof_toml" "ca_cert")"
+				j_ifname="$(default_client_ifname "$name")"
+
+				uci set "pqpn.${name}=client"
+				uci set "pqpn.${name}.enabled=1"
+				uci set "pqpn.${name}.server=${j_server}"
+				if [ -n "$j_sni" ]; then
+					uci set "pqpn.${name}.sni=${j_sni}"
+				else
+					uci -q delete "pqpn.${name}.sni" || true
+				fi
+				uci set "pqpn.${name}.server_peer_id=${j_peer_id}"
+				if [ -n "$j_ca" ]; then
+					uci set "pqpn.${name}.ca_cert=${join_base}/${j_ca}"
+				else
+					uci -q delete "pqpn.${name}.ca_cert" || true
+				fi
+				uci set "pqpn.${name}.suite=768"
+				uci set "pqpn.${name}.mode=tun"
+				uci set "pqpn.${name}.ifname=${j_ifname}"
+				uci set "pqpn.${name}.shards=2"
+				uci set "pqpn.${name}.data_dir=${join_base}/${name}"
+				uci commit pqpn
+				/etc/init.d/pqpn reload >/dev/null 2>&1 || true
+
+				cl_pid="$("$PQPN_BIN" peer-id --identity "${join_base}/${name}/identity.json" 2>/dev/null || true)"
+				json_init
+				json_add_boolean ok 1
+				json_add_string name "$name"
+				json_add_string server "$j_server"
+				json_add_string server_peer_id "$j_peer_id"
+				json_add_string peer_id "$cl_pid"
+				json_dump
+				;;
+
+			peers_list)
+				json_init
+				json_add_array peers
+				parse_peers_file "$GW_DIR/authorized_peers" "authorized"
+				parse_peers_file "$GW_JOIN/peers" "invited"
+				json_close_array
+				json_dump
+				;;
+
+			peer_add)
+				json_load "$input"
+				json_get_var peer_id peer_id ""
+				json_get_var name name "device"
+				if ! is_hex_64 "$peer_id"; then
+					json_err "invalid peer_id (expected 64 hex chars)"
+					exit 0
+				fi
+				if [ -n "$name" ] && ! is_safe_label "$name"; then
+					json_err "invalid name (use [a-zA-Z0-9._-])"
+					exit 0
+				fi
+
+				"$RENDER" init-gateway
+				auth_file="$GW_DIR/authorized_peers"
+				if grep -qi "^[[:space:]]*${peer_id}\([[:space:]]\|$\)" "$auth_file" 2>/dev/null; then
+					json_err "peer already authorized"
+					exit 0
+				fi
+				if [ -n "$name" ]; then
+					printf '%s # %s\n' "$peer_id" "$name" >> "$auth_file"
+				else
+					printf '%s\n' "$peer_id" >> "$auth_file"
+				fi
+				chmod 600 "$auth_file"
+				if service_running gateway; then
+					ubus call service signal '{"name":"pqpn","instance":"gateway","signal":1}' >/dev/null 2>&1 || true
+				fi
+				json_init
+				json_add_boolean ok 1
+				json_dump
+				;;
+
+			peer_remove)
+				json_load "$input"
+				json_get_var peer_id peer_id ""
+				if ! is_hex_64 "$peer_id"; then
+					json_err "invalid peer_id"
+					exit 0
+				fi
+				remove_peer_from_file "$GW_DIR/authorized_peers" "$peer_id"
+				remove_peer_from_file "$GW_JOIN/peers" "$peer_id"
+				if service_running gateway; then
+					ubus call service signal '{"name":"pqpn","instance":"gateway","signal":1}' >/dev/null 2>&1 || true
+				fi
+				json_init
+				json_add_boolean ok 1
+				json_dump
+				;;
+
+			invite_create)
+				json_load "$input"
+				json_get_var name name "device"
+				json_get_var ttl ttl "60"
+				if ! is_safe_label "$name"; then
+					json_err "invalid invite name (use [a-zA-Z0-9._-])"
+					exit 0
+				fi
+				if ! is_uint "$ttl" || [ "$ttl" -lt 1 ] || [ "$ttl" -gt 10080 ]; then
+					json_err "ttl must be between 1 and 10080 minutes"
+					exit 0
+				fi
+				"$RENDER" render-gateway
+
+				server_arg="$GW_PUBLIC"
+				[ -n "$server_arg" ] || server_arg="${GW_HOST}:${GW_LISTEN##*:}"
+
+				invite_url="$("$PQPN_BIN" invite \
+					--config "$RUNTIME_DIR/server.toml" \
+					--server "$server_arg" \
+					--sni "$GW_HOST" \
+					--ca-cert "$GW_DIR/cert.pem" \
+					--ca-pin \
+					--name "$name" \
+					--ttl "$ttl" 2>/dev/null | grep -E '^pqpn://' | head -n 1 || true)"
+
+				if [ -z "$invite_url" ]; then
+					json_err "failed to mint invite"
+					exit 0
+				fi
+				json_init
+				json_add_boolean ok 1
+				json_add_string url "$invite_url"
+				json_dump
+				;;
+
+			session_kick)
+				json_load "$input"
+				json_get_var session_id session_id ""
+				if ! is_hex_32 "$session_id"; then
+					json_err "invalid session_id"
+					exit 0
+				fi
+				if ! mgmt_call sessions kick --session-id "$session_id" >/dev/null; then
+					json_err "failed to kick session"
+					exit 0
+				fi
+				json_init
+				json_add_boolean ok 1
+				json_dump
+				;;
+
+			service_action)
+				json_load "$input"
+				json_get_var action action ""
+				json_get_var target target "all"
+				case "$action" in
+					start|stop|restart|reload) ;;
+					*)
+						json_err "unsupported action"
+						exit 0
+						;;
+				esac
+
+				if [ -z "$target" ] || [ "$target" = "all" ]; then
+					/etc/init.d/pqpn "$action" >/dev/null 2>&1
+				elif [ "$target" = "gateway" ]; then
+					case "$action" in
+						start)
+							uci set pqpn.gateway.enabled=1
+							uci commit pqpn
+							/etc/init.d/pqpn reload >/dev/null 2>&1
+							;;
+						stop)
+							uci set pqpn.gateway.enabled=0
+							uci commit pqpn
+							/etc/init.d/pqpn reload >/dev/null 2>&1
+							;;
+						restart)
+							ubus call service delete '{"name":"pqpn","instance":"gateway"}' >/dev/null 2>&1 || true
+							uci set pqpn.gateway.enabled=1
+							uci commit pqpn
+							/etc/init.d/pqpn reload >/dev/null 2>&1
+							;;
+						reload)
+							ubus call service signal '{"name":"pqpn","instance":"gateway","signal":1}' >/dev/null 2>&1 || true
+							;;
+					esac
+				else
+					sec="${target#client:}"
+					if [ "$sec" = "$target" ] || ! is_section_name "$sec"; then
+						json_err "invalid target"
+						exit 0
+					fi
+					case "$action" in
+						start)
+							uci set "pqpn.${sec}.enabled=1"
+							uci commit pqpn
+							/etc/init.d/pqpn reload >/dev/null 2>&1
+							;;
+						stop)
+							uci set "pqpn.${sec}.enabled=0"
+							uci commit pqpn
+							/etc/init.d/pqpn reload >/dev/null 2>&1
+							;;
+						restart)
+							ubus call service delete "{\"name\":\"pqpn\",\"instance\":\"client_${sec}\"}" >/dev/null 2>&1 || true
+							uci set "pqpn.${sec}.enabled=1"
+							uci commit pqpn
+							/etc/init.d/pqpn reload >/dev/null 2>&1
+							;;
+						reload)
+							/etc/init.d/pqpn reload >/dev/null 2>&1
+							;;
+					esac
+				fi
+
+				json_init
+				json_add_boolean ok 1
+				json_dump
+				;;
+
+			logs)
+				json_load "$input"
+				json_get_var lines lines "200"
+				if ! is_uint "$lines" || [ "$lines" -lt 10 ] || [ "$lines" -gt 1000 ]; then
+					lines="200"
+				fi
+				log_text="$(logread -e pqpn 2>/dev/null | tail -n "$lines" || true)"
+				json_init
+				json_add_boolean ok 1
+				json_add_string log "$log_text"
+				json_dump
+				;;
+
+			apply_preset)
+				json_load "$input"
+				json_get_var preset preset ""
+				case "$preset" in
+					home_gateway)
+						uci set pqpn.gateway.enabled=1
+						uci set pqpn.gateway.open_wan_port=1
+						uci commit pqpn
+						set_pqpn_zone_masq 1
+						/etc/init.d/pqpn reload >/dev/null 2>&1 || true
+						;;
+					site_to_site_client)
+						set_pqpn_zone_masq 0
+						;;
+					exit_node_client)
+						uci set pqpn.client.exit_node=1
+						uci commit pqpn
+						set_pqpn_zone_masq 1
+						/etc/init.d/pqpn reload >/dev/null 2>&1 || true
+						;;
+					*)
+						json_err "unknown preset"
+						exit 0
+						;;
+				esac
+				json_init
+				json_add_boolean ok 1
+				json_dump
+				;;
+
+			*)
+				json_err "unknown method"
+				;;
+		esac
+		;;
+esac

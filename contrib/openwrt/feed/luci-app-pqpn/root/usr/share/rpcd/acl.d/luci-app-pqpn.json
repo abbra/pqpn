@@ -1,0 +1,32 @@
+{
+	"luci-app-pqpn": {
+		"description": "Grant access to PQPN VPN configuration and management",
+		"read": {
+			"uci": [ "pqpn" ],
+			"ubus": {
+				"luci.pqpn": [
+					"status",
+					"peers_list",
+					"logs"
+				],
+				"service": [ "list" ]
+			}
+		},
+		"write": {
+			"uci": [ "pqpn" ],
+			"ubus": {
+				"luci.pqpn": [
+					"init_gateway",
+					"init_client",
+					"client_join",
+					"peer_add",
+					"peer_remove",
+					"invite_create",
+					"session_kick",
+					"service_action",
+					"apply_preset"
+				]
+			}
+		}
+	}
+}
