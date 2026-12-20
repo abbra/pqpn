@@ -20,12 +20,14 @@ const NLM_F_CREATE: u16 = 0x400;
 const RTM_NEWLINK: u16 = 16;
 const RTM_NEWADDR: u16 = 20;
 const RTM_NEWROUTE: u16 = 24;
+const RTM_DELROUTE: u16 = 25;
 
 const IFLA_MTU: u16 = 4;
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
+const RTA_GATEWAY: u16 = 5;
 
 const RT_TABLE_MAIN: u8 = 254;
 const RTPROT_BOOT: u8 = 3;
@@ -115,20 +117,60 @@ impl Netlink {
         net: IpAddr,
         prefix: u8,
     ) -> io::Result<()> {
-        let mut body = vec![0u8; 12]; // struct rtmsg
-        body[0] = family(net);
-        body[1] = prefix; // rtm_dst_len
-        body[4] = RT_TABLE_MAIN;
-        body[5] = RTPROT_BOOT;
-        body[6] = RT_SCOPE_LINK;
-        body[7] = RTN_UNICAST;
-        let mut attrs = Vec::new();
-        if prefix > 0 {
-            attrs.push((RTA_DST, octets(net)));
-        }
-        attrs.push((RTA_OIF, ifindex.to_ne_bytes().to_vec()));
+        self.route_add_via(ifindex, net, prefix, None)
+    }
+
+    /// Install `net/prefix` through `ifindex` and optional next-hop `gateway`.
+    pub(crate) fn route_add_via(
+        &mut self,
+        ifindex: u32,
+        net: IpAddr,
+        prefix: u8,
+        gateway: Option<IpAddr>,
+    ) -> io::Result<()> {
+        let (body, attrs) = route_msg(ifindex, net, prefix, gateway);
         self.request(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &body, &attrs)
     }
+
+    /// Remove `net/prefix` through `ifindex` and optional next-hop `gateway`.
+    pub(crate) fn route_del_via(
+        &mut self,
+        ifindex: u32,
+        net: IpAddr,
+        prefix: u8,
+        gateway: Option<IpAddr>,
+    ) -> io::Result<()> {
+        let (body, attrs) = route_msg(ifindex, net, prefix, gateway);
+        self.request(RTM_DELROUTE, 0, &body, &attrs)
+    }
+}
+
+fn route_msg(
+    ifindex: u32,
+    net: IpAddr,
+    prefix: u8,
+    gateway: Option<IpAddr>,
+) -> (Vec<u8>, Vec<(u16, Vec<u8>)>) {
+    let mut body = vec![0u8; 12]; // struct rtmsg
+    body[0] = family(net);
+    body[1] = prefix; // rtm_dst_len
+    body[4] = RT_TABLE_MAIN;
+    body[5] = RTPROT_BOOT;
+    body[6] = if gateway.is_some() {
+        RT_SCOPE_UNIVERSE
+    } else {
+        RT_SCOPE_LINK
+    };
+    body[7] = RTN_UNICAST;
+    let mut attrs = Vec::new();
+    if prefix > 0 {
+        attrs.push((RTA_DST, octets(net)));
+    }
+    if let Some(gw) = gateway {
+        attrs.push((RTA_GATEWAY, octets(gw)));
+    }
+    attrs.push((RTA_OIF, ifindex.to_ne_bytes().to_vec()));
+    (body, attrs)
 }
 
 const fn family(addr: IpAddr) -> u8 {
@@ -240,5 +282,20 @@ mod tests {
             parse_ack(&ok).unwrap_err().raw_os_error(),
             Some(libc::EEXIST)
         );
+    }
+
+    #[test]
+    fn route_msg_includes_gateway_and_universe_scope() {
+        let (body, attrs) = route_msg(
+            3,
+            IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 10)),
+            32,
+            Some(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 50, 1))),
+        );
+        assert_eq!(body[1], 32);
+        assert_eq!(body[6], RT_SCOPE_UNIVERSE);
+        assert!(attrs.iter().any(|(k, _)| *k == RTA_DST));
+        assert!(attrs.iter().any(|(k, _)| *k == RTA_GATEWAY));
+        assert!(attrs.iter().any(|(k, _)| *k == RTA_OIF));
     }
 }
