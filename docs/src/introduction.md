@@ -36,10 +36,8 @@ system crypto policy and FIPS provider.
 
 ## Reading guide
 
-- New to `pqpn`? Start with [Concepts](concepts.md) and
-  [Quick start](quickstart.md).
-- Running a gateway? Read [Gateway administrators](gateway/deploy.md).
-- Integrating with FreeIPA and `kuipa`? Jump to
-  [FreeIPA and kuipa integration](kuipa/overview.md).
-- Looking up flags, TOML keys, or wire formats? See
-  [Reference](reference/commands.md).
+- New to `pqpn`? Start with [Quick start](quickstart.md) and [Concepts](concepts.md).
+- Connecting from a laptop, phone, or browser? See [Client users](client/connect.md).
+- Running a gateway or OpenWrt router? Read [Gateway and router administrators](gateway/deploy.md).
+- Integrating with FreeIPA and `kuipa`? Jump to [FreeIPA and kuipa integration](kuipa/overview.md) or browse worked [Scenarios](scenarios/overview.md).
+- Looking up flags, TOML keys, or wire formats? See [Reference](reference/commands.md).
