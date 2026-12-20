@@ -24,6 +24,9 @@ use tokio::time::timeout;
 /// Request path of the join endpoint.
 pub const JOIN_PATH: &str = "/pqpn/v1/join";
 
+/// Request path returning the gateway's PEM certificate when invites are enabled.
+pub const CA_PEM_PATH: &str = "/pqpn/v1/ca.pem";
+
 /// Largest accepted request body (token, newline, hex peer ID).
 const MAX_JOIN_BODY: usize = 512;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);

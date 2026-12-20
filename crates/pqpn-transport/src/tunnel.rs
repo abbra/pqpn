@@ -318,6 +318,42 @@ impl H2Connection {
         Ok((status, content_type, out))
     }
 
+    /// Fetch the gateway's PEM certificate (`GET /pqpn/v1/ca.pem`).
+    ///
+    /// Used when an invite carries a 32-byte `ca_sha256` pin instead of the
+    /// full CA certificate (e.g. for large post-quantum ML-DSA certificates).
+    /// Callers must verify the SHA-256 digest of the returned certificate(s)
+    /// against the out-of-band pin before trusting it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Protocol`] if the gateway refuses or returns an oversized body;
+    /// otherwise [`Error::H2`] / [`Error::Http`].
+    pub async fn fetch_ca_pem(&self) -> Result<Vec<u8>> {
+        const MAX_CA_PEM_BYTES: usize = 65_536;
+        let mut send_req = self.send_req.clone().ready().await?;
+        let uri: Uri = format!("https://{}{}", self.authority, crate::join::CA_PEM_PATH)
+            .parse()
+            .map_err(|_| Error::Protocol("invalid ca.pem URI"))?;
+        let req = Request::builder().method(Method::GET).uri(uri).body(())?;
+        let (resp_fut, _) = send_req.send_request(req, true)?;
+        let resp = resp_fut.await?;
+        if resp.status() != StatusCode::OK {
+            return Err(Error::Protocol("gateway does not serve ca.pem"));
+        }
+        let mut body = resp.into_body();
+        let mut out = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk?;
+            if out.len() + chunk.len() > MAX_CA_PEM_BYTES {
+                return Err(Error::Protocol("gateway ca.pem exceeds size limit"));
+            }
+            out.extend_from_slice(&chunk);
+            let _ = body.flow_control().release_capacity(chunk.len());
+        }
+        Ok(out)
+    }
+
     /// Redeem a one-time invite token, authorizing `peer` on the gateway.
     ///
     /// # Errors

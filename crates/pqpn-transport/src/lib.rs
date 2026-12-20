@@ -26,7 +26,7 @@ pub use gateway::{
     ClientCertPolicy, DEFAULT_DEAD_PEER_TIMEOUT, Gateway, GatewayConfig, PeerAllowlist,
     SessionInfo, SessionTable,
 };
-pub use join::{CreatedInvite, JOIN_PATH, JoinAuthority, JoinRefusal, PendingInvite};
+pub use join::{CA_PEM_PATH, CreatedInvite, JOIN_PATH, JoinAuthority, JoinRefusal, PendingInvite};
 pub use kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelayConfig};
 pub use mgmt::{MGMT_TARGET, MgmtConfig, MgmtRole};
 pub use options::{Liveness, SocketHook};

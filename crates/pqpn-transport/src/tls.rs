@@ -1,12 +1,15 @@
 //! OpenSSL-backed TLS 1.3 configuration (`rustls` + `rustls-native-ossl`) for
 //! HTTPS/2 (`ALPN: h2`) transport.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use native_ossl::x509::{X509, X509Store, X509StoreCtx};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
 use rustls::{
     ClientConfig, DigitallySignedStruct, Error as TlsError, ServerConfig, SignatureScheme,
 };
@@ -63,6 +66,74 @@ pub fn server_config(cert_chain_pem: &[u8], key_pem: &[u8]) -> Result<Arc<Server
         .with_single_cert(certs, key)?;
     cfg.alpn_protocols = vec![ALPN_H2.to_vec()];
     Ok(Arc::new(cfg))
+}
+
+/// Hot-reloadable TLS certificate resolver for [`ServerConfig`].
+#[derive(Debug)]
+pub struct DynamicServerCertResolver {
+    provider: Arc<CryptoProvider>,
+    active: RwLock<Arc<CertifiedKey>>,
+}
+
+impl DynamicServerCertResolver {
+    /// Validate and atomically replace the active TLS certificate and key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] if PEM parsing fails or [`Error::Tls`] if the
+    /// key does not match the certificate; the existing certificate remains active.
+    pub fn reload(&self, cert_chain_pem: &[u8], key_pem: &[u8]) -> Result<()> {
+        let next = parse_certified_key(cert_chain_pem, key_pem, &self.provider)?;
+        if let Ok(mut guard) = self.active.write() {
+            *guard = next;
+        }
+        Ok(())
+    }
+}
+
+impl ResolvesServerCert for DynamicServerCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.active.read().ok().map(|g| Arc::clone(&g))
+    }
+}
+
+fn parse_certified_key(
+    cert_chain_pem: &[u8],
+    key_pem: &[u8],
+    provider: &CryptoProvider,
+) -> Result<Arc<CertifiedKey>> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_chain_pem)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| Error::Protocol("invalid server TLS certificate PEM"))?;
+    if certs.is_empty() {
+        return Err(Error::Protocol("no certificates found in PEM"));
+    }
+    let key = PrivateKeyDer::from_pem_slice(key_pem)
+        .map_err(|_| Error::Protocol("invalid server TLS private key PEM"))?;
+    Ok(Arc::new(CertifiedKey::from_der(certs, key, provider)?))
+}
+
+/// Build an OpenSSL-backed [`ServerConfig`] with a hot-reloadable certificate resolver.
+///
+/// # Errors
+///
+/// Returns [`Error::Protocol`] if PEM parsing fails, or [`Error::Tls`].
+pub fn server_config_dynamic(
+    cert_chain_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<(Arc<ServerConfig>, Arc<DynamicServerCertResolver>)> {
+    let provider = Arc::new(rustls_native_ossl::default_provider());
+    let initial = parse_certified_key(cert_chain_pem, key_pem, &provider)?;
+    let resolver = Arc::new(DynamicServerCertResolver {
+        provider: Arc::clone(&provider),
+        active: RwLock::new(initial),
+    });
+    let mut cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::clone(&resolver) as Arc<dyn ResolvesServerCert>);
+    cfg.alpn_protocols = vec![ALPN_H2.to_vec()];
+    Ok((Arc::new(cfg), resolver))
 }
 
 /// Build an OpenSSL-backed [`ClientConfig`] negotiating HTTP/2 (`ALPN: h2`).
@@ -481,6 +552,46 @@ y0xtccHJf9D9E/JLAJkS02y6m0/pIgIgY060Fc8e49QNYnKYjWRccRqt350JEAgg\n\
         assert!(
             !err.is_tls_failure(),
             "refused connection is not TLS: {err}"
+        );
+    }
+
+    #[test]
+    fn dynamic_server_cert_resolver_reloads_and_rejects_bad_pem() {
+        let (cert1, key1) = ephemeral_self_signed_pem();
+        let (cert2, key2) = ephemeral_self_signed_pem();
+        let (_cfg, resolver) = server_config_dynamic(&cert1, &key1).unwrap();
+        let before = resolver
+            .active
+            .read()
+            .unwrap()
+            .cert
+            .first()
+            .unwrap()
+            .as_ref()
+            .to_vec();
+        assert!(resolver.reload(b"not valid pem", &key2).is_err());
+        assert_eq!(
+            resolver
+                .active
+                .read()
+                .unwrap()
+                .cert
+                .first()
+                .unwrap()
+                .as_ref(),
+            before.as_slice()
+        );
+        resolver.reload(&cert2, &key2).unwrap();
+        assert_ne!(
+            resolver
+                .active
+                .read()
+                .unwrap()
+                .cert
+                .first()
+                .unwrap()
+                .as_ref(),
+            before.as_slice()
         );
     }
 }

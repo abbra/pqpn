@@ -30,7 +30,6 @@ use crate::kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelay, KuipaRelayConfig, Unloc
 use crate::mgmt::{MGMT_TARGET, MgmtConfig, MgmtContext, MgmtStreamParams, spawn_mgmt_stream};
 use crate::proxy_protocol;
 use crate::router::{IpPool, L3Router, PeerPolicy, RegisterError, RouteOutcome};
-use crate::tls::server_config;
 use crate::tunnel::TUNNEL_PATH;
 use crate::ws::WS_TUNNEL_PATH;
 
@@ -489,6 +488,7 @@ pub struct Gateway {
     join: Option<Arc<dyn JoinAuthority>>,
     client_cert: Option<Arc<ActiveClientCertPolicy>>,
     peer_routes: Arc<std::sync::RwLock<HashMap<PeerId, Vec<IpNet>>>>,
+    peer_labels: Arc<std::sync::RwLock<HashMap<PeerId, String>>>,
     proxy_protocol: bool,
     dead_peer_timeout: Duration,
     /// Bumped on every allowlist reload so live sessions re-check admission.
@@ -498,6 +498,8 @@ pub struct Gateway {
     unverifiable_peers: Arc<std::sync::RwLock<HashSet<PeerId>>>,
     browser_proxy: Option<Arc<BrowserProxyState>>,
     mgmt: MgmtConfig,
+    tls_cert_resolver: std::sync::RwLock<Option<Arc<crate::tls::DynamicServerCertResolver>>>,
+    join_ca_pem: std::sync::RwLock<Option<Vec<u8>>>,
     counters: Arc<GatewayCounters>,
     started_at: Instant,
 }
@@ -741,12 +743,15 @@ impl Gateway {
             join: config.join,
             client_cert,
             peer_routes: Arc::new(std::sync::RwLock::new(config.peer_routes)),
+            peer_labels: Arc::default(),
             proxy_protocol: config.proxy_protocol,
             dead_peer_timeout: config.dead_peer_timeout,
             peers_generation: tokio::sync::watch::channel(0).0,
             unverifiable_peers: Arc::default(),
             browser_proxy,
             mgmt: config.mgmt,
+            tls_cert_resolver: std::sync::RwLock::new(None),
+            join_ca_pem: std::sync::RwLock::new(None),
             counters: Arc::new(GatewayCounters::default()),
             started_at: Instant::now(),
         })
@@ -757,6 +762,24 @@ impl Gateway {
         if let Some(bp) = &self.browser_proxy {
             bp.reload_hashes(hashes);
         }
+    }
+
+    /// Hot-reload the outer TLS certificate and private key for new connections
+    /// without dropping existing tunnels.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the new PEM files are invalid or do not match.
+    pub fn reload_tls_cert(&self, tls_cert_pem: &[u8], tls_key_pem: &[u8]) -> Result<()> {
+        if let Ok(guard) = self.tls_cert_resolver.read()
+            && let Some(resolver) = guard.as_ref()
+        {
+            resolver.reload(tls_cert_pem, tls_key_pem)?;
+        }
+        if let Ok(mut guard) = self.join_ca_pem.write() {
+            *guard = Some(tls_cert_pem.to_vec());
+        }
+        Ok(())
     }
 
     /// Replace the dynamic peer allowlist and `kuipa` principal bindings in
@@ -775,6 +798,13 @@ impl Gateway {
             *guard = peer_principals.into_keys().collect();
         }
         self.peers_generation.send_modify(|g| *g += 1);
+    }
+
+    /// Replace the human-readable peer labels shown in management RPCs.
+    pub fn reload_peer_labels(&self, labels: HashMap<PeerId, String>) {
+        if let Ok(mut guard) = self.peer_labels.write() {
+            *guard = labels;
+        }
     }
 
     /// Resolves once `peer_id` is no longer in the allowlist after a reload.
@@ -884,7 +914,13 @@ impl Gateway {
                 bp.set_tls_cert_sha256_if_unset(digest);
             }
         }
-        let tls_cfg = server_config(tls_cert_pem, tls_key_pem)?;
+        let (tls_cfg, resolver) = crate::tls::server_config_dynamic(tls_cert_pem, tls_key_pem)?;
+        if let Ok(mut guard) = self.tls_cert_resolver.write() {
+            *guard = Some(resolver);
+        }
+        if let Ok(mut guard) = self.join_ca_pem.write() {
+            *guard = Some(tls_cert_pem.to_vec());
+        }
         let acceptor = TlsAcceptor::from(tls_cfg);
         let listener = TcpListener::bind(bind_addr).await?;
         let local: SocketAddr = listener.local_addr()?;
@@ -980,6 +1016,24 @@ impl Gateway {
             .await
     }
 
+    fn serve_join_ca_pem(&self, mut respond: h2::server::SendResponse<Bytes>) {
+        let pem = self.join_ca_pem.read().ok().and_then(|g| g.clone());
+        let Some(pem) = pem else {
+            if let Ok(resp) = Response::builder().status(StatusCode::NOT_FOUND).body(()) {
+                let _ = respond.send_response(resp, true);
+            }
+            return;
+        };
+        if let Ok(resp) = Response::builder()
+            .status(StatusCode::OK)
+            .header(http::header::CONTENT_TYPE, "application/x-pem-file")
+            .body(())
+            && let Ok(mut stream) = respond.send_response(resp, false)
+        {
+            let _ = stream.send_data(Bytes::from(pem), true);
+        }
+    }
+
     async fn serve_h2_io_with_remote<IO>(self: Arc<Self>, io: IO, remote_ip: IpAddr) -> Result<()>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1022,6 +1076,13 @@ impl Gateway {
                         .handle_h2_request(req, respond, remote_ip, unlocked)
                         .await;
                 });
+                continue;
+            }
+            if req.method() == Method::GET
+                && req.uri().path() == crate::join::CA_PEM_PATH
+                && self.join.is_some()
+            {
+                self.serve_join_ca_pem(respond);
                 continue;
             }
             if req.method() == Method::POST
@@ -1528,6 +1589,7 @@ impl Gateway {
                     allowlist: Arc::clone(&self.allowlist),
                     unverifiable_peers: Arc::clone(&self.unverifiable_peers),
                     peer_routes: Arc::clone(&self.peer_routes),
+                    peer_labels: Arc::clone(&self.peer_labels),
                     peers_generation: self.peers_generation.clone(),
                     sessions: Arc::clone(&self.sessions),
                     router: Arc::clone(&self.router),
