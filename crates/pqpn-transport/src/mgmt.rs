@@ -101,6 +101,7 @@ pub(crate) struct MgmtContext {
     pub(crate) allowlist: Arc<PeerAllowlist>,
     pub(crate) unverifiable_peers: Arc<std::sync::RwLock<HashSet<PeerId>>>,
     pub(crate) peer_routes: Arc<std::sync::RwLock<HashMap<PeerId, Vec<IpNet>>>>,
+    pub(crate) peer_labels: Arc<std::sync::RwLock<HashMap<PeerId, String>>>,
     pub(crate) peers_generation: tokio::sync::watch::Sender<u64>,
     pub(crate) sessions: Arc<SessionTable>,
     pub(crate) router: Arc<L3Router>,
@@ -406,6 +407,7 @@ async fn handle_gateway_stats(ctx: &MgmtContext) -> String {
 
 async fn handle_sessions_list(ctx: &MgmtContext) -> String {
     let entries = ctx.sessions.snapshot().await;
+    let labels = ctx.peer_labels.read().ok();
     let mut out = String::from("[");
     for (idx, (sid, info)) in entries.into_iter().enumerate() {
         if idx > 0 {
@@ -414,6 +416,11 @@ async fn handle_sessions_list(ctx: &MgmtContext) -> String {
         out.push('{');
         push_kv_str(&mut out, "session_id", &encode_hex(sid.as_bytes()), true);
         push_kv_str(&mut out, "peer_id", &info.peer_id.to_string(), false);
+        let label = labels
+            .as_ref()
+            .and_then(|map| map.get(&info.peer_id))
+            .map(String::as_str);
+        push_kv_opt_str(&mut out, "label", label, false);
         push_kv_str(
             &mut out,
             "assigned_ipv4",
@@ -504,6 +511,17 @@ fn handle_peers_list(ctx: &MgmtContext) -> String {
         .unwrap_or_default();
     routes.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let mut labels: Vec<(String, String)> = ctx
+        .peer_labels
+        .read()
+        .map(|map| {
+            map.iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    labels.sort_by(|a, b| a.0.cmp(&b.0));
+
     let mut out = String::from("{");
     push_kv_str(&mut out, "mode", mode, true);
     push_kv_str_array(&mut out, "peers", &peers, false);
@@ -516,6 +534,15 @@ fn handle_peers_list(ctx: &MgmtContext) -> String {
         push_json_str(&mut out, peer);
         out.push(':');
         push_str_array(&mut out, nets);
+    }
+    out.push_str("},\"peer_labels\":{");
+    for (idx, (peer, label)) in labels.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, peer);
+        out.push(':');
+        push_json_str(&mut out, label);
     }
     out.push_str("}}");
     out
@@ -1149,6 +1176,7 @@ mod tests {
             allowlist: Arc::new(PeerAllowlist::AllowAny),
             unverifiable_peers: Arc::default(),
             peer_routes: Arc::default(),
+            peer_labels: Arc::default(),
             peers_generation: tokio::sync::watch::channel(0).0,
             sessions,
             router,
@@ -1251,6 +1279,7 @@ mod tests {
             allowlist: Arc::new(PeerAllowlist::AllowAny),
             unverifiable_peers: Arc::default(),
             peer_routes: Arc::default(),
+            peer_labels: Arc::default(),
             peers_generation: tokio::sync::watch::channel(0).0,
             sessions: Arc::new(SessionTable::new()),
             router: Arc::new(L3Router::new(subnet, DestinationAcl::allow_all())),
