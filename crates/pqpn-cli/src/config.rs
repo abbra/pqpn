@@ -235,6 +235,9 @@ pub struct ClientFile {
     pub on_demand: bool,
     /// `on_demand`: the virtual IPv4 address the gateway pins for this device.
     pub address: Option<std::net::Ipv4Addr>,
+    /// Route all internet traffic (`0.0.0.0/0`) through the gateway, keeping
+    /// a `/32` bypass route to the gateway's outer IP in `--tun` mode.
+    pub exit_node: Option<bool>,
     /// Command to run in the namespace (`netns` mode; default `$SHELL`).
     pub command: Vec<String>,
     /// Path or name of the `kuipa` CLI binary when `identity` is `.sealed`.
@@ -378,6 +381,8 @@ pub fn parse_peer(text: &str, origin: &str) -> Result<PeerId, CliError> {
 pub struct AuthorizedPeerEntry {
     /// Authorized ML-DSA peer ID.
     pub peer_id: PeerId,
+    /// Optional human-readable label from trailing `# <label>` comment.
+    pub label: Option<String>,
     /// Optional IPA principal binding (`principal=alice@CORP.EXAMPLE`) enforced
     /// when `kuipa` fresh-unlock binding is enabled on the gateway.
     pub principal: Option<String>,
@@ -406,8 +411,15 @@ pub fn read_peers_file_entries(path: &Path) -> Result<Vec<AuthorizedPeerEntry>, 
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read allow_peers_file {}: {e}", path.display()))?;
     let mut out = Vec::new();
-    for (n, line) in text.lines().enumerate() {
-        let line = line.split('#').next().unwrap_or("").trim();
+    for (n, raw_line) in text.lines().enumerate() {
+        let (before_comment, comment) = match raw_line.split_once('#') {
+            Some((l, c)) => (
+                l,
+                Some(c.trim()).filter(|s| !s.is_empty()).map(str::to_owned),
+            ),
+            None => (raw_line, None),
+        };
+        let line = before_comment.trim();
         let mut tokens = line.split_whitespace();
         let Some(first) = tokens.next() else {
             continue;
@@ -445,6 +457,7 @@ pub fn read_peers_file_entries(path: &Path) -> Result<Vec<AuthorizedPeerEntry>, 
         }
         out.push(AuthorizedPeerEntry {
             peer_id,
+            label: comment,
             principal,
             routes,
             policy,
@@ -568,9 +581,11 @@ mod tests {
 
     #[test]
     fn client_profile_accepts_host_keytab_and_rebases_it() {
-        let mut file: ClientFile =
-            toml::from_str("server = \"vpn.example:8444\"\nkuipa_host_keytab = \"krb5.keytab\"\n")
-                .expect("kuipa_host_keytab is a known client key");
+        let mut file: ClientFile = toml::from_str(
+            "server = \"vpn.example:8444\"\nexit_node = true\nkuipa_host_keytab = \"krb5.keytab\"\n",
+        )
+        .expect("kuipa_host_keytab is a known client key");
+        assert_eq!(file.exit_node, Some(true));
         file.rebase(Path::new("/etc/pqpn"));
         assert_eq!(
             file.kuipa_host_keytab.as_deref(),
@@ -588,6 +603,24 @@ mod tests {
         assert_eq!(host_of("vpn.example.com:8443"), "vpn.example.com");
         assert_eq!(host_of("[::1]:8443"), "::1");
         assert_eq!(host_of("vpn.example.com"), "vpn.example.com");
+    }
+
+    #[test]
+    fn read_peers_file_entries_preserves_trailing_label() {
+        let dir = std::env::temp_dir().join(format!("pqpn-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("authorized_peers");
+        let peer_hex = "ab".repeat(32);
+        std::fs::write(
+            &file,
+            format!("{peer_hex} routes=192.168.50.0/24 # site-a-router\n"),
+        )
+        .unwrap();
+        let entries = read_peers_file_entries(&file).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].label.as_deref(), Some("site-a-router"));
+        assert_eq!(entries[0].routes.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -742,11 +742,12 @@ fn format_sessions(v: &Value) -> String {
         return "(no active sessions)".to_owned();
     }
     let mut out = format!(
-        "{:<32}  {:<64}  {:<15}  {:<39}  {:<5}  {}",
-        "SESSION", "PEER", "IPV4", "IPV6", "EPOCH", "UPTIME"
+        "{:<32}  {:<18}  {:<64}  {:<15}  {:<39}  {:<5}  {}",
+        "SESSION", "NAME", "PEER", "IPV4", "IPV6", "EPOCH", "UPTIME"
     );
     for item in arr {
         let sid = str_field(item, "session_id");
+        let label = str_field(item, "label");
         let peer = str_field(item, "peer_id");
         let v4 = str_field(item, "assigned_ipv4");
         let v6 = str_field(item, "assigned_ipv6");
@@ -757,7 +758,7 @@ fn format_sessions(v: &Value) -> String {
             .map_or_else(|| "-".to_owned(), format_uptime);
         let _ = write!(
             out,
-            "\n{sid:<32}  {peer:<64}  {v4:<15}  {v6:<39}  {epoch:<5}  {up}"
+            "\n{sid:<32}  {label:<18}  {peer:<64}  {v4:<15}  {v6:<39}  {epoch:<5}  {up}"
         );
     }
     out
