@@ -1,0 +1,37 @@
+#!/bin/sh
+# Idempotent fw4 firewall zone and LAN forwarding setup for PQPN TUN interfaces.
+
+set -eu
+
+has_pqpn_zone=0
+check_zone() {
+	local name
+	config_get name "$1" name ""
+	[ "$name" = "pqpn" ] && has_pqpn_zone=1
+}
+
+. /lib/functions.sh
+config_load firewall
+config_foreach check_zone zone
+
+if [ "$has_pqpn_zone" -eq 0 ]; then
+	zone=$(uci add firewall zone)
+	uci set "firewall.${zone}.name=pqpn"
+	uci set "firewall.${zone}.input=ACCEPT"
+	uci set "firewall.${zone}.output=ACCEPT"
+	uci set "firewall.${zone}.forward=REJECT"
+	uci set "firewall.${zone}.masq=1"
+	uci add_list "firewall.${zone}.device=pqpn+"
+
+	fwd_in=$(uci add firewall forwarding)
+	uci set "firewall.${fwd_in}.src=lan"
+	uci set "firewall.${fwd_in}.dest=pqpn"
+
+	fwd_out=$(uci add firewall forwarding)
+	uci set "firewall.${fwd_out}.src=pqpn"
+	uci set "firewall.${fwd_out}.dest=lan"
+
+	uci commit firewall
+fi
+
+exit 0

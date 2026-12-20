@@ -1,0 +1,74 @@
+#!/bin/sh /etc/rc.common
+
+START=95
+STOP=10
+USE_PROCD=1
+
+PROG=/usr/bin/pqpn
+RENDER=/usr/libexec/pqpn-render
+RUNTIME_DIR=/var/etc/pqpn
+
+start_gateway() {
+	local enabled listen open_wan_port port
+
+	config_get_bool enabled gateway enabled 0
+	[ "$enabled" -eq 1 ] || return 0
+
+	"$RENDER" render-gateway
+
+	config_get listen gateway listen "0.0.0.0:8444"
+	config_get_bool open_wan_port gateway open_wan_port 1
+	port="${listen##*:}"
+
+	procd_open_instance gateway
+	procd_set_param command "$PROG" server --config "$RUNTIME_DIR/server.toml"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param file "$RUNTIME_DIR/server.toml"
+
+	if [ "$open_wan_port" -eq 1 ] && [ -n "$port" ]; then
+		procd_open_data
+		json_add_array firewall
+			json_add_object ""
+			json_add_string type rule
+			json_add_string name "Allow-PQPN-Gateway"
+			json_add_string src wan
+			json_add_string proto tcp
+			json_add_string dest_port "$port"
+			json_add_string target ACCEPT
+			json_close_object
+		json_close_array
+		procd_close_data
+	fi
+
+	procd_close_instance
+}
+
+start_client_section() {
+	local section="$1"
+	local enabled
+
+	config_get_bool enabled "$section" enabled 0
+	[ "$enabled" -eq 1 ] || return 0
+
+	"$RENDER" render-client "$section"
+
+	procd_open_instance "client_${section}"
+	procd_set_param command "$PROG" connect --config "$RUNTIME_DIR/client-${section}.toml"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param file "$RUNTIME_DIR/client-${section}.toml"
+	procd_close_instance
+}
+
+start_service() {
+	config_load pqpn
+	start_gateway
+	config_foreach start_client_section client
+}
+
+service_triggers() {
+	procd_add_reload_trigger "pqpn"
+}
