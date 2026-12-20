@@ -113,6 +113,26 @@ impl PeerId {
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
+
+    /// Short 60-bit human-verifiable Crockford Base32 fingerprint (`XXXX-XXXX-XXXX`).
+    #[must_use]
+    pub fn short_fingerprint(&self) -> String {
+        const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+        let top64 = u64::from_be_bytes([
+            self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5], self.0[6], self.0[7],
+        ]);
+        let top60 = top64 >> 4;
+        let mut out = String::with_capacity(14);
+        for i in 0..12 {
+            if i == 4 || i == 8 {
+                out.push('-');
+            }
+            let shift = 55 - i * 5;
+            let idx = usize::try_from((top60 >> shift) & 0x1f).unwrap_or(0);
+            out.push(char::from(ALPHABET[idx]));
+        }
+        out
+    }
 }
 
 impl fmt::Display for PeerId {
@@ -572,5 +592,23 @@ impl fmt::Debug for IdentityKeyPair {
         f.debug_struct("IdentityKeyPair")
             .field("public", &self.public)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PeerId;
+
+    #[test]
+    fn short_fingerprint_is_deterministic_and_formatted() {
+        let a = PeerId::from_bytes([0xAB; 32]);
+        let b = PeerId::from_bytes([0xCD; 32]);
+        let fp_a = a.short_fingerprint();
+        let fp_b = b.short_fingerprint();
+        assert_eq!(fp_a, a.short_fingerprint());
+        assert_ne!(fp_a, fp_b);
+        assert_eq!(fp_a.len(), 14);
+        assert_eq!(&fp_a[4..5], "-");
+        assert_eq!(&fp_a[9..10], "-");
     }
 }
