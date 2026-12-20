@@ -59,9 +59,12 @@ class PqpnQtWindow(QMainWindow):
         list_btns = QHBoxLayout()
         new_btn = QPushButton("New…")
         new_btn.clicked.connect(self._on_new_profile)
+        join_btn = QPushButton("Join…")
+        join_btn.clicked.connect(lambda *_: self._on_join_invite())
         del_btn = QPushButton("Delete")
         del_btn.clicked.connect(self._on_delete_profile)
         list_btns.addWidget(new_btn)
+        list_btns.addWidget(join_btn)
         list_btns.addWidget(del_btn)
         left_layout.addLayout(list_btns)
         splitter.addWidget(left)
@@ -145,6 +148,7 @@ class PqpnQtWindow(QMainWindow):
         self._shards.setRange(1, 16)
         self._netns = QCheckBox("Use rootless L3 network namespace (--netns) by default in CLI")
         self._tun = QCheckBox("Use host-wide L3 TUN interface (--tun, requires root)")
+        self._exit_node = QCheckBox("Use as exit node (--exit-node, route all IPv4 traffic)")
         self._ifname = QLineEdit()
         self._proxy = QLineEdit()
         route_form.addRow("Extra Tunneled Routes:", self._routes)
@@ -152,6 +156,7 @@ class PqpnQtWindow(QMainWindow):
         route_form.addRow("Parallel Shards (1–16):", self._shards)
         route_form.addRow("", self._netns)
         route_form.addRow("", self._tun)
+        route_form.addRow("", self._exit_node)
         route_form.addRow("TUN Interface Name:", self._ifname)
         route_form.addRow("Local Proxy Listen:", self._proxy)
         tabs.addTab(route_tab, "Routing & Mode")
@@ -309,6 +314,7 @@ class PqpnQtWindow(QMainWindow):
         self._shards.setValue(max(1, min(16, prof.shards)))
         self._netns.setChecked(prof.netns)
         self._tun.setChecked(prof.tun)
+        self._exit_node.setChecked(prof.exit_node)
         self._ifname.setText(prof.ifname or "pqpn0")
         self._proxy.setText(prof.proxy_listen or "127.0.0.1:1080")
         self._kuipa_bin.setText(prof.kuipa_bin)
@@ -340,6 +346,7 @@ class PqpnQtWindow(QMainWindow):
         prof.shards = int(self._shards.value())
         prof.netns = self._netns.isChecked()
         prof.tun = self._tun.isChecked()
+        prof.exit_node = self._exit_node.isChecked()
         prof.ifname = self._ifname.text().strip() or "pqpn0"
         prof.proxy_listen = self._proxy.text().strip() or "127.0.0.1:1080"
         prof.kuipa_bin = self._kuipa_bin.text().strip()
@@ -379,6 +386,37 @@ class PqpnQtWindow(QMainWindow):
         self._nm_status.setText(labels.get(status, status))
         self._nm_toggle_btn.setText("Disconnect" if self._nm_active else "Connect")
         self._nm_toggle_btn.setEnabled(status in ("active", "inactive"))
+
+    def _on_join_invite(self, prefill_uri: str = "") -> None:
+        from PyQt6.QtWidgets import QDialog, QDialogButtonBox
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Join PQPN Gateway")
+        layout = QFormLayout(dlg)
+        name_edit = QLineEdit("client")
+        uri_edit = QLineEdit(prefill_uri)
+        uri_edit.setPlaceholderText("pqpn://join?...")
+        nm_box = QCheckBox("Register in NetworkManager")
+        layout.addRow("Profile Name:", name_edit)
+        layout.addRow("Invite URI:", uri_edit)
+        layout.addRow("", nm_box)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        layout.addRow(buttons)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        name = name_edit.text().strip()
+        ok, out = backend.join_invite(
+            uri_edit.text().strip(), name, nm=nm_box.isChecked()
+        )
+        if ok:
+            self._reload_profiles(select_name=name)
+            QMessageBox.information(self, "Joined", f"Joined profile '{name}'.")
+        else:
+            QMessageBox.critical(self, "Join Failed", out)
 
     def _on_new_profile(self) -> None:
         name, ok = QInputDialog.getText(
@@ -506,11 +544,24 @@ class PqpnQtWindow(QMainWindow):
 
 
 def main(argv: list[str] | None = None) -> int:
-    app = QApplication(argv if argv is not None else sys.argv)
+    raw = list(argv if argv is not None else sys.argv)
+    join_uri = ""
+    cleaned: list[str] = [raw[0]] if raw else ["pqpn-editor"]
+    i = 1
+    while i < len(raw):
+        if raw[i] == "--join-uri" and i + 1 < len(raw):
+            join_uri = raw[i + 1]
+            i += 2
+        else:
+            cleaned.append(raw[i])
+            i += 1
+    app = QApplication(cleaned)
     app.setApplicationName("PQPN VPN Editor")
     app.setDesktopFileName("org.pqpn.Editor")
     win = PqpnQtWindow()
     win.show()
+    if join_uri:
+        win._on_join_invite(join_uri)
     return int(app.exec())
 
 

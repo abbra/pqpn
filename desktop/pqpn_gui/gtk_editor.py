@@ -39,6 +39,10 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         add_btn.connect("clicked", self._on_new_profile)
         sidebar_header.pack_start(add_btn)
 
+        join_btn = Gtk.Button(label="Join…", tooltip_text="Join via pqpn:// invite")
+        join_btn.connect("clicked", lambda *_: self._on_join_invite())
+        sidebar_header.pack_start(join_btn)
+
         del_btn = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Delete profile")
         del_btn.connect("clicked", self._on_delete_profile)
         sidebar_header.pack_end(del_btn)
@@ -184,6 +188,10 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             title="Host-wide L3 TUN Mode (--tun)",
             subtitle="Install pqpn0 and routes in the host network namespace (requires root)",
         )
+        self._exit_node_row = Adw.SwitchRow(
+            title="Use as Exit Node (--exit-node)",
+            subtitle="Route all IPv4 internet traffic via the gateway (pins /32 bypass in --tun mode)",
+        )
         self._ifname_row = Adw.EntryRow(title="TUN Interface Name (--netns / --tun)")
         self._proxy_row = Adw.EntryRow(title="Local SOCKS5 / CONNECT Proxy Address")
 
@@ -193,6 +201,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             self._shards_row,
             self._netns_row,
             self._tun_row,
+            self._exit_node_row,
             self._ifname_row,
             self._proxy_row,
         ):
@@ -323,6 +332,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._shards_row.set_value(max(1, min(16, prof.shards)))
         self._netns_row.set_active(prof.netns)
         self._tun_row.set_active(prof.tun)
+        self._exit_node_row.set_active(prof.exit_node)
         self._ifname_row.set_text(prof.ifname or "pqpn0")
         self._proxy_row.set_text(prof.proxy_listen or "127.0.0.1:1080")
         self._kuipa_bin_row.set_text(prof.kuipa_bin)
@@ -354,6 +364,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         prof.shards = int(self._shards_row.get_value())
         prof.netns = self._netns_row.get_active()
         prof.tun = self._tun_row.get_active()
+        prof.exit_node = self._exit_node_row.get_active()
         prof.ifname = self._ifname_row.get_text().strip() or "pqpn0"
         prof.proxy_listen = self._proxy_row.get_text().strip() or "127.0.0.1:1080"
         prof.kuipa_bin = self._kuipa_bin_row.get_text().strip()
@@ -412,6 +423,41 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
                 row.set_text(f.get_path())
 
         dialog.open(self, None, on_done)
+
+    def _on_join_invite(self, prefill_uri: str = "") -> None:
+        dlg = Adw.AlertDialog(
+            heading="Join PQPN Gateway",
+            body="Redeem a single-use pqpn:// invite URL:",
+        )
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        name_entry = Gtk.Entry(placeholder_text="Profile name (e.g. home)")
+        name_entry.set_text("client")
+        uri_entry = Gtk.Entry(placeholder_text="pqpn://join?...")
+        if prefill_uri:
+            uri_entry.set_text(prefill_uri)
+        nm_check = Gtk.CheckButton(label="Register in NetworkManager")
+        box.append(name_entry)
+        box.append(uri_entry)
+        box.append(nm_check)
+        dlg.set_extra_child(box)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("join", "Join")
+        dlg.set_response_appearance("join", Adw.ResponseAppearance.SUGGESTED)
+
+        def on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp != "join":
+                return
+            name = name_entry.get_text().strip()
+            uri = uri_entry.get_text().strip()
+            ok, out = backend.join_invite(uri, name, nm=nm_check.get_active())
+            if ok:
+                self._reload_profiles(select_name=name)
+                self._toast(f"Joined {name}")
+            else:
+                self._toast(f"Join failed: {out}")
+
+        dlg.connect("response", on_resp)
+        dlg.present(self)
 
     def _on_new_profile(self, _btn: Gtk.Button) -> None:
         dlg = Adw.AlertDialog(
@@ -559,19 +605,35 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
 
 
 class PqpnGtkApp(Adw.Application):
-    def __init__(self) -> None:
+    def __init__(self, join_uri: str = "") -> None:
         super().__init__(application_id="org.pqpn.Editor")
+        self._join_uri = join_uri
 
     def do_activate(self) -> None:
         win = self.props.active_window
         if not win:
             win = PqpnGtkWindow(self)
         win.present()
+        if self._join_uri:
+            uri = self._join_uri
+            self._join_uri = ""
+            win._on_join_invite(uri)
 
 
 def main(argv: list[str] | None = None) -> int:
-    app = PqpnGtkApp()
-    return int(app.run(argv if argv is not None else sys.argv))
+    raw = list(argv if argv is not None else sys.argv)
+    join_uri = ""
+    cleaned: list[str] = [raw[0]] if raw else ["pqpn-editor"]
+    i = 1
+    while i < len(raw):
+        if raw[i] == "--join-uri" and i + 1 < len(raw):
+            join_uri = raw[i + 1]
+            i += 2
+        else:
+            cleaned.append(raw[i])
+            i += 1
+    app = PqpnGtkApp(join_uri=join_uri)
+    return int(app.run(cleaned))
 
 
 if __name__ == "__main__":

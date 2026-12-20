@@ -73,6 +73,7 @@ class ClientProfile:
     exclude_routes: list[str] = field(default_factory=list)
     netns: bool = False
     tun: bool = False
+    exit_node: bool = False
     shards: int = 1
     ifname: str = "pqpn0"
     command: list[str] = field(default_factory=list)
@@ -114,6 +115,7 @@ class ClientProfile:
             exclude_routes=[str(r) for r in data.get("exclude_routes", [])],
             netns=bool(data.get("netns", False)),
             tun=bool(data.get("tun", False)),
+            exit_node=bool(data.get("exit_node", False)),
             shards=int(data.get("shards", 1)),
             ifname=str(data.get("ifname", "pqpn0")),
             command=[str(c) for c in data.get("command", [])],
@@ -193,6 +195,8 @@ class ClientProfile:
         lines.append(f"netns = {'true' if self.netns else 'false'}")
         if self.tun:
             lines.append("tun = true")
+        if self.exit_node:
+            lines.append("exit_node = true")
         if self.shards != 1:
             lines.append(f"shards = {self.shards}")
         if self.ifname.strip() and self.ifname.strip() != "pqpn0":
@@ -327,3 +331,32 @@ def nm_set_active(con_name: str, active: bool) -> tuple[bool, str]:
     """Activate or deactivate a NetworkManager VPN connection."""
     verb = "up" if active else "down"
     return _run(["nmcli", "connection", verb, con_name])
+
+
+def is_invite_uri(value: str) -> bool:
+    """Return True if *value* looks like a ``pqpn://`` invite URI."""
+    return value.strip().startswith("pqpn://")
+
+
+def join_invite(
+    invite_url: str,
+    name: str,
+    *,
+    nm: bool = False,
+    force: bool = False,
+    base_dir: Path | None = None,
+) -> tuple[bool, str]:
+    """Redeem a ``pqpn://`` invite URI via ``pqpn join``."""
+    uri = invite_url.strip()
+    if not is_invite_uri(uri) or any(ch.isspace() for ch in uri):
+        return False, "Invite URL must start with pqpn:// and contain no whitespace."
+    clean_name = name.strip()
+    if not clean_name or "/" in clean_name or clean_name in (".", ".."):
+        return False, "Invalid profile name."
+    target_dir = base_dir or config_dir()
+    cmd = [find_pqpn_bin(), "join", uri, "--name", clean_name, "--dir", str(target_dir)]
+    if force:
+        cmd.append("--force")
+    if nm:
+        cmd.append("--nm")
+    return _run(cmd)
