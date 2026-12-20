@@ -1,0 +1,53 @@
+{
+	"admin/services/pqpn": {
+		"title": "PQPN",
+		"order": 60,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-pqpn" ],
+			"uci": { "pqpn": true }
+		}
+	},
+	"admin/services/pqpn/status": {
+		"title": "Overview & Status",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "pqpn/status"
+		}
+	},
+	"admin/services/pqpn/gateway": {
+		"title": "Gateway",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "pqpn/gateway"
+		}
+	},
+	"admin/services/pqpn/peers": {
+		"title": "Peers & Invites",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "pqpn/peers"
+		}
+	},
+	"admin/services/pqpn/client": {
+		"title": "Client",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "pqpn/client"
+		}
+	},
+	"admin/services/pqpn/logs": {
+		"title": "Logs",
+		"order": 50,
+		"action": {
+			"type": "view",
+			"path": "pqpn/logs"
+		}
+	}
+}
