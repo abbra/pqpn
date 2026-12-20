@@ -160,7 +160,7 @@ function renderSessions() {
       (s) => `
       <tr>
         <td class="mono">${esc(s.session_id.slice(0, 12))}…</td>
-        <td class="mono" title="${esc(s.peer_id)}">${esc(s.peer_id.slice(0, 16))}…</td>
+        <td class="mono" title="${esc(s.peer_id)}">${s.label ? `<strong>${esc(s.label)}</strong> ` : ""}${esc(s.peer_id.slice(0, 16))}…</td>
         <td class="mono">${esc(s.assigned_ipv4)}${s.assigned_ipv6 ? `<br/><span class="muted">${esc(s.assigned_ipv6)}</span>` : ""}</td>
         <td class="mono">${esc(s.epoch)}</td>
         <td class="mono">${esc(formatUptime(s.connected_secs))}</td>
