@@ -198,7 +198,7 @@ fn protect_hook(host: &Arc<dyn Host>) -> SocketHook {
 
 /// Settings an invite does not carry: the default suite and conservative
 /// battery-friendly liveness timing.
-fn profile_from_invite(invite: &Invite, identity: Vec<u8>) -> Profile {
+fn profile_from_invite(invite: &Invite, identity: Vec<u8>, ca_pem: Option<Vec<u8>>) -> Profile {
     Profile {
         gateways: vec![crate::Gateway {
             addr: invite.server().to_owned(),
@@ -206,7 +206,7 @@ fn profile_from_invite(invite: &Invite, identity: Vec<u8>) -> Profile {
         }],
         server_peer_id: invite.server_peer_id().to_string(),
         suite: DEFAULT_SUITE.id(),
-        ca_pem: invite.ca_pem().map(<[u8]>::to_vec),
+        ca_pem,
         identity,
         client_cert_chain: Vec::new(),
         shards: 1,
@@ -258,16 +258,17 @@ pub fn join(
     let hook = protect_hook(host);
     // `timeout` must be created inside the runtime: it reads the time driver
     // when constructed, not when polled.
-    rt.block_on(async {
-        tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            pqpn_client::join(&invite, my_id, Some(&hook)),
-        )
-        .await
-    })
-    .map_err(|_| VpnError::Connect("timed out".into()))?
-    .map_err(|e| VpnError::Connect(e.to_string()))?;
-    Ok(profile_from_invite(&invite, identity))
+    let ca_pem = rt
+        .block_on(async {
+            tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                pqpn_client::join_and_resolve_ca(&invite, my_id, Some(&hook)),
+            )
+            .await
+        })
+        .map_err(|_| VpnError::Connect("timed out".into()))?
+        .map_err(|e| VpnError::Connect(e.to_string()))?;
+    Ok(profile_from_invite(&invite, identity, ca_pem))
 }
 
 fn session_params(
@@ -490,7 +491,12 @@ mod tests {
         let id = new_identity().unwrap();
         assert_eq!(id.peer_id.len(), 64);
         let host: Arc<dyn Host> = Arc::new(Recorder::default());
-        let p = profile_from_invite(&uri.parse().unwrap(), id.identity.clone());
+        let parsed: Invite = uri.parse().unwrap();
+        let p = profile_from_invite(
+            &parsed,
+            id.identity.clone(),
+            parsed.ca_pem().map(<[u8]>::to_vec),
+        );
         assert_eq!(p.gateways[0].addr, "gw.test:8444");
         assert_eq!(p.server_peer_id, "ab".repeat(32));
         assert!(session_params(p, &host).is_ok());
