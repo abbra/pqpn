@@ -52,7 +52,10 @@ def main() -> int:
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--gtk", action="store_true", help="Force the GTK4 / Libadwaita UI")
     group.add_argument("--qt", action="store_true", help="Force the Qt6 UI")
+    parser.add_argument("uri", nargs="?", help="Optional pqpn:// invite URI to redeem")
     args, rest = parser.parse_known_args()
+    if args.uri:
+        rest = ["--join-uri", args.uri, *rest]
 
     order = (
         [_launch_gtk]

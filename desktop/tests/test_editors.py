@@ -320,6 +320,27 @@ class BackendTests(unittest.TestCase):
             f"pqpn://join?server=127.0.0.1:8444&peer={'a' * 64}&token=deadbeef&sni=localhost&ca=AQID",
         )
 
+    def test_exit_node_round_trip_and_join_invite_validation(self) -> None:
+        prof = backend.ClientProfile.new_default("exit", self.cfg_dir)
+        prof.server = "vpn.example.com:443"
+        prof.server_peer_id = "b" * 64
+        prof.tun = True
+        prof.exit_node = True
+        prof.save()
+
+        reloaded = backend.ClientProfile.load(prof.path)
+        self.assertTrue(reloaded.exit_node)
+        self.assertTrue(reloaded.tun)
+
+        self.assertTrue(backend.is_invite_uri("pqpn://join?server=x"))
+        self.assertFalse(backend.is_invite_uri("https://example.com"))
+        ok, msg = backend.join_invite("https://bad", "home")
+        self.assertFalse(ok)
+        self.assertIn("pqpn://", msg)
+        ok, msg = backend.join_invite("pqpn://join?a=1", "bad/name")
+        self.assertFalse(ok)
+        self.assertIn("Invalid", msg)
+
 
 if __name__ == "__main__":
     unittest.main()
