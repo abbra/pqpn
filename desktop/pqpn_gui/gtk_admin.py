@@ -697,6 +697,7 @@ class GtkAdminPane(Gtk.Box):
             if not needle
             or needle in str(s.get("session_id", "")).lower()
             or needle in str(s.get("peer_id", "")).lower()
+            or needle in str(s.get("label") or "").lower()
             or needle in str(s.get("assigned_ipv4", "")).lower()
             or needle in str(s.get("assigned_ipv6") or "").lower()
         ]
@@ -709,6 +710,7 @@ class GtkAdminPane(Gtk.Box):
         for s in filtered:
             sid = str(s.get("session_id", ""))
             pid = str(s.get("peer_id", ""))
+            label = str(s.get("label") or "")
             ip4 = str(s.get("assigned_ipv4", ""))
             ip6 = s.get("assigned_ipv6")
             ip_str = f"{ip4} / {ip6}" if ip6 else ip4
@@ -719,7 +721,8 @@ class GtkAdminPane(Gtk.Box):
                 f"↓ {format_rate(rx_bps)} ({format_bytes(int(s.get('rx_bytes', 0) or 0))}) · "
                 f"↑ {format_rate(tx_bps)} ({format_bytes(int(s.get('tx_bytes', 0) or 0))})"
             )
-            row = Adw.ActionRow(title=short_hex(pid, 16, 8), subtitle=sub)
+            title = f"{label} ({short_hex(pid, 12, 6)})" if label else short_hex(pid, 16, 8)
+            row = Adw.ActionRow(title=title, subtitle=sub)
             row.set_subtitle_selectable(True)
             if is_admin:
                 kick_btn = Gtk.Button(label="Kick", valign=Gtk.Align.CENTER)
