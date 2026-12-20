@@ -27,11 +27,16 @@ The generated `server.toml` pushes `dns = ["1.1.1.1"]` to clients (override with
 query it directly over their own network, not through the tunnel. To keep DNS
 inside the tunnel, point `dns` at a resolver in the tunnel subnet and route it.
 
-To reload `authorized_peers` without dropping active tunnels:
+To reload `authorized_peers` or rotated TLS certificates (`cert.pem` / `key.pem`)
+without dropping active tunnels:
 
 ```sh
 sudo systemctl reload pqpn-server.service
 ```
+
+The gateway also polls `authorized_peers` and `tls_cert`/`tls_key` mtimes
+automatically (and `pqpn doctor server` checks config, permissions, TUN, and
+`ip_forward` readiness).
 
 ### Binding to port 443
 

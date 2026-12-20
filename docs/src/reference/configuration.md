@@ -107,6 +107,7 @@ netns = false
 shards = 4
 ifname = "pqpn0"
 # tun = true
+# exit_node = true            # route 0.0.0.0/0 through the gateway (pins /32 bypass in tun mode)
 # on_demand = true            # connect on the first packet; needs tun, address, routes
 # address = "10.100.0.50"     # must match `ip=` in the gateway authorized_peers
 command = ["ssh", "10.100.0.7"]
