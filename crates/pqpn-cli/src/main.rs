@@ -1,12 +1,14 @@
 //! `pqpn` — Unprivileged post-quantum VPN client and HTTPS/2 gateway.
 
 mod config;
+mod doctor;
 mod init;
 mod join;
 mod kuipa_shim;
 mod mgmt_cli;
 #[cfg(target_os = "linux")]
 mod nm;
+mod status;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -71,6 +73,9 @@ enum Command {
         /// Path to `identity.json`.
         #[arg(long)]
         identity: PathBuf,
+        /// Print the short human-verifiable fingerprint (`XXXX-XXXX-XXXX`).
+        #[arg(long, visible_alias = "fingerprint")]
+        short: bool,
     },
     /// Generate a bearer token and `sha256:` digest for the PQPN browser extension.
     BrowserToken,
@@ -80,6 +85,10 @@ enum Command {
     Connect(ConnectArgs),
     /// Query or administer a running gateway over `@pqpn-mgmt`.
     Manage(mgmt_cli::MgmtArgs),
+    /// Run diagnostic checks on PQPN crypto, config, and connectivity.
+    Doctor(doctor::DoctorArgs),
+    /// Show currently active local PQPN client connections.
+    Status(status::StatusArgs),
     /// Manage Linux desktop `NetworkManager` VPN integration (`nm install|add|keyfile|list|remove`).
     #[cfg(target_os = "linux")]
     #[command(subcommand)]
@@ -362,6 +371,11 @@ struct ConnectArgs {
     /// must pin with `ip=` in `authorized_peers` (else the connect is refused).
     #[arg(long)]
     address: Option<std::net::Ipv4Addr>,
+    /// Route all internet traffic (`0.0.0.0/0`) through the gateway. In `--tun`
+    /// mode, pins a `/32` bypass route to the gateway's outer IP via the
+    /// current default gateway and removes it on disconnect.
+    #[arg(long)]
+    exit_node: bool,
     /// TUN interface name (`--netns` / `--tun` mode) [default: pqpn0].
     #[arg(long)]
     ifname: Option<String>,
@@ -424,6 +438,7 @@ struct ServerSettings {
     allow_cidrs: Vec<IpNet>,
     tun_ifname: Option<String>,
     peer_routes: HashMap<PeerId, Vec<IpNet>>,
+    peer_labels: HashMap<PeerId, String>,
     peer_policies: HashMap<PeerId, PeerPolicy>,
     kuipa_relay: Option<KuipaRelayConfig>,
     client_cert: Option<ClientCertPolicy>,
@@ -450,6 +465,8 @@ struct ConnectSettings {
     ifname: String,
     /// `--on-demand`: the pinned virtual IPv4 address of this device.
     on_demand: Option<std::net::Ipv4Addr>,
+    /// Route all IPv4 internet traffic through the gateway.
+    exit_node: bool,
     command: Vec<OsString>,
     kuipa: KuipaClientOptions,
     kuipa_enroll: Option<KuipaEnrollmentOptions>,
@@ -499,6 +516,7 @@ struct ResolvedPeers {
     join_dir: Option<PathBuf>,
     peer_principals: HashMap<PeerId, String>,
     peer_routes: HashMap<PeerId, Vec<IpNet>>,
+    peer_labels: HashMap<PeerId, String>,
     peer_policies: HashMap<PeerId, PeerPolicy>,
     allow_any: bool,
 }
@@ -512,6 +530,7 @@ fn resolve_server_peers(
     let mut static_peers = Vec::new();
     let mut peer_principals: HashMap<PeerId, String> = HashMap::new();
     let mut peer_routes: HashMap<PeerId, Vec<IpNet>> = HashMap::new();
+    let mut peer_labels: HashMap<PeerId, String> = HashMap::new();
     let mut peer_policies: HashMap<PeerId, PeerPolicy> = HashMap::new();
     for text in &file.allow_peers {
         static_peers.push(config::parse_peer(text, "allow_peers")?);
@@ -525,6 +544,9 @@ fn resolve_server_peers(
     if let Some(f) = &peers_file {
         for entry in config::read_peers_file_entries(f)? {
             allow_peers.push(entry.peer_id);
+            if let Some(label) = entry.label {
+                peer_labels.insert(entry.peer_id, label);
+            }
             if let Some(principal) = entry.principal {
                 peer_principals.insert(entry.peer_id, principal);
             }
@@ -540,11 +562,12 @@ fn resolve_server_peers(
         && let join_peers = join::peers_file(dir)
         && join_peers.exists()
     {
-        allow_peers.extend(
-            config::read_peers_file_entries(&join_peers)?
-                .into_iter()
-                .map(|e| e.peer_id),
-        );
+        for entry in config::read_peers_file_entries(&join_peers)? {
+            allow_peers.push(entry.peer_id);
+            if let Some(label) = entry.label {
+                peer_labels.entry(entry.peer_id).or_insert(label);
+            }
+        }
     }
     let allow_peers = config::merge_lists(&allow_peers, &[]);
     let allow_any = args.allow_any || file.allow_any;
@@ -570,6 +593,7 @@ fn resolve_server_peers(
         join_dir: file.join_dir.clone(),
         peer_principals,
         peer_routes,
+        peer_labels,
         peer_policies,
         allow_any,
     })
@@ -940,6 +964,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             allow_cidrs,
             tun_ifname,
             peer_routes: peers.peer_routes,
+            peer_labels: peers.peer_labels,
             peer_policies: peers.peer_policies,
             kuipa_relay,
             client_cert,
@@ -1470,6 +1495,15 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
         &mut report,
     )?;
 
+    let exit_node = args.exit_node || file.exit_node.unwrap_or(false);
+    if exit_node {
+        report.line(
+            "exit_node",
+            "enabled (0.0.0.0/0)",
+            if args.exit_node { "flag" } else { "config" },
+        );
+    }
+
     Ok((
         ConnectSettings {
             server,
@@ -1487,6 +1521,7 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
             mode: mode.dataplane,
             ifname: mode.ifname,
             on_demand,
+            exit_node,
             command,
             kuipa,
             kuipa_enroll,
@@ -1512,6 +1547,25 @@ pub(crate) fn read_secret_file(path: &Path) -> Result<Vec<u8>, CliError> {
         }
     }
     fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()).into())
+}
+
+fn build_destination_acl(deny_cidrs: Vec<IpNet>, allow_cidrs: Vec<IpNet>) -> DestinationAcl {
+    let mut acl = DestinationAcl::default_secure();
+    for net in deny_cidrs {
+        acl.add_rule(AclRule {
+            net,
+            port_range: None,
+            action: RouteAction::Deny,
+        });
+    }
+    for net in allow_cidrs {
+        acl.add_rule(AclRule {
+            net,
+            port_range: None,
+            action: RouteAction::Allow,
+        });
+    }
+    acl
 }
 
 async fn run_server(args: ServerSettings) -> Result<(), CliError> {
@@ -1545,21 +1599,7 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         None => None,
     };
 
-    let mut acl = DestinationAcl::default_secure();
-    for net in args.deny_cidrs {
-        acl.add_rule(AclRule {
-            net,
-            port_range: None,
-            action: RouteAction::Deny,
-        });
-    }
-    for net in args.allow_cidrs {
-        acl.add_rule(AclRule {
-            net,
-            port_range: None,
-            action: RouteAction::Allow,
-        });
-    }
+    let acl = build_destination_acl(args.deny_cidrs, args.allow_cidrs);
 
     let pushed_routes = if args.push_routes.is_empty() {
         std::iter::once(args.subnet)
@@ -1603,7 +1643,10 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
             allow_peers_file: args.allow_peers_file,
             join_dir: args.join_dir.as_deref(),
             static_allow_peers: args.static_allow_peers,
+            peer_labels: args.peer_labels,
             tun_ifname: args.tun_ifname,
+            tls_cert: args.tls_cert.clone(),
+            tls_key: args.tls_key.clone(),
             browser_tokens_file: args.browser_proxy.tokens_file,
             static_browser_tokens: args.browser_proxy.static_tokens,
         },
@@ -1667,12 +1710,16 @@ struct ServerReloadConfig<'a> {
     allow_peers_file: Option<PathBuf>,
     join_dir: Option<&'a Path>,
     static_allow_peers: Vec<PeerId>,
+    peer_labels: HashMap<PeerId, String>,
     tun_ifname: Option<String>,
+    tls_cert: PathBuf,
+    tls_key: PathBuf,
     browser_tokens_file: Option<PathBuf>,
     static_browser_tokens: Vec<[u8; 32]>,
 }
 
 fn spawn_server_reloaders(gateway: &Arc<Gateway>, cfg: ServerReloadConfig<'_>) {
+    gateway.reload_peer_labels(cfg.peer_labels);
     let peers_files: Vec<PathBuf> = cfg
         .allow_peers_file
         .into_iter()
@@ -1689,6 +1736,7 @@ fn spawn_server_reloaders(gateway: &Arc<Gateway>, cfg: ServerReloadConfig<'_>) {
     if let Some(tokens_file) = cfg.browser_tokens_file {
         spawn_browser_tokens_reloader(Arc::clone(gateway), tokens_file, cfg.static_browser_tokens);
     }
+    spawn_tls_cert_reloader(Arc::clone(gateway), cfg.tls_cert, cfg.tls_key);
 }
 
 /// Reload `allow_peers_file` into the running gateway on `SIGHUP` (e.g.
@@ -1747,12 +1795,16 @@ fn spawn_peers_reloader(
                     let mut peers: HashSet<PeerId> = static_peers.iter().copied().collect();
                     let mut principals = HashMap::new();
                     let mut routes = HashMap::new();
+                    let mut labels = HashMap::new();
                     let mut policies = HashMap::new();
                     for e in entries {
                         if e.policy != PeerPolicy::default() {
                             policies.insert(e.peer_id, e.policy);
                         }
                         peers.insert(e.peer_id);
+                        if let Some(label) = e.label {
+                            labels.entry(e.peer_id).or_insert(label);
+                        }
                         if let Some(p) = e.principal {
                             principals.insert(e.peer_id, p);
                         }
@@ -1764,6 +1816,7 @@ fn spawn_peers_reloader(
                     let bound = principals.len();
                     let subnet_peers = routes.len();
                     gateway.reload_peers(peers, principals);
+                    gateway.reload_peer_labels(labels);
                     #[cfg(target_os = "linux")]
                     if let Some(ifname) = &tun_ifname {
                         let nets: Vec<_> = routes.values().flatten().map(tun_route).collect();
@@ -1794,6 +1847,59 @@ fn spawn_peers_reloader(
 
 /// Reload `browser_proxy_tokens_file` into the running gateway on `SIGHUP` or
 /// whenever the file's mtime changes.
+fn spawn_tls_cert_reloader(gateway: Arc<Gateway>, tls_cert: PathBuf, tls_key: PathBuf) {
+    tokio::spawn(async move {
+        let mtimes = |c: &Path, k: &Path| {
+            (
+                fs::metadata(c).and_then(|m| m.modified()).ok(),
+                fs::metadata(k).and_then(|m| m.modified()).ok(),
+            )
+        };
+        let mut last = mtimes(&tls_cert, &tls_key);
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        interval.tick().await;
+        #[cfg(unix)]
+        let mut sighup =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+
+        loop {
+            let forced = {
+                #[cfg(unix)]
+                {
+                    if let Some(sig) = sighup.as_mut() {
+                        tokio::select! {
+                            _ = sig.recv() => true,
+                            _ = interval.tick() => false,
+                        }
+                    } else {
+                        interval.tick().await;
+                        false
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    interval.tick().await;
+                    false
+                }
+            };
+            let cur = mtimes(&tls_cert, &tls_key);
+            if !forced && cur == last {
+                continue;
+            }
+            last = cur;
+            match (fs::read(&tls_cert), fs::read(&tls_key)) {
+                (Ok(cert_pem), Ok(key_pem)) => match gateway.reload_tls_cert(&cert_pem, &key_pem) {
+                    Ok(()) => tracing::info!("reloaded gateway TLS certificate"),
+                    Err(err) => tracing::warn!(error = %err, "cannot reload TLS certificate"),
+                },
+                (Err(err), _) | (_, Err(err)) => {
+                    tracing::warn!(error = %err, "cannot read TLS certificate/key for reload");
+                }
+            }
+        }
+    });
+}
+
 fn spawn_browser_tokens_reloader(
     gateway: Arc<Gateway>,
     tokens_file: PathBuf,
@@ -1911,7 +2017,8 @@ async fn open_session(args: &ConnectSettings, shards: u8) -> Result<Established,
         liveness: pqpn_transport::Liveness::DEFAULT,
     };
     let est = pqpn_client::open_session(&params, &CliIdentity { args, suite })
-        .await?
+        .await
+        .map_err(|e| annotate_connect_error(&e, args))?
         .into_state();
     println!(
         "Connected to PQPN gateway {} (session {}, suite {suite})",
@@ -1935,6 +2042,54 @@ async fn open_session(args: &ConnectSettings, shards: u8) -> Result<Established,
     })
 }
 
+fn annotate_connect_error(err: &dyn std::fmt::Display, args: &ConnectSettings) -> CliError {
+    let client_peer_id = args
+        .identity
+        .as_deref()
+        .and_then(|p| fs::read(p).ok())
+        .and_then(|b| IdentityKeyPair::from_key_bytes(&b).ok())
+        .map(|id| id.peer_id());
+    annotate_connect_error_msg(&err.to_string(), client_peer_id, args.ca_cert.is_some()).into()
+}
+
+fn annotate_connect_error_msg(
+    msg: &str,
+    client_peer_id: Option<PeerId>,
+    has_ca_cert: bool,
+) -> String {
+    let lower = msg.to_ascii_lowercase();
+    if !has_ca_cert
+        && (lower.contains("unknownissuer")
+            || lower.contains("badcertificate")
+            || lower.contains("self-signed")
+            || lower.contains("certificate"))
+    {
+        return format!(
+            "{msg}\nhint: gateway TLS certificate is not trusted by the system CA store; \
+             pass `--ca-cert <gateway-cert.pem>` or join via a `pqpn://` invite"
+        );
+    }
+    if lower.contains("403")
+        || lower.contains("forbidden")
+        || lower.contains("unauthorized")
+        || lower.contains("not authorized")
+        || lower.contains("rejected")
+    {
+        if let Some(pid) = client_peer_id {
+            return format!(
+                "{msg}\nhint: authorize this client on the gateway (fingerprint {}):\n  \
+                 pqpn authorize {pid} --name <device-name>",
+                pid.short_fingerprint()
+            );
+        }
+        return format!(
+            "{msg}\nhint: this client is not authorized on the gateway; run \
+             `pqpn authorize <CLIENT_PEER_ID> --name <device-name>` on the gateway"
+        );
+    }
+    msg.to_owned()
+}
+
 async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
     if let Ok(addr) = args.proxy_listen.parse::<std::net::SocketAddr>()
         && !addr.ip().is_loopback()
@@ -1954,9 +2109,39 @@ async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
     } else {
         args.shards
     };
-    let Established { mux, route } = open_session(&args, shards).await?;
-    let mut pushed = route.routes.clone();
+    let est = open_session(&args, shards).await?;
+    let mut pushed = est.route.routes.clone();
     pushed.extend(&args.routes);
+    if args.exit_node && args.mode != DataplaneMode::Tun {
+        pushed.push(IpNet::V4 {
+            network: std::net::Ipv4Addr::UNSPECIFIED,
+            prefix_len: 0,
+        });
+    }
+    let suite: CipherSuite = args.suite.into();
+    let mode_name = match args.mode {
+        DataplaneMode::Proxy => "proxy",
+        DataplaneMode::Netns => "netns",
+        DataplaneMode::Tun => "tun",
+    };
+    let status_guard = status::StatusFileGuard::write(&status::ClientStatus {
+        pid: std::process::id(),
+        server: args.server.clone(),
+        gateway_peer_id: args.server_peer_id.to_string(),
+        gateway_fingerprint: args.server_peer_id.short_fingerprint(),
+        session_id: format!("pid-{}", std::process::id()),
+        suite: suite.to_string(),
+        mode: mode_name.to_owned(),
+        ifname: args.ifname.clone(),
+        assigned_ipv4: est.route.assigned_ipv4.map(|ip| ip.to_string()),
+        assigned_ipv6: est.route.assigned_ipv6.map(|ip| ip.to_string()),
+        mtu: est.route.mtu,
+        shards,
+        exit_node: args.exit_node,
+        started_at_unix: status::now_unix(),
+        routes: pushed.iter().map(ToString::to_string).collect(),
+    });
+    let (mux, route) = (est.mux, est.route);
     #[cfg(not(target_os = "linux"))]
     if args.mode != DataplaneMode::Proxy {
         return Err("--netns and --tun are only supported on Linux".into());
@@ -1965,10 +2150,12 @@ async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
     match args.mode {
         DataplaneMode::Netns => {
             let code = run_netns(mux, &route, &pushed, &args).await?;
+            drop(status_guard);
             std::process::exit(code);
         }
         DataplaneMode::Tun => {
             let code = run_host_tun(mux, &route, &pushed, &args).await?;
+            drop(status_guard);
             std::process::exit(code);
         }
         DataplaneMode::Proxy => {}
@@ -2213,6 +2400,32 @@ fn tunnel_routes(routes: &[IpNet], have_v6: bool) -> Vec<(IpAddr, u8)> {
 }
 
 #[cfg(target_os = "linux")]
+async fn install_exit_node_bypasses(
+    args: &ConnectSettings,
+) -> Result<Vec<pqpn_tun::BypassRouteGuard>, CliError> {
+    if !args.exit_node {
+        return Ok(Vec::new());
+    }
+    let mut guards = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (host_port, _) in std::iter::once((&args.server, &args.sni))
+        .chain(args.fallbacks.iter().map(|(s, sni)| (s, sni)))
+    {
+        if let Ok(addrs) = tokio::net::lookup_host(host_port.as_str()).await {
+            for addr in addrs {
+                if let IpAddr::V4(v4) = addr.ip()
+                    && seen.insert(v4)
+                    && let Some(guard) = pqpn_tun::pin_gateway_bypass(v4)?
+                {
+                    guards.push(guard);
+                }
+            }
+        }
+    }
+    Ok(guards)
+}
+
+#[cfg(target_os = "linux")]
 /// Host-wide L3 TUN mode: create `pqpn0` and install gateway routes in the host
 /// network namespace (requires root / `CAP_NET_ADMIN`). If `args.command` is
 /// given, runs it and exits with its status; otherwise stays up until signaled.
@@ -2229,7 +2442,12 @@ async fn run_host_tun(
         .ok_or("gateway did not assign an IPv4 address; --tun needs one")?;
     let mut addrs = vec![(IpAddr::V4(addr), 32)];
     addrs.extend(route.assigned_ipv6.map(|a| (IpAddr::V6(a), 128)));
-    let v4 = tunnel_routes(routes, route.assigned_ipv6.is_some());
+    let mut v4 = tunnel_routes(routes, route.assigned_ipv6.is_some());
+    let _bypass_guards = install_exit_node_bypasses(args).await?;
+    if args.exit_node {
+        v4.push((IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 1));
+        v4.push((IpAddr::V4(std::net::Ipv4Addr::new(128, 0, 0, 0)), 1));
+    }
     let (fds, actual_name) = pqpn_tun::open_tun_queues(&args.ifname, usize::from(args.shards))
         .map_err(|e| format!("cannot open TUN `{}`: {e}", args.ifname))?;
     pqpn_tun::configure_tun(&actual_name, &addrs, route.mtu, &v4)
@@ -2285,11 +2503,15 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Keygen { dir, suite } => {
             init::keygen(&dir, suite.into())?;
         }
-        Command::PeerId { identity } => {
+        Command::PeerId { identity, short } => {
             let bytes = fs::read(&identity)
                 .map_err(|e| format!("cannot read {}: {e}", identity.display()))?;
             let id = IdentityKeyPair::from_key_bytes(&bytes)?;
-            println!("{}", id.peer_id());
+            if short {
+                println!("{}", id.peer_id().short_fingerprint());
+            } else {
+                println!("{}", id.peer_id());
+            }
         }
         Command::BrowserToken => {
             let secret = pqpn_crypto::kdf::random_secret(32)?;
@@ -2319,6 +2541,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             run_connect(settings).await?;
         }
         Command::Manage(args) => mgmt_cli::run_mgmt(args).await?,
+        Command::Doctor(args) => doctor::run_doctor(&args).await?,
+        Command::Status(args) => status::run_status(&args)?,
         #[cfg(target_os = "linux")]
         Command::Nm(cmd) => nm::nm_command(cmd).await?,
         Command::Completions { shell } => {
@@ -2427,6 +2651,51 @@ mod tests {
         let n = replay.read_packet(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], &[4, 4]);
         assert!(replay.try_read_packet(&mut buf).is_none());
+    }
+
+    #[test]
+    fn annotate_connect_error_adds_tls_and_auth_hints() {
+        let tls = crate::annotate_connect_error_msg(
+            "invalid peer certificate: UnknownIssuer",
+            None,
+            false,
+        );
+        assert!(tls.contains("--ca-cert"), "{tls}");
+
+        let tls_with_ca = crate::annotate_connect_error_msg(
+            "invalid peer certificate: UnknownIssuer",
+            None,
+            true,
+        );
+        assert!(!tls_with_ca.contains("--ca-cert"), "{tls_with_ca}");
+
+        let pid = pqpn_crypto::PeerId::from_bytes([0x11; 32]);
+        let auth = crate::annotate_connect_error_msg(
+            "HTTP 403 Forbidden: peer not authorized",
+            Some(pid),
+            true,
+        );
+        assert!(auth.contains(&format!("pqpn authorize {pid}")), "{auth}");
+        assert!(auth.contains(&pid.short_fingerprint()), "{auth}");
+    }
+
+    #[test]
+    fn cli_parses_connect_exit_node() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from(["pqpn", "connect", "--tun", "--exit-node"]).unwrap();
+        let crate::Command::Connect(c) = cli.command else {
+            panic!("expected connect");
+        };
+        assert!(c.exit_node);
+        assert!(c.mode.tun);
+    }
+
+    #[test]
+    fn cli_parses_doctor_and_status() {
+        use clap::Parser;
+        assert!(crate::Cli::try_parse_from(["pqpn", "doctor", "--json"]).is_ok());
+        assert!(crate::Cli::try_parse_from(["pqpn", "doctor", "server", "--json"]).is_ok());
+        assert!(crate::Cli::try_parse_from(["pqpn", "status", "--json"]).is_ok());
     }
 
     #[test]

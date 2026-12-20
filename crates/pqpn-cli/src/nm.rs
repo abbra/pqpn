@@ -962,6 +962,15 @@ fn render_keyfile(name: &str, data: &[(String, String)]) -> String {
     out
 }
 
+/// Import `profile` (name or path) into `NetworkManager`.
+pub(crate) fn add_profile(profile: &str) -> Result<(), CliError> {
+    nm_add(&NmAddArgs {
+        profile: profile.to_owned(),
+        name: None,
+        inline: false,
+    })
+}
+
 fn nm_add(args: &NmAddArgs) -> Result<(), CliError> {
     let pairs = vpn_data_for_profile(&args.profile, args.inline)?;
     let name = args

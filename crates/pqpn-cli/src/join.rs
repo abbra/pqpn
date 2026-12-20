@@ -309,6 +309,11 @@ pub struct InviteArgs {
     /// Required for a self-signed certificate (e.g. `cert.pem` from `init server`).
     #[arg(long)]
     ca_cert: Option<PathBuf>,
+    /// Pin the CA certificate by its 32-byte SHA-256 digest (`ca_sha256`)
+    /// instead of embedding the full PEM (keeps QR codes small for ML-DSA CAs;
+    /// automatic when the CA PEM exceeds 1 KiB).
+    #[arg(long)]
+    ca_pin: bool,
     /// Label recorded next to the device when it joins.
     #[arg(long, default_value = "device")]
     name: String,
@@ -359,7 +364,15 @@ pub fn invite(args: &InviteArgs) -> Result<(), CliError> {
         .map(|p| fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display())))
         .transpose()?;
     let token = issue(&dir, args.ttl.saturating_mul(60), &args.name)?;
-    let uri = Invite::new(&server, peer_id, &token, args.sni.as_deref(), ca)?.to_string();
+    let invite = match ca {
+        Some(pem) if args.ca_pin || pem.len() > 1024 => {
+            let hash =
+                Invite::ca_der_sha256(&pem).ok_or("cannot parse certificate from --ca-cert")?;
+            Invite::with_ca_sha256(&server, peer_id, &token, args.sni.as_deref(), hash)?
+        }
+        other => Invite::new(&server, peer_id, &token, args.sni.as_deref(), other)?,
+    };
+    let uri = invite.to_string();
 
     println!("{uri}");
     if let Ok(mut qr) = Command::new("qrencode")

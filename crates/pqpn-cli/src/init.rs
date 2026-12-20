@@ -90,12 +90,24 @@ fn display_path(p: &Path) -> String {
     }
 }
 
+/// Deployment preset for `pqpn init server`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ServerPreset {
+    /// Home LAN gateway (`join_dir = "join"`, `tun_ifname = "pqpn-gw0"`, MTU 1400).
+    HomeLan,
+    /// Cloud exit-node gateway (port 443, `join_dir = "join"`, `tun_ifname = "pqpn-gw0"`, anti-SSRF `deny_cidrs`).
+    CloudExit,
+}
+
 /// Arguments of `pqpn init server`.
 #[derive(Debug, clap::Args)]
 pub struct InitServerArgs {
     /// Directory for keys, certificate and `server.toml` (default: the user config dir).
     #[arg(long)]
     dir: Option<PathBuf>,
+    /// Deployment preset (`home-lan` or `cloud-exit`).
+    #[arg(long, value_enum)]
+    preset: Option<ServerPreset>,
     /// Address the gateway will listen on.
     #[arg(long, default_value = "0.0.0.0:8444")]
     listen: String,
@@ -143,6 +155,74 @@ fn ensure_tls(hostname: &str, no_cert: bool, cert: &Path, key: &Path) -> &'stati
     }
 }
 
+fn render_server_toml(
+    listen: &str,
+    mtu: u16,
+    dns: &[std::net::IpAddr],
+    cert_note: &str,
+    preset: Option<ServerPreset>,
+) -> String {
+    let dns_list = dns
+        .iter()
+        .map(|ip| format!("\"{ip}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let join_line = if preset.is_some() {
+        "join_dir = \"join\"\n"
+    } else {
+        "# join_dir = \"join\"\n"
+    };
+    let (subnet, push_line, tun_line, deny_line) = match preset {
+        Some(ServerPreset::HomeLan) => (
+            "10.100.0.0/24",
+            "push_routes = [\"10.100.0.0/24\"]\n",
+            "tun_ifname = \"pqpn-gw0\"\n",
+            "# deny_cidrs = []\n",
+        ),
+        Some(ServerPreset::CloudExit) => (
+            "10.100.0.0/24",
+            "push_routes = [\"10.100.0.0/24\"]\n",
+            "tun_ifname = \"pqpn-gw0\"\n",
+            "deny_cidrs = [\"169.254.0.0/16\", \"127.0.0.0/8\", \"10.0.0.0/8\", \"172.16.0.0/12\"]\n",
+        ),
+        None => (
+            "10.100.0.0/16",
+            "# push_routes = [\"10.100.0.0/16\"]\n",
+            "",
+            "# deny_cidrs = []\n",
+        ),
+    };
+    format!(
+        "# pqpn gateway configuration (see `pqpn server --help`; flags override this file).\n\
+         # Relative paths are relative to this file.\n\n\
+         listen = \"{listen}\"\n\
+         identity = \"identity.json\"\n\
+         kem = \"kem.json\"\n\
+         {cert_note}tls_cert = \"cert.pem\"\n\
+         tls_key = \"key.pem\"\n\n\
+         # Who may connect: peer IDs here and/or in the file below.\n\
+         allow_peers = []\n\
+         allow_peers_file = \"authorized_peers\"\n\
+         # One-time invites for new devices (`pqpn invite`):\n\
+         {join_line}\n\
+         # Virtual network handed out to clients.\n\
+         subnet = \"{subnet}\"\n\
+         {push_line}\
+         dns = [{dns_list}]\n\
+         # The outer transport is a reliable stream, so a large MTU is safe and fast.\n\
+         mtu = {mtu}\n\
+         {tun_line}\n\
+         # Egress policy (anti-SSRF defaults always apply):\n\
+         {deny_line}\
+         # allow_cidrs = []\n\n\
+         # Optional pre-auth kuipa recovery relay (for kuipa-sealed client identities):\n\
+         # [kuipa]\n\
+         # servers = {{ \"ipa1.corp.example\" = \"https://ipa1.corp.example/ipa/ku/\" }}\n\
+         # ca_cert = \"/etc/ipa/ca.crt\"\n\
+         # require_fresh_unlock = true\n"
+    )
+}
+
 /// `pqpn init server`.
 pub fn init_server(args: InitServerArgs) -> Result<(), CliError> {
     let dir = args.dir.unwrap_or_else(config::config_dir);
@@ -155,6 +235,26 @@ pub fn init_server(args: InitServerArgs) -> Result<(), CliError> {
             cfg_path.display()
         )
         .into());
+    }
+
+    let listen = if args.preset == Some(ServerPreset::CloudExit) && args.listen == "0.0.0.0:8444" {
+        "0.0.0.0:443".to_owned()
+    } else {
+        args.listen
+    };
+    let mtu = if args.preset.is_some() && args.mtu == 9000 {
+        1400
+    } else {
+        args.mtu
+    };
+    if args.preset.is_some() {
+        let join_dir = dir.join("join");
+        fs::create_dir_all(&join_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&join_dir, fs::Permissions::from_mode(0o700));
+        }
     }
 
     let peer_id = ensure_keys(&dir, suite)?;
@@ -172,62 +272,39 @@ pub fn init_server(args: InitServerArgs) -> Result<(), CliError> {
         )?;
     }
 
-    let toml = format!(
-        "# pqpn gateway configuration (see `pqpn server --help`; flags override this file).\n\
-         # Relative paths are relative to this file.\n\n\
-         listen = \"{listen}\"\n\
-         identity = \"identity.json\"\n\
-         kem = \"kem.json\"\n\
-         {cert_note}tls_cert = \"cert.pem\"\n\
-         tls_key = \"key.pem\"\n\n\
-         # Who may connect: peer IDs here and/or in the file below.\n\
-         allow_peers = []\n\
-         allow_peers_file = \"authorized_peers\"\n\
-         # One-time invites for new devices (`pqpn invite`):\n\
-         # join_dir = \"join\"\n\n\
-         # Virtual network handed out to clients.\n\
-         subnet = \"10.100.0.0/16\"\n\
-         # push_routes = [\"10.100.0.0/16\"]\n\
-         dns = [{dns}]\n\
-         # The outer transport is a reliable stream, so a large MTU is safe and fast.\n\
-         mtu = {mtu}\n\n\
-         # Egress policy (anti-SSRF defaults always apply):\n\
-         # deny_cidrs = []\n\
-         # allow_cidrs = []\n\n\
-         # Optional pre-auth kuipa recovery relay (for kuipa-sealed client identities):\n\
-         # [kuipa]\n\
-         # servers = {{ \"ipa1.corp.example\" = \"https://ipa1.corp.example/ipa/ku/\" }}\n\
-         # ca_cert = \"/etc/ipa/ca.crt\"\n\
-         # require_fresh_unlock = true\n",
-        listen = args.listen,
-        mtu = args.mtu,
-        dns = args
-            .dns
-            .iter()
-            .map(|ip| format!("\"{ip}\""))
-            .collect::<Vec<_>>()
-            .join(", "),
-    );
+    let toml = render_server_toml(&listen, mtu, &args.dns, cert_note, args.preset);
     write_text(&cfg_path, &toml, args.force)?;
     #[cfg(unix)]
     adopt_service_ownership(&dir);
 
-    let port = args.listen.rsplit_once(':').map_or("8444", |(_, p)| p);
+    let port = listen.rsplit_once(':').map_or("8444", |(_, p)| p);
+    let cfg_flag = if dir == config::config_dir() {
+        String::new()
+    } else {
+        format!(" --config {}", display_path(&cfg_path))
+    };
     println!("\nGateway configured in {}", display_path(&dir));
-    println!("  server peer-id: {peer_id}");
+    println!("  server peer-id:     {peer_id}");
+    println!("  server fingerprint: {}", peer_id.short_fingerprint());
     println!("\nNext steps:");
-    println!(
-        "  1. Start the gateway:        pqpn server{}",
-        if dir == config::config_dir() {
-            String::new()
-        } else {
-            format!(" --config {}", display_path(&cfg_path))
-        }
-    );
-    println!(
-        "  2. On each client machine:   pqpn init client --server {}:{port} --server-peer-id {peer_id}",
-        args.hostname
-    );
+    println!("  1. Start the gateway:        pqpn server{cfg_flag}");
+    if args.preset.is_some() {
+        println!(
+            "  2. Mint a device invite:     pqpn invite{cfg_flag} --server {}:{port} --ca-cert {} --name phone",
+            args.hostname,
+            display_path(&cert)
+        );
+    } else {
+        println!(
+            "  2. On each client machine:   pqpn init client --server {}:{port} --server-peer-id {peer_id}",
+            args.hostname
+        );
+    }
+    if args.preset == Some(ServerPreset::CloudExit) {
+        println!(
+            "  3. Enable forwarding & NAT:  sysctl -w net.ipv4.ip_forward=1 (plus nftables masquerade on pqpn-gw0)"
+        );
+    }
     println!(
         "  3. Authorize that client:    pqpn authorize <CLIENT_PEER_ID> --name <label>{}",
         if dir == config::config_dir() {
@@ -676,6 +753,27 @@ mod tests {
         assert_eq!(entries[0].principal.as_deref(), Some("alice@CORP.EXAMPLE"));
         fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn server_presets_render_valid_server_toml() {
+        let dns = [std::net::IpAddr::from([1, 1, 1, 1])];
+        for preset in [
+            None,
+            Some(ServerPreset::HomeLan),
+            Some(ServerPreset::CloudExit),
+        ] {
+            let toml = render_server_toml("0.0.0.0:443", 1400, &dns, "", preset);
+            let parsed: config::ServerFile =
+                toml::from_str(&toml).expect("preset TOML must parse cleanly");
+            if preset.is_some() {
+                assert_eq!(parsed.join_dir.as_deref(), Some(Path::new("join")));
+                assert_eq!(parsed.tun_ifname.as_deref(), Some("pqpn-gw0"));
+            }
+            if preset == Some(ServerPreset::CloudExit) {
+                assert!(!parsed.deny_cidrs.is_empty());
+            }
+        }
+    }
 }
 
 /// Arguments of `pqpn join`.
@@ -692,6 +790,10 @@ pub struct JoinArgs {
     /// Overwrite an existing profile.
     #[arg(long)]
     force: bool,
+    /// Also register the joined profile in `NetworkManager` (`pqpn nm add`).
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    nm: bool,
 }
 
 /// `pqpn join`: generate keys, redeem the invite, write the profile.
@@ -711,18 +813,16 @@ pub async fn join(args: JoinArgs) -> Result<(), CliError> {
     }
     let invite = args.invite;
     let my_id = ensure_keys(&dir.join(&args.name), CipherSuite::MlKem768MlDsa65Aes256Gcm)?;
-    // Written before the invite is redeemed: a failure here must not burn it.
-    // The profile names the file relative to itself.
-    let ca_cert = match invite.ca_pem() {
+    let resolved_ca = pqpn_client::join_and_resolve_ca(&invite, my_id, None).await?;
+    println!("Joined {}", invite.server());
+    let ca_cert = match resolved_ca {
         Some(pem) => {
             let file = PathBuf::from(format!("{}-ca.pem", args.name));
-            write_text(&dir.join(&file), &String::from_utf8_lossy(pem), args.force)?;
+            write_text(&dir.join(&file), &String::from_utf8_lossy(&pem), args.force)?;
             Some(file)
         }
         None => None,
     };
-    pqpn_client::join(&invite, my_id, None).await?;
-    println!("Joined {}", invite.server());
 
     init_client(InitClientArgs {
         server: invite.server().to_owned(),
@@ -736,5 +836,10 @@ pub async fn join(args: JoinArgs) -> Result<(), CliError> {
         shards: 1,
         force: args.force,
         joined: true,
-    })
+    })?;
+    #[cfg(target_os = "linux")]
+    if args.nm {
+        crate::nm::add_profile(&profile.to_string_lossy())?;
+    }
+    Ok(())
 }
