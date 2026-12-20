@@ -1,0 +1,52 @@
+# Build environment for OpenWrt aarch64 (e.g. ASUS ZenWiFi BT8 mediatek/filogic)
+# static pqpn binary and .apk packages. Driven by contrib/ci/openwrt-build.sh.
+
+FROM docker.io/library/rust:1-bookworm
+
+ARG OPENSSL_VERSION=4.0.4
+ARG OPENWRT_VERSION=25.12.0
+ARG OPENWRT_TARGET=mediatek
+ARG OPENWRT_SUBTARGET=filogic
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+        bzip2 ca-certificates curl diffutils file findutils gawk git \
+        libclang-dev libncurses-dev libssl-dev make patch perl pkg-config \
+        python3 rsync unzip wget xz-utils zlib1g-dev zstd \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN rustup target add aarch64-unknown-linux-musl
+
+# Fetch and verify the official OpenWrt SDK for mediatek/filogic.
+RUN set -eu; \
+    base_url="https://downloads.openwrt.org/releases/${OPENWRT_VERSION}/targets/${OPENWRT_TARGET}/${OPENWRT_SUBTARGET}"; \
+    curl -fsSL -o /tmp/sha256sums "${base_url}/sha256sums"; \
+    sdk_file="$(awk '/openwrt-sdk-.*\.tar\.(zst|xz)$/ { gsub(/^\*/, "", $2); print $2; exit }' /tmp/sha256sums)"; \
+    [ -n "$sdk_file" ]; \
+    curl -fsSL -o "/tmp/${sdk_file}" "${base_url}/${sdk_file}"; \
+    ( cd /tmp && grep " \*${sdk_file}\$" sha256sums | sha256sum -c - ); \
+    mkdir -p /opt/openwrt-sdk; \
+    tar --zstd -xf "/tmp/${sdk_file}" --strip-components=1 -C /opt/openwrt-sdk; \
+    rm -f /tmp/sha256sums "/tmp/${sdk_file}"; \
+    tc_dir="$(echo /opt/openwrt-sdk/staging_dir/toolchain-aarch64_*)"; \
+    [ -d "${tc_dir}/bin" ]; \
+    printf 'export STAGING_DIR=/opt/openwrt-sdk/staging_dir\nexport TOOLCHAIN_DIR=%s\nexport TOOLCHAIN_BIN=%s/bin\nexport TOOLCHAIN_SYSROOT=%s\nexport PATH=%s/bin:${PATH}\n' \
+        "$tc_dir" "$tc_dir" "$tc_dir" "$tc_dir" > /opt/openwrt-sdk/.toolchain-env
+
+# Cross-build static OpenSSL >= 3.5 (ML-KEM / ML-DSA) against OpenWrt's musl toolchain.
+RUN set -eu; \
+    . /opt/openwrt-sdk/.toolchain-env; \
+    curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" \
+        | tar -xz -C /tmp; \
+    ( cd "/tmp/openssl-${OPENSSL_VERSION}" \
+      && CC=aarch64-openwrt-linux-musl-gcc \
+         AR=aarch64-openwrt-linux-musl-ar \
+         RANLIB=aarch64-openwrt-linux-musl-ranlib \
+         ./Configure linux-aarch64 no-shared no-tests no-apps no-docs \
+             --prefix=/opt/openssl/aarch64-musl --libdir=lib \
+      && make -j"$(nproc)" build_libs \
+      && make install_dev ); \
+    cp /opt/openssl/aarch64-musl/lib/libcrypto.a /opt/openssl/aarch64-musl/lib/libssl.a /opt/openssl/aarch64-musl/; \
+    rm -rf "/tmp/openssl-${OPENSSL_VERSION}"
+
+WORKDIR /src
