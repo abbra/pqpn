@@ -638,6 +638,7 @@ class QtAdminPane(QWidget):
             if not needle
             or needle in str(s.get("session_id", "")).lower()
             or needle in str(s.get("peer_id", "")).lower()
+            or needle in str(s.get("label") or "").lower()
             or needle in str(s.get("assigned_ipv4", "")).lower()
             or needle in str(s.get("assigned_ipv6") or "").lower()
         ]
@@ -646,13 +647,15 @@ class QtAdminPane(QWidget):
         for row_idx, s in enumerate(filtered):
             sid = str(s.get("session_id", ""))
             pid = str(s.get("peer_id", ""))
+            label = str(s.get("label") or "")
             ip4 = str(s.get("assigned_ipv4", ""))
             ip6 = s.get("assigned_ipv6")
             ip_str = f"{ip4}\n{ip6}" if ip6 else ip4
             rx_bps, tx_bps = self._session_rates.get(sid, (0.0, 0.0))
 
             self._sessions_table.setItem(row_idx, 0, QTableWidgetItem(short_hex(sid, 10, 4)))
-            p_item = QTableWidgetItem(short_hex(pid, 12, 6))
+            peer_text = f"{label} ({short_hex(pid, 10, 4)})" if label else short_hex(pid, 12, 6)
+            p_item = QTableWidgetItem(peer_text)
             p_item.setToolTip(pid)
             self._sessions_table.setItem(row_idx, 1, p_item)
             self._sessions_table.setItem(row_idx, 2, QTableWidgetItem(ip_str))
