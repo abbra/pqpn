@@ -26,7 +26,7 @@
 
 mod invite;
 
-pub use invite::{Invite, InviteError, join};
+pub use invite::{Invite, InviteError, join, join_and_resolve_ca};
 
 use std::error::Error as StdError;
 use std::fmt;

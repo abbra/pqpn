@@ -21,7 +21,7 @@ use std::str::FromStr;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use pqpn_crypto::{PeerId, cert_der_to_pem, pem_certs_to_der};
+use pqpn_crypto::{PeerId, cert_der_to_pem, kdf, pem_certs_to_der};
 use pqpn_transport::{H2Connection, SocketHook, TlsCertPolicy};
 
 use crate::Error;
@@ -36,6 +36,7 @@ pub struct Invite {
     token: String,
     sni: Option<String>,
     ca_pem: Option<Vec<u8>>,
+    ca_sha256: Option<[u8; 32]>,
 }
 
 /// Why an invite string was refused.
@@ -106,7 +107,35 @@ impl Invite {
             token: token.to_owned(),
             sni: sni.map(str::to_owned),
             ca_pem,
+            ca_sha256: None,
         })
+    }
+
+    /// Build an invite pinning a gateway CA certificate by its 32-byte SHA-256
+    /// DER digest (`ca_sha256`), keeping QR codes compact even for large
+    /// post-quantum ML-DSA CAs.
+    ///
+    /// # Errors
+    ///
+    /// [`InviteError`] if `server`/`sni`/`token` fail validation.
+    pub fn with_ca_sha256(
+        server: &str,
+        server_peer_id: PeerId,
+        token: &str,
+        sni: Option<&str>,
+        ca_sha256: [u8; 32],
+    ) -> Result<Self, InviteError> {
+        let mut invite = Self::new(server, server_peer_id, token, sni, None)?;
+        invite.ca_sha256 = Some(ca_sha256);
+        Ok(invite)
+    }
+
+    /// Compute the SHA-256 digest of the first certificate's DER in `pem`.
+    #[must_use]
+    pub fn ca_der_sha256(pem: &[u8]) -> Option<[u8; 32]> {
+        let ders = pem_certs_to_der(pem).ok()?;
+        let first = ders.first()?;
+        kdf::sha256(&[first.as_ref()]).ok()
     }
 
     /// Gateway `host:port`.
@@ -137,6 +166,12 @@ impl Invite {
     #[must_use]
     pub fn ca_pem(&self) -> Option<&[u8]> {
         self.ca_pem.as_deref()
+    }
+
+    /// Pinned SHA-256 digest of the gateway's CA certificate DER, if set.
+    #[must_use]
+    pub const fn ca_sha256(&self) -> Option<[u8; 32]> {
+        self.ca_sha256
     }
 
     /// TLS server name to use.
@@ -196,8 +231,23 @@ impl fmt::Display for Invite {
         if let Some(ca) = self.ca_pem.as_deref().and_then(pem_to_param) {
             write!(f, "&ca={ca}")?;
         }
+        if let Some(hash) = &self.ca_sha256 {
+            write!(f, "&ca_sha256={}", URL_SAFE_NO_PAD.encode(hash))?;
+        }
         Ok(())
     }
+}
+
+fn parse_ca_sha256(raw: &str) -> Option<[u8; 32]> {
+    if raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut out = [0u8; 32];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&raw[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        return Some(out);
+    }
+    let decoded = URL_SAFE_NO_PAD.decode(raw).ok()?;
+    decoded.try_into().ok()
 }
 
 impl FromStr for Invite {
@@ -208,7 +258,8 @@ impl FromStr for Invite {
             .trim()
             .strip_prefix(SCHEME)
             .ok_or(InviteError("not a pqpn://join link"))?;
-        let (mut server, mut peer, mut token, mut sni, mut ca) = (None, None, None, None, None);
+        let (mut server, mut peer, mut token, mut sni, mut ca, mut ca_sha256) =
+            (None, None, None, None, None, None);
         for pair in query.split('&') {
             let (k, v) = pair.split_once('=').ok_or(InviteError("malformed query"))?;
             let slot = match k {
@@ -217,27 +268,31 @@ impl FromStr for Invite {
                 "token" => &mut token,
                 "sni" => &mut sni,
                 "ca" => &mut ca,
+                "ca_sha256" => &mut ca_sha256,
                 _ => continue, // forward compatible
             };
             if slot.replace(v).is_some() {
                 return Err(InviteError("repeated field"));
             }
         }
+        if ca.is_some() && ca_sha256.is_some() {
+            return Err(InviteError("cannot set both ca and ca_sha256"));
+        }
         let missing = InviteError("missing server, peer or token");
         let peer = peer
             .ok_or(missing.clone())?
             .parse::<PeerId>()
             .map_err(|_| InviteError("bad peer id"))?;
+        let server = server.ok_or(missing.clone())?;
+        let token = token.ok_or(missing)?;
+        if let Some(raw_hash) = ca_sha256 {
+            let hash = parse_ca_sha256(raw_hash).ok_or(InviteError("bad ca_sha256"))?;
+            return Self::with_ca_sha256(server, peer, token, sni, hash);
+        }
         let ca = ca
             .map(|p| param_to_pem(p).ok_or(InviteError("bad ca")))
             .transpose()?;
-        Self::new(
-            server.ok_or(missing.clone())?,
-            peer,
-            token.ok_or(missing)?,
-            sni,
-            ca,
-        )
+        Self::new(server, peer, token, sni, ca)
     }
 }
 
@@ -248,6 +303,58 @@ impl FromStr for Invite {
 /// [`Error::Transport`] if the gateway is unreachable, its certificate does
 /// not verify, or it refuses the token.
 pub async fn join(invite: &Invite, my_id: PeerId, hook: Option<&SocketHook>) -> Result<(), Error> {
+    join_and_resolve_ca(invite, my_id, hook).await.map(|_| ())
+}
+
+/// Redeem `invite` and return the verified CA PEM bundle (if the invite pinned
+/// one via `ca` or `ca_sha256`).
+///
+/// When `ca_sha256` is used, the client first fetches `GET /pqpn/v1/ca.pem`
+/// without sending the invite token, verifies the SHA-256 digest of the
+/// certificate DER against the out-of-band pin, and only then opens a fresh
+/// CA-verified TLS connection to send `POST /pqpn/v1/join`.
+///
+/// # Errors
+///
+/// [`Error::Transport`] if the gateway is unreachable, the CA digest does not
+/// match, its certificate does not verify, or it refuses the token.
+pub async fn join_and_resolve_ca(
+    invite: &Invite,
+    my_id: PeerId,
+    hook: Option<&SocketHook>,
+) -> Result<Option<Vec<u8>>, Error> {
+    if let Some(expected) = invite.ca_sha256 {
+        let bootstrap = H2Connection::connect_https_with(
+            &invite.server,
+            invite.server_name(),
+            &TlsCertPolicy::InnerPinOnly,
+            hook,
+        )
+        .await?;
+        let pem = bootstrap.fetch_ca_pem().await?;
+        drop(bootstrap);
+
+        let ders = pem_certs_to_der(&pem).map_err(|_| {
+            Error::Transport(pqpn_transport::Error::Protocol(
+                "invalid CA certificate PEM from gateway",
+            ))
+        })?;
+        let matched = ders
+            .iter()
+            .any(|d| kdf::sha256(&[d.as_ref()]).is_ok_and(|h| h == expected));
+        if !matched {
+            return Err(Error::Transport(pqpn_transport::Error::Protocol(
+                "gateway CA certificate SHA-256 mismatch",
+            )));
+        }
+        let policy = TlsCertPolicy::CaRootsPem(pem.clone());
+        let conn =
+            H2Connection::connect_https_with(&invite.server, invite.server_name(), &policy, hook)
+                .await?;
+        conn.join(&invite.token, my_id).await?;
+        return Ok(Some(pem));
+    }
+
     let policy = invite
         .ca_pem
         .as_ref()
@@ -257,7 +364,8 @@ pub async fn join(invite: &Invite, my_id: PeerId, hook: Option<&SocketHook>) -> 
     let conn =
         H2Connection::connect_https_with(&invite.server, invite.server_name(), &policy, hook)
             .await?;
-    Ok(conn.join(&invite.token, my_id).await?)
+    conn.join(&invite.token, my_id).await?;
+    Ok(invite.ca_pem.clone())
 }
 
 #[cfg(test)]
@@ -299,6 +407,29 @@ Jg==
         assert_eq!(
             full.to_string().parse::<Invite>().unwrap().server(),
             "[::1]:8444"
+        );
+
+        let hash = Invite::ca_der_sha256(PEM.as_bytes()).unwrap();
+        let pinned =
+            Invite::with_ca_sha256("vpn.test:443", peer(), "Ab12", Some("vpn.test"), hash).unwrap();
+        let uri = pinned.to_string();
+        assert!(uri.contains("&ca_sha256="), "{uri}");
+        assert!(uri.len() < 260, "compact QR URI: {}", uri.len());
+        assert_eq!(uri.parse::<Invite>().unwrap(), pinned);
+
+        let hex_uri = format!(
+            "pqpn://join?server=vpn.test:443&peer={}&token=Ab12&ca_sha256={}",
+            peer(),
+            "11".repeat(32)
+        );
+        assert_eq!(
+            hex_uri.parse::<Invite>().unwrap().ca_sha256(),
+            Some([0x11; 32])
+        );
+        assert!(
+            format!("{full}&ca_sha256={}", "11".repeat(32))
+                .parse::<Invite>()
+                .is_err()
         );
     }
 
