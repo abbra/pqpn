@@ -3,23 +3,24 @@
 [Introduction](introduction.md)
 
 - [What pqpn is for](use-cases.md)
-- [Concepts](concepts.md)
 - [Quick start](quickstart.md)
-
-# Gateway administrators
-
-- [Deploying a gateway](gateway/deploy.md)
-- [Authorizing clients](gateway/authorization.md)
-- [Routing and ACLs](gateway/routing.md)
-- [Packaging and SELinux](gateway/packaging.md)
+- [Concepts](concepts.md)
 
 # Client users
 
 - [Connecting](client/connect.md)
-- [Browser integration](client/browser.md)
-- [Rootless L3 mode](client/netns.md)
 - [NetworkManager and desktop GUI](client/networkmanager.md)
 - [Android app](client/android.md)
+- [Browser integration](client/browser.md)
+- [Rootless L3 mode](client/netns.md)
+
+# Gateway and router administrators
+
+- [Deploying a gateway](gateway/deploy.md)
+- [Authorizing clients](gateway/authorization.md)
+- [Routing and ACLs](gateway/routing.md)
+- [OpenWrt routers and LuCI](gateway/openwrt.md)
+- [Packaging and SELinux](gateway/packaging.md)
 
 # FreeIPA and kuipa integration
 
@@ -32,18 +33,18 @@
 # Scenarios
 
 - [Overview](scenarios/overview.md)
+- [Branch office as a subnet router](scenarios/branch-office.md)
 - [Protecting legacy non-PQC systems](scenarios/legacy-clients.md)
+- [Contractors and temporary access](scenarios/contractors.md)
+- [Admin access with a passkey](scenarios/admin-access.md)
 - [FreeIPA in the cloud, enrolled hosts worldwide](scenarios/ipa-cloud.md)
 - [From blank VM to enrolled fleet member](scenarios/ipa-bootstrap.md)
 - [A pool of gateways behind a load balancer](scenarios/ipa-gateway-pool.md)
 - [Multi-region FreeIPA](scenarios/ipa-multiregion.md)
-- [Branch office as a subnet router](scenarios/branch-office.md)
-- [Admin access with a passkey](scenarios/admin-access.md)
 - [CI runners and build farms](scenarios/ci-runners.md)
-- [Compliance split (CNSA 2.0)](scenarios/compliance-split.md)
-- [Contractors and temporary access](scenarios/contractors.md)
 - [Kubernetes workloads](scenarios/kubernetes.md)
 - [Edge devices and kiosks](scenarios/edge-devices.md)
+- [Compliance split (CNSA 2.0)](scenarios/compliance-split.md)
 
 # Reference
 
