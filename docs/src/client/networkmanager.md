@@ -30,6 +30,8 @@ Restart NetworkManager, and reopen GNOME Settings, afterwards.
 ## 2. Add and manage connections
 
 ```sh
+pqpn join '<pqpn://...>' --nm     # redeem invite and register in NetworkManager
+# or manually from an existing profile:
 pqpn init client --server vpn.example.com:8444 --server-peer-id <GW_ID> --name work
 pqpn nm add work                  # references ~/.config/pqpn/work.toml
 # or copy all settings inline into NetworkManager's vpn.data:
@@ -58,8 +60,9 @@ enable **PQPN** directly in **GNOME Settings → Network → VPN → "+"** and
 
 Available in `pqpn-desktop` or directly from the repository (`./desktop/pqpn-editor`).
 Auto-selects **Qt6 (PyQt6)** on KDE Plasma and **GTK4 / Libadwaita** on GNOME
-(or force with `--gtk` / `--qt`), managing profiles, keys, `pqpn authorize`
-commands, `--check` validation, and `NetworkManager` sync.
+(or force with `--gtk` / `--qt`), managing profiles, keys, one-click `pqpn://`
+invite joining (registered via `x-scheme-handler/pqpn`), `--exit-node` toggle,
+`pqpn authorize` commands, `--check` validation, and `NetworkManager` sync.
 
 ## Supported `vpn.data` keys
 

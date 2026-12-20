@@ -28,15 +28,16 @@ install -m 0755 target/release/pqpn ~/.local/bin/pqpn
 
 ## 2. Initialize a gateway
 
-On the gateway host:
+On the gateway host, pick a preset (`home-lan` or `cloud-exit`, or omit
+`--preset` for a minimal config):
 
 ```sh
-pqpn init server --hostname vpn.example.com
+pqpn init server --preset home-lan --hostname vpn.example.com
 ```
 
 This creates gateway ML-DSA/ML-KEM keys, a self-signed TLS certificate,
-`server.toml` (listening on port `8444` by default), and an empty
-`authorized_peers` file, and prints the gateway's `PeerId`.
+`server.toml`, `join/` for one-time invites, and an empty `authorized_peers`
+file, and prints the gateway's `PeerId` and short fingerprint.
 
 Validate and start the gateway:
 
@@ -45,29 +46,32 @@ pqpn server --check
 pqpn server
 ```
 
-## 3. Initialize a client
+## 3. Mint a one-time invite & join from a client
 
-On your workstation:
+On the gateway:
 
 ```sh
-pqpn init client \
-  --server vpn.example.com:8444 \
-  --server-peer-id <GATEWAY_PEER_ID>
+pqpn invite --server vpn.example.com:8444 --ca-cert ~/.config/pqpn/cert.pem --name laptop
 ```
 
-This creates the client's ML-DSA key pair and `~/.config/pqpn/client.toml`,
-and prints the client's `PeerId`.
-
-## 4. Authorize the client (no restart needed)
-
-Back on the gateway:
+This prints a single-use `pqpn://join?...` link (and a terminal QR code if
+`qrencode` is installed). On your workstation, redeem it in one step:
 
 ```sh
+pqpn join '<pqpn://...>'          # add --nm to register in NetworkManager
+```
+
+### Manual / air-gapped authorization
+
+If you prefer not to use one-time invites:
+
+```sh
+# On the client:
+pqpn init client --server vpn.example.com:8444 --server-peer-id <GATEWAY_PEER_ID>
+
+# On the gateway (reloaded automatically within 2s, or on SIGHUP):
 pqpn authorize <CLIENT_PEER_ID> --name laptop
 ```
-
-A running `pqpn server` reloads `authorized_peers` automatically within 2
-seconds (or immediately on `SIGHUP` / `systemctl reload pqpn-server`).
 
 ## 5. Connect
 

@@ -14,13 +14,15 @@ pqpn [-v|-vv|-q] <COMMAND> [OPTIONS]
 
 | Command | Description |
 |---|---|
-| `pqpn init server [--dir D] [--hostname H] [--listen A] [--mtu N] [--dns IP]... [--suite 768\|1024]` | Bootstrap gateway keys, self-signed TLS cert, `server.toml`, and `authorized_peers`. Sets `pqpn:pqpn` ownership when targeting `/etc/pqpn`. |
+| `pqpn init server [--dir D] [--preset home-lan\|cloud-exit] [--hostname H] [--listen A] [--mtu N] [--dns IP]... [--suite 768\|1024]` | Bootstrap gateway keys, self-signed TLS cert, `server.toml`, and `authorized_peers`. `--preset` enables `join_dir`, `tun_ifname = "pqpn-gw0"`, and (for `cloud-exit`) port `443` + anti-SSRF `deny_cidrs`. Sets `pqpn:pqpn` ownership when targeting `/etc/pqpn`. |
 | `pqpn init client --server H:P --server-peer-id ID [--name N] [--netns]` | Generate client ML-DSA identity and `<name>.toml` profile. |
 | `pqpn keygen --dir <DIR> [--suite 768\|1024]` | Generate `identity.json` and `kem.json` (`0600`). |
-| `pqpn peer-id --identity <PATH>` | Print the 64-hex-char SHA-256 `PeerId` of an `identity.json` or PKCS#8 PEM ML-DSA key. |
+| `pqpn peer-id --identity <PATH> [--short]` | Print the 64-hex-char SHA-256 `PeerId` (or 14-char `XXXX-XXXX-XXXX` Crockford Base32 fingerprint with `--short` / `--fingerprint`). |
 | `pqpn authorize <PEER_ID> [--name LABEL] [--principal P] [-c server.toml \| --file F]` | Append a peer (and optional `kuipa` principal binding) to `authorized_peers`. Live-reloaded by a running gateway. |
-| `pqpn invite [-c server.toml \| --server H:P --server-peer-id ID] [--ttl SECS] [--name LABEL]` | Mint a one-time invite link (and QR code) for a new device. |
-| `pqpn join <INVITE_URL> [--name N]` | Redeem a one-time invite link and write a client profile. |
+| `pqpn invite [-c server.toml \| --server H:P --server-peer-id ID] [--ca-cert PEM] [--ca-pin] [--ttl MIN] [--name LABEL]` | Mint a one-time invite link (and QR code). `--ca-pin` embeds a 32-byte `ca_sha256` pin instead of the full CA PEM (automatic when CA PEM > 1 KiB, e.g. ML-DSA CAs). |
+| `pqpn join <INVITE_URL> [--name N] [--nm]` | Redeem a one-time invite link (including `ca_sha256`-pinned invites via `GET /pqpn/v1/ca.pem`), write a client profile, and optionally register it in `NetworkManager` (`--nm`). |
+| `pqpn doctor [server\|client] [--json]` | Run diagnostic self-checks (OpenSSL PQ probe, config, identity/cert/capabilities, TUN/forwarding, and 5 s TCP reachability). |
+| `pqpn status [--json]` | Show currently active local `pqpn connect` tunnels. |
 | `pqpn browser-token` | Generate a bearer token and `sha256:` digest for the PQPN browser extension. |
 | `pqpn nm install\|add\|keyfile\|list\|remove` | Manage Linux `NetworkManager` VPN plugin installation and connections. |
 | `pqpn completions <bash\|zsh\|fish\|...>` | Print shell completion script. |
@@ -95,6 +97,7 @@ pqpn connect [PROFILE] [OPTIONS] [-- COMMAND...]
 | `--route`, `--exclude-route` | `[]` | Extra tunneled or direct-bypass CIDRs. |
 | `--netns` / `--tun` / `--proxy` | proxy | Rootless L3 namespace mode (`--netns`), host-wide L3 TUN (`--tun`, needs root/`CAP_NET_ADMIN`), or force proxy mode (`--proxy`). |
 | `--on-demand`, `--address <IPV4>` | off | With `--tun`: create the interface and routes now, open the tunnel on the first IPv4 packet, reopen it after it drops. Needs `--address` (the `ip=` the gateway pins for this peer), at least one `--route`, and no command. The packet that triggered the connect is delivered. Routes the gateway pushes are added once connected. |
+| `--exit-node` | `false` | Route all IPv4 internet traffic (`0.0.0.0/0`) through the gateway. In `--tun` mode, automatically pins a `/32` bypass route to the gateway's outer IP via the current default gateway and removes it on exit. |
 | `--ifname <NAME>` | `pqpn0` | TUN interface name (`--netns` / `--tun`). |
 | `--shards <1..16>` | `1` | Parallel tunnel connections (`--netns` / `--tun`). |
 | `--kuipa-bin`, `--kuipa-passphrase-file`, `--kuipa-passkey-pin-file`, `--kuipa-request`, `--kuipa-host-keytab` | — | Options forwarded to `kuipa seal open` (including host keytab for shared host seals). |

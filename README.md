@@ -45,6 +45,16 @@ RustCrypto or BoringSSL/`ring` dependencies.
 - **Android app** (`android/`): join with a one-time invite link or QR code,
   several saved gateways, per-app split tunnel, Quick Settings tile (see
   [Android app](docs/src/client/android.md)).
+- **OpenWrt router & LuCI integration** (`contrib/openwrt/`): static `aarch64`
+  `.apk` (OpenWrt 25.12+) and `.ipk` (OpenWrt 21.02–24.10 / GL.iNet 4.x)
+  packages for routers such as ASUS ZenWiFi BT8 and GL.iNet GL-AX1800, with
+  multi-profile client, one-click `pqpn://` join, client-side SVG QR codes,
+  role presets, and live logs (see [OpenWrt routers and LuCI](docs/src/gateway/openwrt.md)).
+- **Onboarding, exit-node & diagnostics**: `pqpn init server --preset home-lan|cloud-exit`,
+  `ca_sha256` compact QR invites (compatible with large ML-DSA CAs),
+  `--exit-node` / `exit_node = true`, zero-downtime TLS cert hot-reload,
+  `pqpn doctor`, live `pqpn status`, short fingerprints (`pqpn peer-id --short`),
+  and `# <label>` peer names in management sessions.
 - **Self-contained browser extension & optional native apps** (`browser/`):
   Chrome MV3 and Firefox extension using the gateway's authenticated HTTPS/2
   `CONNECT` proxy and RFC 8441 WebSocket (`pqpn/v1`) tunnel, Firefox
@@ -164,7 +174,8 @@ Key chapters (source in `docs/src/`):
 - [Introduction & Quick Start](docs/src/quickstart.md) — Installation (COPR or
   source), setup, and troubleshooting
 - [Gateway Administrators](docs/src/gateway/deploy.md) — Systemd deployment,
-  zero-restart authorization, routing/ACLs, RPM packaging & SELinux (`pqpn_t`)
+  [OpenWrt routers and LuCI](docs/src/gateway/openwrt.md), zero-restart
+  authorization, routing/ACLs, RPM packaging & SELinux (`pqpn_t`)
 - [Client Users](docs/src/client/connect.md) — Proxy mode, rootless L3
   (`--netns`), browser extension (`browser/`), NetworkManager, and Android app
 - [FreeIPA & `kuipa` Integration](docs/src/kuipa/overview.md) — Sealed client

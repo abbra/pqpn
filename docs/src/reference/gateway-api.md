@@ -16,6 +16,7 @@ All HTTP endpoints are served on the gateway's TLS 1.3 HTTP/2 listener
 | `CONNECT /pqpn/v1/ws` | HTTP/2 RFC 8441 (`:protocol = websocket`) | WebSocket carrier carrying the same `pqpn/v1` binary messages inside RFC 6455 frames |
 | `GET /pqpn/v1/proxy/status` | HTTP/2 (`Authorization: Bearer` or `Basic`) | Browser-proxy status and identity probe |
 | `CONNECT <host>:<port>` | HTTP/2 (`Proxy-Authorization: Basic` or `Bearer`) | Authenticated HTTPS/2 `CONNECT` proxy for browser traffic |
+| `GET /pqpn/v1/ca.pem` | HTTP/2 (unauthenticated, public cert) | Returns the gateway's PEM certificate when `join_dir` is enabled; used with `ca_sha256` pinned invites |
 | `POST /pqpn/v1/join` | HTTP/2 (UTF-8 `token\npeer_id`) | Optional one-time invite redemption (`204 No Content` when `join_dir` is configured) |
 | `/pqpn/v1/kuipa/{server}/...` | HTTP/2 | Optional pre-authentication `kuipa` relay (`GET /pqpn/v1/kuipa/servers`, `GET .../adv`, `POST .../rec/{kid}`, `POST .../join/{kid}`) |
 
@@ -93,8 +94,8 @@ Available to both `observer` and `admin` roles:
 | Method | Params | `result` fields |
 | --- | --- | --- |
 | `gateway.info` | none | `peer_id`, `role` (`"observer"` or `"admin"`), `version`, `uptime_secs`, `mtu`, `subnet`, `ipv6_subnet` (string or `null`), `pushed_routes` (string array), `dns_servers` (string array), `dead_peer_timeout_secs`, `proxy_protocol`, `browser_proxy_enabled`, `kuipa_relay_enabled`, `join_enabled`, `active_sessions` |
-| `sessions.list` | none | Array of `{session_id, peer_id, assigned_ipv4, assigned_ipv6, epoch, connected_secs}` |
-| `peers.list` | none | `{mode ("allow_any" \| "static" \| "dynamic"), peers, unverifiable_peers, peer_routes}` |
+| `sessions.list` | none | Array of `{session_id, peer_id, label (optional), assigned_ipv4, assigned_ipv6, epoch, connected_secs}` |
+| `peers.list` | none | `{mode ("allow_any" \| "static" \| "dynamic"), peers, unverifiable_peers, peer_routes, peer_labels}` |
 | `router.status` | none | `{subnet, ipv6_subnet, active_leases, pushed_routes}` |
 | `browser_tokens.list` | none | `{enabled, count, digests}` (64-hex SHA-256 digests) |
 
