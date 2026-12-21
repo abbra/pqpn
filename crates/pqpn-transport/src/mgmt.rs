@@ -96,6 +96,7 @@ pub(crate) struct MgmtContext {
     pub(crate) dns_servers: Vec<IpAddr>,
     pub(crate) dead_peer_timeout: Duration,
     pub(crate) proxy_protocol: bool,
+    pub(crate) proxy_protocol_from: Vec<IpNet>,
     pub(crate) kuipa_relay_enabled: bool,
     pub(crate) join: Option<Arc<dyn JoinAuthority>>,
     pub(crate) allowlist: Arc<PeerAllowlist>,
@@ -318,6 +319,12 @@ async fn handle_gateway_info(role: MgmtRole, ctx: &MgmtContext) -> String {
         false,
     );
     push_kv_bool(&mut out, "proxy_protocol", ctx.proxy_protocol, false);
+    let from: Vec<String> = ctx
+        .proxy_protocol_from
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    push_kv_str_array(&mut out, "proxy_protocol_from", &from, false);
     push_kv_bool(
         &mut out,
         "browser_proxy_enabled",
@@ -1171,6 +1178,7 @@ mod tests {
             dns_servers: Vec::new(),
             dead_peer_timeout: Duration::from_secs(90),
             proxy_protocol: false,
+            proxy_protocol_from: Vec::new(),
             kuipa_relay_enabled: false,
             join: None,
             allowlist: Arc::new(PeerAllowlist::AllowAny),
@@ -1274,6 +1282,7 @@ mod tests {
             dns_servers: Vec::new(),
             dead_peer_timeout: Duration::from_secs(90),
             proxy_protocol: false,
+            proxy_protocol_from: Vec::new(),
             kuipa_relay_enabled: false,
             join: Some(Arc::new(MemJoin::default())),
             allowlist: Arc::new(PeerAllowlist::AllowAny),

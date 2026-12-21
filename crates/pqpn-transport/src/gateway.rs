@@ -1591,6 +1591,7 @@ impl Gateway {
                     dns_servers: self.dns_servers.clone(),
                     dead_peer_timeout: self.dead_peer_timeout,
                     proxy_protocol: self.proxy_protocol,
+                    proxy_protocol_from: self.proxy_protocol_from.clone(),
                     kuipa_relay_enabled: self.kuipa_relay.is_some(),
                     join: self.join.clone(),
                     allowlist: Arc::clone(&self.allowlist),
