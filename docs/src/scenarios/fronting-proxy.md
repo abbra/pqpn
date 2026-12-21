@@ -110,16 +110,12 @@ the gateway wants.
 
 ### Apache httpd
 
-`mod_proxy_http2` with an `h2://` URL means HTTP/2 over TLS (`h2c://` is
-cleartext, which the gateway does not offer).
-
-```apache
-{{#include ../../../contrib/examples/fronting-proxy/proxy/apache.conf}}
-```
-
-This example fronts one gateway. Apache has no balancer that pins a client
-address to a node, so for a pool of gateways (shard affinity) put HAProxy or
-Nginx in front instead.
+Not usable at layer 7. `mod_proxy_http2` (httpd 2.4.72) does not stream a
+bidirectional HTTP/2 `POST`: it holds the response headers until the request
+body ends, while the client waits for them before it sends the handshake, so
+the stream stalls and the gateway resets it (the client sees `gateway rejected
+tunnel HTTP/2 stream`). Keep Apache on its own port and put Nginx, HAProxy,
+Envoy or Caddy on 443, as in the SNI example above.
 
 ### HAProxy
 
@@ -156,13 +152,9 @@ proxy spoke HTTP/1.1 to the gateway, or did not trust its certificate.
 
 ## Limits
 
-- **Untested.** Only the Apache example's proxy directives were syntax-checked
-  (`httpd -t`, without `mod_ssl`, which was not installed). No example was run
-  against Nginx, HAProxy, Envoy or Caddy, and no tunnel was passed through any
-  of them. In particular, whether each L7 proxy streams a bidirectional
-  HTTP/2 `POST` without buffering is taken from its documentation.
-- The Nginx L7 path depends on the new `proxy_http_version 2`;
-  `proxy_request_buffering` behavior in h2 mode may differ across 1.29.x
-  releases.
-- Envoy and Caddy directive names are from their documentation only.
+- **Tested** with `crates/pqpn-cli/tests/fronting_proxy_e2e.sh`: each example
+  runs in podman (Nginx 1.31 mainline, HAProxy, Envoy 1.34, Caddy) in front of a
+  real `pqpn server`, with an L3 handshake, a 20 MiB download and upload, and for
+  L7 a check that only `/pqpn/v1/` is proxied and the outer TLS negotiates
+  X25519MLKEM768. Apache fails (see above); the rest pass.
 - Behind an L7 proxy the gateway logs the proxy's address, not the client's.
