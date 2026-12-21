@@ -2702,6 +2702,30 @@ mod tests {
     }
 
     #[test]
+    fn proxy_protocol_from_merges_flag_and_file_and_implies_proxy_protocol() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([
+            "pqpn",
+            "server",
+            "--proxy-protocol-from",
+            "10.0.0.0/24",
+            "--proxy-protocol-from",
+            "192.0.2.1/32",
+        ])
+        .unwrap();
+        let crate::Command::Server(a) = cli.command else {
+            panic!("expected server");
+        };
+        let file: crate::config::ServerFile =
+            toml::from_str("proxy_protocol_from = [\"10.0.0.0/24\", \"198.51.100.0/24\"]").unwrap();
+        assert!(!file.proxy_protocol);
+        let mut r = crate::config::Report::new("t");
+        let rt = crate::resolve_runtime(&a, &file, &mut r).unwrap();
+        assert!(rt.proxy_protocol);
+        assert_eq!(rt.proxy_protocol_from.len(), 3);
+    }
+
+    #[test]
     fn cli_parses_doctor_and_status() {
         use clap::Parser;
         assert!(crate::Cli::try_parse_from(["pqpn", "doctor", "--json"]).is_ok());
