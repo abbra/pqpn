@@ -27,10 +27,24 @@ system crypto policy and FIPS provider.
 - **In-band gateway management (`pqpn manage` / `pqpn-mgmt/v1`)** — fail-closed
   read-only observability (`observer_peers`) and live administration
   (`admin_peers`) over `@pqpn-mgmt`.
+- **Host-wide and subnet-router modes** — `pqpn connect --tun` (root) routes the
+  whole host or a LAN, with `--exit-node` and `--on-demand`; suite `768` is the
+  default and suite `1024` meets CNSA 2.0.
 - **Zero-restart authorization** — static allowlists hot-reloaded on `SIGHUP`
   or file modification, automatic FreeIPA CA-signed ML-DSA-65/87 client
   certificate authorization, dynamic `kuipa` seal/realm admission, and
   zero-line-of-sight host bootstrapping with `kuipa` enrollment strings.
+- **Onboarding and diagnostics** — `pqpn init server --preset
+  home-lan|cloud-exit`, one-time `pqpn invite` / `pqpn join` links and QR codes,
+  `pqpn doctor` and `pqpn status`.
+- **OpenWrt routers** — static `aarch64` `.apk` / `.ipk` packages with a LuCI
+  app, usable as gateway, client, or both.
+- **Resilient gateways** — shared virtual-IP pool, dead-peer timeout, client
+  `fallback_servers`, PROXY protocol, and operation behind a fronting TLS proxy.
+- **Formally modelled** — Tamarin models of the handshake, rekey, and replay
+  protection (`contrib/tamarin/`).
+- **Not yet built** — native iOS, Windows, and macOS tunnels; the proxy mode and
+  the browser extension work there meanwhile.
 - **Hardened Fedora/RHEL packaging** — dedicated `pqpn` system user, strict
   `systemd` sandboxing, and a confined `pqpn_t` SELinux policy.
 
