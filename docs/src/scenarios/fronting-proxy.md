@@ -186,6 +186,8 @@ pqpn connect work --check
 pqpn connect work --netns -- ip -4 addr show pqpn0
 ```
 
+`pqpn doctor client` opens the outer TLS + HTTP/2 connection through the proxy and reports ALPN, h2 and certificate failures.
+
 A tunnel that connects but stalls after a minute or two, or never moves data
 until it is closed, means the proxy is buffering or has an idle timeout: look at
 the first lines of each example. A `502` on the first request usually means the
