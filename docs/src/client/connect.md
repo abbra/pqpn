@@ -9,7 +9,7 @@ pqpn connect work         # uses ~/.config/pqpn/work.toml
 pqpn connect work --check # validate without connecting
 pqpn connect --tun --exit-node   # route 0.0.0.0/0 with automatic /32 bypass
 pqpn status               # inspect active local client tunnels
-pqpn doctor client        # verify profile, identity, TUN, and TCP reachability
+pqpn doctor client        # verify profile, identity, TUN, TCP reachability, and the outer TLS + HTTP/2 connection (catches a fronting proxy that breaks ALPN or the certificate)
 ```
 
 ## Proxy mode (SOCKS5 + HTTP `CONNECT`)
