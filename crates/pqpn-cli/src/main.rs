@@ -80,9 +80,9 @@ enum Command {
     /// Generate a bearer token and `sha256:` digest for the PQPN browser extension.
     BrowserToken,
     /// Run the scalable HTTPS/2 post-quantum VPN gateway.
-    Server(ServerArgs),
+    Server(Box<ServerArgs>),
     /// Connect to a gateway (local SOCKS5/CONNECT proxy, or `--netns` rootless L3 mode).
-    Connect(ConnectArgs),
+    Connect(Box<ConnectArgs>),
     /// Query or administer a running gateway over `@pqpn-mgmt`.
     Manage(mgmt_cli::MgmtArgs),
     /// Run diagnostic checks on PQPN crypto, config, and connectivity.
@@ -146,6 +146,10 @@ struct ServerArgs {
     /// be reachable only through the load balancer).
     #[arg(long)]
     proxy_protocol: bool,
+    /// Expect the PROXY header only from this CIDR (repeatable; implies
+    /// `--proxy-protocol`). Other sources are served as direct clients.
+    #[arg(long = "proxy-protocol-from")]
+    proxy_protocol_from: Vec<IpNet>,
     /// Drop a peer that sends nothing for this many seconds (3-86400) [default: 90].
     #[arg(long)]
     dead_peer_timeout_secs: Option<u64>,
@@ -427,6 +431,7 @@ struct ServerSettings {
     join_dir: Option<PathBuf>,
     allow_any: bool,
     proxy_protocol: bool,
+    proxy_protocol_from: Vec<IpNet>,
     dead_peer_timeout: std::time::Duration,
     shared_pool_dir: Option<PathBuf>,
     subnet: IpNet,
@@ -804,6 +809,7 @@ struct Runtime {
     dead_secs: u64,
     shared_pool_dir: Option<PathBuf>,
     proxy_protocol: bool,
+    proxy_protocol_from: Vec<IpNet>,
     tun_ifname: Option<String>,
 }
 
@@ -837,12 +843,19 @@ fn resolve_runtime(
             },
         );
     }
-    let proxy_protocol = args.proxy_protocol || file.proxy_protocol;
+    let proxy_protocol_from =
+        config::merge_lists(&file.proxy_protocol_from, &args.proxy_protocol_from);
+    let proxy_protocol =
+        args.proxy_protocol || file.proxy_protocol || !proxy_protocol_from.is_empty();
     if proxy_protocol {
         report.line(
             "proxy_protocol",
-            "on",
-            if args.proxy_protocol {
+            if proxy_protocol_from.is_empty() {
+                "on".to_string()
+            } else {
+                format!("from {proxy_protocol_from:?}")
+            },
+            if args.proxy_protocol || !args.proxy_protocol_from.is_empty() {
                 "flag"
             } else {
                 "config"
@@ -861,6 +874,7 @@ fn resolve_runtime(
         dead_secs,
         shared_pool_dir,
         proxy_protocol,
+        proxy_protocol_from,
         tun_ifname,
     })
 }
@@ -923,12 +937,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
     report.line("push_routes", format!("{push_routes:?}"), "config+flag");
     report.line("dns", format!("{dns_servers:?}"), "config+flag");
 
-    let Runtime {
-        dead_secs,
-        shared_pool_dir,
-        proxy_protocol,
-        tun_ifname,
-    } = resolve_runtime(args, &file, &mut report)?;
+    let rt = resolve_runtime(args, &file, &mut report)?;
 
     let browser_proxy = resolve_browser_proxy_tokens(args, &file, &mut report)?;
     let mgmt = resolve_mgmt_config(args, &file, &mut report)?;
@@ -952,9 +961,10 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             allow_peers_file: peers.allow_peers_file,
             join_dir: peers.join_dir,
             allow_any: peers.allow_any,
-            proxy_protocol,
-            dead_peer_timeout: std::time::Duration::from_secs(dead_secs),
-            shared_pool_dir,
+            proxy_protocol: rt.proxy_protocol,
+            proxy_protocol_from: rt.proxy_protocol_from,
+            dead_peer_timeout: std::time::Duration::from_secs(rt.dead_secs),
+            shared_pool_dir: rt.shared_pool_dir,
             subnet,
             ipv6_subnet,
             push_routes,
@@ -962,7 +972,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             mtu,
             deny_cidrs,
             allow_cidrs,
-            tun_ifname,
+            tun_ifname: rt.tun_ifname,
             peer_routes: peers.peer_routes,
             peer_labels: peers.peer_labels,
             peer_policies: peers.peer_policies,
@@ -1626,6 +1636,7 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         peer_routes: args.peer_routes.clone(),
         peer_policies: args.peer_policies.clone(),
         proxy_protocol: args.proxy_protocol,
+        proxy_protocol_from: args.proxy_protocol_from,
         dead_peer_timeout: args.dead_peer_timeout,
         shared_pool_dir: args.shared_pool_dir.clone(),
         browser_proxy,
@@ -2532,7 +2543,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         }
         Command::Connect(args) => {
             let check = args.check;
-            let (settings, report) = resolve_connect(args)?;
+            let (settings, report) = resolve_connect(*args)?;
             if check {
                 report.print();
                 println!("Configuration OK");
