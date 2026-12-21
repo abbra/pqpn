@@ -11,6 +11,9 @@ vpn.example.com {
 				read_timeout 1h
 				write_timeout 1h
 			}
+			# With `forwarded_from` in server.toml the gateway logs this
+			# address. header_up sets (overwrites) the value.
+			header_up X-Forwarded-For {remote_host}
 			flush_interval -1          # never buffer the tunnel
 			stream_timeout 24h         # Caddy closes proxied streams after this
 			lb_policy ip_hash          # only matters with several upstreams
