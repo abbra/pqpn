@@ -86,12 +86,21 @@ can also serve a web site. Any nginx with the stream module works.
 {{#include ../../../contrib/examples/fronting-proxy/proxy/haproxy-l4.cfg}}
 ```
 
-### Apache, Envoy, Caddy
+### Envoy
+
+`tls_inspector` plus a `server_names` match routes on SNI and `tcp_proxy`
+forwards the bytes. `RING_HASH` with a `source_ip` hash policy keeps a client
+on one gateway; the upstream transport socket adds the PROXY v2 header.
+
+```yaml
+{{#include ../../../contrib/examples/fronting-proxy/proxy/envoy-l4.yaml}}
+```
+
+### Apache, Caddy
 
 Apache httpd cannot pass TLS through (`mod_proxy_connect` is a forward-proxy
-feature, not SNI routing); Caddy needs the third-party `caddy-l4` plugin; Envoy
-can do it with a `tcp_proxy` filter plus `tls_inspector`. If the edge is one of
-these and you need L4, put Nginx or HAProxy on 443 and forward your web site to
+feature, not SNI routing); Caddy needs the third-party `caddy-l4` plugin, which this page does not
+cover. If the edge is one of these and you need L4, put Nginx or HAProxy on 443 and forward your web site to
 Apache/Caddy on another port, as in the SNI example above.
 
 ## Layer 7 (TLS-terminating)
@@ -145,6 +154,28 @@ client does not use it.
 {{#include ../../../contrib/examples/fronting-proxy/proxy/Caddyfile}}
 ```
 
+## Cloud and platform front ends
+
+These are not covered by the podman tests; treat them as starting points.
+
+- **AWS Network Load Balancer:** a TCP listener on 443 passes TLS through. Turn
+  on `proxy_protocol_v2.enabled` on the target group and set
+  `proxy_protocol_from` to the NLB's subnet CIDRs (the header carries the real
+  client; the socket peer is the NLB). Check the NLB's TCP idle timeout (350 s)
+  against the tunnel's keepalive interval.
+- **Application load balancers and CDNs:** layer 7 only, and most buffer or
+  re-frame request bodies, so the full-duplex `POST` stalls. Use a layer-4
+  service instead; if you must, run the L7 checks in "Checking it" first.
+- **Kubernetes:** an HTTP ingress controller is the L7 case and usually cannot
+  speak HTTP/2 to a backend. Expose the gateway with a `Service` of type
+  `LoadBalancer` (TCP passthrough), or a Gateway API `TLSRoute` in passthrough
+  mode, and trust the load balancer's address in `proxy_protocol_from` if it
+  sends PROXY.
+- **SELinux:** a confined Nginx or HAProxy may not connect to the gateway port.
+  Either label the port (`semanage port -a -t http_port_t -p tcp 8444`) or set
+  the boolean: `setsebool -P httpd_can_network_connect 1` for Nginx and
+  Apache, `setsebool -P haproxy_connect_any 1` for HAProxy.
+
 ## Checking it
 
 ```sh
@@ -167,4 +198,8 @@ proxy spoke HTTP/1.1 to the gateway, or did not trust its certificate.
   real `pqpn server`, with an L3 handshake, a 20 MiB download and upload, and for
   L7 a check that only `/pqpn/v1/` is proxied and the outer TLS negotiates
   X25519MLKEM768. Apache fails (see above); the rest pass.
+- Admission behind an L7 proxy is allowlist only. Carrying a verified client
+  certificate to the gateway (for example in a header signed by the proxy and
+  accepted only from `proxy_protocol_from` sources) would restore `client_ca`,
+  but it widens what the proxy is trusted with and is not implemented.
 - Behind an L7 proxy the gateway logs the proxy's address, not the client's.
