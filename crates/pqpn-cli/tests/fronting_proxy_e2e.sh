@@ -15,6 +15,7 @@
 #   * with IDLE_SECS=N, the tunnel idles N seconds and must still carry data
 #     (catches proxy idle timeouts; default 0 skips it).
 #
+# CLIENT_CA=1 admits by ML-DSA client certificate instead of the allowlist.
 # Usage: fronting_proxy_e2e.sh [nginx-l4 nginx-l7 nginx-l7-unix haproxy-l4 haproxy-l7 envoy-l4 envoy caddy]
 # Needs podman, openssl, curl, python3 and network access to pull images.
 set -eu
@@ -61,11 +62,27 @@ $BIN init server --hostname "$NAME" --listen "127.0.0.1:$GWPORT" --mtu 1400 >/de
 SRV_ID=$($BIN peer-id --identity "$XDG_CONFIG_HOME/pqpn/identity.json")
 $BIN init client --server "127.0.0.1:$PPORT" --sni "$NAME" --server-peer-id "$SRV_ID" \
     --name work --netns >/dev/null
-$BIN authorize "$($BIN peer-id --identity "$XDG_CONFIG_HOME/pqpn/work/identity.json")" --name work >/dev/null
+if [ "${CLIENT_CA:-0}" = 1 ]; then
+    # Admit by ML-DSA client certificate (client_ca) instead of the allowlist.
+    # The chain travels inside the tunnel, so it must work behind L7 proxies.
+    (cd "$T" && openssl genpkey -algorithm ML-DSA-65 -out ca.key \
+        && openssl req -x509 -new -key ca.key -subj /CN=CA -days 2 -out ca.pem \
+            -addext basicConstraints=critical,CA:TRUE -addext keyUsage=keyCertSign \
+        && openssl genpkey -algorithm ML-DSA-65 -out client.key \
+        && openssl req -new -key client.key -subj /CN=work.ipa.test -out client.csr \
+        && openssl x509 -req -in client.csr -CA ca.pem -CAkey ca.key -set_serial 1 -days 2 -out client.pem) 2>/dev/null \
+        || { echo "openssl without ML-DSA certificate support" >&2; exit 1; }
+    cp "$T/client.key" "$XDG_CONFIG_HOME/pqpn/work/identity.json"
+    printf 'client_cert = "%s"\n' "$T/client.pem" >>"$XDG_CONFIG_HOME/pqpn/work.toml"
+    CA_TOML=$(printf 'client_ca = "%s"\nallowed_san_suffixes = [".ipa.test"]\n' "$T/ca.pem")
+else
+    $BIN authorize "$($BIN peer-id --identity "$XDG_CONFIG_HOME/pqpn/work/identity.json")" --name work >/dev/null
+fi
 cp "$XDG_CONFIG_HOME/pqpn/cert.pem" "$T/px/gw-cert.pem"
 chmod 644 "$T/px/gw-cert.pem"
 cp "$XDG_CONFIG_HOME/pqpn/server.toml" "$T/server.toml.base"
 printf 'allow_cidrs = ["127.0.0.1/32"]\n' >>"$T/server.toml.base"
+[ -n "${CA_TOML-}" ] && printf '%s\n' "$CA_TOML" >>"$T/server.toml.base"
 
 # Local web service reached through the tunnel: GET /data.bin, POST -> sha256.
 head -c 20971520 /dev/urandom >"$T/data.bin"
@@ -190,6 +207,13 @@ run_one() {
         echo | openssl s_client -connect "127.0.0.1:$PPORT" -servername "$NAME" -alpn h2 \
             -groups X25519MLKEM768 2>/dev/null | grep -q 'Negotiated TLS1.3 group: X25519MLKEM768' \
             || fail "outer TLS did not negotiate X25519MLKEM768"
+    fi
+
+    if [ "${CLIENT_CA:-0}" = 1 ]; then
+        echo "== $P: client_ca admits the certificate holder and refuses the same key without it"
+        grep -v '^client_cert' "$XDG_CONFIG_HOME/pqpn/work.toml" >"$XDG_CONFIG_HOME/pqpn/nocert.toml"
+        if timeout 20 $BIN connect nocert -q -- true >"$T/neg.log" 2>&1; then fail "connected without a client certificate"; fi
+        rm "$XDG_CONFIG_HOME/pqpn/nocert.toml"
     fi
 
     if [ "$MODE" = l4 ]; then
