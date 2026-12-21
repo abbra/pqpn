@@ -15,7 +15,7 @@
 #   * with IDLE_SECS=N, the tunnel idles N seconds and must still carry data
 #     (catches proxy idle timeouts; default 0 skips it).
 #
-# Usage: fronting_proxy_e2e.sh [nginx-l4 nginx-l7 haproxy-l4 haproxy-l7 envoy caddy]
+# Usage: fronting_proxy_e2e.sh [nginx-l4 nginx-l7 haproxy-l4 haproxy-l7 envoy-l4 envoy caddy]
 # Needs podman, openssl, curl, python3 and network access to pull images.
 set -eu
 BIN=${BIN:-target/release/pqpn}
@@ -119,6 +119,9 @@ prepare() {
     envoy)
         MODE=l7 IMAGE=$ENVOY_IMAGE RUN="envoy -c /px/conf.yaml --log-level warn"
         sed -e "s/port_value: 443 /port_value: $PPORT /" "$EX/proxy/envoy.yaml" | sed -f "$T/common.sed" >"$T/px/conf.yaml" ;;
+    envoy-l4)
+        MODE=l4 IMAGE=$ENVOY_IMAGE RUN="envoy -c /px/conf.yaml --log-level warn"
+        sed -e "s/port_value: 443 /port_value: $PPORT /" "$EX/proxy/envoy-l4.yaml" | sed -f "$T/common.sed" >"$T/px/conf.yaml" ;;
     caddy)
         MODE=l7 IMAGE=$CADDY_IMAGE RUN="caddy run --config /px/conf --adapter caddyfile"
         {
@@ -197,5 +200,5 @@ run_one() {
 }
 
 common_sed >"$T/common.sed"
-[ $# -gt 0 ] || set -- nginx-l4 nginx-l7 haproxy-l4 haproxy-l7 envoy caddy
+[ $# -gt 0 ] || set -- nginx-l4 nginx-l7 haproxy-l4 haproxy-l7 envoy-l4 envoy caddy
 for p in "$@"; do run_one "$p"; done
