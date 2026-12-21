@@ -2024,6 +2024,8 @@ async fn send_tcp_close(
 /// Whether a connection from `ip` must carry a PROXY header: always when no
 /// trusted sources are configured, otherwise only from those sources.
 fn header_expected_from(trusted: &[IpNet], ip: std::net::IpAddr) -> bool {
+    // A dual-stack listener reports an IPv4 proxy as `::ffff:a.b.c.d`.
+    let ip = ip.to_canonical();
     trusted.is_empty() || trusted.iter().any(|n| n.contains(ip))
 }
 
@@ -2036,6 +2038,7 @@ mod idle_tests {
         assert!(super::header_expected_from(&[], ip("192.0.2.1")));
         assert!(super::header_expected_from(&[net], ip("10.0.0.7")));
         assert!(!super::header_expected_from(&[net], ip("192.0.2.1")));
+        assert!(super::header_expected_from(&[net], ip("::ffff:10.0.0.7")));
     }
 
     #[test]
