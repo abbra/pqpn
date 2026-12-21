@@ -27,6 +27,7 @@ admit them**.
 | External people, time-limited | [Contractors](contractors.md) | allowlist line, removed on a timer | `--netns` |
 | Pods with no route to the IPA VPC | [Kubernetes](kubernetes.md) | allowlist | `--tun` in a sidecar |
 | Unattended devices, one service only | [Edge devices](edge-devices.md) | allowlist | `--tun` |
+| Port 443 already owned by Nginx, Apache, HAProxy, Envoy or Caddy | [Fronting TLS proxy](fronting-proxy.md) | allowlist (L7) or any (L4) | any |
 
 ## Building blocks the pages reuse
 

@@ -1,0 +1,21 @@
+# /etc/pqpn/server.toml: PQPN gateway behind a fronting proxy on the same host
+# (or a private network). Only the relevant lines differ from a directly
+# exposed gateway; see server-l4.toml for the L4 variant.
+#
+# L7 (TLS-terminating) front end: admission must be an `authorized_peers`
+# allowlist. The peer is authenticated inside the tunnel handshake (ML-DSA), so
+# it survives the proxy. `client_ca` and kuipa admission do NOT (see the page).
+
+# Loopback only: the proxy is the sole way in.
+listen = "127.0.0.1:8444"
+
+identity = "/etc/pqpn/identity.json"
+kem = "/etc/pqpn/kem.json"
+tls_cert = "/etc/pqpn/cert.pem"   # the proxy verifies this (proxy_ssl_*, SSLProxyCA*, ...)
+tls_key = "/etc/pqpn/key.pem"
+
+allow_peers_file = "/etc/pqpn/authorized_peers"
+
+subnet = "10.100.0.0/24"
+push_routes = ["10.100.0.0/24"]
+tun_ifname = "pqpn-gw0"

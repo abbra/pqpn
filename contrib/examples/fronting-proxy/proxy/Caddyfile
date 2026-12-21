@@ -1,0 +1,22 @@
+# /etc/caddy/Caddyfile. Layer 7: Caddy terminates the outer TLS (certificate
+# from ACME) and speaks HTTP/2 to the gateway.
+vpn.example.com {
+	@pqpn path /pqpn/v1/*
+	handle @pqpn {
+		reverse_proxy https://127.0.0.1:8444 {
+			transport http {
+				versions 2
+				tls_trusted_ca_certs /etc/pqpn/cert.pem
+				tls_server_name vpn.example.com
+				read_timeout 1h
+				write_timeout 1h
+			}
+			flush_interval -1          # never buffer the tunnel
+			stream_timeout 24h         # Caddy closes proxied streams after this
+			lb_policy ip_hash          # only matters with several upstreams
+		}
+	}
+	handle {
+		respond 404
+	}
+}
