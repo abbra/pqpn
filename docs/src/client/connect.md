@@ -47,8 +47,9 @@ pqpn connect \
   adapter and its `ConnectJobFactory` / `HttpStreamPool` integration), see
   [Browser integration](browser.md).
 - **Browser extension (Chrome / Firefox):** the PQPN extension in `browser/`
-  can set the browser proxy to `127.0.0.1:1080` and provides a
-  connect/disconnect popup with listener status. See `browser/README.md`.
+  is self-contained: it connects straight to the gateway's HTTPS/2 `CONNECT`
+  proxy and needs no local `pqpn connect` process. See
+  [Browser integration](browser.md).
 - **SSH (`~/.ssh/config`):**
   ```sshconfig
   Host *.internal.example
