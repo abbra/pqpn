@@ -58,6 +58,13 @@ L4, gateway on a private address that only the proxy reaches:
 {{#include ../../../contrib/examples/fronting-proxy/gateway/server-l4.toml}}
 ```
 
+`proxy_protocol_from` trusts by source address, so it is only as strong as who
+can open a connection from that address. Do not trust `127.0.0.1/32` on a
+multi-user host: any local process could then forge the client address. Give the
+proxy its own address (a second loopback address such as `127.0.0.2`, or a
+private interface), bind `listen` to the gateway's own address, and trust only
+the proxy's.
+
 Clients keep pinning `server_peer_id` and, with an L7 proxy, validate the
 **proxy's** certificate: set `server`/`sni` to the public name, and `ca_cert`
 only if that certificate is not from a CA in the system store.
@@ -115,7 +122,10 @@ bidirectional HTTP/2 `POST`: it holds the response headers until the request
 body ends, while the client waits for them before it sends the handshake, so
 the stream stalls and the gateway resets it (the client sees `gateway rejected
 tunnel HTTP/2 stream`). Keep Apache on its own port and put Nginx, HAProxy,
-Envoy or Caddy on 443, as in the SNI example above.
+Envoy or Caddy on 443, as in the SNI example above. The gateway's WebSocket
+carrier (`/pqpn/v1/ws`) does not help: it needs HTTP/2 Extended CONNECT, which
+Apache's `mod_proxy_wstunnel` (HTTP/1.1 Upgrade only) cannot speak, and the CLI
+client does not use it.
 
 ### HAProxy
 
