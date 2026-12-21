@@ -404,6 +404,10 @@ pub struct GatewayConfig {
     /// connection and use its address as the client address (rate limiting).
     /// Enable only when the listener is reachable solely through the proxy.
     pub proxy_protocol: bool,
+    /// With `proxy_protocol`, read the header only from these sources; any
+    /// other source is served as a direct client, so it cannot spoof an
+    /// address. Empty means every source is expected to send one.
+    pub proxy_protocol_from: Vec<IpNet>,
     /// Close a tunnel (freeing its virtual IP and routes) when the client has
     /// sent nothing, not even an answer to the gateway's keepalive probes, for
     /// this long.
@@ -433,6 +437,7 @@ impl Default for GatewayConfig {
             peer_routes: HashMap::new(),
             peer_policies: HashMap::new(),
             proxy_protocol: false,
+            proxy_protocol_from: Vec::new(),
             dead_peer_timeout: DEFAULT_DEAD_PEER_TIMEOUT,
             browser_proxy: None,
             mgmt: MgmtConfig::default(),
@@ -490,6 +495,7 @@ pub struct Gateway {
     peer_routes: Arc<std::sync::RwLock<HashMap<PeerId, Vec<IpNet>>>>,
     peer_labels: Arc<std::sync::RwLock<HashMap<PeerId, String>>>,
     proxy_protocol: bool,
+    proxy_protocol_from: Vec<IpNet>,
     dead_peer_timeout: Duration,
     /// Bumped on every allowlist reload so live sessions re-check admission.
     peers_generation: tokio::sync::watch::Sender<u64>,
@@ -745,6 +751,7 @@ impl Gateway {
             peer_routes: Arc::new(std::sync::RwLock::new(config.peer_routes)),
             peer_labels: Arc::default(),
             proxy_protocol: config.proxy_protocol,
+            proxy_protocol_from: config.proxy_protocol_from,
             dead_peer_timeout: config.dead_peer_timeout,
             peers_generation: tokio::sync::watch::channel(0).0,
             unverifiable_peers: Arc::default(),
@@ -971,7 +978,7 @@ impl Gateway {
             let gw = Arc::clone(&self);
             tokio::spawn(async move {
                 let _permit = permit;
-                if gw.proxy_protocol {
+                if gw.proxy_protocol && header_expected_from(&gw.proxy_protocol_from, remote.ip()) {
                     match timeout(CONNECT_TIMEOUT, proxy_protocol::read_header(&mut tcp)).await {
                         Ok(Ok(Some(client))) => remote = client,
                         Ok(Ok(None)) => {}
@@ -2014,8 +2021,23 @@ async fn send_tcp_close(
     }
 }
 
+/// Whether a connection from `ip` must carry a PROXY header: always when no
+/// trusted sources are configured, otherwise only from those sources.
+fn header_expected_from(trusted: &[IpNet], ip: std::net::IpAddr) -> bool {
+    trusted.is_empty() || trusted.iter().any(|n| n.contains(ip))
+}
+
 #[cfg(test)]
 mod idle_tests {
+    #[test]
+    fn proxy_header_only_from_trusted_sources() {
+        let net: IpNet = "10.0.0.0/24".parse().unwrap();
+        let ip = |s: &str| s.parse().unwrap();
+        assert!(super::header_expected_from(&[], ip("192.0.2.1")));
+        assert!(super::header_expected_from(&[net], ip("10.0.0.7")));
+        assert!(!super::header_expected_from(&[net], ip("192.0.2.1")));
+    }
+
     #[test]
     fn link_noise_is_ipv6_or_unspecified_ipv4_only() {
         let mut v4 = vec![0u8; 20];
