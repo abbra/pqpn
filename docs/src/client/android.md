@@ -17,6 +17,14 @@ The Android app is an unprivileged `VpnService` client built on the same
    and stores the key wrapped by an Android Keystore key.
 3. Tap **Connect** and accept the system VPN prompt once.
 
+On first launch the app shows the invite on a welcome screen; **Join** stores
+the connection, ready to connect. **Add connection** on the home screen
+opens the same dialog later.
+
+| Invite link opened | Joined |
+|---|---|
+| ![Welcome screen with the invite pre-filled](images/android-welcome.png) | ![Joined, not yet connected](images/android-joined.png) |
+
 | Join | Connected | Split profile |
 |---|---|---|
 | ![Add connection](images/android-join.png) | ![Connected](images/android-connected.png) | ![Split profiles](images/android-split.png) |
