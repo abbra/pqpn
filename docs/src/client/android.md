@@ -43,6 +43,10 @@ opens the same dialog later.
 - The tunnel follows the active network: it reconnects after Wi-Fi/mobile
   changes, with backoff when the gateway is lost.
 
+| Manage menu | Parallel connections |
+|---|---|
+| ![Manage menu](images/android-manage.png) | ![Parallel connections picker](images/android-shards.png) |
+
 ## Building
 
 Only `podman` is needed; the image holds the NDK, Rust targets and Gradle.
