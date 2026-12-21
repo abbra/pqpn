@@ -220,9 +220,9 @@ class QtAdminPane(QWidget):
         self._tabs = QTabWidget()
         root.addWidget(self._tabs, 1)
 
-        self._tabs.addTab(self._build_overview_tab(), "Overview & Stats")
+        self._tabs.addTab(self._build_overview_tab(), "Overview && Stats")
         self._tabs.addTab(self._build_sessions_tab(), "Sessions")
-        self._tabs.addTab(self._build_peers_tab(), "Peers & Routes")
+        self._tabs.addTab(self._build_peers_tab(), "Peers && Routes")
         self._tabs.addTab(self._build_tokens_tab(), "Browser Tokens")
         self._tabs.addTab(self._build_invites_tab(), "Invites")
 
