@@ -58,7 +58,7 @@ enable **PQPN** directly in **GNOME Settings → Network → VPN → "+"** and
 
 ## 4. Standalone GTK4 / Qt6 editor (`desktop/pqpn-editor`)
 
-Available in `pqpn-desktop` or directly from the repository (`./desktop/pqpn-editor`).
+Available in the `pqpn-editor` package or directly from the repository (`./desktop/pqpn-editor`).
 Auto-selects **Qt6 (PyQt6)** on KDE Plasma and **GTK4 / Libadwaita** on GNOME
 (or force with `--gtk` / `--qt`), managing profiles, keys, one-click `pqpn://`
 invite joining (registered via `x-scheme-handler/pqpn`), `--exit-node` toggle,
