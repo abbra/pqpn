@@ -365,7 +365,9 @@ async fn doctor_client(
         ));
     }
     if let Some(server) = &cfg.server {
-        check_tcp_reachability(server, checks).await;
+        if check_tcp_reachability(server, checks).await {
+            check_tls_h2(&cfg, server, checks).await;
+        }
     } else {
         checks.push(CheckReport::fail(
             "gateway_server",
@@ -378,7 +380,60 @@ async fn doctor_client(
     }
 }
 
-async fn check_tcp_reachability(server: &str, checks: &mut Vec<CheckReport>) {
+/// Open the outer TLS + HTTP/2 connection the tunnel will use, so a proxy in
+/// the path that breaks ALPN, HTTP/2, or the certificate shows up here.
+async fn check_tls_h2(cfg: &ClientFile, server: &str, checks: &mut Vec<CheckReport>) {
+    let Some(peer_id) = cfg.server_peer_id.as_deref().and_then(|s| s.parse().ok()) else {
+        checks.push(CheckReport::warn(
+            "gateway_tls",
+            "skipped: no valid `server_peer_id` in the profile",
+            "set the gateway's pinned peer ID",
+        ));
+        return;
+    };
+    // An unreadable `ca_cert` is already reported by its own check.
+    let Ok(ca_pem) = cfg.ca_cert.as_deref().map(fs::read).transpose() else {
+        return;
+    };
+    let sni = cfg
+        .sni
+        .clone()
+        .unwrap_or_else(|| config::host_of(server).to_owned());
+    let params = pqpn_client::SessionParams {
+        gateways: vec![(server.to_owned(), sni.clone())],
+        server_peer_id: peer_id,
+        suite: CipherSuite::MlKem768MlDsa65Aes256Gcm,
+        ca_pem,
+        client_cert_chain: Vec::new(),
+        shards: 1,
+        socket_hook: None,
+        liveness: pqpn_transport::Liveness::DEFAULT,
+    };
+    let start = Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(10),
+        pqpn_client::Session::new(params).connect(server, &sni),
+    )
+    .await;
+    match res {
+        Ok(Ok(_)) => checks.push(CheckReport::ok(
+            "gateway_tls",
+            format!("TLS + HTTP/2 up to {server} as {sni} ({} ms)", start.elapsed().as_millis()),
+        )),
+        Ok(Err(e)) => checks.push(CheckReport::fail(
+            "gateway_tls",
+            format!("TLS/HTTP/2 to {server} failed: {e}"),
+            "a fronting proxy must offer ALPN h2 and a certificate the client trusts (`ca_cert`); see the fronting-proxy scenario",
+        )),
+        Err(_) => checks.push(CheckReport::fail(
+            "gateway_tls",
+            format!("TLS/HTTP/2 to {server} timed out after 10s"),
+            "the path accepts TCP but does not complete TLS: check the proxy's SNI routing",
+        )),
+    }
+}
+
+async fn check_tcp_reachability(server: &str, checks: &mut Vec<CheckReport>) -> bool {
     let start = Instant::now();
     let res = tokio::time::timeout(
         Duration::from_secs(5),
@@ -386,10 +441,13 @@ async fn check_tcp_reachability(server: &str, checks: &mut Vec<CheckReport>) {
     )
     .await;
     match res {
-        Ok(Ok(_)) => checks.push(CheckReport::ok(
-            "gateway_tcp",
-            format!("reachable at {server} ({} ms)", start.elapsed().as_millis()),
-        )),
+        Ok(Ok(_)) => {
+            checks.push(CheckReport::ok(
+                "gateway_tcp",
+                format!("reachable at {server} ({} ms)", start.elapsed().as_millis()),
+            ));
+            return true;
+        }
         Ok(Err(e)) => checks.push(CheckReport::fail(
             "gateway_tcp",
             format!("cannot connect to {server}: {e}"),
@@ -401,6 +459,7 @@ async fn check_tcp_reachability(server: &str, checks: &mut Vec<CheckReport>) {
             "check firewall rules and network reachability",
         )),
     }
+    false
 }
 
 fn check_tun_prereqs(ifname: &str, checks: &mut Vec<CheckReport>) {
