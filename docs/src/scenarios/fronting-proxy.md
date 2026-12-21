@@ -1,0 +1,168 @@
+# Behind a fronting TLS proxy
+
+Many sites already own port 443 on a shared edge: Nginx, Apache, HAProxy,
+Envoy or Caddy terminate TLS for several services, and the PQPN gateway has to
+sit behind that. Layer-3 routing (`--tun`, `--netns`, Android, NetworkManager)
+makes this stricter than ordinary web proxying, because the tunnel is not a
+request/response exchange. Files are in `contrib/examples/fronting-proxy/`.
+
+```mermaid
+flowchart LR
+    C["pqpn clients"] -->|"TCP 443<br/>TLS 1.3 + h2"| P["fronting proxy"]
+    W["web browsers"] -->|"TCP 443"| P
+    P -->|"L4 passthrough or<br/>L7 re-encrypted h2"| G["pqpn-server<br/>:8444"]
+    P --> S["ordinary web site"]
+```
+
+## What the gateway requires of a proxy
+
+These come from the gateway code, not from taste:
+
+| Gateway behavior | What the proxy must do |
+|---|---|
+| The gateway only offers ALPN `h2` and answers `POST /pqpn/v1/tunnel` as one endless, full-duplex HTTP/2 stream. | Speak **HTTP/2 to the gateway** (not HTTP/1.1), over TLS. **Never buffer** the request or response body, and set idle/read/write timeouts to hours. |
+| Extra `shards` connections join their primary's session in one gateway's memory. | With several gateways, pin a client address to one node (`hash $remote_addr consistent`, `balance source`, `RING_HASH`). |
+| A connection with no stream for 30 s is closed by the gateway. | Nothing: clients open a stream immediately. Do not add health checks that open and idle on the TLS port; use TCP checks. |
+| `client_ca` certificate admission is verified in the gateway's TLS handshake. | A TLS-terminating proxy cannot forward the client certificate. Use **L4 passthrough** for `client_ca`. |
+| kuipa unlock and enrollment bind to the HTTPS/2 **connection** that carried them, and the `/pqpn/v1/tunnel` stream must arrive on that same connection. | Use **L4 passthrough**. L7 proxies pool upstream connections and give no such guarantee. |
+| The kuipa rate limiter keys on the socket peer address. | L4: `proxy_protocol = true` and a PROXY header from the proxy. L7: not applicable, because kuipa is L4-only. |
+| Browser-extension traffic uses HTTP/2 `CONNECT` and RFC 8441 Extended `CONNECT` (`/pqpn/v1/ws`). | These are not ordinary requests; most proxies cannot forward them. Use **L4 passthrough** if browsers connect to this gateway. |
+
+Choose from that:
+
+| Admission | Browser extension | Pick |
+|---|---|---|
+| `authorized_peers` allowlist only, L3 clients only | no | **L4 or L7**, whichever your edge already is |
+| `client_ca`, kuipa seals, kuipa enrollment | any | **L4 only** |
+| anything | yes | **L4 only** |
+
+An allowlisted peer is authenticated by the ML-DSA handshake *inside* the
+tunnel, so a TLS-terminating proxy does not weaken it: it sees only ciphertext
+frames (see [deploy](../gateway/deploy.md#placing-behind-an-https2-reverse-proxy-or-l7-load-balancer)).
+Terminating the outer TLS does mean the proxy, not the gateway, picks the outer
+TLS key exchange: configure a hybrid group (X25519MLKEM768, OpenSSL 3.5 or
+newer) there too, or the *outer* layer is no longer post-quantum even though the
+inner session still is.
+
+## Gateway configuration
+
+L7, gateway on loopback (the proxy is the only way in):
+
+```toml
+{{#include ../../../contrib/examples/fronting-proxy/gateway/server.toml}}
+```
+
+L4, gateway on a private address that only the proxy reaches:
+
+```toml
+{{#include ../../../contrib/examples/fronting-proxy/gateway/server-l4.toml}}
+```
+
+Clients keep pinning `server_peer_id` and, with an L7 proxy, validate the
+**proxy's** certificate: set `server`/`sni` to the public name, and `ca_cert`
+only if that certificate is not from a CA in the system store.
+
+## Layer 4 (TLS passthrough)
+
+### Nginx
+
+`ngx_stream_ssl_preread` routes on SNI without terminating, so the same port
+can also serve a web site. Any nginx with the stream module works.
+
+```nginx
+{{#include ../../../contrib/examples/fronting-proxy/proxy/nginx-l4.conf}}
+```
+
+### HAProxy
+
+```cfg
+{{#include ../../../contrib/examples/fronting-proxy/proxy/haproxy-l4.cfg}}
+```
+
+### Apache, Envoy, Caddy
+
+Apache httpd cannot pass TLS through (`mod_proxy_connect` is a forward-proxy
+feature, not SNI routing); Caddy needs the third-party `caddy-l4` plugin; Envoy
+can do it with a `tcp_proxy` filter plus `tls_inspector`. If the edge is one of
+these and you need L4, put Nginx or HAProxy on 443 and forward your web site to
+Apache/Caddy on another port, as in the SNI example above.
+
+## Layer 7 (TLS-terminating)
+
+Every example does the same four things: terminates TLS 1.3 with a hybrid
+group; proxies only `/pqpn/v1/` and answers 404 to everything else; speaks h2 to
+the gateway and **verifies the gateway certificate** (even on loopback); and
+disables buffering with hour-long timeouts. Allowlist admission only.
+
+### Nginx (1.29.4 or newer)
+
+Earlier releases cannot speak HTTP/2 upstream (`proxy_pass` is HTTP/1.x), and
+the gateway rejects HTTP/1.1. `grpc_pass` is not a substitute: it forces
+gRPC headers and has no `CONNECT` support.
+
+```nginx
+{{#include ../../../contrib/examples/fronting-proxy/proxy/nginx-l7.conf}}
+```
+
+This initial Nginx implementation does not multiplex requests onto an upstream
+connection; each tunnel (and each shard) takes its own, which is the behavior
+the gateway wants.
+
+### Apache httpd
+
+`mod_proxy_http2` with an `h2://` URL means HTTP/2 over TLS (`h2c://` is
+cleartext, which the gateway does not offer).
+
+```apache
+{{#include ../../../contrib/examples/fronting-proxy/proxy/apache.conf}}
+```
+
+This example fronts one gateway. Apache has no balancer that pins a client
+address to a node, so for a pool of gateways (shard affinity) put HAProxy or
+Nginx in front instead.
+
+### HAProxy
+
+```cfg
+{{#include ../../../contrib/examples/fronting-proxy/proxy/haproxy-l7.cfg}}
+```
+
+### Envoy
+
+```yaml
+{{#include ../../../contrib/examples/fronting-proxy/proxy/envoy.yaml}}
+```
+
+### Caddy
+
+```caddyfile
+{{#include ../../../contrib/examples/fronting-proxy/proxy/Caddyfile}}
+```
+
+## Checking it
+
+```sh
+pqpn server --config /etc/pqpn/server.toml --check
+curl -sS --http2 -o /dev/null -w '%{http_version} %{http_code}\n' \
+     https://vpn.example.com/pqpn/v1/proxy/status     # prints "2 <status>": h2 reached the gateway
+pqpn connect work --check
+pqpn connect work --netns -- ip -4 addr show pqpn0
+```
+
+A tunnel that connects but stalls after a minute or two, or never moves data
+until it is closed, means the proxy is buffering or has an idle timeout: look at
+the first lines of each example. A `502` on the first request usually means the
+proxy spoke HTTP/1.1 to the gateway, or did not trust its certificate.
+
+## Limits
+
+- **Untested.** Only the Apache example's proxy directives were syntax-checked
+  (`httpd -t`, without `mod_ssl`, which was not installed). No example was run
+  against Nginx, HAProxy, Envoy or Caddy, and no tunnel was passed through any
+  of them. In particular, whether each L7 proxy streams a bidirectional
+  HTTP/2 `POST` without buffering is taken from its documentation.
+- The Nginx L7 path depends on the new `proxy_http_version 2`;
+  `proxy_request_buffering` behavior in h2 mode may differ across 1.29.x
+  releases.
+- Envoy and Caddy directive names are from their documentation only.
+- Behind an L7 proxy the gateway logs the proxy's address, not the client's.

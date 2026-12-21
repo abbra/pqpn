@@ -1,0 +1,20 @@
+# /etc/pqpn/server.toml: gateway behind a layer-4 (TCP passthrough) front end.
+# The proxy never sees plaintext, so client_ca and kuipa admission keep working.
+listen = "10.20.1.11:8444"      # reachable from the proxy only (firewall it)
+
+identity = "/etc/pqpn/identity.json"
+kem = "/etc/pqpn/kem.json"
+tls_cert = "/etc/pqpn/cert.pem"
+tls_key = "/etc/pqpn/key.pem"
+
+allow_peers_file = "/etc/pqpn/authorized_peers"
+
+# Real client address for the kuipa rate limiter. The proxy MUST send a PROXY
+# header on every connection and clients must not be able to reach `listen`
+# directly: a connection without the header is dropped, but a direct client
+# could otherwise put any address in it.
+proxy_protocol = true
+
+subnet = "10.100.0.0/24"
+push_routes = ["10.100.0.0/24"]
+tun_ifname = "pqpn-gw0"

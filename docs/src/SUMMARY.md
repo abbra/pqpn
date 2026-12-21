@@ -45,6 +45,7 @@
 - [Kubernetes workloads](scenarios/kubernetes.md)
 - [Edge devices and kiosks](scenarios/edge-devices.md)
 - [Compliance split (CNSA 2.0)](scenarios/compliance-split.md)
+- [Behind a fronting TLS proxy](scenarios/fronting-proxy.md)
 
 # Reference
 
