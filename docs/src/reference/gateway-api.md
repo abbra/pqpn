@@ -98,6 +98,8 @@ Available to both `observer` and `admin` roles:
 | `peers.list` | none | `{mode ("allow_any" \| "static" \| "dynamic"), peers, unverifiable_peers, peer_routes, peer_labels}` |
 | `router.status` | none | `{subnet, ipv6_subnet, active_leases, pushed_routes}` |
 | `browser_tokens.list` | none | `{enabled, count, digests}` (64-hex SHA-256 digests) |
+| `gateway.stats` | none | `{uptime_secs, active_sessions, active_tcp_streams, active_leases, pool_capacity, rx_bytes, tx_bytes, rx_packets, tx_packets, dropped_packets, handshakes_ok, handshakes_failed, rekeys}` |
+| `invites.list` | none | `{enabled, count, invites}`; each invite is `{hash, expiry_unix, expires_in_secs, label}` (`enabled` is `false` without `join_dir`) |
 
 ### Admin methods (mutating)
 
@@ -111,6 +113,8 @@ Require the `admin` role; calling them with an `observer` role returns
 | `peers.remove` | `peer_id` (64-hex) | Removes peer from the dynamic allowlist; returns `{removed, peer_id}` |
 | `browser_tokens.create` | none | Requires browser proxy enabled; generates a 32-byte random token and returns `{token, digest}` (raw token is shown only once) |
 | `browser_tokens.revoke` | `digest` (64-hex SHA-256) | Requires browser proxy enabled; revokes the token by digest and returns `{revoked, digest}` |
+| `invites.create` | `label` (optional, default `device`), `ttl_secs` (optional, `1`–`2592000`, default `3600`) | Requires `join_dir`; mints a one-time invite and returns `{token, hash, expiry_unix, label}` (raw token is shown only once) |
+| `invites.revoke` | `hash` (64-hex SHA-256, optional `sha256:` prefix) | Requires `join_dir`; returns `{revoked, hash}` |
 
 ## 3. Managing a gateway with `pqpn manage`
 
@@ -135,12 +139,16 @@ pqpn manage sessions list
 pqpn manage peers list
 pqpn manage --json router
 pqpn manage tokens list
+pqpn manage stats
+pqpn manage invites list
 
 # Live administration (admin only)
 pqpn manage sessions kick --peer-id <64-hex-char-peer-id>
 pqpn manage peers add <64-hex-char-peer-id>
 pqpn manage tokens create
 pqpn manage tokens revoke <64-hex-char-digest>
+pqpn manage invites create --name alice-phone --ttl 15
+pqpn manage invites revoke <64-hex-char-hash>
 
 # Raw RPC call
 pqpn manage raw gateway.info
