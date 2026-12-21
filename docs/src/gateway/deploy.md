@@ -59,10 +59,10 @@ Envoy, or a CDN edge on TCP port `443`:
   - Enable HTTP/2 upstream (`proxy_http_version 2`, Nginx 1.29.4+, or an h2 backend).
   - Disable request and response buffering (`proxy_request_buffering off; proxy_buffering off;`).
   - Set long idle read/send timeouts (for example, `3600s`).
-  - TLS-terminating proxies support allowlist admission only; `client_ca` and
-    kuipa need TCP passthrough. See
+  - TLS-terminating proxies support allowlist and `client_ca` admission; kuipa
+    needs TCP passthrough. See
     [Behind a fronting TLS proxy](../scenarios/fronting-proxy.md) for
-    Nginx, Apache, HAProxy, Envoy and Caddy configurations.
+    Nginx, HAProxy, Envoy and Caddy configurations.
 
 ## Protecting gateway keys with `kuipa`
 

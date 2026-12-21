@@ -23,9 +23,9 @@ These come from the gateway code, not from taste:
 | The gateway only offers ALPN `h2` and answers `POST /pqpn/v1/tunnel` as one endless, full-duplex HTTP/2 stream. | Speak **HTTP/2 to the gateway** (not HTTP/1.1), over TLS. **Never buffer** the request or response body, and set idle/read/write timeouts to hours. |
 | Extra `shards` connections join their primary's session in one gateway's memory. | With several gateways, pin a client address to one node (`hash $remote_addr consistent`, `balance source`, `RING_HASH`). |
 | A connection with no stream for 30 s is closed by the gateway. | Nothing: clients open a stream immediately. Do not add health checks that open and idle on the TLS port; use TCP checks. |
-| `client_ca` certificate admission is verified in the gateway's TLS handshake. | A TLS-terminating proxy cannot forward the client certificate. Use **L4 passthrough** for `client_ca`. |
+| `client_ca` admission verifies the client's ML-DSA certificate chain sent *inside* the tunnel handshake, not in the outer TLS. | Nothing: it works behind L4 and L7 alike. |
 | kuipa unlock and enrollment bind to the HTTPS/2 **connection** that carried them, and the `/pqpn/v1/tunnel` stream must arrive on that same connection. | Use **L4 passthrough**. L7 proxies pool upstream connections and give no such guarantee. |
-| The kuipa rate limiter keys on the socket peer address. | L4: `proxy_protocol_from = ["<proxy address>/32"]` and a PROXY header from the proxy. L7: not applicable, because kuipa is L4-only. |
+| The client address (logs, kuipa rate limiter) is the socket peer. | L4: `proxy_protocol_from = ["<proxy address>/32"]` and a PROXY header from the proxy. L7: `forwarded_from` (see below), or a Unix socket, and the proxy sets `X-Forwarded-For` to the peer address, overwriting any incoming value. |
 | Browser-extension traffic uses HTTP/2 `CONNECT` and RFC 8441 Extended `CONNECT` (`/pqpn/v1/ws`). | These are not ordinary requests; most proxies cannot forward them. Use **L4 passthrough** if browsers connect to this gateway. |
 
 Choose from that:
@@ -33,7 +33,8 @@ Choose from that:
 | Admission | Browser extension | Pick |
 |---|---|---|
 | `authorized_peers` allowlist only, L3 clients only | no | **L4 or L7**, whichever your edge already is |
-| `client_ca`, kuipa seals, kuipa enrollment | any | **L4 only** |
+| `client_ca` | no | **L4 or L7** |
+| kuipa seals, kuipa enrollment | any | **L4 only** |
 | anything | yes | **L4 only** |
 
 An allowlisted peer is authenticated by the ML-DSA handshake *inside* the
@@ -121,6 +122,17 @@ HTTP/2 Extended CONNECT.
 {{#include ../../../contrib/examples/fronting-proxy/proxy/nginx-l7.conf}}
 ```
 
+#### Client address behind L7
+
+Set `forwarded_from = ["<proxy address>/32"]` (or `--forwarded-from`) and the
+gateway takes the last `X-Forwarded-For` entry from connections of those
+sources as the client address, for logs (`client_ip` on "client authenticated")
+and the kuipa rate limiter. A Unix-socket listener always trusts the header.
+The proxy must **overwrite** the header (`proxy_set_header X-Forwarded-For
+$remote_addr;`, as the Nginx examples do), never append. The address is
+advisory: it is not an admission input, and `allow_cidrs` is a destination
+filter.
+
 #### Over a Unix socket
 
 Set `listen = "unix:/run/pqpn/gateway.sock"` and the gateway serves cleartext
@@ -128,7 +140,7 @@ HTTP/2 on that socket (mode `0660`, no TLS, no PROXY header) instead of a TCP
 port. Access control is the filesystem: put the socket in a directory owned by
 the proxy's group and closed to everyone else, and only the proxy can connect.
 That removes the forgeable loopback source address and the second TLS hop.
-Peers appear to the gateway as `127.0.0.1`, so use it with allowlist admission,
+Without `X-Forwarded-For` peers appear as `127.0.0.1`; use it with allowlist admission,
 as for any L7 proxy. This variant uses `grpc_pass`, so it works on nginx 1.13.10
 and later:
 
@@ -216,8 +228,8 @@ proxy spoke HTTP/1.1 to the gateway, or did not trust its certificate.
   real `pqpn server`, with an L3 handshake, a 20 MiB download and upload, and for
   L7 a check that only `/pqpn/v1/` is proxied and the outer TLS negotiates
   X25519MLKEM768. Apache fails (see above); the rest pass.
-- Admission behind an L7 proxy is allowlist only. Carrying a verified client
-  certificate to the gateway (for example in a header signed by the proxy and
-  accepted only from `proxy_protocol_from` sources) would restore `client_ca`,
-  but it widens what the proxy is trusted with and is not implemented.
-- Behind an L7 proxy the gateway logs the proxy's address, not the client's.
+- `client_ca` admission works behind L7 (confirmed with
+  `CLIENT_CA=1 fronting_proxy_e2e.sh`, which also checks that the same key
+  without a certificate is refused). kuipa seals and enrollment still need L4.
+- Behind an L7 proxy the gateway logs the proxy's address unless you set
+  `forwarded_from` (below).
