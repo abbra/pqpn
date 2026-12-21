@@ -10,10 +10,10 @@ for Rust dependencies):
 | Subpackage | Contents |
 |---|---|
 | `pqpn` | `/usr/bin/pqpn` client & CLI binary + shell completions |
-| `pqpn-server` | `pqpn-server.service`, `pqpn-server` wrapper, `sysusers`/`tmpfiles`, `server.toml.example`, `pqpn-selinux` dependency |
-| `pqpn-selinux` | Confined `pqpn_t` SELinux policy module |
-| `NetworkManager-pqpn` | `nm-pqpn-service` D-Bus plugin + `libnm` GTK3/GTK4 editor modules |
-| `pqpn-desktop` | Standalone GTK4/Qt6 desktop profile manager (`pqpn-editor`) |
+| `pqpn-server` | `pqpn-server.service`, `pqpn-server` wrapper, `sysusers`/`tmpfiles`, `server.toml.example`, and the confined `pqpn_t` SELinux policy module |
+| `NetworkManager-pqpn` | `nm-pqpn-service` D-Bus plugin, `libnm` plugin, and the `pqpn_nm` SELinux policy module |
+| `NetworkManager-pqpn-gnome` | GTK3/GTK4 `libnm` editor modules for GNOME Settings and `nm-connection-editor` |
+| `pqpn-editor` | Standalone GTK4/Qt6 desktop profile manager (`pqpn-editor`) |
 
 ### Building an SRPM locally
 
@@ -27,7 +27,8 @@ This creates the source tarball from `HEAD`, generates `pqpn.spec` from
 
 ## SELinux policy (`pqpn_t`)
 
-`pqpn-selinux` defines a confined domain `pqpn_t` in
+The `pqpn-server` package installs a policy module that defines a confined
+domain `pqpn_t` in
 `contrib/selinux/pqpn.te`:
 
 - **Transition under `NoNewPrivileges=yes`:** uses
