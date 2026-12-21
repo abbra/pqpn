@@ -73,7 +73,7 @@ pqpn init client --server vpn.example.com:8444 --server-peer-id <GATEWAY_PEER_ID
 pqpn authorize <CLIENT_PEER_ID> --name laptop
 ```
 
-## 5. Connect
+## 4. Connect
 
 ### Proxy mode (SOCKS5 + HTTP `CONNECT`)
 
@@ -93,6 +93,25 @@ curl --socks5-hostname 127.0.0.1:1080 https://ifconfig.me
 pqpn connect --netns -- ip -4 addr show pqpn0
 pqpn connect --netns -- ssh 10.100.0.7
 ```
+
+### Host-wide L3 mode (Linux, root)
+
+```sh
+sudo pqpn connect --tun                # whole host through the tunnel
+sudo pqpn connect --tun --exit-node    # route all IPv4 traffic, bypass for the gateway
+```
+
+### Other clients
+
+- Android: open the `pqpn://join` link or scan its QR code in the
+  [Android app](client/android.md).
+- Browser only: [browser extension](client/browser.md) with a
+  `pqpn browser-token`.
+- Linux desktop: `pqpn join '<pqpn://...>' --nm`, see
+  [NetworkManager](client/networkmanager.md).
+
+Run `pqpn doctor` to check crypto, config and connectivity, and `pqpn status`
+to see active local tunnels.
 
 ## Troubleshooting
 
