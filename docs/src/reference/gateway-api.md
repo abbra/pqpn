@@ -93,7 +93,7 @@ Available to both `observer` and `admin` roles:
 
 | Method | Params | `result` fields |
 | --- | --- | --- |
-| `gateway.info` | none | `peer_id`, `role` (`"observer"` or `"admin"`), `version`, `uptime_secs`, `mtu`, `subnet`, `ipv6_subnet` (string or `null`), `pushed_routes` (string array), `dns_servers` (string array), `dead_peer_timeout_secs`, `proxy_protocol`, `browser_proxy_enabled`, `kuipa_relay_enabled`, `join_enabled`, `active_sessions` |
+| `gateway.info` | none | `peer_id`, `role` (`"observer"` or `"admin"`), `version`, `uptime_secs`, `mtu`, `subnet`, `ipv6_subnet` (string or `null`), `pushed_routes` (string array), `dns_servers` (string array), `dead_peer_timeout_secs`, `proxy_protocol`, `proxy_protocol_from` (string array), `browser_proxy_enabled`, `kuipa_relay_enabled`, `join_enabled`, `active_sessions` |
 | `sessions.list` | none | Array of `{session_id, peer_id, label (optional), assigned_ipv4, assigned_ipv6, epoch, connected_secs}` |
 | `peers.list` | none | `{mode ("allow_any" \| "static" \| "dynamic"), peers, unverifiable_peers, peer_routes, peer_labels}` |
 | `router.status` | none | `{subnet, ipv6_subnet, active_leases, pushed_routes}` |
