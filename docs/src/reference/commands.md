@@ -144,4 +144,8 @@ pqpn manage [OPTIONS] <SUBCOMMAND>
 | `tokens list` | observer | List registered browser-proxy token SHA-256 digests (`browser-tokens` alias). |
 | `tokens create` | admin | Mint a new browser-proxy bearer token on the running gateway. |
 | `tokens revoke <DIGEST>` | admin | Revoke a browser-proxy token by SHA-256 digest (optional `sha256:` prefix). |
+| `stats` | observer | Show live traffic, handshake, rekey and address-pool counters. |
+| `invites list` | observer | List pending one-time device invites (needs `join_dir`). |
+| `invites create [--name LABEL] [--ttl MIN]` | admin | Mint a one-time invite on the running gateway (TTL 1–43200 minutes, default 60). |
+| `invites revoke <HASH>` | admin | Revoke a pending invite by SHA-256 hash (optional `sha256:` prefix). |
 | `raw <METHOD> [KEY=VALUE]...` | varies | Send a raw `pqpn-mgmt/v1` RPC call and print pretty JSON. |
