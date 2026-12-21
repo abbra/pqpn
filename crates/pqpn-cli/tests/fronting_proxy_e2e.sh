@@ -126,10 +126,10 @@ prepare() {
         { echo 'events {}'; sed -e "s/listen 443;/listen $PPORT;/" "$EX/proxy/nginx-l4.conf" | sed -f "$T/common.sed"; } >"$T/px/conf" ;;
     nginx-l7)
         MODE=l7 IMAGE=$NGINX_IMAGE RUN="nginx -c /px/conf -g 'daemon off;'"
-        { echo 'events {} http {'; sed -e "s/listen 443 ssl;/listen $PPORT ssl;/" "$EX/proxy/nginx-l7.conf" | sed -f "$T/common.sed"; echo '}'; } >"$T/px/conf" ;;
+        { echo 'events {} http {'; sed -e 's/\$remote_addr;/203.0.113.7;/' -e "s/listen 443 ssl;/listen $PPORT ssl;/" "$EX/proxy/nginx-l7.conf" | sed -f "$T/common.sed"; echo '}'; } >"$T/px/conf" ;;
     nginx-l7-unix)
         MODE=l7 IMAGE=$NGINX_IMAGE RUN="nginx -c /px/conf -g 'daemon off;'"
-        { echo 'events {} http {'; sed -e "s/listen 443 ssl;/listen $PPORT ssl;/" -e "s#/run/pqpn/gateway.sock#/px/gw.sock#" "$EX/proxy/nginx-l7-unix.conf" | sed -f "$T/common.sed"; echo '}'; } >"$T/px/conf" ;;
+        { echo 'events {} http {'; sed -e 's/\$remote_addr;/203.0.113.7;/' -e "s/listen 443 ssl;/listen $PPORT ssl;/" -e "s#/run/pqpn/gateway.sock#/px/gw.sock#" "$EX/proxy/nginx-l7-unix.conf" | sed -f "$T/common.sed"; echo '}'; } >"$T/px/conf" ;;
     haproxy-l4)
         MODE=l4 IMAGE=$HAPROXY_IMAGE RUN="haproxy -f /px/conf"
         sed -e "s/bind :443/bind :$PPORT/" "$EX/proxy/haproxy-l4.cfg" | sed -f "$T/common.sed" >"$T/px/conf" ;;
@@ -161,7 +161,8 @@ run_one() {
     cp "$T/server.toml.base" "$XDG_CONFIG_HOME/pqpn/server.toml"
     case $P in *-unix) sed -i "s#^listen = .*#listen = \"unix:$T/px/gw.sock\"#" "$XDG_CONFIG_HOME/pqpn/server.toml" ;; esac
     [ "$MODE" = l4 ] && printf 'proxy_protocol_from = ["127.0.0.1/32"]\n' >>"$XDG_CONFIG_HOME/pqpn/server.toml"
-    $BIN server -q >"$T/gw.log" 2>&1 &
+    [ "$P" = nginx-l7 ] && printf 'forwarded_from = ["127.0.0.1/32"]\n' >>"$XDG_CONFIG_HOME/pqpn/server.toml"
+    RUST_LOG=info $BIN server -q >"$T/gw.log" 2>&1 &
     GW=$!
     case $P in *-unix)
         for _ in $(seq 1 50); do [ -S "$T/px/gw.sock" ] && break; sleep 0.2; done
@@ -215,6 +216,11 @@ run_one() {
         if timeout 20 $BIN connect nocert -q -- true >"$T/neg.log" 2>&1; then fail "connected without a client certificate"; fi
         rm "$XDG_CONFIG_HOME/pqpn/nocert.toml"
     fi
+
+    case $P in nginx-l7|nginx-l7-unix)
+        echo "== $P: gateway logs the client address from X-Forwarded-For"
+        grep "client authenticated" "$T/gw.log" | grep -q "client_ip=203.0.113.7" || fail "client_ip not taken from X-Forwarded-For" ;;
+    esac
 
     if [ "$MODE" = l4 ]; then
         echo "== $P: source outside proxy_protocol_from is not trusted"
