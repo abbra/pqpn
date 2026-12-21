@@ -56,6 +56,8 @@ Install `NetworkManager-pqpn` (or build `nm-plugin/` with CMake/Ninja) to
 enable **PQPN** directly in **GNOME Settings → Network → VPN → "+"** and
 `nm-connection-editor`, including `.toml` profile import/export.
 
+![PQPN VPN editor from the NetworkManager plugin](images/nm-plugin-editor.png)
+
 ## 4. Standalone GTK4 / Qt6 editor (`desktop/pqpn-editor`)
 
 Available in the `pqpn-editor` package or directly from the repository (`./desktop/pqpn-editor`).
@@ -82,6 +84,13 @@ one-time invites.
 |---|---|
 | ![Overview & Stats](images/admin-overview.png) | ![Sessions](images/admin-sessions.png) |
 | ![Peers & Routes](images/admin-peers.png) | ![Invites](images/admin-invites.png) |
+
+On KDE Plasma (or with `--qt`) the same editor runs as a Qt6 application, with
+the same profile list, invite joining, NetworkManager sync and Gateway Admin.
+
+| | | |
+|---|---|---|
+| ![Qt6 Connection tab](images/qt-connection.png) | ![Qt6 NetworkManager tab](images/qt-networkmanager.png) | ![Qt6 Gateway Admin sessions](images/qt-admin-sessions.png) |
 
 ## Supported `vpn.data` keys
 
