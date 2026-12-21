@@ -96,7 +96,7 @@ class PqpnQtWindow(QMainWindow):
         gw_form.addRow("CA Certificate:", ca_row)
         conn_layout.addWidget(gw_box)
 
-        id_box = QGroupBox("Client Identity & Post-Quantum Crypto")
+        id_box = QGroupBox("Client Identity && Post-Quantum Crypto")
         id_form = QFormLayout(id_box)
         self._suite = QComboBox()
         self._suite.addItem("768 — ML-KEM-768 / ML-DSA-65 / AES-256-GCM", "768")
@@ -159,7 +159,7 @@ class PqpnQtWindow(QMainWindow):
         route_form.addRow("", self._exit_node)
         route_form.addRow("TUN Interface Name:", self._ifname)
         route_form.addRow("Local Proxy Listen:", self._proxy)
-        tabs.addTab(route_tab, "Routing & Mode")
+        tabs.addTab(route_tab, "Routing && Mode")
 
         # Tab 3: FreeIPA & kuipa
         kuipa_tab = QWidget()
@@ -205,7 +205,7 @@ class PqpnQtWindow(QMainWindow):
         )
         kuipa_layout.addWidget(enroll_box)
         kuipa_layout.addStretch(1)
-        tabs.addTab(kuipa_tab, "FreeIPA & kuipa")
+        tabs.addTab(kuipa_tab, "FreeIPA && kuipa")
 
         # Tab 3: NetworkManager
         nm_tab = QWidget()
