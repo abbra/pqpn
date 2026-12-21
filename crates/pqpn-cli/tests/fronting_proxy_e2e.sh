@@ -15,7 +15,7 @@
 #   * with IDLE_SECS=N, the tunnel idles N seconds and must still carry data
 #     (catches proxy idle timeouts; default 0 skips it).
 #
-# Usage: fronting_proxy_e2e.sh [nginx-l4 nginx-l7 haproxy-l4 haproxy-l7 envoy-l4 envoy caddy]
+# Usage: fronting_proxy_e2e.sh [nginx-l4 nginx-l7 nginx-l7-unix haproxy-l4 haproxy-l7 envoy-l4 envoy caddy]
 # Needs podman, openssl, curl, python3 and network access to pull images.
 set -eu
 BIN=${BIN:-target/release/pqpn}
@@ -110,6 +110,9 @@ prepare() {
     nginx-l7)
         MODE=l7 IMAGE=$NGINX_IMAGE RUN="nginx -c /px/conf -g 'daemon off;'"
         { echo 'events {} http {'; sed -e "s/listen 443 ssl;/listen $PPORT ssl;/" "$EX/proxy/nginx-l7.conf" | sed -f "$T/common.sed"; echo '}'; } >"$T/px/conf" ;;
+    nginx-l7-unix)
+        MODE=l7 IMAGE=$NGINX_IMAGE RUN="nginx -c /px/conf -g 'daemon off;'"
+        { echo 'events {} http {'; sed -e "s/listen 443 ssl;/listen $PPORT ssl;/" -e "s#/run/pqpn/gateway.sock#/px/gw.sock#" "$EX/proxy/nginx-l7-unix.conf" | sed -f "$T/common.sed"; echo '}'; } >"$T/px/conf" ;;
     haproxy-l4)
         MODE=l4 IMAGE=$HAPROXY_IMAGE RUN="haproxy -f /px/conf"
         sed -e "s/bind :443/bind :$PPORT/" "$EX/proxy/haproxy-l4.cfg" | sed -f "$T/common.sed" >"$T/px/conf" ;;
@@ -139,9 +142,15 @@ run_one() {
     prepare "$P"
     # Gateway for this mode: L4 needs the PROXY header option, L7 must not have it.
     cp "$T/server.toml.base" "$XDG_CONFIG_HOME/pqpn/server.toml"
+    case $P in *-unix) sed -i "s#^listen = .*#listen = \"unix:$T/px/gw.sock\"#" "$XDG_CONFIG_HOME/pqpn/server.toml" ;; esac
     [ "$MODE" = l4 ] && printf 'proxy_protocol_from = ["127.0.0.1/32"]\n' >>"$XDG_CONFIG_HOME/pqpn/server.toml"
     $BIN server -q >"$T/gw.log" 2>&1 &
     GW=$!
+    case $P in *-unix)
+        for _ in $(seq 1 50); do [ -S "$T/px/gw.sock" ] && break; sleep 0.2; done
+        # Production gives the proxy's group access; the container's nginx user is neither owner nor group here.
+        chmod 666 "$T/px/gw.sock" ;;
+    esac
     # The L7 client verifies the proxy's certificate; L4 sees the gateway's own.
     cp "$XDG_CONFIG_HOME/pqpn/work.toml" "$T/work.toml.orig"
     if [ "$MODE" = l7 ]; then echo "ca_cert = \"$T/px/outer.pem\"" >>"$XDG_CONFIG_HOME/pqpn/work.toml"; fi
@@ -200,5 +209,5 @@ run_one() {
 }
 
 common_sed >"$T/common.sed"
-[ $# -gt 0 ] || set -- nginx-l4 nginx-l7 haproxy-l4 haproxy-l7 envoy-l4 envoy caddy
+[ $# -gt 0 ] || set -- nginx-l4 nginx-l7 nginx-l7-unix haproxy-l4 haproxy-l7 envoy-l4 envoy caddy
 for p in "$@"; do run_one "$p"; done
