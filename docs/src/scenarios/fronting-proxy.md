@@ -129,7 +129,7 @@ gateway takes the last `X-Forwarded-For` entry from connections of those
 sources as the client address, for logs (`client_ip` on "client authenticated")
 and the kuipa rate limiter. A Unix-socket listener always trusts the header.
 The proxy must **overwrite** the header (`proxy_set_header X-Forwarded-For
-$remote_addr;`, as the Nginx examples do), never append. The address is
+$remote_addr;`; every L7 example sets it), never append. The address is
 advisory: it is not an admission input, and `allow_cidrs` is a destination
 filter.
 
