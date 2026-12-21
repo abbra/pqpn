@@ -40,12 +40,13 @@ Client identities can be stored as:
 
 ## Authorization models
 
-`pqpn-server` supports four complementary authorization paths without
+`pqpn-server` supports five complementary authorization paths without
 requiring gateway restarts:
 
 | Method | Best for | Gateway restart needed? |
 |---|---|---|
 | `authorized_peers` file (`SIGHUP` + 2 s `mtime` watch) | Small/static fleets | No |
+| One-time `pqpn invite` / `pqpn join` link | Phones, laptops, routers joined by hand | No |
 | FreeIPA / CA-signed ML-DSA X.509 client certificates | Enrolled IPA hosts & users | No |
 | `kuipa` dynamic seal / realm / device admission | Roaming users with sealed keys | No |
 | `kuipa` enrollment-string bootstrap admission | Unenrolled hosts with no IPA line of sight | No |
@@ -57,5 +58,12 @@ requiring gateway restarts:
 - **Rootless L3 (`--netns`, Linux):** creates a private user + network
   namespace with a `pqpn0` TUN interface and routes, requiring no root or
   `CAP_NET_ADMIN` — any program (TCP, UDP, ICMP) works unmodified.
+- **Host-wide L3 (`--tun`, Linux, root):** a `pqpn0` TUN interface on the host
+  for system routing, `--exit-node`, `--on-demand`, or a subnet router for a
+  LAN.
 - **NetworkManager (`nm-pqpn-service`):** host-wide `pqpn0` TUN interface,
   system routing, DNS, and desktop GUI controls.
+- **Android app and browser extension:** a `VpnService` tunnel on Android
+  ([app](client/android.md)), and an HTTPS/2 `CONNECT` proxy plus `pqpn/v1`
+  WebSocket client inside Chrome and Firefox
+  ([extension](client/browser.md)).
