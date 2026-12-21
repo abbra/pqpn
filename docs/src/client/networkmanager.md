@@ -64,6 +64,25 @@ Auto-selects **Qt6 (PyQt6)** on KDE Plasma and **GTK4 / Libadwaita** on GNOME
 invite joining (registered via `x-scheme-handler/pqpn`), `--exit-node` toggle,
 `pqpn authorize` commands, `--check` validation, and `NetworkManager` sync.
 
+The GTK4 editor: profile list on the left, the selected profile on the right.
+
+![GTK4 editor, Configuration tab](images/editor-gtk-config.png)
+
+**Join…** redeems a single-use `pqpn://` invite and can register the result in
+NetworkManager.
+
+![Join dialog](images/join-dialog.png)
+
+The **Gateway Admin** tab talks to a gateway over `@pqpn-mgmt` using the
+selected profile, which must be listed in `admin_peers` (or `observer_peers`
+for read-only access). It shows live stats, sessions, the peer allowlist and
+one-time invites.
+
+| | |
+|---|---|
+| ![Overview & Stats](images/admin-overview.png) | ![Sessions](images/admin-sessions.png) |
+| ![Peers & Routes](images/admin-peers.png) | ![Invites](images/admin-invites.png) |
+
 ## Supported `vpn.data` keys
 
 | Key | Description |
