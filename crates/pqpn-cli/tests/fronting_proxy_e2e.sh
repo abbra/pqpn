@@ -132,7 +132,7 @@ run_one() {
     prepare "$P"
     # Gateway for this mode: L4 needs the PROXY header option, L7 must not have it.
     cp "$T/server.toml.base" "$XDG_CONFIG_HOME/pqpn/server.toml"
-    [ "$MODE" = l4 ] && printf 'proxy_protocol = true\n' >>"$XDG_CONFIG_HOME/pqpn/server.toml"
+    [ "$MODE" = l4 ] && printf 'proxy_protocol_from = ["127.0.0.1/32"]\n' >>"$XDG_CONFIG_HOME/pqpn/server.toml"
     $BIN server -q >"$T/gw.log" 2>&1 &
     GW=$!
     # The L7 client verifies the proxy's certificate; L4 sees the gateway's own.
