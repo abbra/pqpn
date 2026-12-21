@@ -118,7 +118,8 @@ struct ServerArgs {
     /// Validate the configuration, print the effective settings and exit.
     #[arg(long)]
     check: bool,
-    /// Address to listen on [default: 127.0.0.1:8444].
+    /// Address to listen on [default: 127.0.0.1:8444], or `unix:/path` for
+    /// plain HTTP/2 on a Unix socket behind a local TLS-terminating proxy.
     #[arg(long)]
     listen: Option<String>,
     /// Path to server ML-DSA `identity.json`.
@@ -1667,9 +1668,13 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         gateway.peer_id(),
         args.subnet
     );
-    gateway
-        .serve_https(&args.listen, &cert_pem, &key_pem)
-        .await?;
+    if let Some(path) = args.listen.strip_prefix("unix:") {
+        gateway.serve_unix(path).await?;
+    } else {
+        gateway
+            .serve_https(&args.listen, &cert_pem, &key_pem)
+            .await?;
+    }
     Ok(())
 }
 

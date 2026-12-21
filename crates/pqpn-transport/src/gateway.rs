@@ -939,19 +939,10 @@ impl Gateway {
         self.serve_listener(listener, acceptor).await
     }
 
-    /// Serve connections from an already-bound [`TcpListener`] and [`TlsAcceptor`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Io`] if accepting fails.
-    pub async fn serve_listener(
-        self: Arc<Self>,
-        listener: TcpListener,
-        acceptor: TlsAcceptor,
-    ) -> Result<()> {
-        let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-        let housekeeper = Arc::clone(&self);
-        let _housekeeping = AbortOnDrop(tokio::spawn(async move {
+    /// Periodic lease refresh and CRL reload; stops when the guard drops.
+    fn spawn_housekeeping(self: &Arc<Self>) -> AbortOnDrop {
+        let housekeeper = Arc::clone(self);
+        AbortOnDrop(tokio::spawn(async move {
             let mut tick = tokio::time::interval(crate::router::LEASE_REFRESH);
             loop {
                 tick.tick().await;
@@ -966,7 +957,62 @@ impl Gateway {
                     }
                 }
             }
-        }));
+        }))
+    }
+
+    /// Serve plain HTTP/2 (h2c) on a Unix socket at `path` for a local
+    /// TLS-terminating reverse proxy. Filesystem permissions are the only
+    /// access control: the socket is created `0660`, so restrict the parent
+    /// directory to the proxy's group. Peers are treated as `127.0.0.1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if binding or accepting fails.
+    pub async fn serve_unix(self: Arc<Self>, path: &str) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        // A stale socket from a previous run would make bind fail.
+        if std::fs::symlink_metadata(path)
+            .is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_socket(&m.file_type()))
+        {
+            std::fs::remove_file(path)?;
+        }
+        let listener = tokio::net::UnixListener::bind(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+        tracing::info!(
+            %path,
+            gateway_peer_id = %self.identity.peer_id(),
+            "PQPN HTTP/2 gateway listening on Unix socket (no TLS)"
+        );
+        let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let _housekeeping = self.spawn_housekeeping();
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
+                tracing::warn!("connection limit reached; dropping connection");
+                continue;
+            };
+            let gw = Arc::clone(&self);
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(err) = gw.serve_h2_io(stream).await {
+                    tracing::debug!(error = %err, "h2 connection closed");
+                }
+            });
+        }
+    }
+
+    /// Serve connections from an already-bound [`TcpListener`] and [`TlsAcceptor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if accepting fails.
+    pub async fn serve_listener(
+        self: Arc<Self>,
+        listener: TcpListener,
+        acceptor: TlsAcceptor,
+    ) -> Result<()> {
+        let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let _housekeeping = self.spawn_housekeeping();
         loop {
             let (mut tcp, mut remote) = listener.accept().await?;
             let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
