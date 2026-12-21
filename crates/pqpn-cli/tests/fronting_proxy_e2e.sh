@@ -115,7 +115,11 @@ common_sed() {
         "s#10\\.20\\.1\\.1[12]:8444#127.0.0.1:$GWPORT#g" \
         "s#address: 10\\.20\\.1\\.1[12], port_value: 8444#address: 127.0.0.1, port_value: $GWPORT#g" \
         "s#127\\.0\\.0\\.1:8444#127.0.0.1:$GWPORT#g" \
-        "s#vpn\\.example\\.com:8444#vpn.example.com:$GWPORT#g"
+        "s#vpn\\.example\\.com:8444#vpn.example.com:$GWPORT#g" \
+        's#\$remote_addr;#203.0.113.7;#' \
+        's#%\[src\]#203.0.113.7#' \
+        's#%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%#203.0.113.7#' \
+        's#{remote_host}#203.0.113.7#'
 }
 
 # prepare <proxy>: write $T/px/conf; set MODE (l4|l7), IMAGE, RUN (container argv).
@@ -126,10 +130,10 @@ prepare() {
         { echo 'events {}'; sed -e "s/listen 443;/listen $PPORT;/" "$EX/proxy/nginx-l4.conf" | sed -f "$T/common.sed"; } >"$T/px/conf" ;;
     nginx-l7)
         MODE=l7 IMAGE=$NGINX_IMAGE RUN="nginx -c /px/conf -g 'daemon off;'"
-        { echo 'events {} http {'; sed -e 's/\$remote_addr;/203.0.113.7;/' -e "s/listen 443 ssl;/listen $PPORT ssl;/" "$EX/proxy/nginx-l7.conf" | sed -f "$T/common.sed"; echo '}'; } >"$T/px/conf" ;;
+        { echo 'events {} http {'; sed -e "s/listen 443 ssl;/listen $PPORT ssl;/" "$EX/proxy/nginx-l7.conf" | sed -f "$T/common.sed"; echo '}'; } >"$T/px/conf" ;;
     nginx-l7-unix)
         MODE=l7 IMAGE=$NGINX_IMAGE RUN="nginx -c /px/conf -g 'daemon off;'"
-        { echo 'events {} http {'; sed -e 's/\$remote_addr;/203.0.113.7;/' -e "s/listen 443 ssl;/listen $PPORT ssl;/" -e "s#/run/pqpn/gateway.sock#/px/gw.sock#" "$EX/proxy/nginx-l7-unix.conf" | sed -f "$T/common.sed"; echo '}'; } >"$T/px/conf" ;;
+        { echo 'events {} http {'; sed -e "s/listen 443 ssl;/listen $PPORT ssl;/" -e "s#/run/pqpn/gateway.sock#/px/gw.sock#" "$EX/proxy/nginx-l7-unix.conf" | sed -f "$T/common.sed"; echo '}'; } >"$T/px/conf" ;;
     haproxy-l4)
         MODE=l4 IMAGE=$HAPROXY_IMAGE RUN="haproxy -f /px/conf"
         sed -e "s/bind :443/bind :$PPORT/" "$EX/proxy/haproxy-l4.cfg" | sed -f "$T/common.sed" >"$T/px/conf" ;;
@@ -161,7 +165,7 @@ run_one() {
     cp "$T/server.toml.base" "$XDG_CONFIG_HOME/pqpn/server.toml"
     case $P in *-unix) sed -i "s#^listen = .*#listen = \"unix:$T/px/gw.sock\"#" "$XDG_CONFIG_HOME/pqpn/server.toml" ;; esac
     [ "$MODE" = l4 ] && printf 'proxy_protocol_from = ["127.0.0.1/32"]\n' >>"$XDG_CONFIG_HOME/pqpn/server.toml"
-    [ "$P" = nginx-l7 ] && printf 'forwarded_from = ["127.0.0.1/32"]\n' >>"$XDG_CONFIG_HOME/pqpn/server.toml"
+    [ "$MODE" = l7 ] && [ "$P" != nginx-l7-unix ] && printf 'forwarded_from = ["127.0.0.1/32"]\n' >>"$XDG_CONFIG_HOME/pqpn/server.toml"
     RUST_LOG=info $BIN server -q >"$T/gw.log" 2>&1 &
     GW=$!
     case $P in *-unix)
@@ -217,10 +221,10 @@ run_one() {
         rm "$XDG_CONFIG_HOME/pqpn/nocert.toml"
     fi
 
-    case $P in nginx-l7|nginx-l7-unix)
+    if [ "$MODE" = l7 ]; then
         echo "== $P: gateway logs the client address from X-Forwarded-For"
-        grep "client authenticated" "$T/gw.log" | grep -q "client_ip=203.0.113.7" || fail "client_ip not taken from X-Forwarded-For" ;;
-    esac
+        grep "client authenticated" "$T/gw.log" | grep -q "client_ip=203.0.113.7" || fail "client_ip not taken from X-Forwarded-For"
+    fi
 
     if [ "$MODE" = l4 ]; then
         echo "== $P: source outside proxy_protocol_from is not trusted"
