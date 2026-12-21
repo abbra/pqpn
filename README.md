@@ -34,6 +34,17 @@ RustCrypto or BoringSSL/`ring` dependencies.
 - **Rootless full-device L3 on Linux** (`pqpn connect --netns -- <cmd>`): like
   rootless Podman, the command runs in a private user+network namespace with a
   TUN interface and routes into the tunnel. No proxy awareness, no root.
+  `pqpn connect --tun` gives host-wide routing (needs root / `CAP_NET_ADMIN`),
+  also usable as a subnet router for a whole LAN, with `--on-demand` opening
+  the tunnel on the first packet.
+- **Cipher suites**: suite `768` (ML-KEM-768, ML-DSA-65, SHA-256) by default,
+  suite `1024` (ML-KEM-1024, ML-DSA-87, SHA-384) for CNSA 2.0; both with
+  AES-256-GCM, one suite per gateway.
+- **Gateway resilience & deployment**: shared virtual-IP pool via lease files,
+  dead-peer timeout, client `fallback_servers`, PROXY protocol for layer-4 load
+  balancers, operation behind an Nginx/Apache/HAProxy/Envoy/Caddy fronting TLS
+  proxy, and hardened Fedora/RHEL packaging (dedicated `pqpn` user, strict
+  `systemd` sandbox, confined `pqpn_t` SELinux policy).
 - **Linux desktop NetworkManager integration** (`pqpn nm install`, `pqpn nm add`):
   native `NetworkManager` VPN plugin (`nm-pqpn-service`) exposing full OS-level
   L3 routing, DNS, and desktop VPN toggles (see [NetworkManager and desktop GUI](docs/src/client/networkmanager.md)).
@@ -42,6 +53,9 @@ RustCrypto or BoringSSL/`ring` dependencies.
   unlock and dynamic seal/realm/device admission, live `SIGHUP`/`mtime` peer
   reloads, and zero-line-of-sight unenrolled host bootstrapping using `kuipa`
   enrollment strings (see [FreeIPA and kuipa integration](docs/src/kuipa/overview.md)).
+- **One-time invites** (`pqpn invite` / `pqpn join`): a gateway mints a
+  `pqpn://join` link or QR code; the device generates its own key and is
+  authorized without hand-copying peer IDs.
 - **Android app** (`android/`): join with a one-time invite link or QR code,
   several saved gateways, per-app split tunnel, Quick Settings tile (see
   [Android app](docs/src/client/android.md)).
@@ -67,9 +81,12 @@ RustCrypto or BoringSSL/`ring` dependencies.
 - **Formal verification** (`contrib/tamarin/`): Tamarin symbolic models
   verifying all 28 lemmas across `handshake.spthy`, `rekey.spthy`, and
   `replay.spthy` (`contrib/tamarin/prove.sh`).
-- **Cross-platform & mobile ready**: Pure I/O-free protocol core (`pqpn-proto`)
-  and `PacketDevice` abstraction for Linux TUN FDs, Android `VpnService`,
-  iOS `NEPacketTunnelProvider`, Windows Wintun, and macOS `utun`.
+- **Cross-platform core**: Pure I/O-free protocol core (`pqpn-proto`) and
+  `PacketDevice` abstraction used by the Linux TUN dataplane and the Android
+  `VpnService` app. iOS `NEPacketTunnelProvider`, Windows Wintun, and macOS
+  `utun` integrations are designed but **not built yet**; use the SOCKS5 /
+  `CONNECT` proxy or the browser extension there (see
+  [Cross-platform and mobile](docs/src/reference/cross-platform.md)).
 
 ## Quick Start
 
