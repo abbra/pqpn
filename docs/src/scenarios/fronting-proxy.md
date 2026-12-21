@@ -25,7 +25,7 @@ These come from the gateway code, not from taste:
 | A connection with no stream for 30 s is closed by the gateway. | Nothing: clients open a stream immediately. Do not add health checks that open and idle on the TLS port; use TCP checks. |
 | `client_ca` certificate admission is verified in the gateway's TLS handshake. | A TLS-terminating proxy cannot forward the client certificate. Use **L4 passthrough** for `client_ca`. |
 | kuipa unlock and enrollment bind to the HTTPS/2 **connection** that carried them, and the `/pqpn/v1/tunnel` stream must arrive on that same connection. | Use **L4 passthrough**. L7 proxies pool upstream connections and give no such guarantee. |
-| The kuipa rate limiter keys on the socket peer address. | L4: `proxy_protocol = true` and a PROXY header from the proxy. L7: not applicable, because kuipa is L4-only. |
+| The kuipa rate limiter keys on the socket peer address. | L4: `proxy_protocol_from = ["<proxy address>/32"]` and a PROXY header from the proxy. L7: not applicable, because kuipa is L4-only. |
 | Browser-extension traffic uses HTTP/2 `CONNECT` and RFC 8441 Extended `CONNECT` (`/pqpn/v1/ws`). | These are not ordinary requests; most proxies cannot forward them. Use **L4 passthrough** if browsers connect to this gateway. |
 
 Choose from that:

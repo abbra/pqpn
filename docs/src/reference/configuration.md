@@ -45,6 +45,7 @@ mtu = 9000
 deny_cidrs = []
 allow_cidrs = []
 proxy_protocol = false   # expect a PROXY v1/v2 header before TLS (behind a balancer only)
+proxy_protocol_from = []   # CIDRs allowed to send it (implies proxy_protocol); others are served as direct clients
 # shared_pool_dir = "/srv/pqpn-pool"   # set on gateways sharing one `subnet`: virtual-IP leases live here
 dead_peer_timeout_secs = 90   # drop a tunnel silent for this long (3-86400)
 

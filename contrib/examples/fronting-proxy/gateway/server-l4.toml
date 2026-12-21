@@ -9,11 +9,10 @@ tls_key = "/etc/pqpn/key.pem"
 
 allow_peers_file = "/etc/pqpn/authorized_peers"
 
-# Real client address for the kuipa rate limiter. The proxy MUST send a PROXY
-# header on every connection and clients must not be able to reach `listen`
-# directly: a connection without the header is dropped, but a direct client
-# could otherwise put any address in it.
-proxy_protocol = true
+# Real client address for the kuipa rate limiter. Only the proxy (the CIDR
+# below) is read for a PROXY header, so a direct client cannot spoof one; the
+# proxy MUST send it on every connection.
+proxy_protocol_from = ["10.20.1.1/32"]
 
 subnet = "10.100.0.0/24"
 push_routes = ["10.100.0.0/24"]
