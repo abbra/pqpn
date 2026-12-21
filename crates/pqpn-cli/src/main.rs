@@ -151,6 +151,10 @@ struct ServerArgs {
     /// `--proxy-protocol`). Other sources are served as direct clients.
     #[arg(long = "proxy-protocol-from")]
     proxy_protocol_from: Vec<IpNet>,
+    /// Trust `X-Forwarded-For` from this CIDR (repeatable) as the client
+    /// address, for a TLS-terminating proxy. Unix sockets always trust it.
+    #[arg(long = "forwarded-from")]
+    forwarded_from: Vec<IpNet>,
     /// Drop a peer that sends nothing for this many seconds (3-86400) [default: 90].
     #[arg(long)]
     dead_peer_timeout_secs: Option<u64>,
@@ -433,6 +437,7 @@ struct ServerSettings {
     allow_any: bool,
     proxy_protocol: bool,
     proxy_protocol_from: Vec<IpNet>,
+    forwarded_from: Vec<IpNet>,
     dead_peer_timeout: std::time::Duration,
     shared_pool_dir: Option<PathBuf>,
     subnet: IpNet,
@@ -811,6 +816,7 @@ struct Runtime {
     shared_pool_dir: Option<PathBuf>,
     proxy_protocol: bool,
     proxy_protocol_from: Vec<IpNet>,
+    forwarded_from: Vec<IpNet>,
     tun_ifname: Option<String>,
 }
 
@@ -846,6 +852,18 @@ fn resolve_runtime(
     }
     let proxy_protocol_from =
         config::merge_lists(&file.proxy_protocol_from, &args.proxy_protocol_from);
+    let forwarded_from = config::merge_lists(&file.forwarded_from, &args.forwarded_from);
+    if !forwarded_from.is_empty() {
+        report.line(
+            "forwarded_from",
+            format!("{forwarded_from:?}"),
+            if args.forwarded_from.is_empty() {
+                "config"
+            } else {
+                "flag"
+            },
+        );
+    }
     let proxy_protocol =
         args.proxy_protocol || file.proxy_protocol || !proxy_protocol_from.is_empty();
     if proxy_protocol {
@@ -876,6 +894,7 @@ fn resolve_runtime(
         shared_pool_dir,
         proxy_protocol,
         proxy_protocol_from,
+        forwarded_from,
         tun_ifname,
     })
 }
@@ -964,6 +983,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             allow_any: peers.allow_any,
             proxy_protocol: rt.proxy_protocol,
             proxy_protocol_from: rt.proxy_protocol_from,
+            forwarded_from: rt.forwarded_from,
             dead_peer_timeout: std::time::Duration::from_secs(rt.dead_secs),
             shared_pool_dir: rt.shared_pool_dir,
             subnet,
@@ -1638,6 +1658,7 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         peer_policies: args.peer_policies.clone(),
         proxy_protocol: args.proxy_protocol,
         proxy_protocol_from: args.proxy_protocol_from,
+        forwarded_from: args.forwarded_from,
         dead_peer_timeout: args.dead_peer_timeout,
         shared_pool_dir: args.shared_pool_dir.clone(),
         browser_proxy,

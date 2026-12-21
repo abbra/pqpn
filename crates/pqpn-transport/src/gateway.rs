@@ -408,6 +408,11 @@ pub struct GatewayConfig {
     /// other source is served as a direct client, so it cannot spoof an
     /// address. Empty means every source is expected to send one.
     pub proxy_protocol_from: Vec<IpNet>,
+    /// Trust the last `X-Forwarded-For` address as the client address on
+    /// connections from these sources (a TLS-terminating proxy that sets the
+    /// header itself, overwriting any client-supplied value). Unix-socket
+    /// connections are always trusted. Used for logs and the kuipa limiter.
+    pub forwarded_from: Vec<IpNet>,
     /// Close a tunnel (freeing its virtual IP and routes) when the client has
     /// sent nothing, not even an answer to the gateway's keepalive probes, for
     /// this long.
@@ -438,6 +443,7 @@ impl Default for GatewayConfig {
             peer_policies: HashMap::new(),
             proxy_protocol: false,
             proxy_protocol_from: Vec::new(),
+            forwarded_from: Vec::new(),
             dead_peer_timeout: DEFAULT_DEAD_PEER_TIMEOUT,
             browser_proxy: None,
             mgmt: MgmtConfig::default(),
@@ -496,6 +502,7 @@ pub struct Gateway {
     peer_labels: Arc<std::sync::RwLock<HashMap<PeerId, String>>>,
     proxy_protocol: bool,
     proxy_protocol_from: Vec<IpNet>,
+    forwarded_from: Vec<IpNet>,
     dead_peer_timeout: Duration,
     /// Bumped on every allowlist reload so live sessions re-check admission.
     peers_generation: tokio::sync::watch::Sender<u64>,
@@ -752,6 +759,7 @@ impl Gateway {
             peer_labels: Arc::default(),
             proxy_protocol: config.proxy_protocol,
             proxy_protocol_from: config.proxy_protocol_from,
+            forwarded_from: config.forwarded_from,
             dead_peer_timeout: config.dead_peer_timeout,
             peers_generation: tokio::sync::watch::channel(0).0,
             unverifiable_peers: Arc::default(),
@@ -994,7 +1002,10 @@ impl Gateway {
             let gw = Arc::clone(&self);
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Err(err) = gw.serve_h2_io(stream).await {
+                if let Err(err) = gw
+                    .serve_h2_io_with_remote(stream, IpAddr::V4(Ipv4Addr::LOCALHOST), true)
+                    .await
+                {
                     tracing::debug!(error = %err, "h2 connection closed");
                 }
             });
@@ -1024,6 +1035,7 @@ impl Gateway {
             let gw = Arc::clone(&self);
             tokio::spawn(async move {
                 let _permit = permit;
+                let trust_forwarded = ip_in(&gw.forwarded_from, remote.ip());
                 if gw.proxy_protocol && header_expected_from(&gw.proxy_protocol_from, remote.ip()) {
                     match timeout(CONNECT_TIMEOUT, proxy_protocol::read_header(&mut tcp)).await {
                         Ok(Ok(Some(client))) => remote = client,
@@ -1040,7 +1052,10 @@ impl Gateway {
                 }
                 match timeout(CONNECT_TIMEOUT, acceptor.accept(tcp)).await {
                     Ok(Ok(tls)) => {
-                        if let Err(err) = gw.serve_h2_io_with_remote(tls, remote.ip()).await {
+                        if let Err(err) = gw
+                            .serve_h2_io_with_remote(tls, remote.ip(), trust_forwarded)
+                            .await
+                        {
                             tracing::debug!(%remote, error = %err, "h2 connection closed");
                         }
                     }
@@ -1065,7 +1080,7 @@ impl Gateway {
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        self.serve_h2_io_with_remote(io, IpAddr::V4(Ipv4Addr::LOCALHOST))
+        self.serve_h2_io_with_remote(io, IpAddr::V4(Ipv4Addr::LOCALHOST), false)
             .await
     }
 
@@ -1087,7 +1102,12 @@ impl Gateway {
         }
     }
 
-    async fn serve_h2_io_with_remote<IO>(self: Arc<Self>, io: IO, remote_ip: IpAddr) -> Result<()>
+    async fn serve_h2_io_with_remote<IO>(
+        self: Arc<Self>,
+        io: IO,
+        remote_ip: IpAddr,
+        trust_forwarded: bool,
+    ) -> Result<()>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -1117,6 +1137,10 @@ impl Gateway {
                 Err(_) => continue,
             };
             let (req, mut respond) = accepted?;
+            let remote_ip = trust_forwarded
+                .then(|| forwarded_client_ip(req.headers()))
+                .flatten()
+                .unwrap_or(remote_ip);
             if req.uri().path().starts_with(KUIPA_RELAY_PREFIX)
                 && let Some(relay) = &self.kuipa_relay
             {
@@ -1157,7 +1181,7 @@ impl Gateway {
                     .is_some_and(|p| p.as_str() == "websocket")
                 && req.uri().path() == WS_TUNNEL_PATH
             {
-                self.spawn_websocket_tunnel(req, respond, &unlocked, &activity)?;
+                self.spawn_websocket_tunnel(req, respond, &unlocked, &activity, remote_ip)?;
                 continue;
             }
             if req.method() == Method::CONNECT
@@ -1180,7 +1204,7 @@ impl Gateway {
             tokio::spawn(async move {
                 let _guard = guard;
                 if let Err(err) = gw
-                    .handle_tunnel_stream(recv_stream, send_stream, unlocked)
+                    .handle_tunnel_stream(recv_stream, send_stream, unlocked, remote_ip)
                     .await
                 {
                     tracing::debug!(error = %err, "gateway tunnel stream ended");
@@ -1196,6 +1220,7 @@ impl Gateway {
         mut respond: h2::server::SendResponse<bytes::Bytes>,
         unlocked: &Arc<UnlockedPrincipals>,
         activity: &Arc<ConnActivity>,
+        client_ip: IpAddr,
     ) -> Result<()> {
         let resp = Response::builder().status(StatusCode::OK).body(())?;
         let send_stream = respond.send_response(resp, false)?;
@@ -1210,6 +1235,7 @@ impl Gateway {
                     H2FrameReader::new_websocket(recv_stream),
                     H2FrameWriter::new_websocket(send_stream),
                     unlocked,
+                    client_ip,
                 )
                 .await
             {
@@ -1301,11 +1327,13 @@ impl Gateway {
         recv_stream: h2::RecvStream,
         send_stream: h2::SendStream<bytes::Bytes>,
         unlocked: Arc<UnlockedPrincipals>,
+        client_ip: IpAddr,
     ) -> Result<()> {
         self.handle_tunnel_frames(
             H2FrameReader::new(recv_stream),
             H2FrameWriter::new(send_stream),
             unlocked,
+            client_ip,
         )
         .await
     }
@@ -1315,6 +1343,7 @@ impl Gateway {
         mut reader: H2FrameReader,
         mut writer: H2FrameWriter,
         unlocked: Arc<UnlockedPrincipals>,
+        client_ip: IpAddr,
     ) -> Result<()> {
         let (established, admitted_by_allowlist) = timeout(
             PQ_HANDSHAKE_TIMEOUT,
@@ -1327,7 +1356,7 @@ impl Gateway {
             self.counters
                 .handshakes_failed
                 .fetch_add(1, Ordering::Relaxed);
-            tracing::info!(error = %err, "client handshake refused");
+            tracing::info!(%client_ip, error = %err, "client handshake refused");
         })?;
         self.counters.handshakes_ok.fetch_add(1, Ordering::Relaxed);
 
@@ -1375,7 +1404,7 @@ impl Gateway {
         };
         self.sessions.insert(session_id, session_info).await;
         tracing::info!(
-            %session_id, %peer_id, %assigned_ip,
+            %session_id, %peer_id, %assigned_ip, %client_ip,
             suite = ?established.suite(),
             "client authenticated"
         );
@@ -2068,6 +2097,20 @@ async fn send_tcp_close(
     }
 }
 
+fn ip_in(nets: &[IpNet], ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    nets.iter().any(|n| n.contains(ip))
+}
+
+/// The client address a trusted proxy appended to `X-Forwarded-For`: the last
+/// entry, since a proxy that appends (rather than overwrites) adds the peer
+/// it saw last, and everything before it is client-controlled.
+fn forwarded_client_ip(headers: &http::HeaderMap) -> Option<IpAddr> {
+    let v = headers.get("x-forwarded-for")?.to_str().ok()?;
+    let last = v.rsplit(',').next()?.trim().trim_matches(['[', ']']);
+    last.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
+}
+
 /// Whether a connection from `ip` must carry a PROXY header: always when no
 /// trusted sources are configured, otherwise only from those sources.
 fn header_expected_from(trusted: &[IpNet], ip: std::net::IpAddr) -> bool {
@@ -2078,6 +2121,22 @@ fn header_expected_from(trusted: &[IpNet], ip: std::net::IpAddr) -> bool {
 
 #[cfg(test)]
 mod idle_tests {
+    #[test]
+    fn forwarded_client_ip_takes_the_last_entry() {
+        let h = |v: &str| {
+            let mut m = http::HeaderMap::new();
+            m.insert("x-forwarded-for", v.parse().unwrap());
+            super::forwarded_client_ip(&m)
+        };
+        let ip = |s: &str| Some(s.parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(h("198.51.100.1"), ip("198.51.100.1"));
+        assert_eq!(h("6.6.6.6, 198.51.100.1"), ip("198.51.100.1"));
+        assert_eq!(h("[2001:db8::1]"), ip("2001:db8::1"));
+        assert_eq!(h("::ffff:198.51.100.1"), ip("198.51.100.1"));
+        assert_eq!(h("not-an-ip"), None);
+        assert_eq!(super::forwarded_client_ip(&http::HeaderMap::new()), None);
+    }
+
     #[test]
     fn proxy_header_only_from_trusted_sources() {
         let net: IpNet = "10.0.0.0/24".parse().unwrap();
