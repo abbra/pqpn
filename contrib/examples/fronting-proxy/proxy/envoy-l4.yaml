@@ -1,0 +1,40 @@
+# /etc/envoy/envoy.yaml. Layer 4 with PROXY protocol: Envoy routes on SNI and
+# never sees plaintext. Pair it with proxy_protocol_from on the gateway.
+static_resources:
+  listeners:
+  - name: pqpn
+    address: { socket_address: { address: 0.0.0.0, port_value: 443 } }
+    listener_filters:
+    - name: envoy.filters.listener.tls_inspector
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+    filter_chains:
+    - filter_chain_match: { server_names: [vpn.example.com] }
+      filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: pqpn
+          cluster: gateways
+          idle_timeout: 3600s
+          hash_policy:
+          - source_ip: {}
+  clusters:
+  - name: gateways
+    type: STRICT_DNS
+    lb_policy: RING_HASH             # same client address -> same gateway (shard affinity)
+    transport_socket:
+      name: envoy.transport_sockets.upstream_proxy_protocol
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.proxy_protocol.v3.ProxyProtocolUpstreamTransport
+        config: { version: V2 }
+        transport_socket:
+          name: envoy.transport_sockets.raw_buffer
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer
+    load_assignment:
+      cluster_name: gateways
+      endpoints:
+      - lb_endpoints:
+        - endpoint: { address: { socket_address: { address: 10.20.1.11, port_value: 8444 } } }
+        - endpoint: { address: { socket_address: { address: 10.20.1.12, port_value: 8444 } } }
