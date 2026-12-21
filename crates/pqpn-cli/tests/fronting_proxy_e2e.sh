@@ -9,7 +9,11 @@
 #     and compared by SHA-256, which fails if the proxy buffers or stalls the
 #     full-duplex HTTP/2 stream;
 #   * L7 only: a non-/pqpn/v1/ path is answered 404, and the outer TLS
-#     negotiates X25519MLKEM768.
+#     negotiates X25519MLKEM768;
+#   * L4 only: a source outside proxy_protocol_from gets no PROXY header read,
+#     so a proxied connection from it must fail (no address spoofing);
+#   * with IDLE_SECS=N, the tunnel idles N seconds and must still carry data
+#     (catches proxy idle timeouts; default 0 skips it).
 #
 # Usage: fronting_proxy_e2e.sh [nginx-l4 nginx-l7 haproxy-l4 haproxy-l7 envoy caddy]
 # Needs podman, openssl, curl, python3 and network access to pull images.
@@ -17,10 +21,10 @@ set -eu
 BIN=${BIN:-target/release/pqpn}
 case $BIN in /*) ;; *) BIN=$PWD/$BIN ;; esac
 EX=$(cd "$(dirname "$0")/../../../contrib/examples/fronting-proxy" && pwd)
-NGINX_IMAGE=${NGINX_IMAGE:-docker.io/library/nginx:mainline}
-HAPROXY_IMAGE=${HAPROXY_IMAGE:-docker.io/library/haproxy:latest}
+NGINX_IMAGE=${NGINX_IMAGE:-docker.io/library/nginx:1.31}
+HAPROXY_IMAGE=${HAPROXY_IMAGE:-docker.io/library/haproxy:3.5}
 ENVOY_IMAGE=${ENVOY_IMAGE:-docker.io/envoyproxy/envoy:v1.34-latest}
-CADDY_IMAGE=${CADDY_IMAGE:-docker.io/library/caddy:latest}
+CADDY_IMAGE=${CADDY_IMAGE:-docker.io/library/caddy:2.11}
 GWPORT=18444 PPORT=18443 SOCKS=11080 WEB=18080
 NAME=vpn.example.com
 
@@ -158,6 +162,12 @@ run_one() {
     [ "$GOT" = "$SUM" ] || fail "download corrupted or stalled"
     GOT=$(curl -sS --max-time 60 --socks5-hostname "127.0.0.1:$SOCKS" --data-binary "@$T/data.bin" "http://127.0.0.1:$WEB/up")
     [ "$GOT" = "$SUM" ] || fail "upload corrupted or stalled"
+    if [ "${IDLE_SECS:-0}" -gt 0 ]; then
+        echo "== $P: tunnel idle for ${IDLE_SECS}s, then reused"
+        sleep "$IDLE_SECS"
+        GOT=$(curl -sS --max-time 60 --socks5-hostname "127.0.0.1:$SOCKS" "http://127.0.0.1:$WEB/data.bin" | sha256sum | cut -d' ' -f1)
+        [ "$GOT" = "$SUM" ] || fail "tunnel did not survive ${IDLE_SECS}s idle"
+    fi
     kill $CP 2>/dev/null; wait $CP 2>/dev/null || true
 
     if [ "$MODE" = l7 ]; then
@@ -168,6 +178,16 @@ run_one() {
         echo | openssl s_client -connect "127.0.0.1:$PPORT" -servername "$NAME" -alpn h2 \
             -groups X25519MLKEM768 2>/dev/null | grep -q 'Negotiated TLS1.3 group: X25519MLKEM768' \
             || fail "outer TLS did not negotiate X25519MLKEM768"
+    fi
+
+    if [ "$MODE" = l4 ]; then
+        echo "== $P: source outside proxy_protocol_from is not trusted"
+        kill $GW 2>/dev/null; wait $GW 2>/dev/null || true
+        sed -i 's#^proxy_protocol_from = .*#proxy_protocol_from = ["10.9.9.9/32"]#' "$XDG_CONFIG_HOME/pqpn/server.toml"
+        $BIN server -q >"$T/gw.log" 2>&1 &
+        GW=$!
+        sleep 1
+        if timeout 20 $BIN connect work -q -- true >"$T/neg.log" 2>&1; then fail "connect succeeded though the proxy is not trusted"; fi
     fi
 
     pm rm -f "$CTR" >/dev/null 2>&1; CTR=
