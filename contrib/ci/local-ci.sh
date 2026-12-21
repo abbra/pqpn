@@ -223,7 +223,7 @@ skip_job() {
 # Mirrors .github/workflows/ci.yml plus .github/workflows/docs.yml.
 ALL_JOBS=(build fmt lint-workflows deps clippy test nm-plugin docs)
 # Opt-in jobs: not part of 'all' (need extra toolchains or local GUI/userns).
-EXTRA_JOBS=(msrv bench desktop-test cli-e2e android)
+EXTRA_JOBS=(msrv bench desktop-test cli-e2e fronting-e2e android)
 
 # Job dependencies — mirrors the 'needs:' fields in .github/workflows/ci.yml.
 declare -A JOB_DEPS=(
@@ -231,6 +231,7 @@ declare -A JOB_DEPS=(
     [test]="build"
     [bench]="build"
     [cli-e2e]="build"
+    [fronting-e2e]="build"
 )
 
 # ── Utilities ───────────────────────────────────────────────────────────────
@@ -457,6 +458,21 @@ job_cli_e2e() {
     BIN="$bin" sh crates/pqpn-cli/tests/setup_flow.sh
 }
 
+job_fronting_e2e() {
+    if ! command -v podman >/dev/null 2>&1; then
+        skip_job "fronting-e2e requires podman"
+        return $SKIP_RC
+    fi
+    local bin="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/pqpn"
+    if [[ ! -x "$bin" ]]; then
+        fail "release pqpn not found at $bin (run 'cargo build --release -p pqpn-cli')"
+        return 1
+    fi
+
+    echo "Running the fronting-proxy examples in podman…"
+    BIN="$bin" IDLE_SECS="${IDLE_SECS:-70}" sh crates/pqpn-cli/tests/fronting_proxy_e2e.sh
+}
+
 job_android() {
     if ! command -v podman >/dev/null 2>&1; then
         skip_job "android requires podman"
@@ -481,6 +497,7 @@ dispatch_job() {
         bench)          run_job bench          job_bench ;;
         desktop-test)   run_job desktop-test   job_desktop_test ;;
         cli-e2e)        run_job cli-e2e        job_cli_e2e ;;
+        fronting-e2e)   run_job fronting-e2e   job_fronting_e2e ;;
         android)        run_job android        job_android ;;
         *)
             echo "Unknown job: $1" >&2
@@ -553,6 +570,7 @@ Opt-in jobs (not run by 'all'):
   bench        Compile criterion benchmark targets
   desktop-test Run Python tests for the desktop GUI backend and editors
   cli-e2e      Run crates/pqpn-cli/tests/setup_flow.sh against the debug binary
+  fronting-e2e Run the fronting-proxy examples in podman (needs podman and a release build)
   android      Build the Android release APK (both ABIs) in a podman
                container (contrib/android/Containerfile)
 
