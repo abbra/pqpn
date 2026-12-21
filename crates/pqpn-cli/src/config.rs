@@ -152,6 +152,10 @@ pub struct ServerFile {
     /// `proxy_protocol`); other sources are served as direct clients.
     #[serde(default)]
     pub proxy_protocol_from: Vec<IpNet>,
+    /// Take the client address from `X-Forwarded-For` on connections from
+    /// these sources (Unix-socket listeners always do).
+    #[serde(default)]
+    pub forwarded_from: Vec<IpNet>,
     /// Seconds of silence after which a peer is dropped (default 90).
     pub dead_peer_timeout_secs: Option<u64>,
     /// Directory shared with other gateways on the same `subnet` for virtual-IP leases.
