@@ -113,11 +113,27 @@ disables buffering with hour-long timeouts. Allowlist admission only.
 ### Nginx (1.29.4 or newer)
 
 Earlier releases cannot speak HTTP/2 upstream (`proxy_pass` is HTTP/1.x), and
-the gateway rejects HTTP/1.1. `grpc_pass` is not a substitute: it forces
-gRPC headers and has no `CONNECT` support.
+the gateway rejects HTTP/1.1. `grpc_pass` works for the tunnel `POST` (see the
+Unix-socket variant below) but cannot carry the WebSocket carrier, which needs
+HTTP/2 Extended CONNECT.
 
 ```nginx
 {{#include ../../../contrib/examples/fronting-proxy/proxy/nginx-l7.conf}}
+```
+
+#### Over a Unix socket
+
+Set `listen = "unix:/run/pqpn/gateway.sock"` and the gateway serves cleartext
+HTTP/2 on that socket (mode `0660`, no TLS, no PROXY header) instead of a TCP
+port. Access control is the filesystem: put the socket in a directory owned by
+the proxy's group and closed to everyone else, and only the proxy can connect.
+That removes the forgeable loopback source address and the second TLS hop.
+Peers appear to the gateway as `127.0.0.1`, so use it with allowlist admission,
+as for any L7 proxy. This variant uses `grpc_pass`, so it works on nginx 1.13.10
+and later:
+
+```nginx
+{{#include ../../../contrib/examples/fronting-proxy/proxy/nginx-l7-unix.conf}}
 ```
 
 This initial Nginx implementation does not multiplex requests onto an upstream
