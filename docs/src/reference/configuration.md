@@ -15,7 +15,7 @@
 ## `server.toml`
 
 ```toml
-listen = "0.0.0.0:8444"
+listen = "0.0.0.0:8444"   # or "unix:/run/pqpn/gateway.sock": plain HTTP/2 for a local TLS-terminating proxy
 identity = "/etc/pqpn/identity.json"
 kem = "/etc/pqpn/kem.json"
 tls_cert = "/etc/pqpn/cert.pem"
