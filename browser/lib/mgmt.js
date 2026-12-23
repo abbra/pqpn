@@ -50,6 +50,35 @@ export async function runMgmtRpc(stream, method, params = {}, timeoutMs = 5000) 
   });
 }
 
+const shortDigest = (d) => `sha256:${d.length > 23 ? `${d.slice(0, 14)}…${d.slice(-8)}` : d}`;
+
+/** Rows `{digest, label, expiry, lastUsed}` for `browser_tokens.list` (older gateways send only digests). */
+export function tokenRows(state, nowSecs = Date.now() / 1000) {
+  const metas = new Map((state.tokens || []).map((t) => [t.digest, t]));
+  return (state.digests || []).map((digest) => {
+    const m = metas.get(digest) || {};
+    return {
+      digest,
+      label: m.label || "",
+      expiry: m.expired
+        ? "expired"
+        : m.expires_at
+          ? `in ${formatUptime(m.expires_at - nowSecs)}`
+          : "never",
+      lastUsed: m.last_used ? `${formatUptime(nowSecs - m.last_used)} ago` : "never",
+      short: shortDigest(digest),
+    };
+  });
+}
+
+/** `browser_tokens.create` params; a zero or empty lifetime means the token never expires. */
+export function tokenMintParams(label, ttlMinutes) {
+  const params = {};
+  if (label && label.trim()) params.label = label.trim();
+  if (ttlMinutes > 0) params.ttl_secs = String(ttlMinutes * 60);
+  return params;
+}
+
 export function formatUptime(secs) {
   const n = Math.max(0, Math.floor(Number(secs) || 0));
   const d = Math.floor(n / 86400);

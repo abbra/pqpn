@@ -127,7 +127,7 @@ cp -r \
   "$SCRIPT_DIR/README.md" \
   "$OUT_DIR/"
 
-cp "$SCRIPT_DIR/lib/store.js" "$SCRIPT_DIR/lib/invite.js" "$OUT_DIR/lib/"
+cp "$SCRIPT_DIR/lib/store.js" "$SCRIPT_DIR/lib/invite.js" "$SCRIPT_DIR/lib/route.js" "$SCRIPT_DIR/lib/notice.js" "$OUT_DIR/lib/"
 
 if $APP_IPA; then
   cp -r "$SCRIPT_DIR/ipa" "$OUT_DIR/"

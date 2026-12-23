@@ -1,6 +1,6 @@
 // Extension-native Gateway Management & Observability console over @pqpn-mgmt.
 
-import { formatUptime } from "../lib/mgmt.js";
+import { formatUptime, tokenMintParams, tokenRows } from "../lib/mgmt.js";
 import { deviceInviteUri } from "../lib/invite.js";
 import { applyAppVisibility } from "../lib/features.js";
 import { toSvg } from "../lib/qrcode.js";
@@ -301,12 +301,15 @@ function renderTokens() {
     return;
   }
   const isAdmin = currentRole === "admin";
-  const rows = (t.digests || [])
+  const rows = tokenRows(t)
     .map(
-      (d) => `
+      (r) => `
       <tr>
-        <td class="mono">${esc(d)}</td>
-        ${isAdmin ? `<td><button class="btn btn-danger revoke-tok-btn" data-digest="${esc(d)}" type="button">Revoke</button></td>` : ""}
+        <td>${esc(r.label || "-")}</td>
+        <td>${esc(r.expiry)}</td>
+        <td>${esc(r.lastUsed)}</td>
+        <td class="mono" title="${esc(r.digest)}">${esc(r.short)}</td>
+        ${isAdmin ? `<td><button class="btn btn-danger revoke-tok-btn" data-digest="${esc(r.digest)}" type="button">Revoke</button></td>` : ""}
       </tr>`,
     )
     .join("");
@@ -317,6 +320,14 @@ function renderTokens() {
         <strong>Browser Proxy Token Digests (${t.count})</strong>
         ${isAdmin && t.enabled ? '<button id="mint-tok-btn" class="btn btn-primary" type="button">Mint Token</button>' : ""}
       </div>
+      ${
+        isAdmin && t.enabled
+          ? `<div class="row">
+               <label class="field"><span class="field-label">Label</span><input id="tok-label" maxlength="64" placeholder="e.g. CI runner" /></label>
+               <label class="field"><span class="field-label">Expires after (minutes, 0 = never)</span><input id="tok-ttl" type="number" min="0" max="525600" value="0" /></label>
+             </div>`
+          : ""
+      }
       ${
         mintedToken
           ? `<div class="alert alert-ok stack">
@@ -333,7 +344,7 @@ function renderTokens() {
           ? '<div class="muted">Browser proxy is not enabled on this gateway.</div>'
           : rows
             ? `<table class="data-table">
-                 <thead><tr><th>SHA-256 Digest</th>${isAdmin ? "<th>Action</th>" : ""}</tr></thead>
+                 <thead><tr><th>Label</th><th>Expires</th><th>Last used</th><th>SHA-256 Digest</th>${isAdmin ? "<th>Action</th>" : ""}</tr></thead>
                  <tbody>${rows}</tbody>
                </table>`
             : '<div class="muted">No browser proxy tokens configured.</div>'
@@ -345,7 +356,14 @@ function renderTokens() {
     mintBtn.onclick = async () => {
       setError("");
       try {
-        const res = await rpc("browser_tokens.create");
+        const ttl = Number(document.getElementById("tok-ttl").value);
+        if (!Number.isInteger(ttl) || ttl < 0 || ttl > 525600) {
+          throw new Error("Token lifetime must be 0 (never) to 525600 minutes.");
+        }
+        const res = await rpc(
+          "browser_tokens.create",
+          tokenMintParams(document.getElementById("tok-label").value, ttl),
+        );
         mintedToken = res.token;
         await loadAll();
       } catch (err) {
