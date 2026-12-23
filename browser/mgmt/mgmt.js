@@ -385,6 +385,7 @@ function renderInvites() {
     <tr><td>${esc(invite.label)}</td>
       <td>${esc(formatUptime(invite.expires_in_secs))}</td>
       <td class="mono">${esc(invite.hash)}</td>
+      <td class="mono">${esc(invite.created_by ? `${invite.created_by.slice(0, 12)}…` : "this gateway")}</td>
       ${admin ? `<td><button class="btn btn-danger revoke-invite-btn" data-hash="${esc(invite.hash)}" type="button">Revoke</button></td>` : ""}
     </tr>`).join("");
   tabPanel.innerHTML = `
@@ -408,7 +409,7 @@ function renderInvites() {
         <code class="mono" style="word-break:break-all">${esc(mintedInvite)}</code>
         <button id="copy-invite-btn" class="btn" type="button">Copy Invite URI</button>
       </div>` : ""}
-      ${rows ? `<table class="data-table"><thead><tr><th>Label</th><th>Expires in</th><th>SHA-256</th>${admin ? "<th>Action</th>" : ""}</tr></thead><tbody>${rows}</tbody></table>` : '<div class="muted">No pending device invites.</div>'}
+      ${rows ? `<table class="data-table"><thead><tr><th>Label</th><th>Expires in</th><th>SHA-256</th><th>Created by</th>${admin ? "<th>Action</th>" : ""}</tr></thead><tbody>${rows}</tbody></table>` : '<div class="muted">No pending device invites.</div>'}
     </div>`;
 
   if (mintedInvite) {
