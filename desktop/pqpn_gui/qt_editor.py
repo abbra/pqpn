@@ -21,11 +21,13 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSizePolicy,
     QSpinBox,
     QSplitter,
+    QSystemTrayIcon,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -48,6 +50,9 @@ class PqpnQtWindow(QMainWindow):
         self._current: ClientProfile | None = None
         self._loading = False
         self._nm_active = False
+        self._outage = backend.NmOutageTracker()
+        self._tray = None
+        self._quitting = False
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         self.setCentralWidget(splitter)
@@ -333,6 +338,73 @@ class PqpnQtWindow(QMainWindow):
         self._status_timer.timeout.connect(self._refresh_nm_status)
         self._status_timer.timeout.connect(self._poll_local_lans)
         self._status_timer.start(5000)
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            icon = QIcon.fromTheme("network-vpn")
+            if icon.isNull():
+                icon = self.style().standardIcon(self.style().StandardPixmap.SP_ComputerIcon)
+            self._tray = QSystemTrayIcon(icon, self)
+            self._tray.setToolTip("PQPN VPN Editor")
+            self._tray_menu = QMenu(self)
+            self._tray_menu.aboutToShow.connect(self._build_tray_menu)
+            self._tray.setContextMenu(self._tray_menu)
+            self._tray.activated.connect(self._on_tray_activated)
+            self._tray.show()
+
+    def _build_tray_menu(self) -> None:
+        self._tray_menu.clear()
+        self._tray_menu.addAction("Open PQPN", self._show_window)
+        profiles = self._tray_menu.addMenu("Select profile (does not connect)")
+        for index, profile in enumerate(self._profiles):
+            action = profiles.addAction(profile.name)
+            action.setCheckable(True)
+            action.setChecked(profile is self._current)
+            action.triggered.connect(lambda _checked, row=index: self._list.setCurrentRow(row))
+        self._tray_menu.addAction(
+            "Disconnect" if self._nm_active else "Connect", self._on_nm_toggle
+        ).setEnabled(self._overview_toggle.isEnabled())
+        switch = self._tray_menu.addMenu("Switch to (disconnects the current profile)")
+        for index, profile in enumerate(self._profiles):
+            if profile is not self._current:
+                switch.addAction(profile.name).triggered.connect(
+                    lambda _checked, row=index: self._on_tray_switch(row)
+                )
+        switch.setEnabled(self._current is not None and self._overview_toggle.isEnabled())
+        startup = self._tray_menu.addAction("Start at login", self._on_toggle_autostart)
+        startup.setCheckable(True)
+        startup.setChecked(backend.autostart_enabled())
+        self._tray_menu.addSeparator()
+        self._tray_menu.addAction("Quit", self._quit)
+
+    def _on_tray_switch(self, row: int) -> None:
+        old = self._current.nm_connection_name() if self._current is not None and self._nm_active else None
+        self._list.setCurrentRow(row)
+        if self._current is None:
+            return
+        ok, out = backend.nm_switch(old, self._current.nm_connection_name())
+        self._outage.reset()
+        self._refresh_nm_status()
+        if ok:
+            self._status(out)
+        else:
+            QMessageBox.warning(self, "NetworkManager Error", out)
+
+    def _on_toggle_autostart(self) -> None:
+        ok, message = backend.set_autostart(not backend.autostart_enabled())
+        (self._status if ok else lambda m: QMessageBox.warning(self, "Start at login", m))(message)
+
+    def _show_window(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self._show_window()
+
+    def _quit(self) -> None:
+        self._quitting = True
+        self.close()
+        QApplication.instance().quit()
 
     def _with_browse(self, edit: QLineEdit, title: str) -> QWidget:
         w = QWidget()
@@ -477,6 +549,7 @@ class PqpnQtWindow(QMainWindow):
         con = self._current.nm_connection_name()
         if con != self._status_name:
             self._status_name = con
+            self._outage.reset()
             self._nm_active = False
             self._nm_status.setText(f"{con} — Checking…")
             self._overview_status.setText(f"{con} — Checking…")
@@ -489,6 +562,13 @@ class PqpnQtWindow(QMainWindow):
 
     def _apply_nm_status(self, con: str, status: str, scope: str, since: int | None = None,
                          traffic: tuple[int, int] | None = None) -> None:
+        event = self._outage.observe(status)
+        if event and self._tray is not None and QSystemTrayIcon.supportsMessages():
+            message = (
+                f"{con} has been disconnected for at least 30 seconds."
+                if event == "outage" else f"{con} is connected again."
+            )
+            self._tray.showMessage("PQPN NetworkManager connection", message)
         self._nm_active = status == "active"
         labels = {
             "active": f"{con} — Connected",
@@ -655,6 +735,8 @@ class PqpnQtWindow(QMainWindow):
             return
         con = self._current.nm_connection_name()
         ok, out = backend.nm_set_active(con, not self._nm_active)
+        if ok and self._nm_active:
+            self._outage.reset()
         self._refresh_nm_status()
         if ok:
             self._status(f"Updated {con}")
@@ -683,6 +765,10 @@ class PqpnQtWindow(QMainWindow):
             QMessageBox.warning(self, "Export Failed", out)
 
     def closeEvent(self, event: object) -> None:
+        if self._tray is not None and self._tray.isVisible() and not self._quitting:
+            self.hide()
+            event.ignore()  # type: ignore[attr-defined]
+            return
         self._status_timer.stop()
         self._status_poller.close()
         self._lan_poller.close()
@@ -693,12 +779,16 @@ class PqpnQtWindow(QMainWindow):
 def main(argv: list[str] | None = None) -> int:
     raw = list(argv if argv is not None else sys.argv)
     join_uri = ""
+    background = False
     cleaned: list[str] = [raw[0]] if raw else ["pqpn-editor"]
     i = 1
     while i < len(raw):
         if raw[i] == "--join-uri" and i + 1 < len(raw):
             join_uri = raw[i + 1]
             i += 2
+        elif raw[i] == "--background":
+            background = True
+            i += 1
         else:
             cleaned.append(raw[i])
             i += 1
@@ -706,7 +796,9 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName("PQPN VPN Editor")
     app.setDesktopFileName("org.pqpn.Editor")
     win = PqpnQtWindow()
-    win.show()
+    # Login start stays in the tray; without one the window is the only way in.
+    if not (background and win._tray is not None):
+        win.show()
     if join_uri:
         win._on_join_invite(join_uri)
     return int(app.exec())

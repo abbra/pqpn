@@ -19,6 +19,23 @@ from pqpn_gui.backend import ClientProfile  # noqa: E402
 from pqpn_gui.mgmt_client import MgmtBridge, MgmtError, StatsHistory  # noqa: E402
 
 
+class AutostartTests(unittest.TestCase):
+    def test_autostart_toggles_only_pqpn_owned_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
+            self.assertFalse(backend.autostart_enabled())
+            self.assertTrue(backend.set_autostart(True)[0])
+            self.assertTrue(backend.autostart_enabled())
+            self.assertIn("--background", backend.autostart_path().read_text())
+            self.assertTrue(backend.set_autostart(False)[0])
+            self.assertFalse(backend.autostart_path().exists())
+            foreign = backend.autostart_path()
+            foreign.parent.mkdir(parents=True, exist_ok=True)
+            foreign.write_text("[Desktop Entry]\nExec=other\n")
+            self.assertFalse(backend.set_autostart(True)[0])
+            self.assertFalse(backend.set_autostart(False)[0])
+            self.assertEqual(foreign.read_text(), "[Desktop Entry]\nExec=other\n")
+
+
 class BackendTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -391,6 +408,47 @@ class BackendTests(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_outage_notifications_require_sustained_observed_disconnect(self) -> None:
+        tracker = backend.NmOutageTracker()
+        self.assertIsNone(tracker.observe("inactive", 0))
+        self.assertIsNone(tracker.observe("active", 1))
+        self.assertIsNone(tracker.observe("inactive", 2))
+        self.assertIsNone(tracker.observe("active", 31))
+        self.assertIsNone(tracker.observe("inactive", 32))
+        self.assertIsNone(tracker.observe("unavailable", 63))
+        self.assertIsNone(tracker.observe("inactive", 64))
+        self.assertEqual(tracker.observe("inactive", 94), "outage")
+        self.assertIsNone(tracker.observe("inactive", 100))
+        self.assertEqual(tracker.observe("active", 101), "recovered")
+        self.assertIsNone(tracker.observe("active", 102))
+        tracker.reset()
+        self.assertIsNone(tracker.observe("inactive", 200))
+        self.assertIsNone(tracker.observe("inactive", 240))
+
+    def test_qt_tray_selects_profile_without_connecting(self) -> None:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication, QSystemTrayIcon
+        from pqpn_gui.qt_editor import PqpnQtWindow
+
+        app = QApplication.instance() or QApplication([])
+        profiles = [
+            ClientProfile.new_default("work", self.cfg_dir),
+            ClientProfile.new_default("home", self.cfg_dir),
+        ]
+        with patch.object(backend, "list_profiles", return_value=profiles), \
+             patch.object(backend, "NmStatusPoller"), \
+             patch.object(backend, "nm_set_active") as connect, \
+             patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=True):
+            win = PqpnQtWindow()
+            win._build_tray_menu()
+            actions = win._tray_menu.actions()[1].menu().actions()
+            actions[1].trigger()
+            self.assertEqual(win._current.name, "home")
+            connect.assert_not_called()
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
     def test_nm_poller_discards_routes_if_connection_drops_during_query(self) -> None:
         callbacks = []
         update = Mock()
@@ -418,6 +476,22 @@ class BackendTests(unittest.TestCase):
         callbacks[0]()
         update.assert_called_once_with("pqpn-work", "active", "Unavailable from NetworkManager", None, None)
         poller.close()
+
+    def test_nm_switch_never_connects_after_failed_disconnect(self) -> None:
+        with patch.object(backend, "nm_set_active", side_effect=[(False, "busy")]) as act:
+            ok, msg = backend.nm_switch("old", "new")
+        self.assertFalse(ok)
+        act.assert_called_once_with("old", False)
+        with patch.object(backend, "nm_set_active", side_effect=[(True, ""), (True, "")]) as act:
+            self.assertTrue(backend.nm_switch("old", "new")[0])
+        self.assertEqual([c.args for c in act.call_args_list], [("old", False), ("new", True)])
+        with patch.object(backend, "nm_set_active", side_effect=[(True, ""), (False, "x")]):
+            ok, msg = backend.nm_switch("old", "new")
+        self.assertFalse(ok)
+        self.assertIn("old is now disconnected", msg)
+        with patch.object(backend, "nm_set_active", return_value=(True, "")) as act:
+            backend.nm_switch(None, "new")
+        act.assert_called_once_with("new", True)
 
     def test_nm_tunnel_traffic_reads_the_connections_interface(self) -> None:
         with tempfile.TemporaryDirectory() as d:

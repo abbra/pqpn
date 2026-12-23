@@ -593,6 +593,37 @@ def nm_dns_text(con_name: str) -> str:
     return f"DNS reported by NetworkManager: {value}"
 
 
+class NmOutageTracker:
+    """Report a sustained loss and subsequent recovery of an observed connection."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._connected = False
+        self._outage_since: float | None = None
+        self._reported = False
+
+    def observe(self, status: str, now: float | None = None) -> str | None:
+        now = time.monotonic() if now is None else now
+        if status == "active":
+            recovered = self._reported
+            self.reset()
+            self._connected = True
+            return "recovered" if recovered else None
+        if status != "inactive":
+            self._outage_since = None
+            return None
+        if not self._connected:
+            return None
+        if self._outage_since is None:
+            self._outage_since = now
+        elif not self._reported and now - self._outage_since >= 30:
+            self._reported = True
+            return "outage"
+        return None
+
+
 class NmStatusPoller:
     """Coalesce background queries and deliver only the latest result on the UI thread."""
 
@@ -673,6 +704,57 @@ def nm_set_active(con_name: str, active: bool) -> tuple[bool, str]:
     """Activate or deactivate a NetworkManager VPN connection."""
     verb = "up" if active else "down"
     return _run(["nmcli", "connection", verb, con_name])
+
+
+def nm_switch(old_con: str | None, new_con: str) -> tuple[bool, str]:
+    """Disconnect ``old_con`` (when given), then connect ``new_con``.
+
+    Stops without connecting if the disconnect fails, so two tunnels are never
+    up together; if the connect fails the old one is already down.
+    """
+    if old_con and old_con != new_con:
+        ok, out = nm_set_active(old_con, False)
+        if not ok:
+            return False, f"Could not disconnect {old_con}: {out}"
+    ok, out = nm_set_active(new_con, True)
+    return (True, f"Switched to {new_con}") if ok else (
+        False, f"Could not connect {new_con}" + (f" ({old_con} is now disconnected)" if old_con and old_con != new_con else "") + f": {out}")
+
+
+_AUTOSTART_MARKER = "X-PQPN-Autostart=true"
+
+
+def autostart_path() -> Path:
+    """Return the per-user autostart entry owned by PQPN."""
+    return config_dir().parent / "autostart" / "org.pqpn.Editor.desktop"
+
+
+def autostart_enabled() -> bool:
+    try:
+        return _AUTOSTART_MARKER in autostart_path().read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+
+def set_autostart(enabled: bool) -> tuple[bool, str]:
+    """Start the Qt editor in the tray at login; never replace a foreign entry."""
+    path = autostart_path()
+    if path.exists() and _AUTOSTART_MARKER not in path.read_text(encoding="utf-8", errors="replace"):
+        return False, f"{path} exists and was not created by PQPN; leaving it unchanged."
+    try:
+        if enabled:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                "[Desktop Entry]\nType=Application\nName=PQPN VPN Editor\n"
+                "Exec=pqpn-editor --qt --background\nIcon=network-vpn\n"
+                f"Terminal=false\n{_AUTOSTART_MARKER}\n",
+                encoding="utf-8",
+            )
+        else:
+            path.unlink(missing_ok=True)
+    except OSError as exc:
+        return False, f"Cannot update {path}: {exc}"
+    return True, "Enabled start at login." if enabled else "Disabled start at login."
 
 
 def is_invite_uri(value: str) -> bool:
