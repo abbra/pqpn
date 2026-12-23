@@ -322,6 +322,13 @@ impl Plugin {
         let mut settings = settings_from_connection(&connection)
             .await
             .map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
+        let vpn = connection
+            .get("vpn")
+            .ok_or_else(|| fdo::Error::InvalidArgs("missing vpn setting".into()))?;
+        let data =
+            vpn_string_map(vpn, "data").map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
+        let exit_node =
+            exit_node_override(&data).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
         inner.state = state::STARTING;
         inner.interactive = interactive;
         inner.pending_secret = None;
@@ -348,7 +355,7 @@ impl Plugin {
                 }
             };
             let _ = Plugin::emit_state_changed(&emitter, state::STARTING).await;
-            if let Err(err) = run_tunnel(&emitter, &shared, settings).await {
+            if let Err(err) = run_tunnel(&emitter, &shared, settings, exit_node).await {
                 tracing::error!(error = %err, "tunnel failed");
                 {
                     let mut guard = shared.lock().await;
@@ -399,6 +406,7 @@ async fn run_tunnel(
     emitter: &SignalEmitter<'_>,
     shared: &Arc<Mutex<Inner>>,
     settings: ConnectSettings,
+    exit_node: Option<bool>,
 ) -> Result<(), CliError> {
     let gateway_ip = resolve_gateway_v4(&settings.server).await?;
     let Established { mux, route } = open_session(&settings, settings.shards).await?;
@@ -411,23 +419,8 @@ async fn run_tunnel(
     let device = pqpn_tun::TunDevice::new(fd)?;
     let mut bridge = AbortOnDrop(mux.bridge_packet_device(Arc::new(device)).await?);
 
-    let mut v4_routes: Vec<Vec<u32>> = Vec::new();
-    let mut default_route = false;
-    for net in route.routes.iter().chain(&settings.routes) {
-        match *net {
-            IpNet::V4 {
-                network: _,
-                prefix_len: 0,
-            } => {
-                default_route = true;
-            }
-            IpNet::V4 {
-                network,
-                prefix_len,
-            } => v4_routes.push(vec![ne(network), u32::from(prefix_len), 0, 0]),
-            IpNet::V6 { .. } => tracing::warn!(%net, "skipping IPv6 route"),
-        }
-    }
+    let (v4_routes, default_route) =
+        nm_ipv4_routes(route.routes.iter().chain(&settings.routes), exit_node);
     let dns: Vec<u32> = route
         .dns_servers
         .iter()
@@ -470,12 +463,35 @@ async fn run_tunnel(
     })
 }
 
-/// Translate `NetworkManager` `vpn.data` into the arguments of `pqpn connect`
-/// and resolve them with the same code path (profile file, defaults, checks).
-///
-/// Recognised keys: `config` (path of a pqpn profile), `gateway`, `sni`,
-/// `server-peer-id`, `identity`, `ca-cert`, `suite`, `shards`, and `routes`
-/// (comma-separated CIDRs). Explicit keys override the profile.
+fn nm_ipv4_routes<'a>(
+    routes: impl Iterator<Item = &'a IpNet>,
+    exit_node: Option<bool>,
+) -> (Vec<Vec<u32>>, bool) {
+    let mut v4_routes = Vec::new();
+    let mut default_route = false;
+    for net in routes {
+        match *net {
+            IpNet::V4 { prefix_len: 0, .. } => default_route = true,
+            IpNet::V4 {
+                network,
+                prefix_len,
+            } => v4_routes.push(vec![ne(network), u32::from(prefix_len), 0, 0]),
+            IpNet::V6 { .. } => tracing::warn!(%net, "skipping IPv6 route"),
+        }
+    }
+    (v4_routes, exit_node.unwrap_or(default_route))
+}
+
+fn exit_node_override(data: &HashMap<String, String>) -> Result<Option<bool>, CliError> {
+    match data.get("exit-node").map(String::as_str) {
+        None => Ok(None),
+        Some("yes") => Ok(Some(true)),
+        Some("no") => Ok(Some(false)),
+        Some(_) => Err("exit-node must be yes or no".into()),
+    }
+}
+
+/// Translate `NetworkManager` VPN data into arguments for the shared settings resolver.
 fn connect_argv(data: &HashMap<String, String>) -> Result<Vec<OsString>, CliError> {
     for key in data.keys() {
         if !matches!(
@@ -490,6 +506,7 @@ fn connect_argv(data: &HashMap<String, String>) -> Result<Vec<OsString>, CliErro
                 | "suite"
                 | "shards"
                 | "routes"
+                | "exit-node"
                 | "kuipa-bin"
                 | "kuipa-passphrase-file"
                 | "kuipa-passkey-pin-file"
@@ -1211,6 +1228,46 @@ mod tests {
         let parsed = ArgvParser::try_parse_from(argv).unwrap();
         assert_eq!(parsed.args.routes.len(), 2);
         assert!(parsed.args.mode.proxy);
+    }
+
+    fn routes() -> Vec<IpNet> {
+        ["0.0.0.0/0", "10.0.0.0/8", "::/0"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn ipv4_exit_override_changes_only_default_route() {
+        let routes = routes();
+        let (specific, legacy) = nm_ipv4_routes(routes.iter(), None);
+        assert!(legacy);
+        assert_eq!(
+            specific,
+            vec![vec![ne(Ipv4Addr::new(10, 0, 0, 0)), 8, 0, 0]]
+        );
+        assert_eq!(
+            nm_ipv4_routes(routes.iter(), Some(false)),
+            (specific.clone(), false)
+        );
+        assert_eq!(
+            nm_ipv4_routes(routes[1..].iter(), Some(true)),
+            (specific, true)
+        );
+    }
+
+    #[test]
+    fn exit_node_override_preserves_legacy_and_validates_values() {
+        assert_eq!(exit_node_override(&data(&[])).unwrap(), None);
+        assert_eq!(
+            exit_node_override(&data(&[("exit-node", "yes")])).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            exit_node_override(&data(&[("exit-node", "no")])).unwrap(),
+            Some(false)
+        );
+        assert!(exit_node_override(&data(&[("exit-node", "maybe")])).is_err());
     }
 
     #[test]
