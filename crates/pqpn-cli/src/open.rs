@@ -261,10 +261,21 @@ mod tests {
         let _ = child.wait();
         assert!(found.contains(&child.id()), "{found:?}");
         // A `<name>-server` daemon counts as a running instance of `<name>`.
-        let dir = std::env::temp_dir().join(format!("pqpn-open-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = loop {
+            static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "pqpn-open-test-{}-{}",
+                std::process::id(),
+                NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            match fs::create_dir(&dir) {
+                Ok(()) => break dir,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create test directory {}: {err}", dir.display()),
+            }
+        };
         let daemon = dir.join("demo-app-server");
-        fs::copy("/bin/sleep", &daemon).unwrap();
+        std::os::unix::fs::symlink("/bin/sleep", &daemon).unwrap();
         let mut child = std::process::Command::new(&daemon)
             .arg("5")
             .spawn()
