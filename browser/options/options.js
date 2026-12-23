@@ -1,6 +1,7 @@
 // Options page: manage saved PQPN gateway profiles in local extension storage.
 
 import { get, list, remove, save, setActive } from "../lib/store.js";
+import { redeemBrowserInvite } from "../lib/invite.js";
 
 const api = globalThis.browser ?? globalThis.chrome;
 const form = document.getElementById("profile-form");
@@ -16,6 +17,28 @@ const advancedEl = document.getElementById("advanced-section");
 const clientPeerIdEl = document.getElementById("client-peer-id");
 
 let profiles = [];
+
+const inviteForm = document.getElementById("invite-form");
+if (inviteForm) {
+  inviteForm.onsubmit = async (event) => {
+    event.preventDefault();
+    const result = document.getElementById("invite-result");
+    const button = inviteForm.querySelector('button[type="submit"]');
+    button.disabled = true;
+    result.textContent = "Redeeming invite…";
+    try {
+      const profile = await redeemBrowserInvite(inviteForm.elements.invite.value);
+      await save({ ...profile, id: crypto.randomUUID(), name: profile.host, httpsOnly: true, active: false });
+      inviteForm.reset();
+      await render();
+      result.textContent = "Gateway profile added. Select it to connect.";
+    } catch (err) {
+      result.textContent = err instanceof Error ? err.message : String(err);
+    } finally {
+      button.disabled = false;
+    }
+  };
+}
 
 function normalizeSha256(value) {
   return String(value ?? "").replace(/[:\s]/g, "").toLowerCase();

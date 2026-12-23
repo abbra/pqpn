@@ -67,6 +67,26 @@ Firefox also requires enabling **Run in Private Windows** for the extension.
 
 ## Use
 
+To enroll without manually provisioning a reusable token, configure `join_dir`
+and enable the browser proxy (an existing token or `browser_proxy_tokens_file`).
+The gateway certificate must already be trusted by the browser. Run:
+
+```sh
+pqpn invite --browser --server vpn.example.com:8444 --name laptop
+```
+
+Privately send the resulting one-time invite to the user, who pastes it into
+**Options → Join with a browser invite**. It expires after 60 minutes by default
+(`--ttl` changes this) and can be redeemed only once. The extension generates
+the reusable access token locally and sends it in the HTTPS request body, never
+in the invite URL. The gateway stores only its digest in `join_dir/browser-tokens`;
+administrators can revoke it through browser token management. If the response
+or local storage fails after redemption, issue a new invite. Protect invites
+like passwords until they are used or expire. Browser invites cannot install
+a CA or override TLS verification; use a browser-trusted gateway certificate.
+
+Alternatively:
+
 1. Open **Options** and create a profile with the gateway **host**, **port**,
    and **access token** (from `pqpn browser-token`). Optionally add the
    gateway's 64-hex leaf **TLS cert SHA-256** fingerprint (verified on Firefox)
