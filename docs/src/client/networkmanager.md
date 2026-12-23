@@ -56,24 +56,106 @@ Install `NetworkManager-pqpn` (or build `nm-plugin/` with CMake/Ninja) to
 enable **PQPN** directly in **GNOME Settings → Network → VPN → "+"** and
 `nm-connection-editor`, including `.toml` profile import/export.
 
+![PQPN connections under VPN in GNOME Settings](images/gnome-settings-vpn.png)
+
 ![PQPN VPN editor from the NetworkManager plugin](images/nm-plugin-editor.png)
+
+The **IPv4 exit node** setting can follow the gateway and profile routes
+(the default for existing connections), force the IPv4 default route through
+the VPN, or prevent that default route even if advertised. More-specific routes
+still apply. An exit requires gateway forwarding and authorization; it is not a
+kill switch. The native plugin does not configure IPv6 routes or DNS, so IPv6
+is not covered by this control and can use the underlying network.
 
 ## 4. Standalone GTK4 / Qt6 editor (`desktop/pqpn-editor`)
 
 Available in the `pqpn-editor` package or directly from the repository (`./desktop/pqpn-editor`).
+Running from the repository requires `python3-qrcode` for invite QR codes, in
+addition to the chosen desktop toolkit and SVG support (`librsvg2` for GTK;
+`qt6-qtsvg` with PyQt6 for Qt on Fedora).
 Auto-selects **Qt6 (PyQt6)** on KDE Plasma and **GTK4 / Libadwaita** on GNOME
 (or force with `--gtk` / `--qt`), managing profiles, keys, one-click `pqpn://`
 invite joining (registered via `x-scheme-handler/pqpn`), `--exit-node` toggle,
 `pqpn authorize` commands, `--check` validation, and `NetworkManager` sync.
 
+Both desktop clients open on **Overview**. Select a profile in the sidebar to
+see its NetworkManager connection state and connect or disconnect it. The
+connection must first be saved and registered using **Sync to NM** in
+**Configure** (GTK) or **Sync to NetworkManager** under Configure → NetworkManager
+(Qt). Overview operates on the saved NetworkManager connection; unsaved form
+edits do not change it. Status refreshes periodically. When connected, Overview
+shows IPv4 and IPv6 routes reported for the active VPN by NetworkManager when
+available. These are reported VPN routes, not proof of the effective system
+routing decision: other routes, policy rules and priorities may take precedence.
+The PQPN NetworkManager plugin currently does not configure IPv6 routes; missing
+route information is shown as unavailable, not as evidence of a default route.
+The NetworkManager service does not expose connection elapsed time, latency,
+or attributable tunnel traffic totals to the desktop client, so Overview marks
+them unavailable. They are not inferred from physical interface counters, a
+different CLI connection, or gateway-wide statistics.
+
+On Qt desktops with a system tray, the PQPN icon offers profile selection,
+connection controls and reopening the editor. Selecting a profile changes
+which profile is displayed and monitored; it does not switch or disconnect
+active connections. Use Connect or Disconnect separately for that profile.
+Closing the window keeps the
+editor running in the tray; use **Quit** to stop it. A selected connection
+previously observed active produces a notification after it remains inactive
+for at least 30 seconds, and another on recovery. Deliberate disconnection
+from the editor is not treated as an outage. These are NetworkManager state
+changes, not connectivity probes; only the selected profile is monitored.
+Notifications require tray message support. Without a tray the window closes
+normally. GTK does not currently offer the tray or these notifications.
+
+The tray's **Start at login** option creates
+`$XDG_CONFIG_HOME/autostart/org.pqpn.Editor.desktop` (default `~/.config/autostart`),
+which starts the Qt editor hidden in the tray (`pqpn-editor --qt --background`);
+without a tray the window opens. It does not connect any profile. Unchecking it
+removes only an entry PQPN created; a different file of that name is left unchanged.
+
+**Routing Preview** displays the current form's IPv4 and IPv6 tunnel-route
+candidates and proxy exclusions, including unsaved edits. It periodically reads
+addresses of connected physical Ethernet and Wi-Fi devices from NetworkManager
+and compares their address-derived subnets with the candidates. These are
+snapshots, not observed forwarding routes; detection failures are shown.
+Virtual interfaces, bridges, VLANs, unmanaged interfaces, host-length address
+prefixes and link-local subnets are not detected. Enter additional local LAN
+CIDRs manually. The editor also flags overlaps between configured routes and
+exclusions. These are
+potential conflicts, not active routes or definitive forwarding decisions.
+Gateway-pushed routes, other system routes, route priority and authorization
+are unknown before connection; the preview cannot detect conflicts involving
+those routes. The IPv4 exit-node setting is a CLI request, not proof of an
+active default route. Exclusions apply to proxy mode, not the NetworkManager
+VPN, and the NetworkManager plugin does not configure IPv6 routes. Use
+Overview for the active NetworkManager routing scope when available.
+
 The GTK4 editor: profile list on the left, the selected profile on the right.
 
-![GTK4 editor, Configuration tab](images/editor-gtk-config.png)
+![GTK4 editor, Configure tab](images/editor-gtk-config.png)
 
-**Join…** redeems a single-use `pqpn://` invite and can register the result in
-NetworkManager.
+**Overview** shows the connection while it is active: the routes and DNS NetworkManager
+reports, time since NetworkManager last activated it, and tunnel-interface traffic.
+Latency is not available for NetworkManager connections. **Routing Preview** shows the
+unsaved form values, not the active routes.
+
+| | |
+|---|---|
+| ![GTK4 Overview, connected](images/editor-gtk-overview.png) | ![GTK4 Routing Preview](images/editor-gtk-routing.png) |
+
+**Join…** previews the gateway address and full peer ID before redeeming a
+single-use `pqpn://` invite. Review and approve them before joining. The gateway then
+proves that identity and the editor shows its routes in a second confirmation; a
+default route (all traffic) is named in that dialog and used only if you confirm it.
+Join can also register the result in NetworkManager.
 
 ![Join dialog](images/join-dialog.png)
+
+| | |
+|---|---|
+| ![Confirm Gateway](images/join-confirm-gateway.png) | ![Confirm Routing Scope](images/join-confirm-scope.png) |
+
+In the GTK4 editor, opening a `pqpn://` link while it is running fills the Join dialog in that window.
 
 The **Gateway Admin** tab talks to a gateway over `@pqpn-mgmt` using the
 selected profile, which must be listed in `admin_peers` (or `observer_peers`
@@ -92,6 +174,10 @@ the same profile list, invite joining, NetworkManager sync and Gateway Admin.
 |---|---|---|
 | ![Qt6 Connection tab](images/qt-connection.png) | ![Qt6 NetworkManager tab](images/qt-networkmanager.png) | ![Qt6 Gateway Admin sessions](images/qt-admin-sessions.png) |
 
+| | |
+|---|---|
+| ![Qt6 Overview, connected](images/qt-overview.png) | ![Qt6 Routing Preview](images/qt-routing.png) |
+
 ## Supported `vpn.data` keys
 
 | Key | Description |
@@ -105,6 +191,7 @@ the same profile list, invite joining, NetworkManager sync and Gateway Admin.
 | `suite` | `768` (default) or `1024`. |
 | `shards` | Parallel tunnel connections (`1`–`16`, default `1`). |
 | `routes` | Comma-separated extra IPv4 CIDRs. |
+| `exit-node` | `yes` forces the IPv4 default route; `no` suppresses it; omitted follows gateway and profile routes. |
 | `kuipa-bin`, `kuipa-passphrase-file`, `kuipa-passkey-pin-file`, `kuipa-request`, `kuipa-host-keytab` | `kuipa seal open` options. |
 | `kuipa-ask-passphrase`, `kuipa-ask-passkey-pin` | Set `yes` to pre-request `kuipa-passphrase` / `kuipa-passkey-pin` via `NetworkManager` `NeedSecrets`. |
 
