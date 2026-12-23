@@ -10,6 +10,7 @@ mod mgmt_cli;
 mod nm;
 mod route;
 mod status;
+mod support;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -97,6 +98,8 @@ enum Command {
     Manage(mgmt_cli::MgmtArgs),
     /// Run diagnostic checks on PQPN crypto, config, and connectivity.
     Doctor(doctor::DoctorArgs),
+    /// Create a redacted diagnostic support bundle.
+    Support(support::SupportArgs),
     /// Show currently active local PQPN client connections.
     Status(status::StatusArgs),
     /// Explain predicted routing for a host or IP address.
@@ -2798,6 +2801,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         }
         Command::Manage(args) => mgmt_cli::run_mgmt(args).await?,
         Command::Doctor(args) => doctor::run_doctor(&args).await?,
+        Command::Support(args) => support::run_support(&args)?,
         Command::Status(args) => status::run_status(&args)?,
         Command::Route(command) => route::run(command).await?,
         #[cfg(target_os = "linux")]
