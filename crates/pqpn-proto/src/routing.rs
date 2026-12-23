@@ -216,6 +216,21 @@ impl<'de> Deserialize<'de> for IpNet {
     }
 }
 
+/// Whether `d` is a lowercase LDH domain without leading or trailing dot, as
+/// pushed in [`RouteConfig::dns_domains`].
+#[must_use]
+pub fn valid_dns_domain(d: &str) -> bool {
+    !d.is_empty()
+        && d.len() <= 253
+        && d.split('.').all(|l| {
+            (1..=63).contains(&l.len())
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
 // ── RouteConfig (gateway -> client pushed configuration) ────────────────────
 
 /// Gateway-pushed virtual IP, DNS, MTU, and split-tunnel route advertisement.
@@ -229,6 +244,10 @@ pub struct RouteConfig {
     pub routes: Vec<IpNet>,
     /// DNS resolvers pushed by the gateway.
     pub dns_servers: Vec<IpAddr>,
+    /// When non-empty, `dns_servers` are used only for names under these
+    /// domains (split DNS); other names keep using the client's own resolvers.
+    /// Lowercase LDH domains without leading or trailing dots.
+    pub dns_domains: Vec<String>,
     /// Recommended L3 tunnel MTU.
     pub mtu: u16,
 }
@@ -240,6 +259,7 @@ impl Default for RouteConfig {
             assigned_ipv6: None,
             routes: Vec::new(),
             dns_servers: Vec::new(),
+            dns_domains: Vec::new(),
             mtu: DEFAULT_MTU,
         }
     }
@@ -289,6 +309,20 @@ impl RouteConfig {
                 }
             }
         }
+        // Optional trailer, absent when empty so older clients still decode.
+        if !self.dns_domains.is_empty() {
+            let n = u8::try_from(self.dns_domains.len())
+                .map_err(|_| Error::FrameTooLarge(self.dns_domains.len()))?;
+            w.u8(n);
+            for d in &self.dns_domains {
+                if !valid_dns_domain(d) {
+                    return Err(Error::Malformed("DNS domain"));
+                }
+                // Validated above: at most 253 bytes.
+                w.u8(u8::try_from(d.len()).map_err(|_| Error::Malformed("DNS domain"))?)
+                    .fixed(d.as_bytes());
+            }
+        }
         Ok(w.finish())
     }
 
@@ -324,12 +358,29 @@ impl RouteConfig {
                 _ => return Err(Error::Malformed("DNS address family")),
             }
         }
+        let mut dns_domains = Vec::new();
+        if r.remaining() > 0 {
+            let n = usize::from(r.u8()?);
+            if n == 0 {
+                return Err(Error::Malformed("empty DNS domain list"));
+            }
+            for _ in 0..n {
+                let len = usize::from(r.u8()?);
+                let domain = String::from_utf8(r.slice(len)?.to_vec())
+                    .map_err(|_| Error::Malformed("DNS domain"))?;
+                if !valid_dns_domain(&domain) {
+                    return Err(Error::Malformed("DNS domain"));
+                }
+                dns_domains.push(domain);
+            }
+        }
         r.finish()?;
         Ok(Self {
             assigned_ipv4,
             assigned_ipv6,
             routes,
             dns_servers,
+            dns_domains,
             mtu,
         })
     }
@@ -752,11 +803,31 @@ mod tests {
                 "fd00::/48".parse().expect("v6"),
             ],
             dns_servers: vec![IpAddr::V4(Ipv4Addr::new(10, 100, 0, 1))],
+            dns_domains: Vec::new(),
             mtu: 1380,
         };
         let wire = cfg.to_bytes().expect("encode");
         let decoded = RouteConfig::from_bytes(&wire).expect("decode");
         assert_eq!(decoded, cfg);
+
+        let split = RouteConfig {
+            dns_domains: vec!["pqpn.internal".into(), "ipa.test".into()],
+            ..cfg.clone()
+        };
+        let wire = split.to_bytes().expect("encode");
+        assert_eq!(
+            &wire[..wire.len() - 24],
+            &cfg.to_bytes().unwrap()[..],
+            "trailer only"
+        );
+        assert_eq!(RouteConfig::from_bytes(&wire).expect("decode"), split);
+        for bad in ["", ".", "A.b", "a..b", "-a.b", "a b"] {
+            let cfg = RouteConfig {
+                dns_domains: vec![bad.into()],
+                ..cfg.clone()
+            };
+            assert!(cfg.to_bytes().is_err(), "{bad:?}");
+        }
     }
 
     #[test]
