@@ -104,6 +104,13 @@ Additional transport hardening:
   gateway's TLS leaf certificate via `webRequest.getSecurityInfo()` during
   status probes and fails closed if it mismatches a pinned fingerprint or the
   gateway's advertised `tls_cert_sha256`.
+  Chromium exposes the certificate through the webRequest `securityInfo`
+  option, which is still behind `--enable-features=WebRequestSecurityInfo`
+  (verified on Chrome Canary 162). With that flag the same pin check runs in
+  Chrome; without it a profile with a pinned fingerprint fails closed
+  (`pin cannot be verified`), so clear the pin and rely on a CA the browser
+  trusts. Management and SSH/LDAP tunnels still authenticate the gateway end
+  to end through `serverPeerId`.
 - **HTTPS-only enforcement:** When enabled per profile, `declarativeNetRequest`
   upgrades `http://` requests to `https://` before they leave the browser.
 

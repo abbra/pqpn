@@ -32,6 +32,7 @@ function setup({
   failFirstSet = false,
   fetch: fetchImpl,
   securityCertSha256 = null,
+  chromeSecurityInfo = false,
   enabledApps = { ipa: true, ldap: true, ssh: true, mgmt: true },
   extraProfiles = [],
 } = {}) {
@@ -76,6 +77,13 @@ function setup({
           },
         }
       : {
+          onHeadersReceived: {
+            addListener(fn, filter, extra) {
+              if (!chromeSecurityInfo || !extra?.includes('securityInfo')) throw new TypeError('unsupported');
+              headersListener = fn; headersFilter = filter;
+            },
+            removeListener(fn) { if (headersListener === fn) headersListener = null; },
+          },
           onAuthRequired: { addListener(fn) { authListener = fn; } },
           onCompleted: { addListener() {} },
           onErrorOccurred: { addListener() {} },
@@ -94,6 +102,9 @@ function setup({
   const defaultFetch = async (url, init) => {
     if (firefox && headersListener) {
       await headersListener({ requestId: 'probe-1', url });
+    } else if (headersListener) {
+      const formatted = securityCertSha256.match(/../g).join(':').toUpperCase();
+      await headersListener({ requestId: 'probe-1', url, tabId: -1, securityInfo: { certificates: [{ fingerprint: { sha256: formatted } }] } });
     }
     assert.equal(init.headers.Authorization, `Bearer ${url.includes('8445') ? 'tok-two' : 'tok-one'}`);
     return {
@@ -241,6 +252,30 @@ test('Firefox getSecurityInfo detects TLS certificate mismatch (CDN/MITM termina
   assert.equal((await b.send({ type: 'status' })).state, 'connecting');
   await b.fire(0);
   const status = await b.send({ type: 'status' });
+  assert.equal(status.state, 'failed');
+  assert.match(status.message, /TLS certificate mismatch/);
+});
+
+test('a pinned profile fails closed where the certificate cannot be read (Chrome)', async () => {
+  const b = setup({ firefox: false, session: { wanted: true, profileId: 'two' } });
+  assert.equal((await b.send({ type: 'status' })).state, 'connecting');
+  await b.fire(0);
+  const status = await b.send({ type: 'status' });
+  assert.equal(status.state, 'failed');
+  assert.match(status.message, /pin cannot be verified/);
+});
+
+test('Chrome webRequest securityInfo enforces the pin', async () => {
+  const ok = setup({ chromeSecurityInfo: true, controlled: true, session: { wanted: true, profileId: 'two' }, securityCertSha256: 'aa'.repeat(32) });
+  await ok.send({ type: 'status' });
+  await ok.fire(0);
+  const okStatus = await ok.send({ type: 'status' });
+  assert.equal(okStatus.state, 'connected', okStatus.message);
+
+  const bad = setup({ chromeSecurityInfo: true, session: { wanted: true, profileId: 'two' }, securityCertSha256: 'ff'.repeat(32) });
+  await bad.send({ type: 'status' });
+  await bad.fire(0);
+  const status = await bad.send({ type: 'status' });
   assert.equal(status.state, 'failed');
   assert.match(status.message, /TLS certificate mismatch/);
 });

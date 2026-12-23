@@ -396,9 +396,11 @@ function handleFirefoxProxyRequest(details) {
 }
 
 async function handleHeadersReceived(details) {
-  if (!api.webRequest?.getSecurityInfo) return;
   try {
-    const info = await api.webRequest.getSecurityInfo(details.requestId, { certificateChain: false });
+    const info = details.securityInfo
+      ?? (api.webRequest?.getSecurityInfo
+        ? await api.webRequest.getSecurityInfo(details.requestId, { certificateChain: false })
+        : null);
     const fp = normalizeSha256(info?.certificates?.[0]?.fingerprint?.sha256);
     if (!fp) return;
     const isBgFetch = details.tabId === -1;
@@ -413,6 +415,20 @@ async function handleHeadersReceived(details) {
     }
   } catch {
     // Non-TLS or unavailable; poll handles absence safely.
+  }
+}
+
+// Chromium exposes the server certificate through the webRequest `securityInfo` option, which is
+// still behind --enable-features=WebRequestSecurityInfo; without it pinned profiles fail closed in poll().
+if (!isFirefox && api.webRequest?.onHeadersReceived) {
+  try {
+    api.webRequest.onHeadersReceived.addListener(
+      handleHeadersReceived,
+      { urls: ["https://*/pqpn/v1/proxy/status"] },
+      ["securityInfo"],
+    );
+  } catch {
+    // Option not available in this Chromium build.
   }
 }
 
@@ -469,8 +485,12 @@ async function poll(conn, current) {
     if (data?.status !== "ok") {
       throw new Error("Gateway returned an invalid status response");
     }
+    const pinned = normalizeSha256(p.tlsCertSha256);
+    if (pinned && !conn.lastObservedCertSha256) {
+      // Chrome has no API to read the server certificate; never treat an unverifiable pin as met.
+      throw new Error("TLS certificate pin cannot be verified in this browser; remove the pin, use Firefox, or start Chrome with --enable-features=WebRequestSecurityInfo");
+    }
     if (conn.lastObservedCertSha256) {
-      const pinned = normalizeSha256(p.tlsCertSha256);
       if (pinned && conn.lastObservedCertSha256 !== pinned) {
         throw new Error("TLS certificate mismatch (possible CDN/MITM termination)");
       }
