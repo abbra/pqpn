@@ -5,8 +5,11 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "desktop"))
@@ -96,6 +99,243 @@ class BackendTests(unittest.TestCase):
         errs = bad.validate()
         self.assertGreaterEqual(len(errs), 6, errs)
 
+    def test_nm_worker_does_not_dispatch_after_close_during_query(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        dispatch = Mock()
+
+        def status(_name: str) -> str:
+            started.set()
+            if not release.wait(2):
+                raise AssertionError("query was not released")
+            return "inactive"
+
+        with patch.object(backend, "nm_connection_status", side_effect=status):
+            poller = backend.NmStatusPoller(dispatch, Mock())
+            worker = threading.Thread(target=lambda: (poller._run(), finished.set()))
+            with patch.object(backend.threading, "Thread"):
+                poller.request("work")
+            worker.start()
+            try:
+                self.assertTrue(started.wait(2))
+                poller.close()
+                release.set()
+                self.assertTrue(finished.wait(2))
+                dispatch.assert_not_called()
+            finally:
+                release.set()
+                worker.join(2)
+
+    def test_nm_status_and_routing(self) -> None:
+        with patch.object(backend.shutil, "which", return_value="/usr/bin/nmcli"), \
+             patch.object(backend, "_run") as run:
+            for output, expected in (
+                ("activated", "active"),
+                ("deactivated", "inactive"),
+                ("activating", "transitioning"),
+                ("deactivating", "transitioning"),
+            ):
+                run.return_value = (True, output)
+                self.assertEqual(backend.nm_connection_status("pqpn-work"), expected)
+            run.return_value = (False, "NetworkManager is not running")
+            self.assertEqual(backend.nm_connection_status("pqpn-work"), "unavailable")
+            run.return_value = (False, "unknown connection")
+            self.assertEqual(backend.nm_connection_status("pqpn-work"), "not-registered")
+            run.return_value = (False, "permission denied")
+            self.assertEqual(backend.nm_connection_status("pqpn-work"), "unavailable")
+            run.return_value = (True, "unknown state")
+            self.assertEqual(backend.nm_connection_status("pqpn-work"), "unavailable")
+            run.side_effect = [(True, "dst = 0.0.0.0/0"), (True, "dst = fd00::/8")]
+            scope = backend.nm_routing_scope("pqpn-work")
+            self.assertIn("IPv4 reported routes: dst = 0.0.0.0/0", scope)
+            self.assertIn("IPv6 reported routes: dst = fd00::/8", scope)
+            self.assertIn("IP6.ROUTE", run.call_args_list[-1].args[0])
+            self.assertIn("--escape", run.call_args_list[-1].args[0])
+            run.side_effect = [(True, "--"), (False, "no active connection")]
+            scope = backend.nm_routing_scope("pqpn-work")
+            self.assertEqual(scope.count("Unavailable from NetworkManager"), 2)
+            self.assertNotIn("no active connection", scope)
+
+    def test_nm_poller_discards_routes_if_connection_drops_during_query(self) -> None:
+        callbacks = []
+        update = Mock()
+        poller = backend.NmStatusPoller(callbacks.append, update)
+        with patch.object(backend.threading, "Thread"), \
+             patch.object(backend, "nm_connection_status", side_effect=["active", "inactive"]), \
+             patch.object(backend, "_nm_active_path", return_value="/old"), \
+             patch.object(backend, "nm_routing_scope", return_value="old routes"):
+            poller.request("pqpn-work")
+            poller._run()
+        callbacks[0]()
+        update.assert_called_once_with("pqpn-work", "inactive", "Unavailable unless connected", None, None)
+        poller.close()
+
+    def test_nm_poller_discards_routes_if_active_instance_changes(self) -> None:
+        callbacks = []
+        update = Mock()
+        poller = backend.NmStatusPoller(callbacks.append, update)
+        with patch.object(backend.threading, "Thread"), \
+             patch.object(backend, "nm_connection_status", return_value="active"), \
+             patch.object(backend, "_nm_active_path", side_effect=["/old", "/new"]), \
+             patch.object(backend, "nm_routing_scope", return_value="old routes"):
+            poller.request("pqpn-work")
+            poller._run()
+        callbacks[0]()
+        update.assert_called_once_with("pqpn-work", "active", "Unavailable from NetworkManager", None, None)
+        poller.close()
+
+    def test_nm_tunnel_traffic_reads_the_connections_interface(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            stats = Path(d) / "tun0" / "statistics"
+            stats.mkdir(parents=True)
+            (stats / "rx_bytes").write_text("2048\n")
+            (stats / "tx_bytes").write_text("10\n")
+            with patch.object(backend, "_run", return_value=(True, "tun0\n")):
+                self.assertEqual(backend.nm_tunnel_traffic("c", Path(d)), (2048, 10))
+            for bad in ((True, "../etc"), (True, ""), (False, "tun0"), (True, "tun1")):
+                with patch.object(backend, "_run", return_value=bad):
+                    self.assertIsNone(backend.nm_tunnel_traffic("c", Path(d)))
+        self.assertEqual(backend.traffic_text((2048, 10)), "Received 2.0 KiB, sent 10 B (tunnel interface)")
+        self.assertEqual(backend.traffic_text(None), "Unavailable unless connected")
+
+    def test_nm_dns_text_lists_reported_servers_only(self) -> None:
+        with patch.object(backend, "_run", side_effect=[(True, "10.0.0.1 | 10.0.0.2\n"), (True, "--")]):
+            self.assertEqual(backend.nm_dns_text("c"), "DNS reported by NetworkManager: 10.0.0.1, 10.0.0.2")
+        with patch.object(backend, "_run", side_effect=[(True, "--"), (False, "error")]):
+            self.assertEqual(backend.nm_dns_text("c"), "DNS reported by NetworkManager: none reported")
+
+    def test_nm_active_since_and_elapsed_text(self) -> None:
+        with patch.object(backend, "_run") as run:
+            run.return_value = (True, "1700000000\n")
+            self.assertEqual(backend.nm_active_since("pqpn-work"), 1700000000)
+            for bad in ((True, "0"), (True, ""), (True, "--"), (False, "1700000000")):
+                run.return_value = bad
+                self.assertIsNone(backend.nm_active_since("pqpn-work"))
+        self.assertEqual(backend.format_elapsed(90), "1m")
+        self.assertEqual(backend.format_elapsed(3 * 3600 + 5 * 60), "3h 5m")
+        self.assertEqual(backend.format_elapsed(2 * 86400 + 3600), "2d 1h")
+        self.assertIn("Connected for 1h 0m", backend.elapsed_text(1000, now=1000 + 3600))
+        self.assertEqual(backend.elapsed_text(None), "Unavailable unless connected")
+
+    def test_nm_active_path_requires_one_active_connection(self) -> None:
+        with patch.object(backend, "_run") as run:
+            run.return_value = (True, "/org/freedesktop/NetworkManager/ActiveConnection/12")
+            self.assertEqual(
+                backend._nm_active_path("pqpn-work"),
+                "/org/freedesktop/NetworkManager/ActiveConnection/12",
+            )
+            run.return_value = (True, "/org/freedesktop/NetworkManager/ActiveConnection/12\n"
+                                      "/org/freedesktop/NetworkManager/ActiveConnection/13")
+            self.assertIsNone(backend._nm_active_path("pqpn-work"))
+            run.return_value = (False, "unknown connection")
+            self.assertIsNone(backend._nm_active_path("pqpn-work"))
+
+    def test_nm_poller_repeated_request_does_not_invalidate_slow_result(self) -> None:
+        callbacks = []
+        update = Mock()
+        poller = backend.NmStatusPoller(callbacks.append, update)
+        with patch.object(backend.threading, "Thread"), \
+             patch.object(backend, "nm_connection_status", return_value="inactive"):
+            poller.request("pqpn-work")
+            poller.request("pqpn-work")
+            poller._run()
+        callbacks[0]()
+        update.assert_called_once_with("pqpn-work", "inactive", "Unavailable unless connected", None, None)
+        poller.close()
+
+    def test_nm_poller_discards_old_and_closed_results(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        delivered = threading.Event()
+        callbacks = []
+        update = Mock()
+
+        def status(name: str) -> str:
+            if name == "work":
+                started.set()
+                if not release.wait(2):
+                    raise AssertionError("query was not released")
+            return "inactive"
+
+        def dispatch(callback: object) -> None:
+            callbacks.append(callback)
+            if len(callbacks) == 2:
+                delivered.set()
+
+        with patch.object(backend, "nm_connection_status", side_effect=status):
+            poller = backend.NmStatusPoller(dispatch, update)
+            try:
+                poller.request("work")
+                self.assertTrue(started.wait(2))
+                poller.request("home")
+                release.set()
+                self.assertTrue(delivered.wait(2))
+                callbacks[0]()
+                update.assert_not_called()
+                callbacks[1]()
+                update.assert_called_once_with("home", "inactive", "Unavailable unless connected", None, None)
+                poller.close()
+                callbacks[1]()
+                update.assert_called_once()
+            finally:
+                release.set()
+                poller.close()
+
+    def test_gtk_overview_tracks_connection_state(self) -> None:
+        from pqpn_gui.gtk_editor import PqpnGtkWindow
+
+        window = SimpleNamespace(
+            _current=ClientProfile.new_default("work", self.cfg_dir),
+            _nm_status_row=Mock(),
+            _overview_status=Mock(),
+            _overview_scope=Mock(),
+            _overview_elapsed=Mock(),
+            _overview_traffic=Mock(),
+            _nm_toggle_btn=Mock(),
+            _overview_toggle=Mock(),
+        )
+        PqpnGtkWindow._apply_nm_status(window, "pqpn-work", "active", "IPv4 routes: 10.0.0.0/8")
+        self.assertTrue(window._nm_active)
+        window._overview_status.set_subtitle.assert_called_once_with("pqpn-work — Connected")
+        window._overview_scope.set_subtitle.assert_called_once_with("IPv4 routes: 10.0.0.0/8")
+        window._overview_toggle.set_label.assert_called_once_with("Disconnect")
+
+    def test_qt_overview_tracks_selected_connection(self) -> None:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication
+        from pqpn_gui.qt_editor import PqpnQtWindow
+
+        app = QApplication.instance() or QApplication([])
+        profiles = [
+            ClientProfile.new_default("work", self.cfg_dir),
+            ClientProfile.new_default("home", self.cfg_dir),
+        ]
+        with patch.object(backend, "list_profiles", return_value=profiles), \
+             patch.object(backend, "NmStatusPoller") as poller_class, \
+             patch.object(backend, "nm_set_active", return_value=(True, "")) as toggle:
+            win = PqpnQtWindow()
+            poller = poller_class.return_value
+            self.assertEqual(win._tabs.tabText(win._tabs.currentIndex()), "Overview")
+            self.assertFalse(win._overview_toggle.isEnabled())
+            win._apply_nm_status("pqpn-work", "inactive", "Unavailable unless connected")
+            self.assertEqual(win._overview_toggle.text(), "Connect")
+            win._list.setCurrentRow(1)
+            poller.request.assert_called_with("pqpn-home")
+            self.assertFalse(win._overview_toggle.isEnabled())
+            win._apply_nm_status("pqpn-home", "active", "IPv4 routes: 10.0.0.0/8")
+            self.assertIn("Connected", win._overview_status.text())
+            self.assertIn("10.0.0.0/8", win._overview_scope.text())
+            self.assertEqual(win._overview_toggle.text(), "Disconnect")
+            win._overview_toggle.click()
+            toggle.assert_called_once_with("pqpn-home", False)
+            win._apply_nm_status("pqpn-home", "transitioning", "Unavailable unless connected")
+            self.assertFalse(win._overview_toggle.isEnabled())
+            self.assertIn("Unavailable", win._overview_scope.text())
+            win.close()
+            poller.close.assert_called_once()
+            app.processEvents()
+
     def test_qt6_window_offscreen(self) -> None:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         from PyQt6.QtWidgets import QApplication
@@ -103,6 +343,10 @@ class BackendTests(unittest.TestCase):
 
         app = QApplication.instance() or QApplication([])
         win = PqpnQtWindow()
+        self.assertEqual(win._tabs.tabText(0), "Overview")
+        self.assertEqual(win._tabs.tabText(1), "Configure")
+        win._tabs.setCurrentIndex(1)
+        self.assertEqual(win._tabs.currentWidget().tabText(0), "Connection")
         win._server.setText("127.0.0.1:8444")
         win._peer_id.setText("a" * 64)
         win._identity.setText("client/identity.json.sealed")

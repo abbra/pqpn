@@ -5,7 +5,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QTimer, Qt, pyqtSignal
+from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -22,6 +23,7 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QTabWidget,
@@ -35,6 +37,8 @@ from .qt_admin import QtAdminPane
 
 
 class PqpnQtWindow(QMainWindow):
+    _dispatch_status = pyqtSignal(object)
+
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("PQPN VPN Editor")
@@ -75,6 +79,37 @@ class PqpnQtWindow(QMainWindow):
 
         tabs = QTabWidget()
         right_layout.addWidget(tabs)
+
+        overview = QWidget()
+        overview_layout = QVBoxLayout(overview)
+        overview_box = QGroupBox("Connection")
+        overview_form = QFormLayout(overview_box)
+        overview_form.addRow(QLabel("Select a profile in the sidebar. Connections use the saved NetworkManager profile."))
+        self._overview_status = QLabel("Checking…")
+        self._overview_status.setWordWrap(True)
+        self._overview_toggle = QPushButton("Connect")
+        self._overview_toggle.clicked.connect(self._on_nm_toggle)
+        overview_form.addRow("Status:", self._overview_status)
+        overview_form.addRow("", self._overview_toggle)
+        self._overview_scope = QLabel("Unavailable")
+        self._overview_scope.setWordWrap(True)
+        overview_form.addRow("Routing scope:", self._overview_scope)
+        self._overview_elapsed = QLabel("Unavailable unless connected")
+        self._overview_elapsed.setWordWrap(True)
+        overview_form.addRow("Elapsed time:", self._overview_elapsed)
+        self._overview_traffic = QLabel("Unavailable unless connected")
+        self._overview_traffic.setWordWrap(True)
+        overview_form.addRow("Traffic totals:", self._overview_traffic)
+        for title in ("Latency:",):
+            overview_form.addRow(title, QLabel("Unavailable for NetworkManager connections"))
+        # Wrapped labels in a QFormLayout otherwise get a one-line height and clip.
+        for label in overview_box.findChildren(QLabel):
+            label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
+        overview_layout.addWidget(overview_box)
+        overview_layout.addStretch(1)
+        tabs.addTab(overview, "Overview")
+        configure = QTabWidget()
+        tabs.addTab(configure, "Configure")
 
         # Tab 1: Gateway & Identity
         conn_tab = QWidget()
@@ -135,7 +170,7 @@ class PqpnQtWindow(QMainWindow):
         id_form.addRow("Client Peer ID:", peer_w)
         conn_layout.addWidget(id_box)
         conn_layout.addStretch(1)
-        tabs.addTab(conn_tab, "Connection")
+        configure.addTab(conn_tab, "Connection")
 
         # Tab 2: Routing & Mode
         route_tab = QWidget()
@@ -159,7 +194,7 @@ class PqpnQtWindow(QMainWindow):
         route_form.addRow("", self._exit_node)
         route_form.addRow("TUN Interface Name:", self._ifname)
         route_form.addRow("Local Proxy Listen:", self._proxy)
-        tabs.addTab(route_tab, "Routing && Mode")
+        configure.addTab(route_tab, "Routing && Mode")
 
         # Tab 3: FreeIPA & kuipa
         kuipa_tab = QWidget()
@@ -205,7 +240,7 @@ class PqpnQtWindow(QMainWindow):
         )
         kuipa_layout.addWidget(enroll_box)
         kuipa_layout.addStretch(1)
-        tabs.addTab(kuipa_tab, "FreeIPA && kuipa")
+        configure.addTab(kuipa_tab, "FreeIPA && kuipa")
 
         # Tab 3: NetworkManager
         nm_tab = QWidget()
@@ -233,7 +268,7 @@ class PqpnQtWindow(QMainWindow):
 
         nm_layout.addWidget(nm_box)
         nm_layout.addStretch(1)
-        tabs.addTab(nm_tab, "NetworkManager")
+        configure.addTab(nm_tab, "NetworkManager")
 
         # Tab 5: Gateway Admin & Live Statistics
         self._tabs = tabs
@@ -256,7 +291,15 @@ class PqpnQtWindow(QMainWindow):
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 3)
 
+        self._status_name = ""
+        self._dispatch_status.connect(lambda callback: callback())
+        self._status_poller = backend.NmStatusPoller(
+            self._dispatch_status.emit, self._apply_nm_status
+        )
         self._reload_profiles()
+        self._status_timer = QTimer(self)
+        self._status_timer.timeout.connect(self._refresh_nm_status)
+        self._status_timer.start(5000)
 
     def _with_browse(self, edit: QLineEdit, title: str) -> QWidget:
         w = QWidget()
@@ -375,17 +418,37 @@ class PqpnQtWindow(QMainWindow):
         if self._current is None:
             return
         con = self._current.nm_connection_name()
-        status = backend.nm_connection_status(con)
+        if con != self._status_name:
+            self._status_name = con
+            self._nm_active = False
+            self._nm_status.setText(f"{con} — Checking…")
+            self._overview_status.setText(f"{con} — Checking…")
+            self._overview_scope.setText("Unavailable unless connected")
+            self._overview_elapsed.setText("Unavailable unless connected")
+            self._overview_traffic.setText("Unavailable unless connected")
+            for button in (self._nm_toggle_btn, self._overview_toggle):
+                button.setEnabled(False)
+        self._status_poller.request(con)
+
+    def _apply_nm_status(self, con: str, status: str, scope: str, since: int | None = None,
+                         traffic: tuple[int, int] | None = None) -> None:
         self._nm_active = status == "active"
         labels = {
             "active": f"{con} — Connected",
             "inactive": f"{con} — Disconnected",
-            "not-registered": f"{con} — Not registered in NetworkManager",
-            "unavailable": "NetworkManager is not running on this system",
+            "not-registered": f"{con} — Not registered in NetworkManager; use the NetworkManager tab to sync",
+            "unavailable": "NetworkManager is unavailable",
+            "transitioning": f"{con} — Connecting or disconnecting",
         }
-        self._nm_status.setText(labels.get(status, status))
-        self._nm_toggle_btn.setText("Disconnect" if self._nm_active else "Connect")
-        self._nm_toggle_btn.setEnabled(status in ("active", "inactive"))
+        label = labels.get(status, status)
+        self._nm_status.setText(label)
+        self._overview_status.setText(label)
+        self._overview_scope.setText(scope)
+        self._overview_elapsed.setText(backend.elapsed_text(since))
+        self._overview_traffic.setText(backend.traffic_text(traffic))
+        for button in (self._nm_toggle_btn, self._overview_toggle):
+            button.setText("Disconnect" if self._nm_active else "Connect")
+            button.setEnabled(status in ("active", "inactive"))
 
     def _on_join_invite(self, prefill_uri: str = "") -> None:
         from PyQt6.QtWidgets import QDialog, QDialogButtonBox
@@ -539,6 +602,8 @@ class PqpnQtWindow(QMainWindow):
             QMessageBox.warning(self, "Export Failed", out)
 
     def closeEvent(self, event: object) -> None:
+        self._status_timer.stop()
+        self._status_poller.close()
         self._admin_pane.shutdown()
         super().closeEvent(event)  # type: ignore[arg-type]
 
