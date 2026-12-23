@@ -74,6 +74,12 @@ wait_for 'Not connected' 60 >/dev/null
 shot 3-joined
 log "joined"
 
+# The always-on/lockdown guidance dialog opens and closes.
+tap 'Always-on VPN and lockdown'
+wait_for 'Open VPN settings' 15 >/dev/null
+shot 3b-always-on
+tap 'Close'
+
 tap 'Connect'
 tap 'OK' 15  # system VPN consent dialog
 wait_for 'Connected \(.*\)' 60 >/dev/null
@@ -154,9 +160,11 @@ log "switching split profile reconnected"
 # Four parallel connections on the running connection: it reconnects, and the
 # gateway (checked by the caller) sees three extra data shards.
 tap 'Manage'
-tap 'Parallel connections \(1\)'
+shot 9a-manage
+tap 'Performance \(Battery saver\)'
+wait_for 'Faster presets.*' 15 >/dev/null
 shot 9b-shards
-tap '4'
+tap 'Fast \(4\)'
 sleep 8
 wait_for 'Connected \(.*\)' 60 >/dev/null
 log "reconnected with 4 shards"

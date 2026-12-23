@@ -265,7 +265,7 @@ pub fn join(
     let hook = protect_hook(host);
     // `timeout` must be created inside the runtime: it reads the time driver
     // when constructed, not when polled.
-    let ca_pem = rt
+    let joined = rt
         .block_on(async {
             tokio::time::timeout(
                 CONNECT_TIMEOUT,
@@ -278,10 +278,12 @@ pub fn join(
         })
         .map_err(|_| VpnError::Connect("timed out".into()))?
         .map_err(|e| VpnError::Connect(e.to_string()))?;
+    // `joined.pending` (approval required) still yields a profile: the tunnel is
+    // refused until an administrator approves this device.
     Ok(profile_from_invite(
         &invite,
         identity,
-        ca_pem,
+        joined.ca,
         approved.default_route,
     ))
 }

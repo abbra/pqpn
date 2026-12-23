@@ -215,6 +215,11 @@ class MainActivity : ComponentActivity() {
 
     private val pill = RoundedCornerShape(50)
 
+    // Named steps for the number of parallel connections; the stored value stays the count.
+    private val SHARD_PRESETS = listOf(1 to "Battery saver", 2 to "Balanced", 4 to "Fast", 8 to "Maximum")
+
+    private fun presetName(shards: Int) = SHARD_PRESETS.firstOrNull { it.first == shards }?.second ?: "$shards connections"
+
     @Composable
     private fun chipColors() = FilterChipDefaults.filterChipColors(
         selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -234,6 +239,7 @@ class MainActivity : ComponentActivity() {
         val cs = MaterialTheme.colorScheme
         val activeConn = conns.firstOrNull { it.id == activeId }
         val traffic by PqpnVpnService.stats.collectAsState()
+        var guidance by remember { mutableStateOf(false) }
         Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 item {
@@ -281,6 +287,25 @@ class MainActivity : ComponentActivity() {
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp).height(52.dp),
             ) { Text("Add connection") }
+            TextButton(onClick = { guidance = true }, modifier = Modifier.fillMaxWidth()) { Text("Always-on VPN and lockdown") }
+        }
+        if (guidance) {
+            AlertDialog(
+                onDismissRequest = { guidance = false },
+                title = { Text("Always-on VPN and lockdown") },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Android can start PQPN by itself and keep it on. In the VPN settings, tap the gear next to PQPN:")
+                        Text("\u2022 Always-on VPN starts the connection you used last at boot and after a drop.")
+                        Text("\u2022 Block connections without VPN (lockdown) also stops all traffic while PQPN is not connected, including while it reconnects.")
+                        Text("With lockdown on and the gateway unreachable you have no internet until you turn lockdown off or the gateway returns. Turn it off before forgetting the connection you used last.")
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { guidance = false; startActivity(Intent(android.provider.Settings.ACTION_VPN_SETTINGS)) }) { Text("Open VPN settings") }
+                },
+                dismissButton = { TextButton(onClick = { guidance = false }) { Text("Close") } },
+            )
         }
     }
 
@@ -313,7 +338,7 @@ class MainActivity : ComponentActivity() {
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                             DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; renaming = true })
                             DropdownMenuItem(text = { Text("Split profiles") }, onClick = { menu = false; route = Route.Splits(c.id) })
-                            DropdownMenuItem(text = { Text("Parallel connections (${c.shards})") }, onClick = { menu = false; sharding = true })
+                            DropdownMenuItem(text = { Text("Performance (${presetName(c.shards)})") }, onClick = { menu = false; sharding = true })
                             DropdownMenuItem(text = { Text("IPv4 exit node") }, onClick = { menu = false; routing = true })
                             DropdownMenuItem(text = { Text("Forget") }, enabled = !mine, onClick = { menu = false; forgetting = true })
                         }
@@ -396,12 +421,12 @@ class MainActivity : ComponentActivity() {
         if (sharding) {
             AlertDialog(
                 onDismissRequest = { sharding = false },
-                title = { Text("Parallel connections") },
+                title = { Text("Performance") },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("More connections can raise speed on a fast link, at some battery cost.")
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf(1, 2, 4, 8).forEach { n ->
+                        Text("Faster presets open more parallel connections to the gateway. That can raise speed on a fast link, at some battery cost.")
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SHARD_PRESETS.forEach { (n, name) ->
                                 FilterChip(
                                     selected = n == c.shards,
                                     onClick = {
@@ -411,7 +436,7 @@ class MainActivity : ComponentActivity() {
                                         // Takes effect now if this is the running connection.
                                         if (mine) connect(c.id)
                                     },
-                                    label = { Text("$n") },
+                                    label = { Text("$name ($n)") },
                                     shape = pill,
                                     colors = chipColors(),
                                     border = chipBorder(n == c.shards),
