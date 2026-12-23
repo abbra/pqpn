@@ -120,7 +120,10 @@ and compares their address-derived subnets with the candidates. These are
 snapshots, not observed forwarding routes; detection failures are shown.
 Virtual interfaces, bridges, VLANs, unmanaged interfaces, host-length address
 prefixes and link-local subnets are not detected. Enter additional local LAN
-CIDRs manually. The editor also flags overlaps between configured routes and
+CIDRs manually. While a session of the profile is running, the preview also
+shows the routes the gateway pushed (from `pqpn status --json`) and flags their
+overlaps with LANs and exclusions; without a session they are shown as unknown.
+The editor also flags overlaps between configured routes and
 exclusions. These are
 potential conflicts, not active routes or definitive forwarding decisions.
 Gateway-pushed routes, other system routes, route priority and authorization

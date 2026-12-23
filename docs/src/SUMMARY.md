@@ -10,6 +10,7 @@
 
 - [Connecting](client/connect.md)
 - [NetworkManager and desktop GUI](client/networkmanager.md)
+- [Everyday use on the desktop](client/everyday.md)
 - [Android app](client/android.md)
 - [Browser integration](client/browser.md)
 - [Rootless L3 mode](client/netns.md)
