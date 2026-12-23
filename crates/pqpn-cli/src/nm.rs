@@ -464,7 +464,10 @@ async fn run_tunnel(
     // Runs until the tunnel or TUN device fails (a disconnect aborts this task
     // and drops `bridge`, immediately closing the TUN fd).
     let _ = (&mut bridge.0).await;
-    Err("tunnel to the gateway closed".into())
+    Err(match mux.termination() {
+        Some((reason, _)) => format!("tunnel to the gateway closed ({reason})").into(),
+        None => "tunnel to the gateway closed".into(),
+    })
 }
 
 /// Translate `NetworkManager` `vpn.data` into the arguments of `pqpn connect`
