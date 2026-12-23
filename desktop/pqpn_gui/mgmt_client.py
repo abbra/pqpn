@@ -324,6 +324,9 @@ class MgmtBridge:
     def poll_snapshot(self) -> dict[str, Any]:
         """Fetch all observability views over the single persistent stream."""
         info = self.rpc("gateway.info")
+        if info.get("role") == "member":
+            # A member may only create invites; the gateway refuses every other method.
+            return {"info": info, "invites": {"enabled": True, "count": 0, "invites": []}}
         stats = self.rpc("gateway.stats")
         router = self.rpc("router.status")
         sessions = self.rpc("sessions.list")

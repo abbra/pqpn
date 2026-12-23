@@ -465,12 +465,24 @@ class GtkAdminPane(Gtk.Box):
         if role == "admin":
             self._role_pill.set_text("Admin")
             self._role_pill.add_css_class("pqpn-role-admin")
+        elif role == "member":
+            self._role_pill.set_text("Member (invites only)")
+            self._role_pill.add_css_class("pqpn-role-observer")
         elif role == "observer":
             self._role_pill.set_text("Observer (read-only)")
             self._role_pill.add_css_class("pqpn-role-observer")
         else:
             self._role_pill.set_text("Disconnected")
             self._role_pill.add_css_class("pqpn-role-disconnected")
+
+    def _apply_member_view(self) -> None:
+        """A member sees only the invite page, with the 24-hour lifetime cap."""
+        member = self._role == "member"
+        for name in ("overview", "sessions", "peers", "tokens"):
+            self._stack.get_page(self._stack.get_child_by_name(name)).set_visible(not member)
+        if member:
+            self._stack.set_visible_child_name("invites")
+        self._invite_ttl_spin.set_range(1, 1440 if member else 43200)
 
     def _set_error(self, msg: str) -> None:
         if msg:
@@ -546,6 +558,7 @@ class GtkAdminPane(Gtk.Box):
         self._snapshot = {}
         self._session_rates = {}
         self._set_role(None)
+        self._apply_member_view()
         self._connect_btn.set_sensitive(True)
         self._connect_btn.set_label("Connect")
         self._connect_btn.remove_css_class("destructive-action")
@@ -628,6 +641,7 @@ class GtkAdminPane(Gtk.Box):
         sample, rates = self._history.record(stats, sessions)
         self._session_rates = rates
         self._set_role(info.get("role"))
+        self._apply_member_view()
         self._chart.set_history(self._history)
 
         cap = sample.pool_capacity
@@ -897,14 +911,17 @@ class GtkAdminPane(Gtk.Box):
         enabled = bool(inv_state.get("enabled", False))
         count = int(inv_state.get("count", 0) or 0)
         self._invites_status_lbl.set_text(
-            f"Invites: enabled ({count} pending)"
+            "Invites: create a one-time invite for another of your devices (valid up to 24 hours)"
+            if self._role == "member"
+            else f"Invites: enabled ({count} pending)"
             if enabled
             else "Invites: disabled (configure join_dir in server.toml)"
         )
-        self._create_invite_btn.set_sensitive(self._role == "admin" and enabled)
+        self._create_invite_btn.set_sensitive(self._role in ("admin", "member") and enabled)
         items = inv_state.get("invites") or []
         if not items:
-            self._invites_list.append(Adw.ActionRow(title="No pending device invites"))
+            if self._role != "member":
+                self._invites_list.append(Adw.ActionRow(title="No pending device invites"))
             return
         for inv in items:
             inv_hash = str(inv.get("hash", ""))
