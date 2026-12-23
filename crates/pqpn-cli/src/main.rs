@@ -459,6 +459,8 @@ struct ServerSettings {
 
 /// Fully resolved client settings.
 struct ConnectSettings {
+    /// Canonical path of the profile file, if one was loaded.
+    profile: Option<String>,
     server: String,
     sni: String,
     /// `(server, sni)` of the gateways tried after `server`.
@@ -1142,7 +1144,9 @@ fn resolve_browser_proxy_tokens(
     })
 }
 
-fn load_client_profile(args: &ConnectArgs) -> Result<(config::ClientFile, String), CliError> {
+fn load_client_profile(
+    args: &ConnectArgs,
+) -> Result<(config::ClientFile, String, Option<String>), CliError> {
     // Explicit profile/--config must exist; the default profile is optional.
     let explicit = args
         .config
@@ -1162,8 +1166,18 @@ fn load_client_profile(args: &ConnectArgs) -> Result<(config::ClientFile, String
         None => Some(config::client_profile_path("client")).filter(|p| file_problem(p).is_none()),
     };
     Ok(match &cfg_path {
-        Some(p) => (config::load(p)?, p.display().to_string()),
-        None => (config::ClientFile::default(), "no config file".into()),
+        Some(p) => (
+            config::load(p)?,
+            p.display().to_string(),
+            // Lets `pqpn list` tie a running session to its saved profile.
+            Some(
+                p.canonicalize()
+                    .unwrap_or_else(|_| p.clone())
+                    .display()
+                    .to_string(),
+            ),
+        ),
+        None => (config::ClientFile::default(), "no config file".into(), None),
     })
 }
 
@@ -1470,7 +1484,7 @@ fn resolve_on_demand(
 
 fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliError> {
     let hint = "Run `pqpn init client --server HOST:PORT --server-peer-id ID` to create a profile.";
-    let (file, source) = load_client_profile(&args)?;
+    let (mut file, source, profile_path) = load_client_profile(&args)?;
     let mut report = Report::new(&format!("Client configuration ({source})"));
 
     let (server, o) = pick(args.server.clone(), file.server.clone(), None)
@@ -1537,6 +1551,7 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
 
     Ok((
         ConnectSettings {
+            profile: profile_path,
             server,
             sni,
             fallbacks,
@@ -2127,6 +2142,58 @@ fn annotate_connect_error_msg(
     msg.to_owned()
 }
 
+fn publish_status(
+    args: &ConnectSettings,
+    mux: &pqpn_transport::TunnelMux,
+    route: &pqpn_proto::RouteConfig,
+    routes: &[IpNet],
+    ifname: &str,
+    dns_servers: Option<Vec<String>>,
+    last_reconnect: Option<status::ReconnectInfo>,
+) -> Option<status::StatusFileGuard> {
+    let suite: CipherSuite = args.suite.into();
+    let mode_name = match args.mode {
+        DataplaneMode::Proxy => "proxy",
+        DataplaneMode::Netns => "netns",
+        DataplaneMode::Tun => "tun",
+    };
+    let (tx_bytes, rx_bytes, latency_ms) = mux.telemetry();
+    let snapshot = status::ClientStatus {
+        pid: std::process::id(),
+        server: args.server.clone(),
+        gateway_peer_id: mux.peer_id().to_string(),
+        gateway_fingerprint: mux.peer_id().short_fingerprint(),
+        session_id: mux.session_id().to_string(),
+        suite: suite.to_string(),
+        mode: mode_name.to_owned(),
+        ifname: ifname.to_owned(),
+        assigned_ipv4: route.assigned_ipv4.map(|ip| ip.to_string()),
+        assigned_ipv6: route.assigned_ipv6.map(|ip| ip.to_string()),
+        mtu: route.mtu,
+        shards: u8::try_from(mux.shard_count()).unwrap_or(u8::MAX),
+        exit_node: args.exit_node,
+        started_at_unix: status::now_unix(),
+        routes: routes.iter().map(ToString::to_string).collect(),
+        gateway_routes: Some(route.routes.iter().map(ToString::to_string).collect()),
+        local_routes: Some(args.routes.iter().map(ToString::to_string).collect()),
+        exclude_routes: Some(
+            args.exclude_routes
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+        ),
+        dns_servers,
+        latency_ms,
+        tx_bytes: Some(tx_bytes),
+        rx_bytes: Some(rx_bytes),
+        last_reconnect,
+        profile: args.profile.clone(),
+    };
+    let mut guard = status::StatusFileGuard::write(&snapshot)?;
+    guard.update_from(snapshot, mux.clone());
+    Some(guard)
+}
+
 async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
     if let Ok(addr) = args.proxy_listen.parse::<std::net::SocketAddr>()
         && !addr.ip().is_loopback()
@@ -2155,29 +2222,24 @@ async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
             prefix_len: 0,
         });
     }
-    let suite: CipherSuite = args.suite.into();
-    let mode_name = match args.mode {
-        DataplaneMode::Proxy => "proxy",
-        DataplaneMode::Netns => "netns",
-        DataplaneMode::Tun => "tun",
+    let status_guard = if args.mode == DataplaneMode::Netns {
+        None
+    } else {
+        let dns = if args.mode == DataplaneMode::Tun {
+            read_resolver_nameservers("/etc/resolv.conf")
+        } else {
+            None
+        };
+        publish_status(
+            &args,
+            &est.mux,
+            &est.route,
+            &pushed,
+            &args.ifname,
+            dns,
+            None,
+        )
     };
-    let status_guard = status::StatusFileGuard::write(&status::ClientStatus {
-        pid: std::process::id(),
-        server: args.server.clone(),
-        gateway_peer_id: args.server_peer_id.to_string(),
-        gateway_fingerprint: args.server_peer_id.short_fingerprint(),
-        session_id: format!("pid-{}", std::process::id()),
-        suite: suite.to_string(),
-        mode: mode_name.to_owned(),
-        ifname: args.ifname.clone(),
-        assigned_ipv4: est.route.assigned_ipv4.map(|ip| ip.to_string()),
-        assigned_ipv6: est.route.assigned_ipv6.map(|ip| ip.to_string()),
-        mtu: est.route.mtu,
-        shards,
-        exit_node: args.exit_node,
-        started_at_unix: status::now_unix(),
-        routes: pushed.iter().map(ToString::to_string).collect(),
-    });
     let (mux, route) = (est.mux, est.route);
     #[cfg(not(target_os = "linux"))]
     if args.mode != DataplaneMode::Proxy {
@@ -2261,6 +2323,33 @@ impl<D: pqpn_transport::PacketDevice> pqpn_transport::PacketDevice for Replay<D>
     }
 }
 
+/// Check the gateway honored the pinned address, then configure the TUN with
+/// its pushed routes. Returns the pushed routes plus the configured ones.
+#[cfg(target_os = "linux")]
+fn apply_route(
+    args: &ConnectSettings,
+    name: &str,
+    address: std::net::Ipv4Addr,
+    addrs: &mut Vec<(IpAddr, u8)>,
+    route: &pqpn_proto::RouteConfig,
+) -> Result<Vec<IpNet>, CliError> {
+    if route.assigned_ipv4 != Some(address) {
+        return Err(format!(
+            "the gateway assigned {:?}, not {address}; pin it with `ip={address}` in authorized_peers",
+            route.assigned_ipv4
+        )
+        .into());
+    }
+    addrs.truncate(1);
+    addrs.extend(route.assigned_ipv6.map(|a| (IpAddr::V6(a), 128)));
+    let mut pushed = route.routes.clone();
+    pushed.extend(&args.routes);
+    let routes = tunnel_routes(&pushed, route.assigned_ipv6.is_some());
+    pqpn_tun::configure_tun(name, addrs, route.mtu, &routes)
+        .map_err(|e| format!("cannot update TUN `{name}`: {e}"))?;
+    Ok(pushed)
+}
+
 /// `--tun --on-demand`: bring the interface up with the configured address
 /// and routes, wait for the first IPv4 packet, then open the tunnel and carry
 /// that packet through it. When the tunnel drops, go back to waiting.
@@ -2286,7 +2375,10 @@ async fn run_on_demand(
     let mut buf = vec![0u8; 65_536];
     // Packets that must go out first on the next tunnel.
     let mut backlog: Vec<Vec<u8>> = Vec::new();
+    let mut reconnect = status::ReconnectTracker::default();
+    let idle = status::IdleFile::new(args.profile.clone());
     loop {
+        idle.publish(&args.server, &name, status::IdleState::Waiting, &reconnect);
         // Only IPv4 triggers: a fresh interface also emits IPv6 chatter.
         while backlog.is_empty() {
             tokio::select! {
@@ -2301,6 +2393,12 @@ async fn run_on_demand(
             }
         }
         println!("First packet seen; opening the tunnel");
+        idle.publish(
+            &args.server,
+            &name,
+            status::IdleState::Connecting,
+            &reconnect,
+        );
         let established = tokio::select! {
             r = open_session(args, args.shards) => r,
             _ = tokio::signal::ctrl_c() => return Ok(()),
@@ -2309,37 +2407,43 @@ async fn run_on_demand(
         let Established { mux, route } = match established {
             Ok(e) => e,
             Err(err) => {
-                eprintln!("on-demand connect failed: {err}; retrying on the next packet");
+                let failed_at = status::now_unix();
+                eprintln!(
+                    "on-demand connect failed at Unix time {failed_at}: {err}; retrying on the next packet"
+                );
+                reconnect.attempt_failed(failed_at);
                 backlog.clear();
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 continue;
             }
         };
-        if route.assigned_ipv4 != Some(address) {
-            return Err(format!(
-                "the gateway assigned {:?}, not {address}; pin it with `ip={address}` in authorized_peers",
-                route.assigned_ipv4
-            )
-            .into());
-        }
-        addrs.truncate(1);
-        addrs.extend(route.assigned_ipv6.map(|a| (IpAddr::V6(a), 128)));
-        let mut pushed = route.routes.clone();
-        pushed.extend(&args.routes);
-        let routes = tunnel_routes(&pushed, route.assigned_ipv6.is_some());
-        pqpn_tun::configure_tun(&name, &addrs, route.mtu, &routes)
-            .map_err(|e| format!("cannot update TUN `{name}`: {e}"))?;
+        idle.clear();
+        let connected_at = status::now_unix();
+        let pushed = apply_route(args, &name, address, &mut addrs, &route)?;
         let mut bridge = mux
             .bridge_packet_device(Arc::new(Replay::new(
                 Arc::clone(&device),
                 std::mem::take(&mut backlog),
             )))
             .await?;
+        let _status_guard = publish_status(
+            args,
+            &mux,
+            &route,
+            &pushed,
+            &name,
+            read_resolver_nameservers("/etc/resolv.conf"),
+            reconnect.connected(connected_at),
+        );
         println!("Tunnel open (MTU {})", route.mtu);
         tokio::select! {
             unsent = &mut bridge => {
                 backlog = unsent.unwrap_or_default();
-                eprintln!("tunnel closed; waiting for the next packet");
+                let (reason, time) = mux.termination()
+                    .unwrap_or(("packet_bridge_ended", status::now_unix()));
+                let reason = status::ReconnectReason::from_observation(reason);
+                reconnect.disconnected(reason, time);
+                eprintln!("packet bridge ended ({reason:?}) at Unix time {time}; waiting for the next packet");
             }
             _ = tokio::signal::ctrl_c() => return Ok(()),
             _ = sigterm.recv() => return Ok(()),
@@ -2383,6 +2487,9 @@ async fn run_netns(
         queues: usize::from(args.shards),
     };
     let netns = pqpn_tun::spawn_netns(&spec, &command).await?;
+    let dns =
+        read_resolver_nameservers(&format!("/proc/{}/root/etc/resolv.conf", netns.child.id()));
+    let _status_guard = publish_status(args, &mux, route, routes, &spec.ifname, dns, None);
     println!(
         "Rootless namespace ready: {} = {addr}/32{}, {} route(s) via the tunnel",
         spec.ifname,
@@ -2415,6 +2522,30 @@ async fn run_netns(
             Ok(1)
         }
     }
+}
+
+fn read_resolver_nameservers(path: &str) -> Option<Vec<String>> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|config| resolver_nameservers(&config))
+        .filter(|servers| !servers.is_empty())
+}
+
+fn resolver_nameservers(config: &str) -> Vec<String> {
+    config
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            if words.next()? != "nameserver" {
+                return None;
+            }
+            words
+                .next()?
+                .parse::<IpAddr>()
+                .ok()
+                .map(|ip| ip.to_string())
+        })
+        .collect()
 }
 
 /// Routes to install on the client TUN. IPv6 routes are dropped (with a
@@ -2650,7 +2781,13 @@ mod tests {
 
     use pqpn_transport::PacketDevice;
 
-    use super::Replay;
+    use super::{Replay, resolver_nameservers};
+
+    #[test]
+    fn reads_nameservers_from_namespace_resolver_configuration() {
+        let config = "# local resolver\nnameserver 10.1.0.1\nnameserver 2001:db8::1 # gateway\nnameserver invalid\nsearch example.test\n";
+        assert_eq!(resolver_nameservers(config), ["10.1.0.1", "2001:db8::1"]);
+    }
 
     struct Fake(Mutex<VecDeque<Vec<u8>>>);
 
