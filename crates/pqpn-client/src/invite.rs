@@ -22,7 +22,7 @@ use std::str::FromStr;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use pqpn_crypto::{PeerId, cert_der_to_pem, kdf, pem_certs_to_der};
-use pqpn_transport::{H2Connection, JoinScope, SocketHook, TlsCertPolicy};
+use pqpn_transport::{H2Connection, JoinOutcome, JoinScope, SocketHook, TlsCertPolicy};
 
 use crate::Error;
 
@@ -335,11 +335,24 @@ pub async fn join_and_resolve_ca(
     my_id: PeerId,
     hook: Option<&SocketHook>,
     approve: impl FnOnce(&JoinScope) -> bool,
-) -> Result<Option<Vec<u8>>, Error> {
+) -> Result<Joined, Error> {
     let (conn, ca) = connect_verified(invite, hook).await?;
     approve_scope(&conn, invite, approve).await?;
-    conn.join(&invite.token, my_id).await?;
-    Ok(ca)
+    let outcome = conn.join(&invite.token, my_id).await?;
+    Ok(Joined {
+        ca,
+        pending: outcome == JoinOutcome::Pending,
+    })
+}
+
+/// The result of redeeming an invite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Joined {
+    /// The verified CA PEM bundle, when the invite pinned one.
+    pub ca: Option<Vec<u8>>,
+    /// The invite is spent but an administrator must approve this device
+    /// before it can connect.
+    pub pending: bool,
 }
 
 /// Fetch the gateway-signed routing scope of `invite` without sending the

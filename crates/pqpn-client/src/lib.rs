@@ -26,13 +26,14 @@
 
 mod invite;
 
-pub use invite::{Invite, InviteError, fetch_scope, join, join_and_resolve_ca};
+pub use invite::{Invite, InviteError, Joined, fetch_scope, join, join_and_resolve_ca};
 pub use pqpn_transport::{JoinScope, has_default_route};
 
 use std::error::Error as StdError;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use pqpn_crypto::{CipherSuite, IdentityKeyPair, PeerId};
 use pqpn_proto::{RouteConfig, SessionId};
@@ -364,8 +365,56 @@ async fn connect_primary(
     }
 }
 
-/// Drive a [`Session`] through every state against the first reachable
-/// gateway in `params`, taking the identity from `identity`.
+/// How long a gateway may take to accept a TCP connection before it is
+/// considered unreachable for ordering purposes.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Order `gateways` so reachable ones come first, keeping the configured
+/// order within each group. All gateways are probed at once with a plain TCP
+/// connect, so a primary that silently drops packets costs at most
+/// `timeout` instead of the operating system's much longer connect timeout,
+/// and a recovered primary is preferred again on the next connection.
+/// Unreachable gateways stay in the list (last): a failed probe is a hint,
+/// not a verdict.
+async fn order_by_health(
+    gateways: &[(String, String)],
+    timeout: Duration,
+) -> Vec<(String, String)> {
+    if gateways.len() < 2 {
+        return gateways.to_vec();
+    }
+    let mut probes = tokio::task::JoinSet::new();
+    for (idx, (server, _)) in gateways.iter().enumerate() {
+        let server = server.clone();
+        probes.spawn(async move {
+            let up = matches!(
+                tokio::time::timeout(timeout, tokio::net::TcpStream::connect(&server)).await,
+                Ok(Ok(_))
+            );
+            (idx, up)
+        });
+    }
+    let mut up = vec![false; gateways.len()];
+    while let Some(Ok((idx, ok))) = probes.join_next().await {
+        up[idx] = ok;
+    }
+    let (good, bad): (Vec<_>, Vec<_>) = gateways
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (up[i], g))
+        .partition(|(ok, _)| *ok);
+    for (_, (server, _)) in &bad {
+        tracing::warn!(%server, "gateway did not answer a TCP probe; trying it last");
+    }
+    good.into_iter()
+        .chain(bad)
+        .map(|(_, g)| g.clone())
+        .collect()
+}
+
+/// Drive a [`Session`] through every state against the first usable
+/// gateway in `params` (reachable ones first, in configured order; see
+/// [`order_by_health`]), taking the identity from `identity`.
 ///
 /// # Errors
 ///
@@ -380,7 +429,13 @@ pub async fn open_session(
 ) -> Result<Session<Established>, Error> {
     let params = Arc::new(params.clone());
     let mut last_err = None;
-    for (server, sni) in &params.gateways {
+    // A socket hook may route through a specific interface, which a plain probe would not use.
+    let ordered = if params.socket_hook.is_some() {
+        params.gateways.clone()
+    } else {
+        order_by_health(&params.gateways, PROBE_TIMEOUT).await
+    };
+    for (server, sni) in &ordered {
         let attempt = async {
             Session::new(Arc::clone(&params))
                 .connect(server, sni)
@@ -455,6 +510,36 @@ mod tests {
         .with_identity(me)
         .handshake()
         .await
+    }
+
+    #[tokio::test]
+    async fn unreachable_gateways_are_tried_last_in_configured_order() {
+        let up1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // A port that was just released refuses connections.
+        let dead = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let g = |a: std::net::SocketAddr, sni: &str| (a.to_string(), sni.to_owned());
+        let list = vec![
+            g(dead, "primary"),
+            g(up1.local_addr().unwrap(), "second"),
+            g(up2.local_addr().unwrap(), "third"),
+        ];
+        let ordered = order_by_health(&list, Duration::from_secs(2)).await;
+        let snis: Vec<_> = ordered.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(snis, ["second", "third", "primary"]);
+        // Everything reachable keeps the configured order; one gateway is untouched.
+        let all_up = vec![list[1].clone(), list[2].clone()];
+        assert_eq!(
+            order_by_health(&all_up, Duration::from_secs(2)).await,
+            all_up
+        );
+        assert_eq!(
+            order_by_health(&list[..1], Duration::from_secs(2)).await,
+            list[..1]
+        );
     }
 
     #[tokio::test]
