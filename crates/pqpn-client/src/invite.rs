@@ -339,20 +339,41 @@ pub async fn join_and_resolve_ca(
     let (conn, ca) = connect_verified(invite, hook).await?;
     approve_scope(&conn, invite, approve).await?;
     let outcome = conn.join(&invite.token, my_id).await?;
-    Ok(Joined {
-        ca,
-        pending: outcome == JoinOutcome::Pending,
-    })
+    match outcome {
+        JoinOutcome::Admitted { retired } => Ok(Joined::Admitted { ca, retired }),
+        JoinOutcome::Pending => Ok(Joined::Pending { ca }),
+    }
 }
 
-/// The result of redeeming an invite.
+/// The result of redeeming an invite. The variants are exhaustive, so callers
+/// cannot mistake a pending approval for an admission: `Pending` carries no
+/// `retired` identity and must be matched explicitly.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Joined {
-    /// The verified CA PEM bundle, when the invite pinned one.
-    pub ca: Option<Vec<u8>>,
+pub enum Joined {
+    /// The device is authorized. `retired` is the device it replaced, which
+    /// no longer is.
+    Admitted {
+        /// The verified CA PEM bundle, when the invite pinned one.
+        ca: Option<Vec<u8>>,
+        /// Identity retired by a replacement invite.
+        retired: Option<PeerId>,
+    },
     /// The invite is spent but an administrator must approve this device
     /// before it can connect.
-    pub pending: bool,
+    Pending {
+        /// The verified CA PEM bundle, when the invite pinned one.
+        ca: Option<Vec<u8>>,
+    },
+}
+
+impl Joined {
+    /// The verified CA PEM bundle, when the invite pinned one.
+    #[must_use]
+    pub fn ca(&self) -> Option<&Vec<u8>> {
+        match self {
+            Self::Admitted { ca, .. } | Self::Pending { ca } => ca.as_ref(),
+        }
+    }
 }
 
 /// Fetch the gateway-signed routing scope of `invite` without sending the
