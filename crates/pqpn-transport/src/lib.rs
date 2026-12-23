@@ -39,7 +39,7 @@ pub use join::{
     JoinScope, PendingEnrollment, PendingInvite, SCOPE_PATH, has_default_route,
 };
 pub use kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelayConfig};
-pub use mgmt::{MEMBER_MAX_INVITE_TTL_SECS, MGMT_TARGET, MgmtConfig, MgmtRole};
+pub use mgmt::{MEMBER_MAX_INVITE_TTL_SECS, MGMT_TARGET, MgmtConfig};
 pub use options::{Liveness, SocketHook};
 pub use router::{IpPool, L3Router, PeerPolicy, PeerRouteHandle, RegisterError, RouteOutcome};
 pub use tls::TlsCertPolicy;
