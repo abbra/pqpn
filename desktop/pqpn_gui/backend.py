@@ -239,6 +239,58 @@ def parse_csv(text: str) -> list[str]:
     return [part.strip() for part in text.split(",") if part.strip()]
 
 
+def routing_preview(
+    routes: list[str], exclusions: list[str], exit_node: bool, lans: list[str],
+    detected: tuple[list[str], str] | None = None,
+) -> tuple[str, str, str]:
+    """Describe configured route candidates and overlaps, not active routing decisions."""
+    parsed: dict[str, list] = {"routes": [], "exclusions": [], "LANs": []}
+    invalid: list[str] = []
+    for label, values in (("routes", routes), ("exclusions", exclusions), ("LANs", lans)):
+        for value in values:
+            try:
+                parsed[label].append(ipaddress.ip_network(value, strict=False))
+            except ValueError:
+                invalid.append(f"{label}: {value}")
+
+    families = []
+    for version in (4, 6):
+        via = [str(n) for n in parsed["routes"] if n.version == version]
+        direct = [str(n) for n in parsed["exclusions"] if n.version == version]
+        families.append(
+            f"Profile tunnel candidates: {', '.join(via) if via else 'none configured'}\n"
+            f"Proxy exclusions: {', '.join(direct) if direct else 'none configured'}\n"
+            + ("CLI IPv4 exit node requested.\n" if version == 4 and exit_node else "")
+            + "Gateway-pushed routes and effective default route: unknown."
+            + ("\nNetworkManager does not configure IPv6 routes." if version == 6 else "")
+        )
+
+    if detected is not None:
+        detected_lans, source = detected
+        parsed["LANs"].extend(ipaddress.ip_network(cidr) for cidr in detected_lans)
+
+    overlaps = []
+    for route in parsed["routes"]:
+        for label in ("LANs", "exclusions"):
+            for other in parsed[label]:
+                if route.version == other.version and route.overlaps(other):
+                    overlaps.append(f"{route} overlaps {label}: {other}")
+    if exit_node:
+        for label in ("LANs", "exclusions"):
+            for other in parsed[label]:
+                if other.version == 4:
+                    overlaps.append(f"IPv4 exit route overlaps {label}: {other}")
+    notes = "\n".join(overlaps) if overlaps else "No overlap found among valid supplied CIDRs."
+    if detected is not None:
+        notes += f"\n{source}"
+    if not parsed["LANs"] or any(item.startswith("LANs:") for item in invalid):
+        notes += "\nLAN overlap unknown: enter valid local LAN CIDRs."
+    notes += "\nGateway routes and other system routes are not checked."
+    if invalid:
+        notes += "\nInvalid CIDRs: " + ", ".join(invalid)
+    return families[0], families[1], notes
+
+
 def list_profiles(base_dir: Path | None = None) -> list[ClientProfile]:
     """Discover all client `.toml` profiles in `config_dir()` (skipping `server.toml`)."""
     base = base_dir or config_dir()
@@ -271,6 +323,117 @@ def _run(cmd: Iterable[str]) -> tuple[bool, str]:
         return False, str(exc)
     output = (res.stdout + ("\n" + res.stderr if res.stderr else "")).strip()
     return res.returncode == 0, output
+
+
+def detect_local_lans() -> tuple[list[str], str]:
+    """Read address-derived LAN candidates from connected physical NM devices."""
+    ok, output = _run([
+        "nmcli", "-t", "-f",
+        "GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,IP4.ADDRESS,IP6.ADDRESS",
+        "device", "show",
+    ])
+    if not ok:
+        return [], f"LAN detection unavailable (NetworkManager): {output or 'unknown error'}"
+    devices: list[dict[str, object]] = []
+    device: dict[str, object] | None = None
+    for line in output.splitlines():
+        key, sep, value = line.partition(":")
+        if not sep:
+            continue
+        value = re.sub(r"\\(.)", r"\1", value)
+        if key == "GENERAL.DEVICE":
+            device = {"name": value, "addresses": []}
+            devices.append(device)
+        elif device is not None:
+            if key == "GENERAL.TYPE":
+                device["type"] = value
+            elif key == "GENERAL.STATE":
+                device["state"] = value
+            elif key.startswith(("IP4.ADDRESS[", "IP6.ADDRESS[")):
+                device["addresses"].append(value)
+
+    if not devices or any("type" not in device or "state" not in device for device in devices):
+        return [], "LAN detection unavailable: incomplete NetworkManager device data."
+
+    networks = set()
+    for device in devices:
+        name = device["name"]
+        if (device.get("type") not in ("ethernet", "wifi")
+                or not str(device.get("state", "")).startswith("100 ")
+                or not re.fullmatch(r"[A-Za-z0-9_.-]+", name)
+                or not (Path("/sys/class/net") / name / "device").exists()):
+            continue
+        for address in device["addresses"]:
+            try:
+                interface = ipaddress.ip_interface(address)
+            except ValueError:
+                return [], "LAN detection unavailable: NetworkManager returned an invalid address."
+            network = interface.network
+            if (network.prefixlen in (0, network.max_prefixlen)
+                    or interface.ip.is_link_local or interface.ip.is_loopback):
+                continue
+            networks.add(str(network))
+    lans = sorted(networks)
+    return lans, (
+        "LAN candidates from connected physical Ethernet/Wi-Fi addresses (NetworkManager): "
+        + (", ".join(lans) if lans else "none found")
+        + ". Other interfaces and routes are not checked."
+    )
+
+
+class LanPoller:
+    """Refresh LAN candidates off the UI thread, discarding results after close."""
+
+    def __init__(self, dispatch: Callable, update: Callable) -> None:
+        self._dispatch = dispatch
+        self._update = update
+        self._lock = threading.RLock()
+        self._running = False
+        self._closed = False
+        self._generation = 0
+
+    def request(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._generation += 1
+            if self._running:
+                return
+            self._running = True
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                if self._closed:
+                    self._running = False
+                    return
+                generation = self._generation
+            result = detect_local_lans()
+            def deliver(generation=generation, result=result) -> None:
+                with self._lock:
+                    current = not self._closed and generation == self._generation
+                if current:
+                    self._update(result)
+
+            with self._lock:
+                if self._closed:
+                    self._running = False
+                    return
+                if generation != self._generation:
+                    continue
+                self._running = False
+                # Serialize the nonblocking dispatch with close so Qt cannot be
+                # destroyed between checking the poller and emitting its signal.
+                try:
+                    self._dispatch(deliver)
+                except RuntimeError:
+                    pass
+            return
 
 
 def read_peer_id(identity_path: Path) -> tuple[bool, str]:

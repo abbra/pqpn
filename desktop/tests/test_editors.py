@@ -99,6 +99,150 @@ class BackendTests(unittest.TestCase):
         errs = bad.validate()
         self.assertGreaterEqual(len(errs), 6, errs)
 
+    def test_routing_preview_reports_candidates_and_uncertainty(self) -> None:
+        ipv4, ipv6, overlaps = backend.routing_preview(
+            ["10.0.0.1/8", "fd00::/8"],
+            ["10.1.0.0/16", "fd12::/16"],
+            True,
+            ["10.2.0.0/16", "fd34::/16"],
+        )
+        self.assertIn("10.0.0.0/8", ipv4)
+        self.assertIn("10.1.0.0/16", ipv4)
+        self.assertIn("CLI IPv4 exit node requested", ipv4)
+        self.assertIn("fd00::/8", ipv6)
+        self.assertIn("fd12::/16", ipv6)
+        self.assertIn("does not configure IPv6", ipv6)
+        self.assertIn("Gateway-pushed routes", ipv4)
+        self.assertIn("10.0.0.0/8 overlaps LANs: 10.2.0.0/16", overlaps)
+        self.assertIn("fd00::/8 overlaps LANs: fd34::/16", overlaps)
+        self.assertIn("10.0.0.0/8 overlaps exclusions: 10.1.0.0/16", overlaps)
+        self.assertIn("IPv4 exit route overlaps exclusions", overlaps)
+
+        _, _, notes = backend.routing_preview([], [], False, ["bad"])
+        self.assertIn("LAN overlap unknown", notes)
+        self.assertIn("Invalid CIDRs", notes)
+        self.assertIn("Gateway routes and other system routes are not checked", notes)
+
+    def test_gtk_routing_preview_uses_unsaved_form_values(self) -> None:
+        from pqpn_gui.gtk_editor import PqpnGtkWindow
+
+        window = SimpleNamespace(
+            _loading=False,
+            _routes_row=Mock(get_text=Mock(return_value="10.0.0.0/8, fd00::/8")),
+            _exclude_row=Mock(get_text=Mock(return_value="10.1.0.0/16")),
+            _exit_node_row=Mock(get_active=Mock(return_value=False)),
+            _preview_lans=Mock(get_text=Mock(return_value="10.2.0.0/16")),
+            _detected_lans=(["fd34::/16"], "NetworkManager snapshot"),
+            _preview_ipv4=Mock(), _preview_ipv6=Mock(), _preview_overlaps=Mock(),
+        )
+        PqpnGtkWindow._refresh_routing_preview(window)
+        self.assertIn("10.1.0.0/16", window._preview_ipv4.set_subtitle.call_args.args[0])
+        self.assertIn("fd00::/8", window._preview_ipv6.set_subtitle.call_args.args[0])
+        self.assertIn("10.2.0.0/16", window._preview_overlaps.set_subtitle.call_args.args[0])
+        self.assertIn("fd34::/16", window._preview_overlaps.set_subtitle.call_args.args[0])
+
+    def test_detect_lans_ignores_vpn_defaults_and_disconnected_devices(self) -> None:
+        output = "\n".join([
+            "GENERAL.DEVICE:eth0", "GENERAL.TYPE:ethernet", "GENERAL.STATE:100 (connected)",
+            "IP4.ADDRESS[1]:192.168.10.7/24", r"IP6.ADDRESS[1]:fd12\:\:7/64",
+            "IP4.ADDRESS[2]:10.2.3.4/0", r"IP6.ADDRESS[2]:fe80\:\:7/64",
+            "GENERAL.DEVICE:tun0", "GENERAL.TYPE:tun", "GENERAL.STATE:100 (connected)",
+            "IP4.ADDRESS[1]:10.8.0.2/24",
+            "GENERAL.DEVICE:tap0", "GENERAL.TYPE:ethernet", "GENERAL.STATE:100 (connected)",
+            "IP4.ADDRESS[1]:10.9.0.2/24",
+            "GENERAL.DEVICE:wlan0", "GENERAL.TYPE:wifi", "GENERAL.STATE:30 (disconnected)",
+            "IP4.ADDRESS[1]:172.16.0.2/16",
+        ])
+        with patch.object(backend, "_run", return_value=(True, output)), \
+             patch.object(Path, "exists", lambda path: "eth0" in str(path)):
+            lans, source = backend.detect_local_lans()
+        self.assertEqual(lans, ["192.168.10.0/24", "fd12::/64"])
+        self.assertIn("NetworkManager", source)
+        _, _, notes = backend.routing_preview(
+            ["192.168.0.0/16", "fd12::/48"], [], False,
+            ["10.0.0.0/8"], (lans, source),
+        )
+        self.assertIn("192.168.10.0/24", notes)
+        self.assertIn("fd12::/64", notes)
+        self.assertNotIn("10.8.0.0/24", notes)
+
+    def test_lan_detection_failure_does_not_reuse_or_invent_networks(self) -> None:
+        with patch.object(backend, "_run", return_value=(False, "NetworkManager unavailable")):
+            lans, source = backend.detect_local_lans()
+        self.assertEqual(lans, [])
+        _, _, notes = backend.routing_preview(["10.0.0.0/8"], [], False, ["10.1.0.0/16"], (lans, source))
+        self.assertIn("10.1.0.0/16", notes)
+        self.assertIn("detection unavailable", notes)
+        with patch.object(backend, "_run", return_value=(True, "GENERAL.DEVICE:eth0")):
+            self.assertIn("incomplete", backend.detect_local_lans()[1])
+
+    def test_qt_routing_preview_combines_manual_and_detected_lans(self) -> None:
+        from pqpn_gui.qt_editor import PqpnQtWindow
+
+        window = SimpleNamespace(
+            _loading=False,
+            _routes=Mock(text=Mock(return_value="10.0.0.0/8, fd00::/8")),
+            _exclude=Mock(text=Mock(return_value="")),
+            _exit_node=Mock(isChecked=Mock(return_value=False)),
+            _preview_lans=Mock(text=Mock(return_value="10.1.0.0/16")),
+            _detected_lans=(["fd34::/16"], "NetworkManager snapshot"),
+            _preview_ipv4=Mock(), _preview_ipv6=Mock(), _preview_overlaps=Mock(),
+        )
+        PqpnQtWindow._refresh_routing_preview(window)
+        notes = window._preview_overlaps.setText.call_args.args[0]
+        self.assertIn("10.1.0.0/16", notes)
+        self.assertIn("fd34::/16", notes)
+        self.assertIn("NetworkManager snapshot", notes)
+
+    def test_lan_poller_discards_old_and_closed_results(self) -> None:
+        queued = []
+        updates = []
+        poller = backend.LanPoller(queued.append, updates.append)
+        with patch.object(backend.threading, "Thread"), \
+             patch.object(backend, "detect_local_lans", side_effect=[
+                 (["10.0.0.0/8"], "old"), (["192.168.0.0/16"], "new"),
+                 ([], "closed"),
+             ]):
+            poller.request()
+            poller._run()
+            poller.request()
+            queued.pop(0)()
+            self.assertEqual(updates, [])
+            poller._run()
+            queued.pop(0)()
+            self.assertEqual(updates, [(["192.168.0.0/16"], "new")])
+            poller.request()
+            poller._run()
+            poller.close()
+            queued.pop(0)()
+            self.assertEqual(len(updates), 1)
+
+    def test_lan_worker_does_not_dispatch_after_close_during_query(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        dispatch = Mock()
+
+        def detect() -> tuple[list[str], str]:
+            started.set()
+            if not release.wait(2):
+                raise AssertionError("query was not released")
+            return ["192.168.0.0/16"], "NetworkManager"
+
+        poller = backend.LanPoller(dispatch, Mock())
+        with patch.object(backend, "detect_local_lans", side_effect=detect):
+            worker = threading.Thread(target=lambda: (poller._run(), finished.set()))
+            worker.start()
+            try:
+                self.assertTrue(started.wait(2))
+                poller.close()
+                release.set()
+                self.assertTrue(finished.wait(2))
+                dispatch.assert_not_called()
+            finally:
+                release.set()
+                worker.join(2)
+
     def test_nm_worker_does_not_dispatch_after_close_during_query(self) -> None:
         started = threading.Event()
         release = threading.Event()
@@ -345,6 +489,13 @@ class BackendTests(unittest.TestCase):
         win = PqpnQtWindow()
         self.assertEqual(win._tabs.tabText(0), "Overview")
         self.assertEqual(win._tabs.tabText(1), "Configure")
+        self.assertEqual(win._tabs.tabText(2), "Routing Preview")
+        win._routes.setText("10.0.0.0/8, fd00::/8")
+        win._exclude.setText("10.1.0.0/16")
+        win._preview_lans.setText("10.2.0.0/16")
+        self.assertIn("10.1.0.0/16", win._preview_ipv4.text())
+        self.assertIn("fd00::/8", win._preview_ipv6.text())
+        self.assertIn("10.2.0.0/16", win._preview_overlaps.text())
         win._tabs.setCurrentIndex(1)
         self.assertEqual(win._tabs.currentWidget().tabText(0), "Connection")
         win._server.setText("127.0.0.1:8444")
