@@ -12,8 +12,8 @@ use http::{Method, Response, StatusCode};
 use pqpn_crypto::{ClientCertVerifier, IdentityKeyPair, KemKeyPair, PeerId};
 use pqpn_proto::{
     ClientFinish, ClientHello, DEFAULT_MTU, DestinationAcl, FRAME_HEADER_LEN, FrameHeader,
-    FrameKind, IpNet, PeerAuthorizer, PlainFrame, RouteConfig, Session, SessionId, pack_ip_batch,
-    unpack_ip_batch,
+    FrameKind, IpNet, OpenFailure, PeerAuthorizer, PlainFrame, RouteConfig, Session, SessionId,
+    pack_ip_batch, unpack_ip_batch,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
@@ -1640,12 +1640,12 @@ impl Gateway {
         if target == MGMT_TARGET {
             let Some(role) = self.mgmt.role_for(ctx.peer_id) else {
                 tracing::warn!(session_id = %ctx.session_id, peer_id = %ctx.peer_id, "unauthorized @pqpn-mgmt stream refused");
-                send_tcp_close(&ctx.session, stream_id, &ctx.out_tx).await;
+                send_tcp_close(&ctx.session, stream_id, &ctx.out_tx, None).await;
                 return;
             };
             if ctx.tcp_budget.fetch_add(1, Ordering::AcqRel) >= MAX_TCP_STREAMS_PER_SESSION {
                 ctx.tcp_budget.fetch_sub(1, Ordering::AcqRel);
-                send_tcp_close(&ctx.session, stream_id, &ctx.out_tx).await;
+                send_tcp_close(&ctx.session, stream_id, &ctx.out_tx, None).await;
                 return;
             }
             let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
@@ -1685,7 +1685,13 @@ impl Gateway {
         if ctx.tcp_budget.fetch_add(1, Ordering::AcqRel) >= MAX_TCP_STREAMS_PER_SESSION {
             ctx.tcp_budget.fetch_sub(1, Ordering::AcqRel);
             tracing::warn!(session_id = %ctx.session_id, "per-session TCP stream limit reached");
-            send_tcp_close(&ctx.session, stream_id, &ctx.out_tx).await;
+            send_tcp_close(
+                &ctx.session,
+                stream_id,
+                &ctx.out_tx,
+                Some(OpenFailure::Busy),
+            )
+            .await;
             return;
         }
         // Register before the dial so client data that follows the open is
@@ -1819,6 +1825,7 @@ impl Gateway {
             FrameKind::UdpDatagram
             | FrameKind::RekeyAck
             | FrameKind::RouteConfig
+            | FrameKind::TcpOpenOk
             | FrameKind::ShardJoin => {}
         }
         Ok(false)
@@ -1992,23 +1999,36 @@ async fn run_outbound_tcp(job: OutboundTcp) {
     let (session, out_tx, tcp_streams) = (&session, &out_tx, &tcp_streams);
     {
         let connected = timeout(OUTBOUND_CONNECT_TIMEOUT, async {
-            let addrs = lookup_host(&target).await.ok()?;
+            let addrs: Vec<_> = lookup_host(&target)
+                .await
+                .map_err(|_| OpenFailure::ResolveFailed)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(OpenFailure::ResolveFailed);
+            }
             let dial_addr = addrs
                 .into_iter()
                 .find(|addr| router.dest_allowed(peer_id, addr.ip(), Some(addr.port())));
             let Some(dial_addr) = dial_addr else {
                 tracing::warn!(%target, "outbound TcpOpen blocked by gateway ACL");
-                return None;
+                return Err(OpenFailure::Denied);
             };
-            TcpStream::connect(dial_addr).await.ok()
+            TcpStream::connect(dial_addr)
+                .await
+                .map_err(|_| OpenFailure::ConnectFailed)
         })
-        .await;
-        let Ok(Some(stream)) = connected else {
-            tcp_streams.lock().await.remove(&stream_id);
-            send_tcp_close(session, stream_id, out_tx).await;
-            return;
+        .await
+        .unwrap_or(Err(OpenFailure::Timeout));
+        let stream = match connected {
+            Ok(stream) => stream,
+            Err(reason) => {
+                tcp_streams.lock().await.remove(&stream_id);
+                send_tcp_close(session, stream_id, out_tx, Some(reason)).await;
+                return;
+            }
         };
         let _ = stream.set_nodelay(true);
+        send_tcp_frame(session, FrameKind::TcpOpenOk, stream_id, Vec::new(), out_tx).await;
 
         let (mut rd, mut wr) = stream.into_split();
         let write_loop = tokio::spawn(async move {
@@ -2059,7 +2079,7 @@ async fn run_outbound_tcp(job: OutboundTcp) {
             let _ = map.remove(&stream_id);
         }
         write_loop.abort();
-        send_tcp_close(session, stream_id, out_tx).await;
+        send_tcp_close(session, stream_id, out_tx, None).await;
     }
 }
 
@@ -2081,14 +2101,26 @@ async fn send_tcp_close(
     session: &SharedServerSession,
     stream_id: u32,
     out_tx: &mpsc::Sender<Vec<u8>>,
+    reason: Option<OpenFailure>,
+) {
+    let payload = reason.map(|r| vec![r as u8]).unwrap_or_default();
+    send_tcp_frame(session, FrameKind::TcpClose, stream_id, payload, out_tx).await;
+}
+
+async fn send_tcp_frame(
+    session: &SharedServerSession,
+    kind: FrameKind,
+    stream_id: u32,
+    payload: Vec<u8>,
+    out_tx: &mpsc::Sender<Vec<u8>>,
 ) {
     let close_wire = {
         let guard = session.read().await;
         guard
             .seal_frame(&PlainFrame {
-                kind: FrameKind::TcpClose,
+                kind,
                 stream_id,
-                payload: Vec::new(),
+                payload,
             })
             .and_then(|f| f.to_bytes())
     };

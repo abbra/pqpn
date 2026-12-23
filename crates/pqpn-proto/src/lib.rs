@@ -15,8 +15,8 @@ mod wire;
 pub use error::{Error, Result};
 pub use frame::{
     ClientFinish, ClientHello, EncryptedFrame, FRAME_HEADER_LEN, FRAME_MAGIC, FrameHeader,
-    FrameKind, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION, PlainFrame, ServerHello, SessionId,
-    pack_ip_batch, unpack_ip_batch,
+    FrameKind, MAX_FRAME_PAYLOAD, OpenFailure, PROTOCOL_VERSION, PlainFrame, ServerHello,
+    SessionId, pack_ip_batch, unpack_ip_batch,
 };
 pub use kuipa::{
     EnrollmentStringMeta, EscrowRequestMeta, JoinAuthType, JoinRequestMeta, KUIPA_ESCROW_REQ_MAGIC,

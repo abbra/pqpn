@@ -33,8 +33,8 @@ pub use options::{Liveness, SocketHook};
 pub use router::{IpPool, L3Router, PeerPolicy, PeerRouteHandle, RegisterError, RouteOutcome};
 pub use tls::TlsCertPolicy;
 pub use tunnel::{
-    Active, ActiveTunnelState, Closed, Disconnected, H2Connection, H2Ready, TUNNEL_PATH, Tunnel,
-    TunnelMux, TunnelState,
+    Active, ActiveTunnelState, Closed, Disconnected, H2Connection, H2Ready, TUNNEL_PATH, TcpProbe,
+    Tunnel, TunnelMux, TunnelState,
 };
 pub use ws::WS_TUNNEL_PATH;
 
@@ -293,6 +293,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn probe_tcp_distinguishes_connected_from_refused() {
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let server_identity = IdentityKeyPair::generate(suite.sig()).expect("server id");
+        let server_kem = KemKeyPair::generate(suite.kem()).expect("server kem");
+        let client_identity = IdentityKeyPair::generate(suite.sig()).expect("client id");
+        let gw_peer_id = server_identity.peer_id();
+        let gateway = Arc::new(Gateway::with_config(
+            server_identity,
+            server_kem,
+            PeerAllowlist::AllowAny,
+            GatewayConfig {
+                acl: DestinationAcl::allow_all(),
+                ..GatewayConfig::default()
+            },
+        ));
+        let (c_stream, s_stream) = tokio::io::duplex(65_536);
+        let gw_task = tokio::spawn({
+            let gw = Arc::clone(&gateway);
+            async move { gw.serve_h2_io(s_stream).await }
+        });
+        let mux = Tunnel::new()
+            .connect_over_io(c_stream, "gw.test")
+            .await
+            .expect("h2")
+            .handshake(suite, &client_identity, gw_peer_id)
+            .await
+            .expect("hs")
+            .into_multiplexed();
+        let wait = std::time::Duration::from_secs(5);
+        // Silent listener: success is only visible through the acknowledgement.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let open = listener.local_addr().expect("addr");
+        assert_eq!(
+            mux.probe_tcp(&open.to_string(), wait).await.expect("probe"),
+            TcpProbe::Connected
+        );
+        let closed = {
+            let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            l.local_addr().expect("addr")
+        };
+        assert_eq!(
+            mux.probe_tcp(&closed.to_string(), wait)
+                .await
+                .expect("probe"),
+            TcpProbe::Refused(Some(pqpn_proto::OpenFailure::ConnectFailed))
+        );
+        assert_eq!(
+            mux.probe_tcp("nosuch.invalid:443", wait)
+                .await
+                .expect("probe"),
+            TcpProbe::Refused(Some(pqpn_proto::OpenFailure::ResolveFailed))
+        );
+        gw_task.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_tcp_reports_acl_denial() {
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let server_identity = IdentityKeyPair::generate(suite.sig()).expect("server id");
+        let server_kem = KemKeyPair::generate(suite.kem()).expect("server kem");
+        let client_identity = IdentityKeyPair::generate(suite.sig()).expect("client id");
+        let gw_peer_id = server_identity.peer_id();
+        // The default ACL blocks loopback.
+        let gateway = Arc::new(Gateway::new(
+            server_identity,
+            server_kem,
+            PeerAllowlist::AllowAny,
+        ));
+        let (c_stream, s_stream) = tokio::io::duplex(65_536);
+        let gw_task = tokio::spawn({
+            let gw = Arc::clone(&gateway);
+            async move { gw.serve_h2_io(s_stream).await }
+        });
+        let mux = Tunnel::new()
+            .connect_over_io(c_stream, "gw.test")
+            .await
+            .expect("h2")
+            .handshake(suite, &client_identity, gw_peer_id)
+            .await
+            .expect("hs")
+            .into_multiplexed();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let target = listener.local_addr().expect("addr").to_string();
+        assert_eq!(
+            mux.probe_tcp(&target, std::time::Duration::from_secs(5))
+                .await
+                .expect("probe"),
+            TcpProbe::Refused(Some(pqpn_proto::OpenFailure::Denied))
+        );
+        gw_task.abort();
+    }
+
+    #[tokio::test]
     async fn tcp_data_sent_right_after_open_is_not_lost() {
         let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
         let server_identity = IdentityKeyPair::generate(suite.sig()).expect("server id");
@@ -343,9 +436,85 @@ mod tests {
             .expect("reply before timeout")
             .expect("stream open");
         assert_eq!(reply, b"ping");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let (sent, received, _) = mux.telemetry();
+                if (sent, received) == (4, 4) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("data payload totals reach four bytes in each direction");
 
         server.await.expect("server");
         gw_task.abort();
+    }
+
+    #[tokio::test]
+    async fn telemetry_counts_packets_sent_on_each_shard() {
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let server_identity = IdentityKeyPair::generate(suite.sig()).expect("server id");
+        let server_kem = KemKeyPair::generate(suite.kem()).expect("server kem");
+        let client_identity = IdentityKeyPair::generate(suite.sig()).expect("client id");
+        let peer = server_identity.peer_id();
+        let gateway = Arc::new(Gateway::new(
+            server_identity,
+            server_kem,
+            PeerAllowlist::AllowAny,
+        ));
+
+        let (client, server) = tokio::io::duplex(65_536);
+        tokio::spawn(Arc::clone(&gateway).serve_h2_io(server));
+        let mut mux = Tunnel::new()
+            .connect_over_io(client, "gw.test")
+            .await
+            .expect("primary h2")
+            .handshake(suite, &client_identity, peer)
+            .await
+            .expect("primary handshake")
+            .into_multiplexed();
+        mux.wait_route_config().await.expect("primary route");
+
+        let (client, server) = tokio::io::duplex(65_536);
+        tokio::spawn(Arc::clone(&gateway).serve_h2_io(server));
+        let shard = Tunnel::new()
+            .connect_over_io(client, "gw.test")
+            .await
+            .expect("shard h2")
+            .handshake(suite, &client_identity, peer)
+            .await
+            .expect("shard handshake");
+        mux.attach_shard(shard).await.expect("attach shard");
+
+        let mut packets: [Option<Vec<u8>>; 2] = [None, None];
+        for destination in 1..=255 {
+            let mut packet = vec![0u8; 20];
+            packet[0] = 0x45;
+            packet[3] = 20;
+            packet[8] = 64;
+            packet[9] = 1;
+            packet[12..16].copy_from_slice(&[10, 100, 0, 2]);
+            packet[16..20].copy_from_slice(&[10, 1, 0, destination]);
+            let shard = pqpn_proto::flow_hash(&packet) as usize % 2;
+            packets[shard] = Some(packet);
+            if packets.iter().all(Option::is_some) {
+                break;
+            }
+        }
+        for packet in packets {
+            mux.send_ip_packet(packet.expect("flow for each shard"))
+                .await
+                .expect("send packet");
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while mux.telemetry().0 != 40 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both shards contribute to sent payload total");
     }
 
     #[tokio::test]
@@ -442,12 +611,22 @@ mod tests {
             !mux.is_closed(),
             "echoed probes must keep an idle tunnel open"
         );
+        let (sent, received, latency) = mux.telemetry();
+        assert_eq!(
+            (sent, received),
+            (0, 0),
+            "keepalives are not traffic payload"
+        );
+        assert!(latency.is_some(), "echoed probes produce an RTT sample");
 
         mute.store(true, Ordering::SeqCst);
         tokio::time::timeout(Duration::from_secs(3), mux.closed())
             .await
             .expect("silent gateway must close the tunnel");
         assert!(mux.is_closed());
+        let (reason, at) = mux.termination().expect("timeout recorded");
+        assert_eq!(reason, "gateway_timeout");
+        assert!(at > 0);
     }
 
     #[derive(Debug)]
@@ -523,6 +702,59 @@ mod tests {
 
         fn write_packet(&self, _: &[u8]) -> impl std::future::Future<Output = Result<()>> {
             std::future::ready(Ok(()))
+        }
+    }
+
+    struct EndingDevice(bool);
+
+    impl PacketDevice for EndingDevice {
+        async fn read_packet(&self, _: &mut [u8]) -> Result<usize> {
+            if self.0 { Err(Error::Closed) } else { Ok(0) }
+        }
+
+        async fn write_packet(&self, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_records_device_failure_and_normal_end() {
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        for (fails, expected) in [
+            (true, "packet_device_read_failed"),
+            (false, "packet_device_eof"),
+        ] {
+            let server_identity = IdentityKeyPair::generate(suite.sig()).expect("server id");
+            let server_kem = KemKeyPair::generate(suite.kem()).expect("server kem");
+            let client = IdentityKeyPair::generate(suite.sig()).expect("client id");
+            let peer = server_identity.peer_id();
+            let gateway = Arc::new(Gateway::new(
+                server_identity,
+                server_kem,
+                PeerAllowlist::AllowAny,
+            ));
+            let (client_io, server_io) = tokio::io::duplex(65_536);
+            let task = tokio::spawn(gateway.serve_h2_io(server_io));
+            let mux = Tunnel::new()
+                .connect_over_io(client_io, "gw.test")
+                .await
+                .expect("h2")
+                .handshake(suite, &client, peer)
+                .await
+                .expect("handshake")
+                .into_multiplexed();
+            let bridge = mux
+                .bridge_packet_device(Arc::new(EndingDevice(fails)))
+                .await
+                .expect("bridge");
+            tokio::time::timeout(std::time::Duration::from_secs(5), bridge)
+                .await
+                .expect("bridge completes")
+                .expect("bridge task");
+            let (reason, at) = mux.termination().expect("device end recorded");
+            assert_eq!(reason, expected);
+            assert!(at > 0);
+            task.abort();
         }
     }
 
