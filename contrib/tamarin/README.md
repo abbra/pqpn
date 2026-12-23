@@ -57,6 +57,50 @@ in ~5 s total with default heuristics and no bounds:
 - Witnesses: `acceptance_reachable`, `out_of_order_witness`, `previous_epoch_witness`, `failed_auth_witness`
 - Security lemmas: `replay_exclusion`, `acceptance_authenticity`, `retired_epoch_exclusion`
 
+## Join model
+
+Two theories cover invite redemption with `join_approval`
+(`crates/pqpn-transport/src/join.rs`, `crates/pqpn-cli/src/join.rs`). They are
+separate because the allowlist lifecycle makes the full theory too large for the
+prover; `join_lifecycle.spthy` therefore also uses `heuristic: C`.
+
+`join.spthy` models a gateway in approval mode `on` or `off`. An administrator
+mints one-time tokens (members mint plain ones), which can be revoked,
+expire, or leak (`RevealInvite`). The client challenges the gateway's pinned
+identity (`/pqpn/v1/join/scope`) with a fresh nonce, and sends the token only
+after the signed scope verifies. The join POST rides a TLS connection modeled as
+a linear secure channel to the gateway; anyone who knows a token can also
+redeem it as any peer key. With approval on, redemption spends the token and
+parks the device (`202`). An administrator then approves or denies it through a
+one-shot management command; a compromised administrator (`AdminCompromise`)
+can issue any decision. The gateway key can be revealed. 18 lemmas verify:
+
+- Witnesses: `admitted_without_approval`, `approved_join`, `denied_join`
+- Scope: `scope_authentication`, `token_after_scope`
+- Token: `token_secrecy` (unless the invite leaks), `token_single_use`, `revoked_not_redeemable`, `expired_not_redeemable`
+- Authorization: `authorization_needs_invite`, `only_invitee_authorized` (unless the invite leaks)
+- Approval: `approval_required`, `approved_after_pending`, `approval_is_admin_decision` (unless the administrator is compromised), `decided_once`, `approve_once`, `denied_never_authorized`
+- Client view: `client_admitted_is_authorized`, `client_pending_is_pending`
+
+`join_lifecycle.spthy` gives the attacker every minted token and models what
+happens to the allowlist: admin-only replacement invites (`replaces=`), retirement
+of the old identity, manual removal, the case where the replaced device is already
+gone, and approval on or off. A connection consumes an allowlist entry. 8 lemmas
+verify:
+
+- Witnesses: `replacement_join` (approved replacement), `replacement_without_approval`, `removed_then_replaced_alone`
+- `retire_needs_admin_invite`: a device is retired only by an admin-minted invite naming it
+- `approval_required`, `approval_is_admin_decision`, `token_single_use` under replacement
+- `retired_cannot_connect`, `removed_cannot_connect`: a retired or removed identity cannot connect unless it is authorized again. They assume no identity is admitted twice (a leaked token can do that, leaving duplicate allowlist entries); the unconditional statement is false.
+
+Modeling choices and gaps:
+
+- A token redeems once and the device is authorized when approved, not when it joins. The client learns `admitted` (`204`) or `pending` (`202`); the model does not link a later approval to the client's retry or connection.
+- The TLS channel is assumed to end at the gateway. The scope signature is not bound to the TLS session, so the model does not show that the TLS peer holds the pinned key; it shows that the scope came from the pinned key.
+- Tokens, peer IDs and scope are symbolic; `peer_id` is `<'id', key>`. The model does not cover hashing of tokens at rest, expiry timing, label sanitization, history logging, the `access_secs` deadline, DNS or browser invites, concurrency caps, file locking, or crash recovery between steps (`consume` runs before `admit`, so a crash costs the invitee an invite).
+- The management channel is not modeled; `Cmd` is a one-shot command from an administrator, or from an attacker only after `AdminCompromised`. Role gating of `enrollments.approve` and the `replaces` check are encoded in rule shape, not proved.
+- The model omits a second redemption by the same peer overwriting its own pending entry (`waiting.retain` in `redeem`).
+
 ## Limits
 
 These are symbolic properties of separate models, not proofs of the Rust
@@ -64,7 +108,7 @@ implementation, concrete cryptographic primitives, or the complete protocol.
 There is no composition proof linking the handshake, rekey and replay theories.
 The handshake key-secrecy lemmas make no forward-secrecy claim after a modeled
 reveal. Acceptance authentication is non-injective; it is not a liveness or
-delivery guarantee. TLS, admission, routing, compromise of ephemeral keys, and
+delivery guarantee. TLS (beyond the join channel assumption above), admission, routing, compromise of ephemeral keys, and
 implementation-to-model correspondence remain outside the models.
 
 ## Reproduce
@@ -78,6 +122,6 @@ contrib/tamarin/prove.sh
 The script discovers lemmas in each theory, runs one prover per lemma with a
 3 GiB limit and 45-second per-lemma timeout, checks each requested verdict, and
 fails if any result has a warning, timeout, resource exhaustion or an unverified
-claim. All 28 lemmas across `handshake.spthy` (5), `rekey.spthy` (16), and
-`replay.spthy` (7) verify cleanly and the script exits 0. Re-run every lemma
+claim. All 54 lemmas across `handshake.spthy` (5), `rekey.spthy` (16),
+`replay.spthy` (7), `join.spthy` (18), and `join_lifecycle.spthy` (8) verify cleanly and the script exits 0. Re-run every lemma
 after changing rules or statements.

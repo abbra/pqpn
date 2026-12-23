@@ -1,0 +1,220 @@
+// PQPN invite redemption with operator approval, symbolic model. See README.md for scope.
+theory pqpn_join
+begin
+builtins: signing
+
+restriction Equality:
+  "All x y #i. Eq(x,y) @i ==> x = y"
+
+// ---------------------------------------------------------------------------
+// Provisioning. A gateway runs with join_approval 'on' or 'off'. Its identity
+// key is pinned by every invite (`peer=` in the invite URL).
+// ---------------------------------------------------------------------------
+rule Setup_Approval_On:
+  [ Fr(~ssk) ]
+  --[ GwSetup(pk(~ssk), 'on') ]->
+  [ !Gw(~ssk, pk(~ssk), 'on'), Out(pk(~ssk)) ]
+
+rule Setup_Approval_Off:
+  [ Fr(~ssk) ]
+  --[ GwSetup(pk(~ssk), 'off') ]->
+  [ !Gw(~ssk, pk(~ssk), 'off'), Out(pk(~ssk)) ]
+
+rule RevealGw:
+  [ !Gw(ssk, gpk, m) ] --[ RevealGw(gpk) ]-> [ Out(ssk) ]
+
+// A compromised administrator (management credential) can issue any
+// enrollment decision. Without it, only AdminApprove/AdminDeny produce one.
+rule AdminCompromise:
+  [ !Gw(ssk, gpk, m), In(<c, peer>) ]
+  --[ AdminCompromised(gpk) ]->
+  [ Cmd(gpk, c, peer) ]
+
+// ---------------------------------------------------------------------------
+// Invite lifecycle on the gateway. `Tok(gpk, tok)` is the unspent token
+// record.
+// `Invite(gpk, tok)` is the out-of-band copy held by the invitee.
+// ---------------------------------------------------------------------------
+rule MintMember:   // observer/member/admin may mint a plain invite
+  [ !Gw(ssk, gpk, m), Fr(~tok) ]
+  --[ Minted(gpk, ~tok, 'member') ]->
+  [ Tok(gpk, ~tok), Invite(gpk, ~tok), !TokLeak(~tok) ]
+
+rule MintAdmin:
+  [ !Gw(ssk, gpk, m), Fr(~tok) ]
+  --[ Minted(gpk, ~tok, 'admin') ]->
+  [ Tok(gpk, ~tok), Invite(gpk, ~tok), !TokLeak(~tok) ]
+
+rule RevokeInvite:
+  [ !Gw(ssk, gpk, m), Tok(gpk, tok) ] --[ Revoked(gpk, tok) ]-> [ ]
+
+rule ExpireInvite:
+  [ Tok(gpk, tok) ] --[ Expired(gpk, tok) ]-> [ ]
+
+// The invite leaks (phishing, shoulder-surfing, log).
+rule RevealInvite:
+  [ !TokLeak(tok) ] --[ RevealInvite(tok) ]-> [ Out(tok) ]
+
+// ---------------------------------------------------------------------------
+// Client: challenge the gateway's pinned identity, then send the token.
+// ---------------------------------------------------------------------------
+rule ClientScopeReq:
+  [ Invite(gpk, tok), Fr(~n), Fr(~csk) ]
+  --[ ClientScopeReq(gpk, ~n) ]->
+  [ ClientWait(gpk, tok, ~csk, ~n), Out(<'scopereq', ~n>) ]
+
+rule GwScope:
+  [ !Gw(ssk, gpk, m), In(<'scopereq', n>) ]
+  --[ GwSignedScope(gpk, n, 'scope0') ]->
+  [ Out(<'scope', sign(<'scope', n, 'scope0'>, ssk)>) ]
+
+rule ClientScopeOk:
+  [ ClientWait(gpk, tok, csk, n), In(<'scope', sig>) ]
+  --[ Eq(verify(sig, <'scope', n, 'scope0'>, gpk), true),
+      ClientScopeOk(gpk, n, 'scope0') ]->
+  [ ClientReady(gpk, tok, csk, n) ]
+
+// The join POST rides a TLS connection the invite's CA vouches for; modeled as
+// a secure channel to the gateway. ChC2G/ChG2C are linear: delivered at most once.
+rule ClientRedeem:
+  [ ClientReady(gpk, tok, csk, n) ]
+  --[ ClientRedeems(gpk, tok, <'id', pk(csk)>, n) ]->
+  [ ChC2G(gpk, tok, <'id', pk(csk)>), ClientAwait(gpk, tok, <'id', pk(csk)>) ]
+
+rule ClientAdmitted:
+  [ ClientAwait(gpk, tok, p), ChG2C(gpk, tok, p, 'admitted') ]
+  --[ ClientAdmitted(gpk, tok, p) ]-> [ ]
+
+rule ClientPending:
+  [ ClientAwait(gpk, tok, p), ChG2C(gpk, tok, p, 'pending') ]
+  --[ ClientPending(gpk, tok, p) ]-> [ ]
+
+// ---------------------------------------------------------------------------
+// Gateway: a join request arrives either from the invitee's channel or from
+// anyone who knows a token.
+// ---------------------------------------------------------------------------
+rule RecvChan:
+  [ ChC2G(gpk, tok, peer) ] --> [ Req(gpk, tok, peer) ]
+
+rule RecvNet:
+  [ !Gw(ssk, gpk, m), In(<'join', tok, k>) ] --> [ Req(gpk, tok, <'id', k>) ]
+
+// join_approval = true: spend the token, park the device.
+rule RedeemOn:
+  [ !Gw(ssk, gpk, 'on'), Tok(gpk, tok), Req(gpk, tok, peer) ]
+  --[ Redeemed(gpk, tok, peer), Pending(gpk, tok, peer) ]->
+  [ PendingEnr(gpk, tok, peer), !Listed(gpk, tok, peer),
+    ChG2C(gpk, tok, peer, 'pending') ]
+
+// join_approval = false: spend the token and admit.
+rule RedeemOffFresh:
+  [ !Gw(ssk, gpk, 'off'), Tok(gpk, tok), Req(gpk, tok, peer) ]
+  --[ Redeemed(gpk, tok, peer), Authorized(gpk, peer, tok, 'off') ]->
+  [ ChG2C(gpk, tok, peer, 'admitted') ]
+
+// ---------------------------------------------------------------------------
+// Enrollment decisions. The administrator picks a device from the pending
+// list; the decision reaches the gateway as a one-shot management command.
+// ---------------------------------------------------------------------------
+rule AdminApprove:
+  [ !Gw(ssk, gpk, 'on'), !Listed(gpk, tok, peer) ]
+  --[ AdminApproves(gpk, peer) ]->
+  [ Cmd(gpk, 'approve', peer) ]
+
+rule AdminDeny:
+  [ !Gw(ssk, gpk, 'on'), !Listed(gpk, tok, peer) ]
+  --[ AdminDenies(gpk, peer) ]->
+  [ Cmd(gpk, 'deny', peer) ]
+
+rule ApproveFresh:
+  [ !Gw(ssk, gpk, 'on'), PendingEnr(gpk, tok, peer), Cmd(gpk, 'approve', peer) ]
+  --[ Approved(gpk, tok, peer), Authorized(gpk, peer, tok, 'on') ]->
+  [ ]
+
+rule Deny:
+  [ PendingEnr(gpk, tok, peer), Cmd(gpk, 'deny', peer) ]
+  --[ Denied(gpk, tok, peer) ]-> [ ]
+
+// ---------------------------------------------------------------------------
+// Reachability witnesses (guard against vacuous security lemmas).
+// ---------------------------------------------------------------------------
+lemma admitted_without_approval: exists-trace
+  "Ex g t p #i #j. ClientAdmitted(g,t,p) @i & Authorized(g,p,t,'off') @j & #j < #i
+   & not (Ex #r. RevealGw(g) @r) & not (Ex #r. RevealInvite(t) @r)"
+
+lemma approved_join: exists-trace
+  "Ex g t p #i #j. ClientPending(g,t,p) @i & Approved(g,t,p) @j & #i < #j
+   & not (Ex #r. AdminCompromised(g) @r) & not (Ex #r. RevealInvite(t) @r)"
+
+lemma denied_join: exists-trace
+  "Ex g t p #i #j. ClientPending(g,t,p) @i & Denied(g,t,p) @j
+   & not (Ex #r. AdminCompromised(g) @r)"
+
+// ---------------------------------------------------------------------------
+// Security lemmas.
+// ---------------------------------------------------------------------------
+
+// Authentication of the gateway to the client in the scope step.
+lemma scope_authentication:
+  "All g n sc #i. ClientScopeOk(g,n,sc) @i ==>
+     (Ex #j. GwSignedScope(g,n,sc) @j & #j < #i) | (Ex #r. RevealGw(g) @r & #r < #i)"
+
+// The client sends its token only after the gateway proved its identity.
+lemma token_after_scope:
+  "All g t p n #i. ClientRedeems(g,t,p,n) @i ==> Ex #j. ClientScopeOk(g,n,'scope0') @j & #j < #i"
+
+// A token is secret unless the invite leaks.
+lemma token_secrecy:
+  "All g t r #i. Minted(g,t,r) @i & not (Ex #r2. RevealInvite(t) @r2) ==> not (Ex #k. K(t) @k)"
+
+// A token redeems at most once; revoked or expired tokens never redeem later.
+lemma token_single_use:
+  "All g t p1 p2 #i #j. Redeemed(g,t,p1) @i & Redeemed(g,t,p2) @j ==> #i = #j"
+
+lemma revoked_not_redeemable:
+  "All g t p #i #j. Revoked(g,t) @i & Redeemed(g,t,p) @j ==> #j < #i"
+
+lemma expired_not_redeemable:
+  "All g t p #i #j. Expired(g,t) @i & Redeemed(g,t,p) @j ==> #j < #i"
+
+// Every authorization traces to an invite minted on that gateway.
+lemma authorization_needs_invite:
+  "All g p t m #i. Authorized(g,p,t,m) @i ==> Ex r #j. Minted(g,t,r) @j & #j < #i"
+
+// Without a leaked invite, only the invitee's identity is authorized.
+lemma only_invitee_authorized:
+  "All g p t m #i. Authorized(g,p,t,m) @i & not (Ex #r. RevealInvite(t) @r) ==>
+     Ex n #j. ClientRedeems(g,t,p,n) @j & #j < #i"
+
+// With approval on, an authorization is an administrator's decision about a
+// device that was listed as pending, unless the administrator is compromised.
+lemma approval_required:
+  "All g p t #i. Authorized(g,p,t,'on') @i ==>
+     (Ex #j. Approved(g,t,p) @j & (#j < #i | #j = #i)) | (Ex #r. AdminCompromised(g) @r & #r < #i)"
+
+lemma approved_after_pending:
+  "All g t p #i. Approved(g,t,p) @i ==> Ex #j. Pending(g,t,p) @j & #j < #i"
+
+lemma approval_is_admin_decision:
+  "All g t p #i. Approved(g,t,p) @i ==>
+     (Ex #j. AdminApproves(g,p) @j & #j < #i) | (Ex #r. AdminCompromised(g) @r & #r < #i)"
+
+// A pending enrollment is decided once, and denial is final.
+lemma decided_once:
+  "All g t p #i #j. Approved(g,t,p) @i & Denied(g,t,p) @j ==> F"
+
+lemma approve_once:
+  "All g t p #i #j. Approved(g,t,p) @i & Approved(g,t,p) @j ==> #i = #j"
+
+lemma denied_never_authorized:
+  "All g t p q m #i #j. Denied(g,t,p) @i & Authorized(g,q,t,m) @j ==> F"
+
+// What the client learns is true. `admitted` implies authorization; `pending`
+// implies the gateway holds the device and approval is on.
+lemma client_admitted_is_authorized:
+  "All g t p #i. ClientAdmitted(g,t,p) @i ==> Ex m #j. Authorized(g,p,t,m) @j & #j < #i"
+
+lemma client_pending_is_pending:
+  "All g t p #i. ClientPending(g,t,p) @i ==> Ex #j. Pending(g,t,p) @j & #j < #i"
+
+end

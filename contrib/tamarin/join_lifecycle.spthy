@@ -1,0 +1,177 @@
+// PQPN join: allowlist lifecycle (replacement, removal, approval), symbolic model.
+// The attacker is the invitee: every minted token is public. See README.md for scope.
+theory pqpn_join_lifecycle
+begin
+builtins: signing
+heuristic: C
+
+restriction Equality:
+  "All x y #i. Eq(x,y) @i ==> x = y"
+
+// ---------------------------------------------------------------------------
+// Provisioning. A gateway runs with join_approval 'on' or 'off'. Its identity
+// key is pinned by every invite (`peer=` in the invite URL).
+// ---------------------------------------------------------------------------
+rule Setup_Approval_On:
+  [ Fr(~ssk) ]
+  --[ GwSetup(pk(~ssk), 'on') ]->
+  [ !Gw(~ssk, pk(~ssk), 'on'), Out(pk(~ssk)) ]
+
+rule Setup_Approval_Off:
+  [ Fr(~ssk) ]
+  --[ GwSetup(pk(~ssk), 'off') ]->
+  [ !Gw(~ssk, pk(~ssk), 'off'), Out(pk(~ssk)) ]
+
+// A compromised administrator (management credential) can issue any
+// enrollment decision. Without it, only AdminApprove/AdminDeny produce one.
+rule AdminCompromise:
+  [ !Gw(ssk, gpk, m), In(<c, peer>) ]
+  --[ AdminCompromised(gpk) ]->
+  [ Cmd(gpk, c, peer) ]
+
+// ---------------------------------------------------------------------------
+// Invite lifecycle on the gateway. `Tok(gpk, tok, old)` is the unspent token
+// record; `old` is 'none' or the device identity the invite replaces.
+// The token goes out to the attacker, who redeems it as any peer key.
+// ---------------------------------------------------------------------------
+rule MintMember:   // observer/member/admin may mint a plain invite
+  [ !Gw(ssk, gpk, m), Fr(~tok) ]
+  --[ Minted(gpk, ~tok, 'none', 'member') ]->
+  [ Tok(gpk, ~tok, 'none'), Out(~tok) ]
+
+rule MintAdmin:
+  [ !Gw(ssk, gpk, m), Fr(~tok) ]
+  --[ Minted(gpk, ~tok, 'none', 'admin') ]->
+  [ Tok(gpk, ~tok, 'none'), Out(~tok) ]
+
+// Only an admin may name `replaces`, and only for a device that joined
+// (`has_joined` is checked when the invite is minted).
+rule MintReplace:
+  [ !Gw(ssk, gpk, m), !Joined(gpk, <'id', ok>), Fr(~tok) ]
+  --[ Minted(gpk, ~tok, <'id', ok>, 'admin') ]->
+  [ Tok(gpk, ~tok, <'id', ok>), Out(~tok) ]
+
+// An administrator removes a joined device by hand.
+rule RemovePeer:
+  [ !Gw(ssk, gpk, m), Allowed(gpk, p) ]
+  --[ PeerRemoved(gpk, p) ]->
+  [ !Gone(gpk, p) ]
+
+// ---------------------------------------------------------------------------
+// Gateway: a join request from anyone who knows a token (here: everyone).
+// ---------------------------------------------------------------------------
+rule RecvNet:
+  [ !Gw(ssk, gpk, m), In(<'join', tok, k>) ] --> [ Req(gpk, tok, <'id', k>) ]
+
+// join_approval = true: spend the token, park the device.
+rule RedeemOn:
+  [ !Gw(ssk, gpk, 'on'), Tok(gpk, tok, old), Req(gpk, tok, peer) ]
+  --[ Redeemed(gpk, tok, peer), Pending(gpk, tok, peer) ]->
+  [ PendingEnr(gpk, tok, peer, old), !Listed(gpk, tok, peer) ]
+
+// join_approval = false: spend the token and admit.
+rule RedeemOffFresh:
+  [ !Gw(ssk, gpk, 'off'), Tok(gpk, tok, 'none'), Req(gpk, tok, peer) ]
+  --[ Redeemed(gpk, tok, peer), Authorized(gpk, peer, tok, 'off') ]->
+  [ Allowed(gpk, peer), !Joined(gpk, peer) ]
+
+rule RedeemOffReplace:
+  [ !Gw(ssk, gpk, 'off'), Tok(gpk, tok, <'id', ok>), Allowed(gpk, <'id', ok>), Req(gpk, tok, peer) ]
+  --[ Redeemed(gpk, tok, peer), Retired(gpk, <'id', ok>, peer, tok),
+      Authorized(gpk, peer, tok, 'off') ]->
+  [ Allowed(gpk, peer), !Joined(gpk, peer), !Gone(gpk, <'id', ok>) ]
+
+// The replaced device was already removed: the new one is added alone.
+rule RedeemOffGone:
+  [ !Gw(ssk, gpk, 'off'), Tok(gpk, tok, <'id', ok>), !Gone(gpk, <'id', ok>), Req(gpk, tok, peer) ]
+  --[ Redeemed(gpk, tok, peer), Authorized(gpk, peer, tok, 'off') ]->
+  [ Allowed(gpk, peer), !Joined(gpk, peer) ]
+
+// ---------------------------------------------------------------------------
+// Enrollment decisions. The administrator picks a device from the pending
+// list; the decision reaches the gateway as a one-shot management command.
+// ---------------------------------------------------------------------------
+rule AdminApprove:
+  [ !Gw(ssk, gpk, 'on'), !Listed(gpk, tok, peer) ]
+  --[ AdminApproves(gpk, peer) ]->
+  [ Cmd(gpk, 'approve', peer) ]
+
+rule AdminDeny:
+  [ !Gw(ssk, gpk, 'on'), !Listed(gpk, tok, peer) ]
+  --[ AdminDenies(gpk, peer) ]->
+  [ Cmd(gpk, 'deny', peer) ]
+
+rule ApproveFresh:
+  [ !Gw(ssk, gpk, 'on'), PendingEnr(gpk, tok, peer, 'none'), Cmd(gpk, 'approve', peer) ]
+  --[ Approved(gpk, tok, peer), Authorized(gpk, peer, tok, 'on') ]->
+  [ Allowed(gpk, peer), !Joined(gpk, peer) ]
+
+rule ApproveReplace:
+  [ !Gw(ssk, gpk, 'on'), PendingEnr(gpk, tok, peer, <'id', ok>), Allowed(gpk, <'id', ok>),
+    Cmd(gpk, 'approve', peer) ]
+  --[ Approved(gpk, tok, peer), Retired(gpk, <'id', ok>, peer, tok),
+      Authorized(gpk, peer, tok, 'on') ]->
+  [ Allowed(gpk, peer), !Joined(gpk, peer), !Gone(gpk, <'id', ok>) ]
+
+rule ApproveGone:
+  [ !Gw(ssk, gpk, 'on'), PendingEnr(gpk, tok, peer, <'id', ok>), !Gone(gpk, <'id', ok>),
+    Cmd(gpk, 'approve', peer) ]
+  --[ Approved(gpk, tok, peer), Authorized(gpk, peer, tok, 'on') ]->
+  [ Allowed(gpk, peer), !Joined(gpk, peer) ]
+
+rule Deny:
+  [ PendingEnr(gpk, tok, peer, old), Cmd(gpk, 'deny', peer) ]
+  --[ Denied(gpk, tok, peer) ]-> [ ]
+
+// A device on the allowlist can connect. The entry is consumed: each lemma
+// concerns one connection, so repeated connections add nothing.
+rule Connect:
+  [ Allowed(gpk, p) ] --[ Connects(gpk, p) ]-> [ ]
+
+// ---------------------------------------------------------------------------
+// Reachability witnesses (guard against vacuous security lemmas).
+// ---------------------------------------------------------------------------
+lemma replacement_join: exists-trace
+  "Ex g old p t #a #i. AdminApproves(g,p) @a & Retired(g,old,p,t) @i & Authorized(g,p,t,'on') @i
+   & #a < #i"
+
+lemma replacement_without_approval: exists-trace
+  "Ex g old p t #i. Retired(g,old,p,t) @i & Authorized(g,p,t,'off') @i"
+
+lemma removed_then_replaced_alone: exists-trace
+  "Ex g old p t #i #j. PeerRemoved(g,old) @i & Authorized(g,p,t,'off') @j & #i < #j"
+
+// ---------------------------------------------------------------------------
+// Security lemmas.
+// ---------------------------------------------------------------------------
+
+// A device is retired only by an admin-minted invite naming it.
+lemma retire_needs_admin_invite:
+  "All g old p t #i. Retired(g,old,p,t) @i ==> Ex #j. Minted(g,t,old,'admin') @j & #j < #i"
+
+// With approval on, an authorization (replacement or not) is an approval.
+lemma approval_required:
+  "All g p t #i. Authorized(g,p,t,'on') @i ==>
+     (Ex #j. Approved(g,t,p) @j & (#j < #i | #j = #i)) | (Ex #r. AdminCompromised(g) @r & #r < #i)"
+
+lemma approval_is_admin_decision:
+  "All g t p #i. Approved(g,t,p) @i ==>
+     (Ex #j. AdminApproves(g,p) @j & #j < #i) | (Ex #r. AdminCompromised(g) @r & #r < #i)"
+
+lemma token_single_use:
+  "All g t p1 p2 #i #j. Redeemed(g,t,p1) @i & Redeemed(g,t,p2) @j ==> #i = #j"
+
+// A replaced or removed device cannot connect afterwards, unless it is
+// authorized again. A leaked token can admit an identity twice; the allowlist
+// then holds duplicate entries, so these lemmas assume no duplicate admission.
+lemma retired_cannot_connect:
+  "All g old p t #i #j. Retired(g,old,p,t) @i & Connects(g,old) @j & #i < #j
+     & not (Ex t1 t2 m1 m2 #a #b. Authorized(g,old,t1,m1) @a & Authorized(g,old,t2,m2) @b & not (#a = #b)) ==>
+     Ex u m #k. Authorized(g,old,u,m) @k & (#i < #k | #i = #k) & #k < #j"
+
+lemma removed_cannot_connect:
+  "All g p #i #j. PeerRemoved(g,p) @i & Connects(g,p) @j & #i < #j
+     & not (Ex t1 t2 m1 m2 #a #b. Authorized(g,p,t1,m1) @a & Authorized(g,p,t2,m2) @b & not (#a = #b)) ==>
+     Ex u m #k. Authorized(g,p,u,m) @k & #i < #k & #k < #j"
+
+end
