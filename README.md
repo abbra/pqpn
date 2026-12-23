@@ -90,18 +90,36 @@ RustCrypto or BoringSSL/`ring` dependencies.
 
 ## Quick Start
 
-After building, the fastest path is the guided setup (details in
-[Quick start](docs/src/quickstart.md) and [Configuration](docs/src/reference/configuration.md)):
+After building, initialize and start the gateway with a preset:
 
 ```sh
-pqpn init server --hostname vpn.example.com        # gateway: keys, cert, server.toml
-pqpn init client --server vpn.example.com:8444 --server-peer-id <GATEWAY_ID>
-pqpn authorize <CLIENT_ID> --name laptop           # live-reloaded by a running gateway
-pqpn server                                        # gateway
-pqpn connect                                       # client (or: pqpn connect -- ssh 10.100.0.7 with netns = true)
+# On the gateway
+pqpn init server --preset home-lan --hostname vpn.example.com
+pqpn server --check
+pqpn server
 ```
 
-The manual, flag-by-flag setup follows.
+In another gateway terminal, create a single-use invite and share it securely:
+
+```sh
+pqpn invite --server vpn.example.com:8444 --ca-cert ~/.config/pqpn/cert.pem --name laptop
+```
+
+On the client, redeem the link and connect:
+
+```sh
+pqpn join '<pqpn://...>'   # add --nm to register with NetworkManager
+pqpn connect
+```
+
+The invite can also be opened or scanned in the Android app. For manual or
+air-gapped authorization, initialize the client with
+`pqpn init client --server vpn.example.com:8444 --server-peer-id <GATEWAY_ID>`
+and run `pqpn authorize <CLIENT_ID> --name laptop` on the gateway.
+
+See [Quick start](docs/src/quickstart.md) and
+[Configuration](docs/src/reference/configuration.md) for details. The manual,
+flag-by-flag setup follows.
 
 ### Requirements
 
