@@ -8,6 +8,7 @@ mod kuipa_shim;
 mod mgmt_cli;
 #[cfg(target_os = "linux")]
 mod nm;
+mod route;
 mod status;
 
 use std::collections::{HashMap, HashSet};
@@ -98,6 +99,9 @@ enum Command {
     Doctor(doctor::DoctorArgs),
     /// Show currently active local PQPN client connections.
     Status(status::StatusArgs),
+    /// Explain predicted routing for a host or IP address.
+    #[command(subcommand)]
+    Route(route::RouteCommand),
     /// Manage Linux desktop `NetworkManager` VPN integration (`nm install|add|keyfile|list|remove`).
     #[cfg(target_os = "linux")]
     #[command(subcommand)]
@@ -2795,6 +2799,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Manage(args) => mgmt_cli::run_mgmt(args).await?,
         Command::Doctor(args) => doctor::run_doctor(&args).await?,
         Command::Status(args) => status::run_status(&args)?,
+        Command::Route(command) => route::run(command).await?,
         #[cfg(target_os = "linux")]
         Command::Nm(cmd) => nm::nm_command(cmd).await?,
         Command::Completions { shell } => {
