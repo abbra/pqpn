@@ -23,6 +23,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -65,11 +66,55 @@ pub(crate) trait MgmtRole: private::Sealed + fmt::Debug + Send + Sync + Copy {
     const NAME: &'static str;
     /// Whether the role sees the whole device directory.
     const SEE_ALL: bool;
-    /// Dispatch a request for this role. Each implementation is a distinct
-    /// monomorphized match, so mutation handlers are unreachable from
-    /// non-admin roles at compile time.
-    #[allow(clippy::manual_async_fn)]
-    fn dispatch(req: &RpcRequest, ctx: &MgmtContext) -> impl Future<Output = Result<String, String>> + Send;
+}
+
+/// Helper trait that pins the `Send` guarantee on the dispatch future.
+/// `async fn` in a trait does not imply `Send` on the returned future, so
+/// the stream task (spawned with `tokio::spawn`) dispatches through this
+/// trait instead of through [`MgmtRole`] directly. Each role boxes the
+/// future with an explicit `Send` bound, which propagates the guarantee
+/// through the call without a `manual_async_fn` suppression.
+pub(crate) trait SendDispatch: MgmtRole {
+    fn dispatch_send<'a>(
+        req: &'a RpcRequest,
+        ctx: &'a MgmtContext,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+}
+
+impl SendDispatch for Peer {
+    fn dispatch_send<'a>(
+        req: &'a RpcRequest,
+        ctx: &'a MgmtContext,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(dispatch_peer(req, ctx))
+    }
+}
+
+impl SendDispatch for Observer {
+    fn dispatch_send<'a>(
+        req: &'a RpcRequest,
+        ctx: &'a MgmtContext,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(dispatch_observer(req, ctx))
+    }
+}
+
+impl SendDispatch for Member {
+    fn dispatch_send<'a>(
+        req: &'a RpcRequest,
+        ctx: &'a MgmtContext,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(dispatch_member(req, ctx))
+    }
+}
+
+impl SendDispatch for Admin {
+    fn dispatch_send<'a>(
+        req: &'a RpcRequest,
+        ctx: &'a MgmtContext,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(dispatch_admin(req, ctx))
+    }
 }
 
 /// Capability trait for roles permitted to mint invites.
@@ -89,7 +134,6 @@ impl private::Sealed for Peer {}
 pub struct Observer;
 
 impl private::Sealed for Observer {}
-
 
 /// May only mint short-lived one-time device invites (`invites.create`,
 /// TTL capped at [`MEMBER_MAX_INVITE_TTL_SECS`]).
@@ -185,7 +229,7 @@ pub(crate) struct MgmtContext {
     pub(crate) counters: Arc<GatewayCounters>,
 }
 
-pub(crate) struct MgmtStreamParams<R: MgmtRole> {
+pub(crate) struct MgmtStreamParams<R: SendDispatch> {
     pub(crate) stream_id: u32,
     pub(crate) role: R,
     pub(crate) rx: mpsc::Receiver<Vec<u8>>,
@@ -211,7 +255,7 @@ impl Drop for BudgetGuard {
     }
 }
 
-pub(crate) fn spawn_mgmt_stream<R: MgmtRole + 'static>(params: MgmtStreamParams<R>) {
+pub(crate) fn spawn_mgmt_stream<R: SendDispatch + 'static>(params: MgmtStreamParams<R>) {
     tokio::spawn(async move {
         let MgmtStreamParams {
             stream_id,
@@ -309,7 +353,7 @@ pub(crate) struct RpcRequest {
     params: HashMap<String, String>,
 }
 
-async fn handle_request_line<R: MgmtRole>(line: &[u8], _role: R, ctx: &MgmtContext) -> String {
+async fn handle_request_line<R: SendDispatch>(line: &[u8], _role: R, ctx: &MgmtContext) -> String {
     let Ok(text) = std::str::from_utf8(line) else {
         return encode_err(0, "request must be valid UTF-8");
     };
@@ -318,7 +362,7 @@ async fn handle_request_line<R: MgmtRole>(line: &[u8], _role: R, ctx: &MgmtConte
         Err(msg) => return encode_err(0, msg),
     };
     let id = req.id;
-    let result = R::dispatch(&req, ctx).await;
+    let result = R::dispatch_send(&req, ctx).await;
     // Forbidden attempts are not recorded: they changed nothing.
     if is_admin_action(&req.method) && !matches!(&result, Err(e) if e.starts_with("forbidden")) {
         let target = ["peer_id", "session_id", "digest", "hash", "label"]
@@ -361,41 +405,21 @@ fn is_admin_action(method: &str) -> bool {
 impl MgmtRole for Peer {
     const NAME: &'static str = "peer";
     const SEE_ALL: bool = false;
-
-    #[allow(clippy::manual_async_fn)]
-    fn dispatch(req: &RpcRequest, ctx: &MgmtContext) -> impl Future<Output = Result<String, String>> + Send {
-        async move { dispatch_peer(req, ctx).await }
-    }
 }
 
 impl MgmtRole for Observer {
     const NAME: &'static str = "observer";
     const SEE_ALL: bool = true;
-
-    #[allow(clippy::manual_async_fn)]
-    fn dispatch(req: &RpcRequest, ctx: &MgmtContext) -> impl Future<Output = Result<String, String>> + Send {
-        async move { dispatch_observer(req, ctx).await }
-    }
 }
 
 impl MgmtRole for Member {
     const NAME: &'static str = "member";
     const SEE_ALL: bool = false;
-
-    #[allow(clippy::manual_async_fn)]
-    fn dispatch(req: &RpcRequest, ctx: &MgmtContext) -> impl Future<Output = Result<String, String>> + Send {
-        async move { dispatch_member(req, ctx).await }
-    }
 }
 
 impl MgmtRole for Admin {
     const NAME: &'static str = "admin";
     const SEE_ALL: bool = true;
-
-    #[allow(clippy::manual_async_fn)]
-    fn dispatch(req: &RpcRequest, ctx: &MgmtContext) -> impl Future<Output = Result<String, String>> + Send {
-        async move { dispatch_admin(req, ctx).await }
-    }
 }
 
 async fn dispatch_peer(req: &RpcRequest, ctx: &MgmtContext) -> Result<String, String> {
@@ -1792,7 +1816,7 @@ async fn handle_invites_create<R: InviterRole>(
             }
             Some(
                 raw.parse()
-                .map_err(|e| format!("invalid replaces peer id: {e}"))?,
+                    .map_err(|e| format!("invalid replaces peer id: {e}"))?,
             )
         }
         None => None,
@@ -2401,7 +2425,10 @@ mod tests {
             &ctx,
         )
         .await;
-        assert_eq!(obs_create.unwrap_err(), "forbidden: observer role may not call invites.create");
+        assert_eq!(
+            obs_create.unwrap_err(),
+            "forbidden: observer role may not call invites.create"
+        );
         let obs_revoke = dispatch_observer(
             &RpcRequest {
                 id: 8,
@@ -2411,37 +2438,49 @@ mod tests {
             &ctx,
         )
         .await;
-        assert_eq!(obs_revoke.unwrap_err(), "forbidden: observer role may not call invites.revoke");
+        assert_eq!(
+            obs_revoke.unwrap_err(),
+            "forbidden: observer role may not call invites.revoke"
+        );
 
         for ttl in ["0", "2592001", "invalid"] {
-            let result = dispatch_admin(&RpcRequest {
+            let result = dispatch_admin(
+                &RpcRequest {
                     id: 9,
                     method: "invites.create".to_owned(),
                     params: HashMap::from([("ttl_secs".to_owned(), ttl.to_owned())]),
-                }, &ctx)
+                },
+                &ctx,
+            )
             .await;
             assert!(result.is_err(), "accepted invalid TTL {ttl}");
         }
 
-        let created = dispatch_admin(&RpcRequest {
+        let created = dispatch_admin(
+            &RpcRequest {
                 id: 2,
                 method: "invites.create".to_owned(),
                 params: HashMap::from([
                     ("label".to_owned(), "laptop".to_owned()),
                     ("ttl_secs".to_owned(), "600".to_owned()),
                 ]),
-            }, &ctx)
+            },
+            &ctx,
+        )
         .await
         .expect("create");
         assert!(created.contains(r#""label":"laptop""#), "{created}");
         let secret = "deadbeef".repeat(4);
         assert!(created.contains(&secret), "{created}");
 
-        let listed = dispatch_observer(&RpcRequest {
+        let listed = dispatch_observer(
+            &RpcRequest {
                 id: 3,
                 method: "invites.list".to_owned(),
                 params: HashMap::new(),
-            }, &ctx)
+            },
+            &ctx,
+        )
         .await
         .expect("list");
         assert!(listed.contains(r#""enabled":true"#), "{listed}");
@@ -2484,11 +2523,14 @@ mod tests {
         let ctx = invite_ctx(true);
         // Members mint short-lived invites and nothing else.
         let member = async |method: &str, params: HashMap<String, String>| {
-            dispatch_member(&RpcRequest {
+            dispatch_member(
+                &RpcRequest {
                     id: 10,
                     method: method.to_owned(),
                     params,
-                }, &ctx)
+                },
+                &ctx,
+            )
             .await
         };
         let ttl = |secs: u64| HashMap::from([("ttl_secs".to_owned(), secs.to_string())]);
@@ -2516,29 +2558,38 @@ mod tests {
         }
 
         let disabled_ctx = MgmtContext { join: None, ..ctx };
-        let dis_list = dispatch_observer(&RpcRequest {
+        let dis_list = dispatch_observer(
+            &RpcRequest {
                 id: 5,
                 method: "invites.list".to_owned(),
                 params: HashMap::new(),
-            }, &disabled_ctx)
+            },
+            &disabled_ctx,
+        )
         .await
         .expect("disabled list");
         assert!(dis_list.contains(r#""enabled":false"#), "{dis_list}");
         assert!(
-            dispatch_admin(&RpcRequest {
+            dispatch_admin(
+                &RpcRequest {
                     id: 6,
                     method: "invites.create".to_owned(),
                     params: HashMap::new(),
-                }, &disabled_ctx)
+                },
+                &disabled_ctx
+            )
             .await
             .is_err()
         );
         assert!(
-            dispatch_admin(&RpcRequest {
+            dispatch_admin(
+                &RpcRequest {
                     id: 7,
                     method: "invites.revoke".to_owned(),
                     params: HashMap::from([("hash".to_owned(), "ab".repeat(32))]),
-                }, &disabled_ctx)
+                },
+                &disabled_ctx
+            )
             .await
             .is_err()
         );
