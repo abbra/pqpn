@@ -236,6 +236,9 @@ pub(crate) async fn handle_scope(
     }
 }
 
+/// Browser invite redemption endpoint; the reusable credential is in the POST body.
+pub const BROWSER_JOIN_PATH: &str = "/pqpn/v1/browser/join";
+
 /// Largest accepted request body (token, newline, hex peer ID).
 const MAX_JOIN_BODY: usize = 512;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -301,6 +304,33 @@ pub trait JoinAuthority: Send + Sync + fmt::Debug {
     /// [`JoinRefusal::Rejected`] if the token is not redeemable,
     /// [`JoinRefusal::Unavailable`] if the outcome could not be stored.
     fn redeem(&self, token: &str, peer: PeerId) -> Result<(), JoinRefusal>;
+
+    /// Consume a browser invite and persist the supplied browser-token digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`JoinRefusal`] if the invite is invalid or unsupported.
+    fn redeem_browser(&self, _token: &str, _digest: [u8; 32]) -> Result<(), JoinRefusal> {
+        Err(JoinRefusal::Unavailable)
+    }
+
+    /// Return browser-token digests redeemed through this authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`JoinRefusal`] if the digests cannot be read.
+    fn browser_digests(&self) -> Result<Vec<[u8; 32]>, JoinRefusal> {
+        Ok(Vec::new())
+    }
+
+    /// Remove a previously redeemed browser-token digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`JoinRefusal`] if the digest cannot be removed.
+    fn revoke_browser_digest(&self, _digest: [u8; 32]) -> Result<(), JoinRefusal> {
+        Ok(())
+    }
 
     /// List all non-expired pending invites.
     ///
@@ -389,6 +419,63 @@ async fn redeem(authority: Arc<dyn JoinAuthority>, req: Request<h2::RecvStream>)
         Ok(Ok(())) => StatusCode::NO_CONTENT,
         Ok(Err(JoinRefusal::Rejected)) => StatusCode::FORBIDDEN,
         Ok(Err(JoinRefusal::Unavailable)) | Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+/// Redeem a browser invitation, receiving a locally generated reusable credential.
+pub(crate) async fn handle_browser(
+    authority: Arc<dyn JoinAuthority>,
+    proxy: Arc<crate::browser_proxy::BrowserProxyState>,
+    req: Request<h2::RecvStream>,
+    mut respond: SendResponse<Bytes>,
+) {
+    let result = timeout(JOIN_TIMEOUT, async {
+        let mut recv = req.into_body();
+        let mut body = Vec::new();
+        while let Some(chunk) = recv.data().await {
+            let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
+            let _ = recv.flow_control().release_capacity(chunk.len());
+            if body.len() + chunk.len() > MAX_JOIN_BODY {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let text = std::str::from_utf8(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let (invite, token) = text.split_once('\n').ok_or(StatusCode::BAD_REQUEST)?;
+        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let digest = crate::browser_proxy::hash_browser_proxy_token(token)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let invite = invite.to_owned();
+        let slot = JOIN_SLOTS
+            .try_acquire()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            authority.redeem_browser(&invite, digest)?;
+            proxy.add_invite_digest(digest);
+            Ok::<(), JoinRefusal>(())
+        })
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|e| match e {
+            JoinRefusal::Rejected => StatusCode::FORBIDDEN,
+            JoinRefusal::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        })
+    })
+    .await;
+    let status = match result {
+        Ok(Ok(())) => StatusCode::NO_CONTENT,
+        Ok(Err(status)) => status,
+        Err(_) => StatusCode::REQUEST_TIMEOUT,
+    };
+    if let Ok(resp) = Response::builder()
+        .status(status)
+        .header(http::header::CACHE_CONTROL, "no-store")
+        .body(())
+    {
+        let _ = respond.send_response(resp, true);
     }
 }
 

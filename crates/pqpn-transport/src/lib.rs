@@ -1433,6 +1433,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn browser_invite_redeems_once_and_enables_proxy_authentication() {
+        #[derive(Debug)]
+        struct Authority(std::sync::Mutex<bool>);
+        impl JoinAuthority for Authority {
+            fn redeem(&self, _: &str, _: PeerId) -> std::result::Result<(), JoinRefusal> {
+                Err(JoinRefusal::Rejected)
+            }
+            fn redeem_browser(
+                &self,
+                token: &str,
+                _: [u8; 32],
+            ) -> std::result::Result<(), JoinRefusal> {
+                let mut used = self.0.lock().unwrap();
+                if token != "browser-test" || *used {
+                    return Err(JoinRefusal::Rejected);
+                }
+                *used = true;
+                Ok(())
+            }
+        }
+        let cfg = GatewayConfig {
+            join: Some(Arc::new(Authority(std::sync::Mutex::new(false)))),
+            browser_proxy: Some(BrowserProxyConfig::from_hashes(Vec::new())),
+            ..GatewayConfig::default()
+        };
+        let gw = Arc::new(Gateway::with_config(
+            IdentityKeyPair::generate(pqpn_crypto::SigAlg::MlDsa65).unwrap(),
+            KemKeyPair::generate(pqpn_crypto::KemAlg::MlKem768).unwrap(),
+            PeerAllowlist::AllowAny,
+            cfg,
+        ));
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(gw.serve_h2_io(server_io));
+        let (mut client, conn) = h2::client::handshake(client_io).await.unwrap();
+        let connection = tokio::spawn(conn);
+        let token = "ab".repeat(32);
+        for expected in [http::StatusCode::NO_CONTENT, http::StatusCode::FORBIDDEN] {
+            let req = http::Request::builder()
+                .method("POST")
+                .uri(join::BROWSER_JOIN_PATH)
+                .body(())
+                .unwrap();
+            let (response, mut body) = client.send_request(req, false).unwrap();
+            body.send_data(bytes::Bytes::from(format!("browser-test\n{token}")), true)
+                .unwrap();
+            assert_eq!(response.await.unwrap().status(), expected);
+        }
+        let req = http::Request::builder()
+            .method("GET")
+            .uri(PROXY_STATUS_PATH)
+            .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(())
+            .unwrap();
+        let (response, _) = client.send_request(req, true).unwrap();
+        assert_eq!(response.await.unwrap().status(), http::StatusCode::OK);
+        srv.abort();
+        connection.abort();
+    }
+
+    #[tokio::test]
     async fn browser_proxy_disabled_rejects_connect_and_status() {
         let gw_id = IdentityKeyPair::generate(pqpn_crypto::SigAlg::MlDsa65).expect("id");
         let gw_kem = KemKeyPair::generate(pqpn_crypto::KemAlg::MlKem768).expect("kem");

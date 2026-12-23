@@ -125,10 +125,14 @@ fn clean_label(label: &str) -> String {
 
 /// Mint a token valid for `ttl_secs`, recording only its hash.
 pub fn issue(dir: &Path, ttl_secs: u64, label: &str) -> Result<String, CliError> {
+    issue_kind(dir, ttl_secs, label, "")
+}
+
+fn issue_kind(dir: &Path, ttl_secs: u64, label: &str, prefix: &str) -> Result<String, CliError> {
     fs::create_dir_all(dir)?;
     let mut raw = [0u8; TOKEN_BYTES];
     kdf::fill_random(&mut raw)?;
-    let token = hex::encode(raw);
+    let token = format!("{prefix}{}", hex::encode(raw));
     let _lock = lock(dir)?;
     let now = now();
     let mut tokens = read_tokens(dir)?;
@@ -167,6 +171,21 @@ impl JoinStore {
         })
     }
 
+    fn read_browser_digests(&self) -> Result<Vec<[u8; 32]>, JoinRefusal> {
+        let path = self.dir.join("browser-tokens");
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err(JoinRefusal::Unavailable),
+        };
+        text.lines()
+            .map(|line| {
+                let bytes = hex::decode(line).map_err(|_| JoinRefusal::Unavailable)?;
+                bytes.try_into().map_err(|_| JoinRefusal::Unavailable)
+            })
+            .collect()
+    }
+
     fn consume(&self, token: &str) -> io::Result<Option<String>> {
         let _lock = lock(&self.dir)?;
         let now = now();
@@ -191,7 +210,7 @@ impl JoinAuthority for JoinStore {
             tracing::error!(error = %e, dir = %self.dir.display(), "invite redemption failed");
             JoinRefusal::Unavailable
         };
-        if token.len() > 128 {
+        if token.len() > 128 || token.starts_with("browser-") {
             return Err(JoinRefusal::Rejected);
         }
         // The token is spent before the peer is recorded: a failure in
@@ -223,6 +242,46 @@ impl JoinAuthority for JoinStore {
         }
         tracing::info!(%peer, %label, "device joined with an invite");
         Ok(())
+    }
+
+    fn redeem_browser(&self, token: &str, digest: [u8; 32]) -> Result<(), JoinRefusal> {
+        if token.len() != 40 || !token.starts_with("browser-") {
+            return Err(JoinRefusal::Rejected);
+        }
+        let unavailable = |e: io::Error| {
+            tracing::error!(error = %e, "browser invite redemption failed");
+            JoinRefusal::Unavailable
+        };
+        if self.consume(token).map_err(unavailable)?.is_none() {
+            return Err(JoinRefusal::Rejected);
+        }
+        let _lock = lock(&self.dir).map_err(unavailable)?;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("browser-tokens"))
+            .map_err(unavailable)?;
+        writeln!(f, "{}", hex::encode(digest)).map_err(unavailable)?;
+        f.sync_all().map_err(unavailable)?;
+        Ok(())
+    }
+
+    fn browser_digests(&self) -> Result<Vec<[u8; 32]>, JoinRefusal> {
+        let _lock = lock(&self.dir).map_err(|_| JoinRefusal::Unavailable)?;
+        self.read_browser_digests()
+    }
+
+    fn revoke_browser_digest(&self, digest: [u8; 32]) -> Result<(), JoinRefusal> {
+        let _lock = lock(&self.dir).map_err(|_| JoinRefusal::Unavailable)?;
+        let mut digests = self.read_browser_digests()?;
+        digests.retain(|d| *d != digest);
+        let tmp = self.dir.join("browser-tokens.tmp");
+        let mut f = File::create(&tmp).map_err(|_| JoinRefusal::Unavailable)?;
+        for digest in digests {
+            writeln!(f, "{}", hex::encode(digest)).map_err(|_| JoinRefusal::Unavailable)?;
+        }
+        f.sync_all().map_err(|_| JoinRefusal::Unavailable)?;
+        fs::rename(tmp, self.dir.join("browser-tokens")).map_err(|_| JoinRefusal::Unavailable)
     }
 
     fn list_invites(&self) -> Result<Vec<PendingInvite>, JoinRefusal> {
@@ -331,6 +390,9 @@ pub struct InviteArgs {
     /// Minutes the invite stays valid.
     #[arg(long, default_value_t = 60)]
     ttl: u64,
+    /// Create an invite for the browser extension.
+    #[arg(long)]
+    browser: bool,
 }
 
 /// `pqpn invite`.
@@ -374,6 +436,33 @@ pub fn invite(args: &InviteArgs) -> Result<(), CliError> {
         .as_ref()
         .map(|p| fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display())))
         .transpose()?;
+    if args.browser {
+        if args.sni.is_some() || args.ca_cert.is_some() || args.ca_pin {
+            return Err(
+                "browser invites require browser-trusted TLS and do not support --sni or --ca-cert"
+                    .into(),
+            );
+        }
+        if args.ttl == 0 {
+            return Err("invite TTL must be positive".into());
+        }
+        // Validate the address before minting the one-time credential.
+        Invite::new(&server, peer_id, "validation", None, None)?;
+        if server
+            .rsplit_once(':')
+            .and_then(|(_, port)| port.parse::<u16>().ok())
+            == Some(0)
+        {
+            return Err("gateway port must be nonzero".into());
+        }
+        let token = issue_kind(&dir, args.ttl.saturating_mul(60), &args.name, "browser-")?;
+        println!("pqpn-browser://join?server={server}&token={token}");
+        eprintln!(
+            "Valid for {} min, single use. Paste the invite into the browser extension Options page.",
+            args.ttl
+        );
+        return Ok(());
+    }
     let token = issue(&dir, args.ttl.saturating_mul(60), &args.name)?;
     let invite = match ca {
         Some(pem) if args.ca_pin || pem.len() > 1024 => {
@@ -459,6 +548,47 @@ mod tests {
             read_tokens(&d).unwrap().is_empty(),
             "expired tokens are pruned"
         );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn browser_invite_is_single_use_under_race_and_isolated_from_devices() {
+        let d = dir("browser-race");
+        let store = Arc::new(JoinStore::open(&d, None).unwrap());
+        let token = issue_kind(&d, 600, "browser", "browser-").unwrap();
+        assert_eq!(store.redeem(&token, peer("aa")), Err(JoinRefusal::Rejected));
+        let device = issue(&d, 600, "device").unwrap();
+        assert_eq!(
+            store.redeem_browser(&device, [7; 32]),
+            Err(JoinRefusal::Rejected)
+        );
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let store = Arc::clone(&store);
+                let barrier = Arc::clone(&barrier);
+                let token = token.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    store.redeem_browser(&token, [i; 32])
+                })
+            })
+            .collect();
+        let outcomes: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(outcomes.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(store.browser_digests().unwrap().len(), 1);
+        let reopened = JoinStore::open(&d, None).unwrap();
+        let digest = reopened.browser_digests().unwrap()[0];
+        reopened.revoke_browser_digest(digest).unwrap();
+        assert!(reopened.browser_digests().unwrap().is_empty());
+
+        let expired = issue_kind(&d, 0, "expired", "browser-").unwrap();
+        assert_eq!(
+            store.redeem_browser(&expired, [0; 32]),
+            Err(JoinRefusal::Rejected)
+        );
+        store.redeem(&device, peer("bb")).unwrap();
         let _ = fs::remove_dir_all(&d);
     }
 
