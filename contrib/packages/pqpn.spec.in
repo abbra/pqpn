@@ -202,10 +202,13 @@ Summary:        Standalone GTK4/Qt6 desktop configuration editor for PQPN
 BuildArch:      noarch
 Requires:       %{name} = %{version}-%{release}
 Requires:       python3
+Requires:       python3-qrcode
+Requires:       librsvg2
 Recommends:     python3-gobject
 Recommends:     gtk4
 Recommends:     libadwaita
 Suggests:       python3-pyqt6
+Suggests:       qt6-qtsvg
 
 %description editor
 Standalone graphical configuration editor (`pqpn-editor`) for creating and
