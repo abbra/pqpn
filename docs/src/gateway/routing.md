@@ -37,6 +37,20 @@ longest-prefix-match over:
 - Local `--route <CIDR>` overrides → `Tunnel`
 - Local `--exclude-route <CIDR>` overrides → `Direct`
 
+### Inspecting a route
+
+`pqpn route get HOST_OR_IP` explains the predicted policy of an active local
+client, including the matching rule and its source. Use `--pid PID` if more
+than one session is active. The command performs a **host system resolver**
+lookup for names; this can disclose the name to that resolver and may differ
+from a namespace's or gateway's DNS. A proxy sent a hostname tunnels the name
+without applying IP split rules; the gateway resolves it separately.
+
+The result is a prediction from the session's configuration, not an observed
+kernel route or a connectivity check. OS routes, gateway bypasses, firewall
+rules and gateway ACLs may change the outcome. Old status snapshots without
+policy details cannot provide a reliable prediction.
+
 ### Common patterns
 
 - **Full tunnel with local LAN bypass:**
