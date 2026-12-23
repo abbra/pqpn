@@ -4,16 +4,21 @@
 //! (`"@pqpn-mgmt"`) inside an authenticated `pqpn/v1` session and exchange
 //! newline-delimited JSON-RPC messages (`{"id":1,"method":"...","params":{}}`).
 //!
+//! Every authenticated peer may call `whoami` and `directory.list`; peers
+//! without a role below see only their own devices (same `principal=` owner).
+//!
 //! Authorization is fail-closed with two independent gates:
 //! - `observer_peers` / `allow_any_observer`: read-only observability
 //!   (`gateway.info`, `gateway.stats`, `sessions.list`, `peers.list`,
-//!   `router.status`, `browser_tokens.list`, `invites.list`).
+//!   `router.status`, `browser_tokens.list`, `invites.list`, `invites.history`,
+//!   `enrollments.list`).
 //! - `member_peers`: may only mint short-lived one-time device invites
 //!   (`invites.create`, TTL capped at 24 hours) to connect another device.
 //! - `admin_peers` / `allow_any_admin`: full read/write administration
 //!   (automatically includes all observability methods, plus `sessions.kick`,
 //!   `peers.add`, `peers.remove`, `browser_tokens.create`,
-//!   `browser_tokens.revoke`, `invites.create`, `invites.revoke`).
+//!   `browser_tokens.revoke`, `invites.create`, `invites.revoke`,
+//!   `enrollments.approve`, `enrollments.deny`).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -30,7 +35,7 @@ use crate::browser_proxy::{BrowserProxyState, hash_browser_proxy_token};
 use crate::gateway::{
     GatewayCounters, PeerAllowlist, SessionTable, SharedServerSession, StreamMap,
 };
-use crate::join::JoinAuthority;
+use crate::join::{JoinAuthority, JoinOutcome, JoinRefusal};
 use crate::router::L3Router;
 
 /// Virtual `TcpOpen` destination intercepted by [`crate::Gateway`] for management.
@@ -38,15 +43,24 @@ pub const MGMT_TARGET: &str = "@pqpn-mgmt";
 
 const MAX_REQUEST_LINE: usize = 16 * 1024;
 
+/// Longest lifetime of a minted browser token (1 year).
+const MAX_TOKEN_TTL_SECS: u64 = 365 * 24 * 3600;
+
+/// Longest lifetime of a published share (30 days, as `pqpn share` allows).
+const MAX_SHARE_SECS: u64 = 30 * 86_400;
+
 /// Longest invite lifetime a [`MgmtRole::Member`] may request.
 pub const MEMBER_MAX_INVITE_TTL_SECS: u64 = 24 * 3600;
 
 /// Role granted to a peer opening [`MGMT_TARGET`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MgmtRole {
+    /// Any other authenticated peer: `whoami` and `directory.list`, limited
+    /// to the caller's own devices.
+    Peer,
     /// Read-only observability (`gateway.info`, `gateway.stats`,
     /// `sessions.list`, `peers.list`, `router.status`,
-    /// `browser_tokens.list`, `invites.list`).
+    /// `browser_tokens.list`, `invites.list`, and the whole device directory).
     Observer,
     /// May only mint short-lived one-time device invites (`invites.create`,
     /// TTL capped at [`MEMBER_MAX_INVITE_TTL_SECS`]).
@@ -62,6 +76,7 @@ impl MgmtRole {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Peer => "peer",
             Self::Observer => "observer",
             Self::Member => "member",
             Self::Admin => "admin",
@@ -87,17 +102,17 @@ pub struct MgmtConfig {
 }
 
 impl MgmtConfig {
-    /// Determine the management role for `peer_id`, or `None` if unauthorized.
+    /// Determine the management role for an authenticated `peer_id`.
     #[must_use]
-    pub fn role_for(&self, peer_id: PeerId) -> Option<MgmtRole> {
+    pub fn role_for(&self, peer_id: PeerId) -> MgmtRole {
         if self.allow_any_admin || self.admin_peers.contains(&peer_id) {
-            Some(MgmtRole::Admin)
+            MgmtRole::Admin
         } else if self.allow_any_observer || self.observer_peers.contains(&peer_id) {
-            Some(MgmtRole::Observer)
+            MgmtRole::Observer
         } else if self.member_peers.contains(&peer_id) {
-            Some(MgmtRole::Member)
+            MgmtRole::Member
         } else {
-            None
+            MgmtRole::Peer
         }
     }
 }
@@ -117,8 +132,16 @@ pub(crate) struct MgmtContext {
     pub(crate) join: Option<Arc<dyn JoinAuthority>>,
     pub(crate) allowlist: Arc<PeerAllowlist>,
     pub(crate) unverifiable_peers: Arc<std::sync::RwLock<HashSet<PeerId>>>,
+    pub(crate) suspended: Arc<crate::suspend::Suspensions>,
+    pub(crate) shares: Arc<crate::shares::ShareRegistry>,
+    pub(crate) events: Arc<crate::events::EventLog>,
+    pub(crate) tls_not_after: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) client_cert_enabled: bool,
     pub(crate) peer_routes: Arc<std::sync::RwLock<HashMap<PeerId, Vec<IpNet>>>>,
     pub(crate) peer_labels: Arc<std::sync::RwLock<HashMap<PeerId, String>>>,
+    pub(crate) peer_owners: Arc<std::sync::RwLock<HashMap<PeerId, String>>>,
+    pub(crate) directory: Arc<crate::directory::DeviceDirectory>,
+    pub(crate) dns: Arc<crate::dns::DnsResolver>,
     pub(crate) peers_generation: tokio::sync::watch::Sender<u64>,
     pub(crate) sessions: Arc<SessionTable>,
     pub(crate) router: Arc<L3Router>,
@@ -202,19 +225,25 @@ async fn send_tcp_data(
     payload: Vec<u8>,
     out_tx: &mpsc::Sender<Vec<u8>>,
 ) -> bool {
-    let Ok(wire) = ({
-        let guard = session.read().await;
-        guard
-            .seal_frame(&PlainFrame {
-                kind: FrameKind::TcpData,
-                stream_id,
-                payload,
-            })
-            .and_then(|m| m.to_bytes())
-    }) else {
-        return false;
-    };
-    out_tx.send(wire).await.is_ok()
+    // One frame carries at most MAX_FRAME_PAYLOAD bytes; larger replies are split.
+    for chunk in payload.chunks(pqpn_proto::MAX_FRAME_PAYLOAD) {
+        let Ok(wire) = ({
+            let guard = session.read().await;
+            guard
+                .seal_frame(&PlainFrame {
+                    kind: FrameKind::TcpData,
+                    stream_id,
+                    payload: chunk.to_vec(),
+                })
+                .and_then(|m| m.to_bytes())
+        }) else {
+            return false;
+        };
+        if out_tx.send(wire).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 async fn send_tcp_close(
@@ -253,10 +282,44 @@ async fn handle_request_line(line: &[u8], role: MgmtRole, ctx: &MgmtContext) -> 
         Err(msg) => return encode_err(0, msg),
     };
     let id = req.id;
-    match dispatch_method(&req, role, ctx).await {
+    let result = dispatch_method(&req, role, ctx).await;
+    // Forbidden attempts are not recorded: they changed nothing.
+    if is_admin_action(&req.method) && !matches!(&result, Err(e) if e.starts_with("forbidden")) {
+        let target = ["peer_id", "session_id", "digest", "hash", "label"]
+            .iter()
+            .find_map(|k| req.params.get(*k))
+            .cloned()
+            .unwrap_or_default();
+        ctx.events.record(crate::events::Event {
+            ts: unix_now_secs(),
+            actor: ctx.caller.to_string(),
+            action: req.method.clone(),
+            ok: result.is_ok(),
+            target,
+            detail: result.as_ref().err().cloned().unwrap_or_default(),
+        });
+    }
+    match result {
         Ok(result_json) => encode_ok(id, &result_json),
         Err(err_msg) => encode_err(id, &err_msg),
     }
+}
+
+fn is_admin_action(method: &str) -> bool {
+    matches!(
+        method,
+        "sessions.kick"
+            | "peers.add"
+            | "peers.remove"
+            | "peers.suspend"
+            | "peers.resume"
+            | "browser_tokens.create"
+            | "browser_tokens.revoke"
+            | "invites.create"
+            | "invites.revoke"
+            | "enrollments.approve"
+            | "enrollments.deny"
+    )
 }
 
 async fn dispatch_method(
@@ -264,18 +327,66 @@ async fn dispatch_method(
     role: MgmtRole,
     ctx: &MgmtContext,
 ) -> Result<String, String> {
-    if role == MgmtRole::Member && !matches!(req.method.as_str(), "gateway.info" | "invites.create")
-    {
-        return Err("forbidden: member role may only create invites".to_owned());
+    let allowed = match role {
+        MgmtRole::Peer => matches!(
+            req.method.as_str(),
+            "whoami"
+                | "directory.list"
+                | "dns.resolve"
+                | "perf.payload"
+                | "shares.publish"
+                | "shares.withdraw"
+                | "shares.list"
+        ),
+        MgmtRole::Member => matches!(
+            req.method.as_str(),
+            "gateway.info"
+                | "invites.create"
+                | "whoami"
+                | "directory.list"
+                | "dns.resolve"
+                | "perf.payload"
+                | "shares.publish"
+                | "shares.withdraw"
+                | "shares.list"
+        ),
+        MgmtRole::Observer | MgmtRole::Admin => true,
+    };
+    if !allowed {
+        return Err(format!(
+            "forbidden: {} role may not call {}",
+            role.as_str(),
+            req.method
+        ));
     }
     match req.method.as_str() {
+        "whoami" => Ok(handle_whoami(role, ctx).await),
+        "perf.payload" => handle_perf_payload(&req.params),
+        "directory.list" => Ok(handle_directory_list(role, ctx).await),
+        "shares.publish" => handle_shares_publish(role, &req.params, ctx).await,
+        "shares.withdraw" => handle_shares_withdraw(&req.params, ctx),
+        "shares.list" => Ok(handle_shares_list(role, ctx).await),
+        "dns.resolve" => handle_dns_resolve(role, &req.params, ctx).await,
         "gateway.info" => Ok(handle_gateway_info(role, ctx).await),
         "gateway.stats" => Ok(handle_gateway_stats(ctx).await),
         "sessions.list" => Ok(handle_sessions_list(ctx).await),
         "peers.list" => Ok(handle_peers_list(ctx)),
         "router.status" => Ok(handle_router_status(ctx)),
+        "routes.list" => Ok(handle_routes_list(ctx).await),
+        "usage.list" => Ok(handle_usage_list(ctx).await),
+        "events.list" => handle_events_list(&req.params, ctx),
         "browser_tokens.list" => Ok(handle_browser_tokens_list(ctx)),
         "invites.list" => handle_invites_list(ctx).await,
+        "invites.history" => handle_invites_history(&req.params, ctx).await,
+        "enrollments.list" => handle_enrollments_list(ctx).await,
+        "enrollments.approve" => {
+            require_admin(role)?;
+            handle_enrollment_decision(&req.params, ctx, true).await
+        }
+        "enrollments.deny" => {
+            require_admin(role)?;
+            handle_enrollment_decision(&req.params, ctx, false).await
+        }
         "sessions.kick" => {
             require_admin(role)?;
             handle_sessions_kick(&req.params, ctx).await
@@ -286,11 +397,15 @@ async fn dispatch_method(
         }
         "peers.remove" => {
             require_admin(role)?;
-            handle_peers_remove(&req.params, ctx)
+            handle_peers_remove(&req.params, ctx).await
+        }
+        "peers.suspend" | "peers.resume" => {
+            require_admin(role)?;
+            handle_peers_suspend(&req.params, ctx, req.method == "peers.suspend").await
         }
         "browser_tokens.create" => {
             require_admin(role)?;
-            handle_browser_tokens_create(ctx)
+            handle_browser_tokens_create(&req.params, ctx)
         }
         "browser_tokens.revoke" => {
             require_admin(role)?;
@@ -311,15 +426,363 @@ async fn dispatch_method(
 fn require_admin(role: MgmtRole) -> Result<(), String> {
     match role {
         MgmtRole::Admin => Ok(()),
-        MgmtRole::Observer | MgmtRole::Member => Err("forbidden: admin role required".to_owned()),
+        MgmtRole::Peer | MgmtRole::Observer | MgmtRole::Member => {
+            Err("forbidden: admin role required".to_owned())
+        }
     }
 }
 
 fn require_inviter(role: MgmtRole) -> Result<(), String> {
     match role {
         MgmtRole::Admin | MgmtRole::Member => Ok(()),
-        MgmtRole::Observer => Err("forbidden: admin role required".to_owned()),
+        MgmtRole::Peer | MgmtRole::Observer => Err("forbidden: admin role required".to_owned()),
     }
+}
+
+struct DeviceEntry {
+    peer_id: PeerId,
+    label: Option<String>,
+    owner: Option<String>,
+    online: bool,
+    assigned_ipv4: Option<String>,
+    assigned_ipv6: Option<String>,
+    connected_secs: Option<u64>,
+    last_seen: Option<u64>,
+    /// Whether the caller's access policy lets it reach this device's address; only for other online devices.
+    reachable: Option<bool>,
+    /// Unix time when this device's time-limited access ends, if it has such a limit.
+    access_expires: Option<u64>,
+}
+
+impl DeviceEntry {
+    fn push_json(&self, out: &mut String) {
+        out.push('{');
+        push_kv_str(out, "peer_id", &self.peer_id.to_string(), true);
+        push_kv_opt_str(out, "name", self.label.as_deref(), false);
+        push_kv_opt_str(out, "owner", self.owner.as_deref(), false);
+        push_kv_bool(out, "online", self.online, false);
+        push_kv_opt_str(out, "assigned_ipv4", self.assigned_ipv4.as_deref(), false);
+        push_kv_opt_str(out, "assigned_ipv6", self.assigned_ipv6.as_deref(), false);
+        if let Some(secs) = self.connected_secs {
+            push_kv_u64(out, "connected_secs", secs, false);
+        }
+        if let Some(secs) = self.last_seen {
+            push_kv_u64(out, "last_seen", secs, false);
+        }
+        if let Some(r) = self.reachable {
+            push_kv_bool(out, "reachable", r, false);
+        }
+        if let Some(t) = self.access_expires {
+            push_kv_u64(out, "access_expires", t, false);
+        }
+        out.push('}');
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Devices `caller_role` may see: everything for observers and admins, else
+/// the caller's own devices (same owner principal, or the caller itself).
+async fn visible_devices(role: MgmtRole, ctx: &MgmtContext) -> Vec<DeviceEntry> {
+    let mut ids: HashSet<PeerId> = ctx.directory.known().into_iter().collect();
+    match ctx.allowlist.as_ref() {
+        PeerAllowlist::AllowAny => {}
+        PeerAllowlist::AllowSet(set) => ids.extend(set.iter().copied()),
+        PeerAllowlist::Dynamic(lock) => {
+            if let Ok(set) = lock.read() {
+                ids.extend(set.iter().copied());
+            }
+        }
+    }
+    let mut live: HashMap<PeerId, (String, Option<String>, u64)> = HashMap::new();
+    for (_, info) in ctx.sessions.snapshot().await {
+        ids.insert(info.peer_id);
+        live.entry(info.peer_id).or_insert((
+            info.assigned_ipv4.to_string(),
+            info.assigned_ipv6.map(|ip| ip.to_string()),
+            info.connected_at.elapsed().as_secs(),
+        ));
+    }
+    ids.insert(ctx.caller);
+    let labels = ctx.peer_labels.read().ok();
+    let owners = ctx.peer_owners.read().ok();
+    let owner_of = |id: &PeerId| owners.as_ref().and_then(|m| m.get(id)).cloned();
+    let caller_owner = owner_of(&ctx.caller);
+    let see_all = matches!(role, MgmtRole::Observer | MgmtRole::Admin);
+    let now = unix_now();
+    let mut out: Vec<DeviceEntry> = ids
+        .into_iter()
+        .filter(|id| {
+            see_all || *id == ctx.caller || caller_owner.is_some() && owner_of(id) == caller_owner
+        })
+        .map(|id| {
+            let session = live.get(&id);
+            DeviceEntry {
+                peer_id: id,
+                label: labels.as_ref().and_then(|m| m.get(&id)).cloned(),
+                owner: owner_of(&id),
+                online: session.is_some(),
+                assigned_ipv4: session.map(|s| s.0.clone()),
+                assigned_ipv6: session.and_then(|s| s.1.clone()),
+                connected_secs: session.map(|s| s.2),
+                last_seen: if session.is_some() {
+                    Some(now)
+                } else {
+                    ctx.directory.last_seen(id)
+                },
+                reachable: session
+                    .filter(|_| id != ctx.caller)
+                    .and_then(|s| s.0.parse().ok())
+                    .map(|ip: std::net::IpAddr| ctx.router.dest_allowed(ctx.caller, ip, None)),
+                access_expires: ctx.router.peer_expiry(id),
+            }
+        })
+        .collect();
+    out.sort_by_key(|d| d.peer_id.to_string());
+    out
+}
+
+async fn handle_directory_list(role: MgmtRole, ctx: &MgmtContext) -> String {
+    let mut out = String::from("[");
+    for (idx, dev) in visible_devices(role, ctx).await.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        dev.push_json(&mut out);
+    }
+    out.push(']');
+    out
+}
+
+async fn handle_dns_resolve(
+    role: MgmtRole,
+    params: &HashMap<String, String>,
+    ctx: &MgmtContext,
+) -> Result<String, String> {
+    use crate::dns::Decision;
+    let name = params
+        .get("name")
+        .map(|n| n.trim().trim_end_matches('.').to_lowercase())
+        .filter(|n| !n.is_empty() && n.len() <= 253)
+        .ok_or_else(|| "missing or invalid param: name".to_owned())?;
+    let see_all = matches!(role, MgmtRole::Observer | MgmtRole::Admin);
+    let mut out = String::from("{");
+    push_kv_str(&mut out, "name", &name, true);
+    match ctx.dns.decide(ctx.caller, see_all, &name).await {
+        Decision::Local {
+            handler,
+            detail,
+            rcode,
+            addrs,
+        } => {
+            let addrs: Vec<String> = addrs.iter().map(ToString::to_string).collect();
+            push_kv_str(&mut out, "handler", handler, false);
+            push_kv_str(&mut out, "detail", &detail, false);
+            push_kv_u64(&mut out, "rcode", u64::from(rcode), false);
+            push_kv_str_array(&mut out, "addresses", &addrs, false);
+        }
+        Decision::Forward {
+            handler,
+            detail,
+            resolvers,
+        } => {
+            let resolvers: Vec<String> = resolvers.iter().map(ToString::to_string).collect();
+            push_kv_str(&mut out, "handler", handler, false);
+            push_kv_str(&mut out, "detail", &detail, false);
+            push_kv_str_array(&mut out, "resolvers", &resolvers, false);
+        }
+    }
+    out.push('}');
+    Ok(out)
+}
+
+/// `shares.publish`: advertise a forwarder on the caller's VPN `address`.
+/// `to` is a comma-separated list of device names or peer-ID prefixes the
+/// caller can see; each must match exactly one device.
+async fn handle_shares_publish(
+    role: MgmtRole,
+    params: &HashMap<String, String>,
+    ctx: &MgmtContext,
+) -> Result<String, String> {
+    let name = params
+        .get("name")
+        .map(|n| n.trim().to_owned())
+        .filter(|n| {
+            (1..=64).contains(&n.len())
+                && n.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        })
+        .ok_or("name must be 1-64 characters of letters, digits, '-', '_' or '.'")?;
+    let port = params
+        .get("port")
+        .and_then(|p| p.parse::<u16>().ok())
+        .filter(|p| *p != 0)
+        .ok_or("missing or invalid param: port")?;
+    let address: std::net::Ipv4Addr = params
+        .get("address")
+        .and_then(|a| a.parse().ok())
+        .ok_or("missing or invalid param: address")?;
+    let secs = params
+        .get("expires_secs")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| (1..=MAX_SHARE_SECS).contains(v))
+        .ok_or_else(|| format!("expires_secs must be 1..={MAX_SHARE_SECS}"))?;
+    let devices = visible_devices(role, ctx).await;
+    let mut audience = HashSet::new();
+    for item in params
+        .get("to")
+        .map_or("", String::as_str)
+        .split(',')
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+    {
+        let by = |f: &dyn Fn(&DeviceEntry) -> String| {
+            devices
+                .iter()
+                .filter(|d| f(d) == item)
+                .map(|d| d.peer_id)
+                .collect::<Vec<_>>()
+        };
+        let mut hits = by(&|d| d.label.clone().unwrap_or_default().to_lowercase());
+        if hits.is_empty() {
+            hits = devices
+                .iter()
+                .filter(|d| d.peer_id.to_string().starts_with(&item))
+                .map(|d| d.peer_id)
+                .collect();
+        }
+        match hits.as_slice() {
+            [id] => {
+                audience.insert(*id);
+            }
+            [] => return Err(format!("no device `{item}` (or you may not see it)")),
+            _ => return Err(format!("`{item}` matches several devices")),
+        }
+    }
+    if audience.is_empty() {
+        return Err("param `to` must name at least one device".to_owned());
+    }
+    // Only an address this device holds on the gateway may be advertised.
+    if !ctx
+        .sessions
+        .snapshot()
+        .await
+        .iter()
+        .any(|(_, i)| i.peer_id == ctx.caller && i.assigned_ipv4 == address)
+    {
+        return Err(format!("{address} is not a VPN address of this device"));
+    }
+    let now = unix_now();
+    ctx.shares.publish(
+        crate::shares::Share {
+            owner: ctx.caller,
+            name,
+            address,
+            port,
+            audience,
+            expires_unix: now + secs,
+        },
+        now,
+    )?;
+    Ok("{\"published\":true}".to_owned())
+}
+
+fn handle_shares_withdraw(
+    params: &HashMap<String, String>,
+    ctx: &MgmtContext,
+) -> Result<String, String> {
+    let name = params.get("name").ok_or("missing param: name")?;
+    Ok(format!(
+        "{{\"withdrawn\":{}}}",
+        ctx.shares.withdraw(ctx.caller, name)
+    ))
+}
+
+/// `shares.list`: shares the caller may use, with the owner's current
+/// address. A share whose owner is offline is left out.
+async fn handle_shares_list(role: MgmtRole, ctx: &MgmtContext) -> String {
+    let see_all = matches!(role, MgmtRole::Observer | MgmtRole::Admin);
+    let now = unix_now();
+    let live: HashSet<(PeerId, std::net::Ipv4Addr)> = ctx
+        .sessions
+        .snapshot()
+        .await
+        .into_iter()
+        .map(|(_, info)| (info.peer_id, info.assigned_ipv4))
+        .collect();
+    let labels = ctx.peer_labels.read().ok();
+    let mut out = String::from("[");
+    let mut first = true;
+    for share in ctx.shares.visible(ctx.caller, see_all, now) {
+        // The owner's session holding that address must still be up.
+        if !live.contains(&(share.owner, share.address)) {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        out.push('{');
+        push_kv_str(&mut out, "name", &share.name, true);
+        push_kv_str(&mut out, "owner_peer_id", &share.owner.to_string(), false);
+        push_kv_opt_str(
+            &mut out,
+            "owner",
+            labels
+                .as_ref()
+                .and_then(|m| m.get(&share.owner))
+                .map(String::as_str),
+            false,
+        );
+        push_kv_str(&mut out, "address", &share.address.to_string(), false);
+        push_kv_u64(&mut out, "port", u64::from(share.port), false);
+        push_kv_u64(&mut out, "expires_in_secs", share.expires_unix - now, false);
+        out.push('}');
+        first = false;
+    }
+    out.push(']');
+    out
+}
+
+/// Filler for `pqpn doctor client --perf` throughput tests: `bytes` (default
+/// 256 KiB, at most 512 KiB) of text in one reply. Every role may ask; one
+/// reply is bounded by the cap and by the caller's own session.
+fn handle_perf_payload(params: &HashMap<String, String>) -> Result<String, String> {
+    const MAX: usize = 512 * 1024;
+    let n = match params.get("bytes") {
+        None => 256 * 1024,
+        Some(v) => v
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=MAX).contains(n))
+            .ok_or_else(|| format!("bytes must be 1..={MAX}"))?,
+    };
+    Ok(format!("{{\"bytes\":{n},\"data\":\"{}\"}}", "x".repeat(n)))
+}
+
+async fn handle_whoami(role: MgmtRole, ctx: &MgmtContext) -> String {
+    let me = visible_devices(role, ctx)
+        .await
+        .into_iter()
+        .find(|d| d.peer_id == ctx.caller);
+    let mut out = String::from("{");
+    push_kv_str(&mut out, "role", role.as_str(), true);
+    push_kv_str(
+        &mut out,
+        "gateway_peer_id",
+        &ctx.gateway_peer_id.to_string(),
+        false,
+    );
+    out.push_str(",\"device\":");
+    match me {
+        Some(dev) => dev.push_json(&mut out),
+        None => out.push_str("null"),
+    }
+    out.push('}');
+    out
 }
 
 async fn handle_gateway_info(role: MgmtRole, ctx: &MgmtContext) -> String {
@@ -365,6 +828,10 @@ async fn handle_gateway_info(role: MgmtRole, ctx: &MgmtContext) -> String {
         false,
     );
     push_kv_bool(&mut out, "join_enabled", ctx.join.is_some(), false);
+    let tls = ctx.tls_not_after.load(Ordering::Relaxed);
+    if tls != 0 {
+        push_kv_u64(&mut out, "tls_not_after", tls, false);
+    }
     push_kv_u64(&mut out, "active_sessions", active_sessions as u64, false);
     out.push('}');
     out
@@ -560,6 +1027,13 @@ fn handle_peers_list(ctx: &MgmtContext) -> String {
     push_kv_str(&mut out, "mode", mode, true);
     push_kv_str_array(&mut out, "peers", &peers, false);
     push_kv_str_array(&mut out, "unverifiable_peers", &unverifiable, false);
+    let suspended: Vec<String> = ctx
+        .suspended
+        .list()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    push_kv_str_array(&mut out, "suspended_peers", &suspended, false);
     out.push_str(",\"peer_routes\":{");
     for (idx, (peer, nets)) in routes.iter().enumerate() {
         if idx > 0 {
@@ -577,6 +1051,20 @@ fn handle_peers_list(ctx: &MgmtContext) -> String {
         push_json_str(&mut out, peer);
         out.push(':');
         push_json_str(&mut out, label);
+    }
+    out.push_str("},\"peer_expiry\":{");
+    let mut first = true;
+    for peer in &peers {
+        let Some(t) = peer.parse().ok().and_then(|id| ctx.router.peer_expiry(id)) else {
+            continue;
+        };
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        push_json_str(&mut out, peer);
+        out.push(':');
+        out.push_str(&t.to_string());
     }
     out.push_str("}}");
     out
@@ -598,17 +1086,159 @@ fn handle_router_status(ctx: &MgmtContext) -> String {
     out
 }
 
+/// Who owns which prefix: the gateway (its subnet and pushed routes) or a
+/// device that routes a subnet behind itself.
+async fn handle_routes_list(ctx: &MgmtContext) -> String {
+    let online: HashSet<PeerId> = ctx
+        .sessions
+        .snapshot()
+        .await
+        .into_iter()
+        .map(|(_, i)| i.peer_id)
+        .collect();
+    let labels = ctx.peer_labels.read().ok();
+    let mut rows: Vec<(String, Option<PeerId>)> = vec![(ctx.router.subnet().to_string(), None)];
+    rows.extend(ctx.pushed_routes.iter().map(|r| (r.to_string(), None)));
+    if let Ok(map) = ctx.peer_routes.read() {
+        for (peer, nets) in map.iter() {
+            rows.extend(nets.iter().map(|n| (n.to_string(), Some(*peer))));
+        }
+    }
+    rows.sort();
+    let mut out = String::from("[");
+    for (idx, (prefix, owner)) in rows.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        push_kv_str(&mut out, "prefix", prefix, true);
+        match owner {
+            None => push_kv_str(&mut out, "owner", "gateway", false),
+            Some(p) => {
+                push_kv_str(&mut out, "owner", &p.to_string(), false);
+                let label = labels.as_ref().and_then(|m| m.get(p)).map(String::as_str);
+                push_kv_opt_str(&mut out, "label", label, false);
+                push_kv_bool(&mut out, "online", online.contains(p), false);
+            }
+        }
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
+/// Traffic per device since the gateway started: ended sessions plus live ones.
+async fn handle_usage_list(ctx: &MgmtContext) -> String {
+    let mut live: HashMap<PeerId, (u64, u64, u64)> = HashMap::new();
+    for (_, info) in ctx.sessions.snapshot().await {
+        let e = live.entry(info.peer_id).or_default();
+        e.0 += info.counters.rx_bytes.load(Ordering::Relaxed);
+        e.1 += info.counters.tx_bytes.load(Ordering::Relaxed);
+        e.2 += 1;
+    }
+    let mut peers: HashSet<PeerId> = ctx.directory.known().into_iter().collect();
+    peers.extend(live.keys().copied());
+    let mut rows: Vec<(PeerId, u64, u64, u64)> = peers
+        .into_iter()
+        .map(|p| {
+            let (rx, tx) = ctx.directory.usage_of(p);
+            let (lrx, ltx, n) = live.get(&p).copied().unwrap_or_default();
+            (p, rx + lrx, tx + ltx, n)
+        })
+        .collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.1 + r.2));
+    let labels = ctx.peer_labels.read().ok();
+    let mut out = String::from("[");
+    for (idx, (p, rx, tx, n)) in rows.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        push_kv_str(&mut out, "peer_id", &p.to_string(), true);
+        let label = labels.as_ref().and_then(|m| m.get(p)).map(String::as_str);
+        push_kv_opt_str(&mut out, "label", label, false);
+        push_kv_bool(&mut out, "online", *n > 0, false);
+        push_kv_u64(&mut out, "rx_bytes", *rx, false);
+        push_kv_u64(&mut out, "tx_bytes", *tx, false);
+        if let Some(t) = ctx.directory.last_seen(*p) {
+            push_kv_u64(&mut out, "last_seen", t, false);
+        }
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
+fn handle_events_list(
+    params: &HashMap<String, String>,
+    ctx: &MgmtContext,
+) -> Result<String, String> {
+    let limit = match params.get("limit") {
+        None => 50,
+        Some(v) => v
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=500).contains(n))
+            .ok_or("limit must be 1-500")?,
+    };
+    let mut out = String::from("[");
+    for (idx, e) in ctx.events.recent(limit).iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        push_kv_u64(&mut out, "ts", e.ts, true);
+        push_kv_str(&mut out, "actor", &e.actor, false);
+        push_kv_str(&mut out, "action", &e.action, false);
+        push_kv_bool(&mut out, "ok", e.ok, false);
+        push_kv_str(&mut out, "target", &e.target, false);
+        push_kv_str(&mut out, "detail", &e.detail, false);
+        out.push('}');
+    }
+    out.push(']');
+    Ok(out)
+}
+
 fn handle_browser_tokens_list(ctx: &MgmtContext) -> String {
-    let digests: Vec<String> = ctx
+    let digests: Vec<[u8; 32]> = ctx
         .browser_proxy
         .as_ref()
-        .map(|bp| bp.list_digests().iter().map(|d| encode_hex(d)).collect())
+        .map(|bp| bp.list_digests())
         .unwrap_or_default();
+    let hex: Vec<String> = digests.iter().map(|d| encode_hex(d)).collect();
+    let now = unix_now_secs();
     let mut out = String::from("{");
     push_kv_bool(&mut out, "enabled", ctx.browser_proxy.is_some(), true);
     push_kv_u64(&mut out, "count", digests.len() as u64, false);
-    push_kv_str_array(&mut out, "digests", &digests, false);
-    out.push('}');
+    push_kv_str_array(&mut out, "digests", &hex, false);
+    out.push_str(",\"tokens\":[");
+    for (idx, digest) in digests.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let meta = ctx
+            .browser_proxy
+            .as_ref()
+            .map(|bp| bp.meta_of(digest))
+            .unwrap_or_default();
+        out.push('{');
+        push_kv_str(&mut out, "digest", &hex[idx], true);
+        push_kv_opt_str(&mut out, "label", meta.label.as_deref(), false);
+        if let Some(t) = meta.expires_at {
+            push_kv_u64(&mut out, "expires_at", t, false);
+        }
+        push_kv_bool(
+            &mut out,
+            "expired",
+            meta.expires_at.is_some_and(|t| t <= now),
+            false,
+        );
+        if let Some(t) = meta.last_used {
+            push_kv_u64(&mut out, "last_used", t, false);
+        }
+        out.push('}');
+    }
+    out.push_str("]}");
     out
 }
 
@@ -616,21 +1246,86 @@ async fn handle_sessions_kick(
     params: &HashMap<String, String>,
     ctx: &MgmtContext,
 ) -> Result<String, String> {
-    let kicked = if let Some(sid_hex) = params.get("session_id") {
+    let (kicked, peer) = if let Some(sid_hex) = params.get("session_id") {
         let bytes =
             decode_hex_array::<16>(sid_hex).map_err(|e| format!("invalid session_id: {e}"))?;
         let sid = SessionId::from_bytes(bytes);
-        usize::from(ctx.sessions.kick_session(sid).await)
+        let peer = ctx
+            .sessions
+            .snapshot()
+            .await
+            .into_iter()
+            .find(|(s, _)| *s == sid)
+            .map(|(_, i)| i.peer_id);
+        (usize::from(ctx.sessions.kick_session(sid).await), peer)
     } else if let Some(peer_hex) = params.get("peer_id") {
         let peer_id: PeerId = peer_hex
             .parse()
             .map_err(|e| format!("invalid peer_id: {e}"))?;
-        ctx.sessions.kick_peer(peer_id).await
+        (ctx.sessions.kick_peer(peer_id).await, Some(peer_id))
     } else {
         return Err("missing required param: session_id or peer_id".to_owned());
     };
     let mut out = String::from("{");
     push_kv_u64(&mut out, "kicked", kicked as u64, true);
+    if let Some(peer) = peer {
+        push_admission(&mut out, ctx, peer);
+    }
+    out.push('}');
+    Ok(out)
+}
+
+/// Append `"admission":{...}`: whether `peer` may reconnect and which source decides.
+/// `state` is `suspended` (refused everywhere), `allowlist` (in the live allowlist)
+/// or `unlisted`; `other_sources` is true when a client-certificate or kuipa policy
+/// could still admit the device.
+fn push_admission(out: &mut String, ctx: &MgmtContext, peer: PeerId) {
+    let state = if ctx.suspended.contains(peer) {
+        "suspended"
+    } else if pqpn_proto::PeerAuthorizer::is_authorized(ctx.allowlist.as_ref(), peer) {
+        "allowlist"
+    } else {
+        "unlisted"
+    };
+    let other = ctx.client_cert_enabled || ctx.kuipa_relay_enabled;
+    let _ = write!(
+        out,
+        ",\"admission\":{{\"state\":\"{state}\",\"may_reconnect\":{},\"other_sources\":{other}}}",
+        state == "allowlist" || (state == "unlisted" && other)
+    );
+}
+
+async fn handle_peers_suspend(
+    params: &HashMap<String, String>,
+    ctx: &MgmtContext,
+    suspend: bool,
+) -> Result<String, String> {
+    let peer_id: PeerId = params
+        .get("peer_id")
+        .ok_or_else(|| "missing required param: peer_id".to_owned())?
+        .parse()
+        .map_err(|e| format!("invalid peer_id: {e}"))?;
+    if suspend && peer_id == ctx.caller {
+        return Err("refusing to suspend the calling device".to_owned());
+    }
+    let changed = ctx.suspended.set(peer_id, suspend)?;
+    let closed = if suspend {
+        ctx.sessions.kick_peer(peer_id).await
+    } else {
+        0
+    };
+    ctx.peers_generation.send_modify(|g| *g += 1);
+    let mut out = String::from("{");
+    push_kv_bool(
+        &mut out,
+        if suspend { "suspended" } else { "resumed" },
+        changed,
+        true,
+    );
+    push_kv_str(&mut out, "peer_id", &peer_id.to_string(), false);
+    push_kv_u64(&mut out, "sessions_closed", closed as u64, false);
+    push_kv_bool(&mut out, "persistent", ctx.suspended.is_persistent(), false);
+    push_admission(&mut out, ctx, peer_id);
     out.push('}');
     Ok(out)
 }
@@ -662,7 +1357,7 @@ fn handle_peers_add(params: &HashMap<String, String>, ctx: &MgmtContext) -> Resu
     Ok(out)
 }
 
-fn handle_peers_remove(
+async fn handle_peers_remove(
     params: &HashMap<String, String>,
     ctx: &MgmtContext,
 ) -> Result<String, String> {
@@ -682,23 +1377,57 @@ fn handle_peers_remove(
         guard.remove(&peer_id)
     };
     ctx.peers_generation.send_modify(|g| *g += 1);
+    let sessions = ctx
+        .sessions
+        .snapshot()
+        .await
+        .iter()
+        .filter(|(_, i)| i.peer_id == peer_id)
+        .count();
     let mut out = String::from("{");
     push_kv_bool(&mut out, "removed", removed, true);
     push_kv_str(&mut out, "peer_id", &peer_id.to_string(), false);
+    // Live only: a reload of authorized_peers or the join store re-adds the device.
+    push_kv_bool(&mut out, "permanent", false, false);
+    push_kv_u64(&mut out, "sessions", sessions as u64, false);
+    push_admission(&mut out, ctx, peer_id);
     out.push('}');
     Ok(out)
 }
 
-fn handle_browser_tokens_create(ctx: &MgmtContext) -> Result<String, String> {
+fn handle_browser_tokens_create(
+    params: &HashMap<String, String>,
+    ctx: &MgmtContext,
+) -> Result<String, String> {
     let Some(bp) = ctx.browser_proxy.as_ref() else {
         return Err("browser proxy is not enabled on this gateway".to_owned());
     };
     let raw = pqpn_crypto::kdf::random_secret(32).map_err(|e| format!("rng failure: {e}"))?;
     let token = encode_hex(raw.as_ref());
     let digest = hash_browser_proxy_token(&token).map_err(|e| format!("hash error: {e}"))?;
+    let label = params.get("label").filter(|l| !l.is_empty()).cloned();
+    if label.as_ref().is_some_and(|l| l.len() > 64) {
+        return Err("label too long (max 64 bytes)".to_owned());
+    }
+    let expires_at = match params.get("ttl_secs") {
+        Some(t) => {
+            let ttl: u64 = t
+                .parse()
+                .ok()
+                .filter(|v| (1..=MAX_TOKEN_TTL_SECS).contains(v))
+                .ok_or_else(|| format!("ttl_secs must be 1-{MAX_TOKEN_TTL_SECS}"))?;
+            Some(unix_now_secs() + ttl)
+        }
+        None => None,
+    };
     bp.add_digest(digest);
+    bp.set_meta(digest, label.clone(), expires_at);
     let mut out = String::from("{");
     push_kv_str(&mut out, "token", &token, true);
+    push_kv_opt_str(&mut out, "label", label.as_deref(), false);
+    if let Some(t) = expires_at {
+        push_kv_u64(&mut out, "expires_at", t, false);
+    }
     push_kv_str(&mut out, "digest", &encode_hex(&digest), false);
     out.push('}');
     Ok(out)
@@ -733,6 +1462,9 @@ fn unix_now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+const DEFAULT_HISTORY_LIMIT: usize = 50;
+const MAX_HISTORY_LIMIT: usize = 500;
+
 async fn handle_invites_list(ctx: &MgmtContext) -> Result<String, String> {
     let Some(join) = ctx.join.as_ref().map(Arc::clone) else {
         return Ok(String::from(r#"{"enabled":false,"count":0,"invites":[]}"#));
@@ -761,11 +1493,133 @@ async fn handle_invites_list(ctx: &MgmtContext) -> Result<String, String> {
         );
         push_kv_str(&mut out, "label", &inv.label, false);
         push_kv_opt_str(&mut out, "created_by", inv.minter.as_deref(), false);
+        push_kv_opt_str(&mut out, "replaces", inv.replaces.as_deref(), false);
+        if let Some(secs) = inv.access_secs {
+            push_kv_u64(&mut out, "access_secs", secs, false);
+        }
         out.push('}');
     }
     out.push_str("]}");
     Ok(out)
 }
+
+fn join_of(ctx: &MgmtContext) -> Result<Arc<dyn JoinAuthority>, String> {
+    ctx.join.as_ref().map(Arc::clone).ok_or_else(|| {
+        "invites are not enabled on this gateway (configure join_dir in server.toml)".to_owned()
+    })
+}
+
+async fn handle_invites_history(
+    params: &HashMap<String, String>,
+    ctx: &MgmtContext,
+) -> Result<String, String> {
+    let join = join_of(ctx)?;
+    let limit = match params.get("limit") {
+        Some(raw) => raw
+            .parse::<usize>()
+            .ok()
+            .filter(|v| (1..=MAX_HISTORY_LIMIT).contains(v))
+            .ok_or_else(|| format!("limit must be 1-{MAX_HISTORY_LIMIT}"))?,
+        None => DEFAULT_HISTORY_LIMIT,
+    };
+    let events = tokio::task::spawn_blocking(move || join.history(limit))
+        .await
+        .map_err(|_| "invite history task failed".to_owned())?
+        .map_err(|_| "invite store unavailable".to_owned())?;
+    let mut out = String::from("{\"events\":[");
+    for (idx, e) in events.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        push_kv_u64(&mut out, "unix", e.unix, true);
+        push_kv_str(&mut out, "event", &e.event, false);
+        push_kv_opt_str(&mut out, "peer_id", e.peer.as_deref(), false);
+        push_kv_opt_str(&mut out, "invite", e.invite.as_deref(), false);
+        push_kv_str(&mut out, "label", &e.label, false);
+        push_kv_opt_str(&mut out, "actor", e.actor.as_deref(), false);
+        push_kv_opt_str(&mut out, "replaces", e.replaces.as_deref(), false);
+        out.push('}');
+    }
+    out.push_str("]}");
+    Ok(out)
+}
+
+async fn handle_enrollments_list(ctx: &MgmtContext) -> Result<String, String> {
+    let join = join_of(ctx)?;
+    let pending = tokio::task::spawn_blocking(move || join.pending_enrollments())
+        .await
+        .map_err(|_| "enrollment listing task failed".to_owned())?
+        .map_err(|_| "invite store unavailable".to_owned())?;
+    let mut out = String::from("{\"enrollments\":[");
+    for (idx, e) in pending.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('{');
+        push_kv_str(&mut out, "peer_id", &e.peer, true);
+        push_kv_u64(&mut out, "requested_unix", e.requested_unix, false);
+        push_kv_str(&mut out, "label", &e.label, false);
+        push_kv_opt_str(&mut out, "replaces", e.replaces.as_deref(), false);
+        out.push('}');
+    }
+    out.push_str("]}");
+    Ok(out)
+}
+
+async fn handle_enrollment_decision(
+    params: &HashMap<String, String>,
+    ctx: &MgmtContext,
+    approve: bool,
+) -> Result<String, String> {
+    let join = join_of(ctx)?;
+    let peer: PeerId = params
+        .get("peer_id")
+        .ok_or_else(|| "missing required param: peer_id".to_owned())?
+        .parse()
+        .map_err(|e| format!("invalid peer_id: {e}"))?;
+    let actor = ctx.caller.to_string();
+    let mut out = String::from("{");
+    if approve {
+        let outcome = tokio::task::spawn_blocking(move || join.approve_enrollment(peer, &actor))
+            .await
+            .map_err(|_| "enrollment task failed".to_owned())?
+            .map_err(|_| "invite store unavailable".to_owned())?;
+        let retired = match outcome {
+            Some(JoinOutcome::Admitted { retired }) => retired,
+            Some(JoinOutcome::Pending) | None => {
+                return Err("no such device is waiting for approval".to_owned());
+            }
+        };
+        if let Some(old) = retired {
+            ctx.sessions.kick_peer(old).await;
+        }
+        // Let the reloader and live sessions see the new device now.
+        ctx.peers_generation.send_modify(|g| *g += 1);
+        push_kv_bool(&mut out, "approved", true, true);
+        push_kv_opt_str(
+            &mut out,
+            "retired",
+            retired.map(|p| p.to_string()).as_deref(),
+            false,
+        );
+    } else {
+        let denied = tokio::task::spawn_blocking(move || join.deny_enrollment(peer, &actor))
+            .await
+            .map_err(|_| "enrollment task failed".to_owned())?
+            .map_err(|_| "invite store unavailable".to_owned())?;
+        if !denied {
+            return Err("no such device is waiting for approval".to_owned());
+        }
+        push_kv_bool(&mut out, "denied", true, true);
+    }
+    push_kv_str(&mut out, "peer_id", &peer.to_string(), false);
+    out.push('}');
+    Ok(out)
+}
+
+/// Longest access lifetime an invite can grant (a year).
+const MAX_ACCESS_SECS: u64 = 365 * 86_400;
 
 async fn handle_invites_create(
     params: &HashMap<String, String>,
@@ -802,12 +1656,40 @@ async fn handle_invites_create(
         }
         None => DEFAULT_TTL_SECS,
     };
+    let access_secs = match params.get("access_secs") {
+        Some(raw) => Some(
+            raw.parse::<u64>()
+                .ok()
+                .filter(|v| (1..=MAX_ACCESS_SECS).contains(v))
+                .ok_or_else(|| format!("access_secs must be between 1 and {MAX_ACCESS_SECS}"))?,
+        ),
+        None => None,
+    };
     let minter = ctx.caller.to_string();
-    let created =
-        tokio::task::spawn_blocking(move || join.create_invite(ttl_secs, &label, &minter))
-            .await
-            .map_err(|_| "invite creation task failed".to_owned())?
-            .map_err(|_| "invite store unavailable".to_owned())?;
+    let replaces: Option<PeerId> = match params.get("replaces") {
+        Some(raw) => {
+            if role != MgmtRole::Admin {
+                return Err("forbidden: admin role required to replace a device".to_owned());
+            }
+            Some(
+                raw.parse()
+                    .map_err(|e| format!("invalid replaces peer id: {e}"))?,
+            )
+        }
+        None => None,
+    };
+    let created = tokio::task::spawn_blocking(move || {
+        join.create_invite(ttl_secs, &label, &minter, replaces, access_secs)
+    })
+    .await
+    .map_err(|_| "invite creation task failed".to_owned())?
+    .map_err(|e| match e {
+        JoinRefusal::Rejected => {
+            "replaces: not a device that joined with an invite; only those can be replaced"
+                .to_owned()
+        }
+        JoinRefusal::Unavailable => "invite store unavailable".to_owned(),
+    })?;
     let mut out = String::from("{");
     push_kv_str(&mut out, "token", &created.token, true);
     push_kv_str(&mut out, "hash", &created.hash, false);
@@ -1141,10 +2023,10 @@ mod tests {
             allow_any_admin: false,
             allow_any_observer: false,
         };
-        assert_eq!(cfg.role_for(member), Some(MgmtRole::Member));
-        assert_eq!(cfg.role_for(admin), Some(MgmtRole::Admin));
-        assert_eq!(cfg.role_for(observer), Some(MgmtRole::Observer));
-        assert_eq!(cfg.role_for(other), None);
+        assert_eq!(cfg.role_for(member), MgmtRole::Member);
+        assert_eq!(cfg.role_for(admin), MgmtRole::Admin);
+        assert_eq!(cfg.role_for(observer), MgmtRole::Observer);
+        assert_eq!(cfg.role_for(other), MgmtRole::Peer);
     }
 
     #[test]
@@ -1162,6 +2044,103 @@ mod tests {
 
         assert!(parse_request(r#"{"id":1}"#).is_err());
         assert!(parse_request(r#"{"id":1,"method":"x"} trailing"#).is_err());
+    }
+
+    use crate::join::{CreatedInvite, PendingInvite};
+    use std::sync::Mutex;
+
+    #[derive(Debug, Default)]
+    struct MemJoin {
+        items: Mutex<Vec<PendingInvite>>,
+    }
+
+    impl JoinAuthority for MemJoin {
+        fn redeem(&self, _token: &str, _peer: PeerId) -> Result<JoinOutcome, JoinRefusal> {
+            Err(JoinRefusal::Rejected)
+        }
+
+        fn list_invites(&self) -> Result<Vec<PendingInvite>, JoinRefusal> {
+            Ok(self.items.lock().unwrap().clone())
+        }
+
+        fn create_invite(
+            &self,
+            ttl_secs: u64,
+            label: &str,
+            minter: &str,
+            _replaces: Option<PeerId>,
+            _access_secs: Option<u64>,
+        ) -> Result<CreatedInvite, JoinRefusal> {
+            let hash = "ab".repeat(32);
+            let expiry_unix = unix_now_secs().saturating_add(ttl_secs);
+            self.items.lock().unwrap().push(PendingInvite {
+                hash: hash.clone(),
+                expiry_unix,
+                label: label.to_owned(),
+                minter: Some(minter.to_owned()),
+                replaces: None,
+                access_secs: None,
+            });
+            Ok(CreatedInvite {
+                token: "deadbeef".repeat(4),
+                hash,
+                expiry_unix,
+                label: label.to_owned(),
+            })
+        }
+
+        fn revoke_invite(&self, hash: &str) -> Result<bool, JoinRefusal> {
+            let mut g = self.items.lock().unwrap();
+            let before = g.len();
+            g.retain(|i| i.hash != hash);
+            Ok(g.len() != before)
+        }
+    }
+
+    fn test_ctx(
+        sessions: Arc<SessionTable>,
+        router: Arc<L3Router>,
+        counters: Arc<GatewayCounters>,
+        join: Option<Arc<dyn JoinAuthority>>,
+    ) -> MgmtContext {
+        MgmtContext {
+            caller: PeerId::from_bytes([0xcc; 32]),
+            gateway_peer_id: PeerId::from_bytes([0xaa; 32]),
+            started_at: Instant::now(),
+            mtu: 1400,
+            pushed_routes: Vec::new(),
+            dns_servers: Vec::new(),
+            dead_peer_timeout: Duration::from_secs(90),
+            proxy_protocol: false,
+            proxy_protocol_from: Vec::new(),
+            kuipa_relay_enabled: false,
+            join,
+            allowlist: Arc::new(PeerAllowlist::AllowAny),
+            unverifiable_peers: Arc::default(),
+            suspended: Arc::default(),
+            shares: Arc::default(),
+            events: Arc::new(crate::events::EventLog::load(None, 10)),
+            tls_not_after: Arc::default(),
+            client_cert_enabled: false,
+            peer_routes: Arc::default(),
+            peer_labels: Arc::default(),
+            peer_owners: Arc::default(),
+            directory: Arc::default(),
+            dns: Arc::new(crate::dns::DnsResolver::new(
+                crate::directory::NameConfig::default(),
+                crate::dns::DnsConfig::default(),
+                Arc::clone(&sessions),
+                Arc::clone(&router),
+                Arc::default(),
+                Arc::default(),
+                1400,
+            )),
+            peers_generation: tokio::sync::watch::channel(0).0,
+            sessions,
+            router,
+            browser_proxy: None,
+            counters,
+        }
     }
 
     #[tokio::test]
@@ -1212,28 +2191,7 @@ mod tests {
             )
             .await;
 
-        let ctx = MgmtContext {
-            caller: PeerId::from_bytes([0xcc; 32]),
-            gateway_peer_id: PeerId::from_bytes([0xaa; 32]),
-            started_at: Instant::now(),
-            mtu: 1400,
-            pushed_routes: Vec::new(),
-            dns_servers: Vec::new(),
-            dead_peer_timeout: Duration::from_secs(90),
-            proxy_protocol: false,
-            proxy_protocol_from: Vec::new(),
-            kuipa_relay_enabled: false,
-            join: None,
-            allowlist: Arc::new(PeerAllowlist::AllowAny),
-            unverifiable_peers: Arc::default(),
-            peer_routes: Arc::default(),
-            peer_labels: Arc::default(),
-            peers_generation: tokio::sync::watch::channel(0).0,
-            sessions,
-            router,
-            browser_proxy: None,
-            counters,
-        };
+        let ctx = test_ctx(sessions, router, counters, None);
 
         let stats = handle_gateway_stats(&ctx).await;
         assert!(stats.contains(r#""active_sessions":1"#), "{stats}");
@@ -1263,84 +2221,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invites_rpc_handles_observer_admin_and_disabled_gateway() {
-        use std::net::Ipv4Addr;
-        use std::sync::Mutex;
-
-        use pqpn_proto::{DestinationAcl, IpNet};
-
-        use crate::join::{CreatedInvite, JoinRefusal, PendingInvite};
-
-        #[derive(Debug, Default)]
-        struct MemJoin {
-            items: Mutex<Vec<PendingInvite>>,
-        }
-
-        impl JoinAuthority for MemJoin {
-            fn redeem(&self, _token: &str, _peer: PeerId) -> Result<(), JoinRefusal> {
-                Err(JoinRefusal::Rejected)
-            }
-
-            fn list_invites(&self) -> Result<Vec<PendingInvite>, JoinRefusal> {
-                Ok(self.items.lock().unwrap().clone())
-            }
-
-            fn create_invite(
-                &self,
-                ttl_secs: u64,
-                label: &str,
-                minter: &str,
-            ) -> Result<CreatedInvite, JoinRefusal> {
-                let hash = "ab".repeat(32);
-                let expiry_unix = unix_now_secs().saturating_add(ttl_secs);
-                self.items.lock().unwrap().push(PendingInvite {
-                    hash: hash.clone(),
-                    expiry_unix,
-                    label: label.to_owned(),
-                    minter: Some(minter.to_owned()),
-                });
-                Ok(CreatedInvite {
-                    token: "deadbeef".repeat(4),
-                    hash,
-                    expiry_unix,
-                    label: label.to_owned(),
-                })
-            }
-
-            fn revoke_invite(&self, hash: &str) -> Result<bool, JoinRefusal> {
-                let mut g = self.items.lock().unwrap();
-                let before = g.len();
-                g.retain(|i| i.hash != hash);
-                Ok(g.len() != before)
-            }
-        }
-
-        let subnet = IpNet::V4 {
-            network: Ipv4Addr::new(10, 42, 0, 0),
-            prefix_len: 24,
-        };
-        let ctx = MgmtContext {
-            caller: PeerId::from_bytes([0xcc; 32]),
-            gateway_peer_id: PeerId::from_bytes([0xaa; 32]),
-            started_at: Instant::now(),
-            mtu: 1400,
-            pushed_routes: Vec::new(),
-            dns_servers: Vec::new(),
-            dead_peer_timeout: Duration::from_secs(90),
-            proxy_protocol: false,
-            proxy_protocol_from: Vec::new(),
-            kuipa_relay_enabled: false,
-            join: Some(Arc::new(MemJoin::default())),
-            allowlist: Arc::new(PeerAllowlist::AllowAny),
-            unverifiable_peers: Arc::default(),
-            peer_routes: Arc::default(),
-            peer_labels: Arc::default(),
-            peers_generation: tokio::sync::watch::channel(0).0,
-            sessions: Arc::new(SessionTable::new()),
-            router: Arc::new(L3Router::new(subnet, DestinationAcl::allow_all())),
-            browser_proxy: None,
-            counters: Arc::new(GatewayCounters::default()),
-        };
+    async fn invites_rpc_handles_observer_and_admin() {
+        let ctx = invite_ctx(true);
 
         let obs_create = dispatch_method(
             &RpcRequest {
@@ -1428,7 +2310,25 @@ mod tests {
         .await
         .expect("revoke");
         assert!(revoked.contains(r#""revoked":true"#), "{revoked}");
+    }
 
+    fn invite_ctx(with_join: bool) -> MgmtContext {
+        use pqpn_proto::{DestinationAcl, IpNet};
+
+        let subnet = IpNet::V4 {
+            network: std::net::Ipv4Addr::new(10, 42, 0, 0),
+            prefix_len: 24,
+        };
+        let sessions = Arc::new(SessionTable::new());
+        let router = Arc::new(L3Router::new(subnet, DestinationAcl::allow_all()));
+        let join: Option<Arc<dyn JoinAuthority>> =
+            with_join.then(|| Arc::new(MemJoin::default()) as Arc<dyn JoinAuthority>);
+        test_ctx(sessions, router, Arc::new(GatewayCounters::default()), join)
+    }
+
+    #[tokio::test]
+    async fn invites_rpc_limits_members_and_reports_disabled_gateway() {
+        let ctx = invite_ctx(true);
         // Members mint short-lived invites and nothing else.
         let member = async |method: &str, params: HashMap<String, String>| {
             dispatch_method(

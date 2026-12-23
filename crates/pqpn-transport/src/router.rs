@@ -323,6 +323,12 @@ impl PeerRouteHandle {
 /// Maximum additional shard connections per peer.
 pub const MAX_SHARDS: usize = 15;
 
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// Per-peer policy from an `authorized_peers` line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PeerPolicy {
@@ -332,6 +338,8 @@ pub struct PeerPolicy {
     pub deny_cidrs: Vec<IpNet>,
     /// Pinned virtual IP for this device.
     pub ip: Option<Ipv4Addr>,
+    /// Unix time (seconds) after which the device is no longer admitted.
+    pub expires_at: Option<u64>,
 }
 
 impl PeerPolicy {
@@ -512,6 +520,22 @@ impl L3Router {
     #[must_use]
     pub fn global_dest_allowed(&self, dst: IpAddr, port: Option<u16>) -> bool {
         self.acl.check(dst, port) == RouteAction::Allow
+    }
+
+    /// When `peer`'s access ends (Unix seconds), if it is time-limited.
+    #[must_use]
+    pub fn peer_expiry(&self, peer: PeerId) -> Option<u64> {
+        self.policies
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&peer)
+            .and_then(|p| p.expires_at)
+    }
+
+    /// Whether `peer`'s time-limited access has ended.
+    #[must_use]
+    pub fn peer_expired(&self, peer: PeerId) -> bool {
+        self.peer_expiry(peer).is_some_and(|t| unix_now() >= t)
     }
 
     /// Whether `peer` may reach `dst`: the global ACL and the peer's policy
@@ -999,6 +1023,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn expired_peers_are_reported_until_the_deadline_moves() {
+        let r = router();
+        let past = unix_now() - 5;
+        let policy = |t| PeerPolicy {
+            expires_at: Some(t),
+            ..Default::default()
+        };
+        r.set_peer_policies(HashMap::from([(pid(1), policy(past))]));
+        assert!(r.peer_expired(pid(1)));
+        assert!(!r.peer_expired(pid(2)));
+        r.set_peer_policies(HashMap::from([(pid(1), policy(unix_now() + 3600))]));
+        assert!(!r.peer_expired(pid(1)));
+    }
+
     #[tokio::test]
     async fn peer_policy_limits_destinations_and_pins_ip() {
         let r = router();
@@ -1009,6 +1048,7 @@ mod tests {
                 allow_cidrs: vec!["192.168.100.0/24".parse().expect("cidr")],
                 deny_cidrs: vec!["192.168.100.66/32".parse().expect("cidr")],
                 ip: Some(pinned),
+                expires_at: None,
             },
         )]));
         let (egress_tx, mut egress_rx) = mpsc::channel(8);

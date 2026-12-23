@@ -256,6 +256,53 @@ pub enum JoinRefusal {
     Unavailable,
 }
 
+/// How a redemption ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinOutcome {
+    /// The device is authorized. `retired` is the device it replaced, which
+    /// no longer is.
+    Admitted {
+        /// Identity retired by a replacement invite.
+        retired: Option<PeerId>,
+    },
+    /// The invite is spent, but an administrator must approve the device
+    /// before it can connect.
+    Pending,
+}
+
+/// One line of the invite history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinEvent {
+    /// Unix timestamp (seconds).
+    pub unix: u64,
+    /// `minted`, `redeemed`, `pending`, `approved`, `denied`, `revoked` or `replaced`.
+    pub event: String,
+    /// Lowercase hex peer ID of the device concerned, when there is one.
+    pub peer: Option<String>,
+    /// First 16 hex characters of the invite digest, when there is one.
+    pub invite: Option<String>,
+    /// Device label.
+    pub label: String,
+    /// Lowercase hex peer ID of the administrator who acted, or `-` style
+    /// absence when the action was not by a management caller.
+    pub actor: Option<String>,
+    /// Lowercase hex peer ID of the device this one replaces or replaced.
+    pub replaces: Option<String>,
+}
+
+/// A device that redeemed an invite and waits for approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingEnrollment {
+    /// Lowercase hex peer ID of the device.
+    pub peer: String,
+    /// Unix timestamp (seconds) of the redemption.
+    pub requested_unix: u64,
+    /// Label of the invite it redeemed.
+    pub label: String,
+    /// Lowercase hex peer ID of the device it will retire when approved.
+    pub replaces: Option<String>,
+}
+
 /// A pending one-time invite tracked by a [`JoinAuthority`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingInvite {
@@ -268,6 +315,10 @@ pub struct PendingInvite {
     /// Lowercase hex peer ID of the management caller who minted the invite;
     /// `None` for invites minted locally (`pqpn invite`) or before this was recorded.
     pub minter: Option<String>,
+    /// Lowercase hex peer ID of the device this invite replaces.
+    pub replaces: Option<String>,
+    /// Seconds of access the device gets after it joins; `None` for unlimited.
+    pub access_secs: Option<u64>,
 }
 
 /// A newly minted one-time invite returned by [`JoinAuthority::create_invite`].
@@ -303,7 +354,7 @@ pub trait JoinAuthority: Send + Sync + fmt::Debug {
     ///
     /// [`JoinRefusal::Rejected`] if the token is not redeemable,
     /// [`JoinRefusal::Unavailable`] if the outcome could not be stored.
-    fn redeem(&self, token: &str, peer: PeerId) -> Result<(), JoinRefusal>;
+    fn redeem(&self, token: &str, peer: PeerId) -> Result<JoinOutcome, JoinRefusal>;
 
     /// Consume a browser invite and persist the supplied browser-token digest.
     ///
@@ -343,17 +394,21 @@ pub trait JoinAuthority: Send + Sync + fmt::Debug {
     }
 
     /// Mint a new one-time invite valid for `ttl_secs` with `label`, recording `minter`
-    /// (the lowercase hex peer ID of the caller).
+    /// (the lowercase hex peer ID of the caller). With `replaces`, the device
+    /// redeeming it takes over that device's entry and the old identity is retired.
     ///
     /// # Errors
     ///
-    /// [`JoinRefusal::Unavailable`] if creation is unsupported or the store
-    /// cannot be updated.
+    /// [`JoinRefusal::Rejected`] if `replaces` is not a device this authority
+    /// manages; [`JoinRefusal::Unavailable`] if creation is unsupported or the
+    /// store cannot be updated.
     fn create_invite(
         &self,
         _ttl_secs: u64,
         _label: &str,
         _minter: &str,
+        _replaces: Option<PeerId>,
+        _access_secs: Option<u64>,
     ) -> Result<CreatedInvite, JoinRefusal> {
         Err(JoinRefusal::Unavailable)
     }
@@ -367,6 +422,47 @@ pub trait JoinAuthority: Send + Sync + fmt::Debug {
     fn revoke_invite(&self, _hash: &str) -> Result<bool, JoinRefusal> {
         Err(JoinRefusal::Unavailable)
     }
+
+    /// The newest `limit` invite events, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// [`JoinRefusal::Unavailable`] if history is unsupported or unreadable.
+    fn history(&self, _limit: usize) -> Result<Vec<JoinEvent>, JoinRefusal> {
+        Err(JoinRefusal::Unavailable)
+    }
+
+    /// Devices waiting for approval.
+    ///
+    /// # Errors
+    ///
+    /// [`JoinRefusal::Unavailable`] if the store cannot be read.
+    fn pending_enrollments(&self) -> Result<Vec<PendingEnrollment>, JoinRefusal> {
+        Ok(Vec::new())
+    }
+
+    /// Admit a waiting device, recording `actor` (hex peer ID). `None` if it is
+    /// not waiting.
+    ///
+    /// # Errors
+    ///
+    /// [`JoinRefusal::Unavailable`] if the decision cannot be stored.
+    fn approve_enrollment(
+        &self,
+        _peer: PeerId,
+        _actor: &str,
+    ) -> Result<Option<JoinOutcome>, JoinRefusal> {
+        Err(JoinRefusal::Unavailable)
+    }
+
+    /// Turn a waiting device away. `false` if it is not waiting.
+    ///
+    /// # Errors
+    ///
+    /// [`JoinRefusal::Unavailable`] if the decision cannot be stored.
+    fn deny_enrollment(&self, _peer: PeerId, _actor: &str) -> Result<bool, JoinRefusal> {
+        Err(JoinRefusal::Unavailable)
+    }
 }
 
 fn parse_body(body: &[u8]) -> Option<(&str, PeerId)> {
@@ -377,10 +473,11 @@ fn parse_body(body: &[u8]) -> Option<(&str, PeerId)> {
 /// Serve one join request.
 pub(crate) async fn handle(
     authority: Arc<dyn JoinAuthority>,
+    sessions: Arc<crate::gateway::SessionTable>,
     req: Request<h2::RecvStream>,
     mut respond: SendResponse<Bytes>,
 ) {
-    let status = match timeout(JOIN_TIMEOUT, redeem(authority, req)).await {
+    let status = match timeout(JOIN_TIMEOUT, redeem(authority, &sessions, req)).await {
         Ok(status) => status,
         Err(_) => StatusCode::REQUEST_TIMEOUT,
     };
@@ -389,7 +486,11 @@ pub(crate) async fn handle(
     }
 }
 
-async fn redeem(authority: Arc<dyn JoinAuthority>, req: Request<h2::RecvStream>) -> StatusCode {
+async fn redeem(
+    authority: Arc<dyn JoinAuthority>,
+    sessions: &crate::gateway::SessionTable,
+    req: Request<h2::RecvStream>,
+) -> StatusCode {
     let mut recv = req.into_body();
     let mut body = Vec::new();
     while let Some(chunk) = recv.data().await {
@@ -416,7 +517,13 @@ async fn redeem(authority: Arc<dyn JoinAuthority>, req: Request<h2::RecvStream>)
         authority.redeem(&token, peer)
     });
     match job.await {
-        Ok(Ok(())) => StatusCode::NO_CONTENT,
+        Ok(Ok(JoinOutcome::Admitted { retired })) => {
+            if let Some(old) = retired {
+                sessions.kick_peer(old).await;
+            }
+            StatusCode::NO_CONTENT
+        }
+        Ok(Ok(JoinOutcome::Pending)) => StatusCode::ACCEPTED,
         Ok(Err(JoinRefusal::Rejected)) => StatusCode::FORBIDDEN,
         Ok(Err(JoinRefusal::Unavailable)) | Err(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
