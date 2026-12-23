@@ -223,8 +223,388 @@ fn render_server_toml(
     )
 }
 
+/// Options for the interactive gateway setup.
+#[derive(Debug, clap::Args)]
+pub struct SetupArgs {
+    /// Directory for the new gateway configuration.
+    #[arg(long)]
+    dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupKind {
+    Home,
+    Exit,
+    Branch,
+    Services,
+    FreeIpa,
+}
+
+struct SetupPlan {
+    kind: SetupKind,
+    routes: Vec<IpNet>,
+    service_ports: Vec<(String, u16)>,
+    branch: Option<(PeerId, IpNet)>,
+    ipa: Option<(String, String, String, PathBuf)>,
+}
+
+impl SetupPlan {
+    fn config(&self, mut text: String) -> String {
+        if !self.routes.is_empty() {
+            let routes = self
+                .routes
+                .iter()
+                .map(|r| format!("\"{r}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            text = text.replace(
+                "push_routes = [\"10.100.0.0/24\"]",
+                &format!("push_routes = [\"10.100.0.0/24\", {routes}]"),
+            );
+            text = text.replace("# allow_cidrs = []", &format!("allow_cidrs = [{routes}]"));
+        }
+        if self.kind == SetupKind::Services {
+            text = text.replace(
+                "# deny_cidrs = []",
+                "deny_cidrs = [\"0.0.0.0/0\", \"::/0\"]",
+            );
+        }
+        if let Some((name, endpoint, realm, ca)) = &self.ipa {
+            let quote = |s: &str| toml::Value::String(s.to_owned()).to_string();
+            let _ = write!(
+                text,
+                "\n[kuipa]\nservers = {{ {} = {} }}\nca_cert = {}\nrequire_fresh_unlock = true\nallow_realms = [{}]\n",
+                quote(name),
+                quote(endpoint),
+                quote(&ca.to_string_lossy()),
+                quote(realm)
+            );
+        }
+        text
+    }
+}
+
+fn setup_prompt(
+    input: &mut impl std::io::BufRead,
+    output: &mut impl std::io::Write,
+    prompt: &str,
+) -> Result<String, CliError> {
+    write!(output, "{prompt}")?;
+    output.flush()?;
+    let mut line = String::new();
+    if input.read_line(&mut line)? == 0 {
+        return Err("setup cancelled: input ended".into());
+    }
+    Ok(line.trim().to_owned())
+}
+
+fn prompt_routes(
+    input: &mut impl std::io::BufRead,
+    output: &mut impl std::io::Write,
+    kind: SetupKind,
+) -> Result<Vec<IpNet>, CliError> {
+    let prompt = if kind == SetupKind::Services {
+        "Service destination CIDRs, comma-separated (ports require firewall rules): "
+    } else {
+        "Gateway-side destination CIDRs, comma-separated: "
+    };
+    let raw = setup_prompt(input, output, prompt)?;
+    let mut routes = Vec::new();
+    for item in raw.split(',') {
+        let route: IpNet = item
+            .trim()
+            .parse()
+            .map_err(|e| format!("invalid destination CIDR {item:?}: {e}"))?;
+        if !matches!(route, IpNet::V4 { .. }) {
+            return Err("setup currently supports IPv4 destination routes only".into());
+        }
+        routes.push(route);
+    }
+    Ok(routes)
+}
+
+fn prompt_service_ports(
+    input: &mut impl std::io::BufRead,
+    output: &mut impl std::io::Write,
+) -> Result<Vec<(String, u16)>, CliError> {
+    let raw = setup_prompt(
+        input,
+        output,
+        "Service ports, comma-separated (e.g. tcp/443,udp/53): ",
+    )?;
+    let mut service_ports = Vec::new();
+    for item in raw.split(',') {
+        let (protocol, port) = item
+            .trim()
+            .split_once('/')
+            .ok_or("service ports must use tcp/PORT or udp/PORT")?;
+        if protocol != "tcp" && protocol != "udp" {
+            return Err("service protocol must be tcp or udp".into());
+        }
+        let port: u16 = port.parse()?;
+        if port == 0 {
+            return Err("service port must be between 1 and 65535".into());
+        }
+        service_ports.push((protocol.to_owned(), port));
+    }
+    Ok(service_ports)
+}
+
+/// kuipa relay settings: server name, endpoint, realm and CA path.
+type KuipaSetup = (String, String, String, PathBuf);
+
+fn prompt_kuipa(
+    input: &mut impl std::io::BufRead,
+    output: &mut impl std::io::Write,
+) -> Result<Option<KuipaSetup>, CliError> {
+    if !setup_prompt(
+        input,
+        output,
+        "Configure kuipa relay and realm admission? [yes/no]: ",
+    )?
+    .eq_ignore_ascii_case("yes")
+    {
+        return Ok(None);
+    }
+    let name = setup_prompt(input, output, "kuipa server name: ")?;
+    let endpoint = setup_prompt(input, output, "kuipa HTTPS endpoint: ")?;
+    let uri: http::Uri = endpoint.parse()?;
+    if name.is_empty() || uri.scheme_str() != Some("https") || uri.host().is_none() {
+        return Err("kuipa requires a server name and HTTPS endpoint".into());
+    }
+    let realm = setup_prompt(input, output, "Allowed Kerberos realm: ")?;
+    if realm.is_empty() {
+        return Err("Kerberos realm must not be empty".into());
+    }
+    let ca = PathBuf::from(setup_prompt(
+        input,
+        output,
+        "Absolute path to kuipa CA certificate: ",
+    )?);
+    if !ca.is_absolute() || !ca.is_file() {
+        return Err("kuipa CA certificate must be an existing absolute path".into());
+    }
+    Ok(Some((name, endpoint, realm, ca)))
+}
+
+fn write_setup_notes(
+    output: &mut impl std::io::Write,
+    plan: &SetupPlan,
+    port: u16,
+) -> std::io::Result<()> {
+    writeln!(
+        output,
+        "Network changes required (NOT applied by this wizard): open TCP {port} on the gateway/firewall; enable IPv4 forwarding and permit forwarding between pqpn-gw0 and the destination network."
+    )?;
+    writeln!(
+        output,
+        "Provide return routes to 10.100.0.0/24 via this gateway or configure appropriate source NAT. Review overlapping subnets and firewall policy."
+    )?;
+    if plan.kind == SetupKind::Exit {
+        writeln!(
+            output,
+            "Internet exit needs outbound masquerade/NAT; clients must opt in with --exit-node. IPv6 is not routed by this setting."
+        )?;
+    }
+    if let Some((id, cidr)) = &plan.branch {
+        writeln!(
+            output,
+            "Authorize branch router {id} for {cidr}; configure its tunnel, forwarding and firewall, and return routes for {cidr} on the gateway-side network."
+        )?;
+    }
+    if plan.kind == SetupKind::Services {
+        writeln!(
+            output,
+            "Destination IPs are restricted by the gateway ACL, not ports. Apply firewall rules permitting only these ports to the selected destinations: {}. The gateway subnet is also denied unless explicitly allowed.",
+            plan.service_ports
+                .iter()
+                .map(|(protocol, port)| format!("{protocol}/{port}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )?;
+    }
+    if plan.kind == SetupKind::FreeIpa {
+        writeln!(
+            output,
+            "Permit the required IPA DNS, Kerberos, LDAP and other service ports; configure IPA and enroll hosts separately. DNS is not split by domain."
+        )?;
+        if plan.ipa.is_some() {
+            writeln!(
+                output,
+                "Fresh kuipa unlocks in the supplied realm can admit devices; review this admission scope before proceeding."
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn setup_plan(
+    input: &mut impl std::io::BufRead,
+    output: &mut impl std::io::Write,
+) -> Result<(SetupPlan, String, Vec<std::net::IpAddr>), CliError> {
+    let kind = match setup_prompt(
+        input,
+        output,
+        "Choose: 1 home access, 2 internet exit, 3 branch office, 4 selected services, 5 FreeIPA: ",
+    )?
+    .as_str()
+    {
+        "1" => SetupKind::Home,
+        "2" => SetupKind::Exit,
+        "3" => SetupKind::Branch,
+        "4" => SetupKind::Services,
+        "5" => SetupKind::FreeIpa,
+        _ => return Err("choose a number from 1 to 5".into()),
+    };
+    let hostname = setup_prompt(input, output, "Gateway public hostname or IP (for TLS): ")?;
+    if !is_valid_cert_host(&hostname) {
+        return Err("invalid gateway hostname or IP".into());
+    }
+    let mut routes = if kind == SetupKind::Exit {
+        Vec::new()
+    } else {
+        prompt_routes(input, output, kind)?
+    };
+    let service_ports = if kind == SetupKind::Services {
+        prompt_service_ports(input, output)?
+    } else {
+        Vec::new()
+    };
+    let branch = if kind == SetupKind::Branch {
+        let id = setup_prompt(input, output, "Branch router peer ID: ")?.parse::<PeerId>()?;
+        let cidr = setup_prompt(input, output, "Branch LAN CIDR: ")?.parse::<IpNet>()?;
+        if !matches!(cidr, IpNet::V4 { .. }) {
+            return Err("setup currently supports IPv4 branch routes only".into());
+        }
+        Some((id, cidr))
+    } else {
+        None
+    };
+    let mut dns = vec![std::net::IpAddr::from([1, 1, 1, 1])];
+    let ipa = if kind == SetupKind::FreeIpa {
+        let ip: std::net::IpAddr =
+            setup_prompt(input, output, "FreeIPA DNS server IP: ")?.parse()?;
+        if !ip.is_ipv4() {
+            return Err("setup currently supports IPv4 DNS only".into());
+        }
+        let dns_route: IpNet = format!("{ip}/32").parse()?;
+        if !routes.contains(&dns_route) {
+            routes.push(dns_route);
+        }
+        dns = vec![ip];
+        prompt_kuipa(input, output)?
+    } else {
+        None
+    };
+    Ok((
+        SetupPlan {
+            kind,
+            routes,
+            service_ports,
+            branch,
+            ipa,
+        },
+        hostname,
+        dns,
+    ))
+}
+
+/// Preview and optionally create a gateway configuration.
+pub fn setup(args: SetupArgs) -> Result<(), CliError> {
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let stdout = std::io::stdout();
+    let mut output = stdout.lock();
+    let (plan, hostname, dns) = setup_plan(&mut input, &mut output)?;
+    let preset = if plan.kind == SetupKind::Exit {
+        ServerPreset::CloudExit
+    } else {
+        ServerPreset::HomeLan
+    };
+    let listen = if preset == ServerPreset::CloudExit {
+        "0.0.0.0:443"
+    } else {
+        "0.0.0.0:8444"
+    };
+    let dir = args.dir.unwrap_or_else(config::config_dir);
+    if dir.join("server.toml").exists() {
+        return Err(format!(
+            "{} already exists; setup will not overwrite it",
+            dir.join("server.toml").display()
+        )
+        .into());
+    }
+    let peers = dir.join("authorized_peers");
+    if let Some((id, _)) = &plan.branch
+        && peers.exists()
+        && config::read_peers_file(&peers)?.contains(id)
+    {
+        return Err(format!(
+            "branch peer is already in {}; update its routes manually before setup",
+            peers.display()
+        )
+        .into());
+    }
+    writeln!(
+        output,
+        "\nProposed gateway configuration at {}:\n{}",
+        dir.join("server.toml").display(),
+        plan.config(render_server_toml(listen, 1400, &dns, "", Some(preset)))
+    )?;
+    let port = if preset == ServerPreset::CloudExit {
+        443
+    } else {
+        8444
+    };
+    write_setup_notes(&mut output, &plan, port)?;
+    if !setup_prompt(
+        &mut input,
+        &mut output,
+        "Write this configuration? Type yes to apply: ",
+    )?
+    .eq_ignore_ascii_case("yes")
+    {
+        writeln!(output, "Cancelled; nothing written.")?;
+        return Ok(());
+    }
+    drop(output);
+    init_server_with_config(
+        InitServerArgs {
+            dir: Some(dir.clone()),
+            preset: Some(preset),
+            listen: listen.to_owned(),
+            hostname,
+            suite: SuiteArg::Cat3,
+            mtu: 1400,
+            dns,
+            no_cert: false,
+            force: false,
+        },
+        Some(&plan),
+    )?;
+    if let Some((id, cidr)) = plan.branch {
+        authorize(&AuthorizeArgs {
+            peer_id: id,
+            name: Some("branch-router".into()),
+            principal: None,
+            routes: vec![cidr],
+            config: Some(dir.join("server.toml")),
+            file: None,
+        })?;
+    }
+    println!("Host routing and firewall changes were not applied.");
+    Ok(())
+}
+
 /// `pqpn init server`.
 pub fn init_server(args: InitServerArgs) -> Result<(), CliError> {
+    init_server_with_config(args, None)
+}
+
+fn init_server_with_config(
+    args: InitServerArgs,
+    extra: Option<&SetupPlan>,
+) -> Result<(), CliError> {
     let dir = args.dir.unwrap_or_else(config::config_dir);
     fs::create_dir_all(&dir)?;
     let suite: CipherSuite = args.suite.into();
@@ -272,7 +652,10 @@ pub fn init_server(args: InitServerArgs) -> Result<(), CliError> {
         )?;
     }
 
-    let toml = render_server_toml(&listen, mtu, &args.dns, cert_note, args.preset);
+    let mut toml = render_server_toml(&listen, mtu, &args.dns, cert_note, args.preset);
+    if let Some(plan) = extra {
+        toml = plan.config(toml);
+    }
     write_text(&cfg_path, &toml, args.force)?;
     #[cfg(unix)]
     adopt_service_ownership(&dir);
@@ -668,6 +1051,131 @@ pub fn authorize(args: &AuthorizeArgs) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_selected_services_writes_restricted_policy() {
+        let mut input = std::io::Cursor::new(
+            "4\nvpn.example.com\n10.20.0.5/32, 10.20.0.6/32\ntcp/443,udp/53\n",
+        );
+        let (plan, _, dns) = setup_plan(&mut input, &mut Vec::new()).unwrap();
+        let text = plan.config(render_server_toml(
+            "0.0.0.0:8444",
+            1400,
+            &dns,
+            "",
+            Some(ServerPreset::HomeLan),
+        ));
+        let config: config::ServerFile = toml::from_str(&text).unwrap();
+        assert_eq!(config.deny_cidrs.len(), 2);
+        assert!(
+            config
+                .allow_cidrs
+                .contains(&"10.20.0.5/32".parse().unwrap())
+        );
+        assert!(
+            config
+                .push_routes
+                .contains(&"10.20.0.6/32".parse().unwrap())
+        );
+        let acl = crate::build_destination_acl(config.deny_cidrs, config.allow_cidrs);
+        assert_eq!(
+            acl.check("10.20.0.5".parse().unwrap(), Some(443)),
+            pqpn_proto::RouteAction::Allow
+        );
+        assert_eq!(
+            acl.check("10.20.0.7".parse().unwrap(), Some(443)),
+            pqpn_proto::RouteAction::Deny
+        );
+        assert_eq!(
+            plan.service_ports,
+            vec![("tcp".into(), 443), ("udp".into(), 53)]
+        );
+    }
+
+    #[test]
+    fn setup_exit_and_ipa_relay_render_valid_configs() {
+        let (exit, _, dns) = setup_plan(
+            &mut std::io::Cursor::new("2\nvpn.example.com\n"),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let text = exit.config(render_server_toml(
+            "0.0.0.0:443",
+            1400,
+            &dns,
+            "",
+            Some(ServerPreset::CloudExit),
+        ));
+        let config: config::ServerFile = toml::from_str(&text).unwrap();
+        assert_eq!(config.listen.as_deref(), Some("0.0.0.0:443"));
+        assert!(config.allow_cidrs.is_empty());
+
+        let plan = SetupPlan {
+            kind: SetupKind::FreeIpa,
+            routes: vec!["10.0.0.1/32".parse().unwrap()],
+            service_ports: Vec::new(),
+            branch: None,
+            ipa: Some((
+                "ipa.example".into(),
+                "https://ipa.example".into(),
+                "EXAMPLE".into(),
+                PathBuf::from("/etc/ipa/ca.crt"),
+            )),
+        };
+        let text = plan.config(render_server_toml(
+            "0.0.0.0:8444",
+            1400,
+            &dns,
+            "",
+            Some(ServerPreset::HomeLan),
+        ));
+        let config: config::ServerFile = toml::from_str(&text).unwrap();
+        let kuipa = config.kuipa.unwrap();
+        assert!(kuipa.require_fresh_unlock);
+        assert_eq!(kuipa.allow_realms, vec!["EXAMPLE"]);
+        assert_eq!(kuipa.servers["ipa.example"], "https://ipa.example");
+    }
+
+    #[test]
+    fn setup_branch_records_router_and_rejects_bad_cidr() {
+        let id = PeerId::from_bytes([7; 32]);
+        let input = format!("3\nvpn.example.com\n10.20.0.0/24\n{id}\n192.168.60.0/24\n");
+        let (plan, _, _) = setup_plan(&mut std::io::Cursor::new(input), &mut Vec::new()).unwrap();
+        let (peer, route) = plan.branch.unwrap();
+        assert_eq!(peer, id);
+        assert_eq!(route, "192.168.60.0/24".parse().unwrap());
+        assert!(
+            setup_plan(
+                &mut std::io::Cursor::new("1\nvpn.example.com\ninvalid\n"),
+                &mut Vec::new()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn setup_freeipa_routes_dns_and_input_eof_cancels() {
+        let mut input = std::io::Cursor::new("5\nvpn.example.com\n10.20.0.0/24\n10.30.0.2\nno\n");
+        let (plan, _, dns) = setup_plan(&mut input, &mut Vec::new()).unwrap();
+        let text = plan.config(render_server_toml(
+            "0.0.0.0:8444",
+            1400,
+            &dns,
+            "",
+            Some(ServerPreset::HomeLan),
+        ));
+        let config: config::ServerFile = toml::from_str(&text).unwrap();
+        assert!(
+            config
+                .push_routes
+                .contains(&"10.30.0.2/32".parse().unwrap())
+        );
+        assert_eq!(
+            config.dns,
+            vec!["10.30.0.2".parse::<std::net::IpAddr>().unwrap()]
+        );
+        assert!(setup_plan(&mut std::io::Cursor::new("2\n"), &mut Vec::new()).is_err());
+    }
 
     #[test]
     fn cert_host_validation_rejects_openssl_delimiters() {
