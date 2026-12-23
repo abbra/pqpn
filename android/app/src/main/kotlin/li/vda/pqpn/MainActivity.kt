@@ -40,6 +40,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.AlertDialog
@@ -74,6 +75,8 @@ import uniffi.pqpn_android.Host
 import uniffi.pqpn_android.State
 import uniffi.pqpn_android.Vpn
 import uniffi.pqpn_android.newIdentity
+import uniffi.pqpn_android.JoinScopeInfo
+import uniffi.pqpn_android.previewInvite
 import kotlin.concurrent.thread
 
 private sealed interface Route {
@@ -89,6 +92,21 @@ class MainActivity : ComponentActivity() {
     private var invite by mutableStateOf("")
     private var joinError by mutableStateOf<String?>(null)
     private var joining by mutableStateOf(false)
+    private val approval = InviteApproval(
+        ::previewInvite,
+        ::fetchScope,
+        ::join,
+        background = { work -> thread(name = "pqpn-scope", block = work) },
+        onError = { e -> runOnUiThread { joinError = e.toString() } },
+    )
+
+    // The VPN may not be up, and a join must not go through it anyway.
+    private val offlineHost = object : Host {
+        override fun protect(fd: Int) = true
+        override fun onState(state: State, detail: String) {}
+    }
+
+    private fun fetchScope(uri: String) = Vpn(offlineHost).joinScope(uri)
 
     /** A connection waiting for the system's one-time VPN consent. */
     private var pendingConsent: String? = null
@@ -116,7 +134,9 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent) // a recreated activity must see this link, not the first launch's
         intent.dataString?.let {
+            approval.decline()
             invite = it
+            joinError = null
             route = Route.Add
         }
     }
@@ -126,24 +146,21 @@ class MainActivity : ComponentActivity() {
     }
 
     /** Enrollment: new identity, redeem the invite, save as a new connection. */
-    private fun join() {
+    private fun join(approvedInvite: String, approvedScope: JoinScopeInfo) {
         joining = true
         joinError = null
         thread(name = "pqpn-join") {
             val result = runCatching {
-                // The VPN may not be up, and a join must not go through it anyway.
-                val host = object : Host {
-                    override fun protect(fd: Int) = true
-                    override fun onState(state: State, detail: String) {}
-                }
-                store.add(Vpn(host).join(invite.trim(), newIdentity().identity))
+                store.add(Vpn(offlineHost).join(approvedInvite, newIdentity().identity, approvedScope))
             }
             runOnUiThread {
                 joining = false
                 result.onSuccess {
-                    invite = ""
                     reload()
-                    route = Route.Home
+                    if (invite.trim() == approvedInvite) {
+                        invite = ""
+                        route = Route.Home
+                    }
                 }
                 // Some Throwables (e.g. UnsatisfiedLinkError) have no message.
                 joinError = result.exceptionOrNull()?.let { android.util.Log.e("pqpn", "join failed", it); it.toString() }
@@ -276,6 +293,7 @@ class MainActivity : ComponentActivity() {
         var renaming by remember { mutableStateOf(false) }
         var forgetting by remember { mutableStateOf(false) }
         var sharding by remember { mutableStateOf(false) }
+        var routing by remember { mutableStateOf(false) }
 
         Card(
             Modifier.fillMaxWidth(),
@@ -296,10 +314,12 @@ class MainActivity : ComponentActivity() {
                             DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; renaming = true })
                             DropdownMenuItem(text = { Text("Split profiles") }, onClick = { menu = false; route = Route.Splits(c.id) })
                             DropdownMenuItem(text = { Text("Parallel connections (${c.shards})") }, onClick = { menu = false; sharding = true })
+                            DropdownMenuItem(text = { Text("IPv4 exit node") }, onClick = { menu = false; routing = true })
                             DropdownMenuItem(text = { Text("Forget") }, enabled = !mine, onClick = { menu = false; forgetting = true })
                         }
                     }
                 }
+                Text("IPv4: ${c.ipv4Exit.label}\nIPv6: gateway routes; may be blocked if unavailable", style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     c.splits.forEach { s ->
                         FilterChip(
@@ -343,6 +363,34 @@ class MainActivity : ComponentActivity() {
                     }) { Text("Save") }
                 },
                 dismissButton = { TextButton(onClick = { renaming = false }) { Text("Cancel") } },
+            )
+        }
+        if (routing) {
+            AlertDialog(
+                onDismissRequest = { routing = false },
+                title = { Text("IPv4 exit node") },
+                text = {
+                    Column {
+                        Text("An exit node sends IPv4 internet traffic through this gateway. More specific routes still apply.")
+                        Text("IPv6 is separate: gateway IPv6 routes apply; Android may block IPv6 when the VPN has no IPv6 configuration.")
+                        Ipv4ExitMode.entries.forEach { mode ->
+                            Row(
+                                Modifier.fillMaxWidth().selectable(selected = c.ipv4Exit == mode, onClick = {
+                                    store.update(c.copy(ipv4Exit = mode))
+                                    reload()
+                                    routing = false
+                                    if (mine) connect(c.id)
+                                }),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                RadioButton(selected = c.ipv4Exit == mode, onClick = null)
+                                Text(mode.label)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = { TextButton(onClick = { routing = false }) { Text("Cancel") } },
             )
         }
         if (sharding) {
@@ -419,12 +467,15 @@ class MainActivity : ComponentActivity() {
                 modifier = Modifier.fillMaxWidth(),
             )
             val scan = rememberLauncherForActivityResult(ScanContract()) { r ->
-                // Shown in the field, like a link: the person sees the gateway and taps Join.
                 r.contents?.let { invite = it }
             }
             val mod = Modifier.fillMaxWidth().height(52.dp)
-            Button(onClick = ::join, enabled = invite.isNotBlank() && !joining, shape = RoundedCornerShape(16.dp), modifier = mod) {
-                Text(if (joining) "Joining..." else "Join")
+            Button(onClick = {
+                joinError = null
+                runCatching { approval.review(invite) }
+                    .onFailure { joinError = it.toString() }
+            }, enabled = invite.isNotBlank() && !joining, shape = RoundedCornerShape(16.dp), modifier = mod) {
+                Text(if (joining) "Joining..." else "Review invitation")
             }
             FilledTonalButton(
                 onClick = { scan.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE).setBeepEnabled(false).setOrientationLocked(false)) },
@@ -434,6 +485,40 @@ class MainActivity : ComponentActivity() {
             ) { Text("Scan QR code") }
             joinError?.let { Text(it, color = cs.error, textAlign = TextAlign.Center) }
             if (conns.isNotEmpty()) TextButton(onClick = { route = Route.Home }) { Text("Cancel") }
+        }
+        approval.pending?.let { pending ->
+            AlertDialog(
+                onDismissRequest = approval::decline,
+                title = { Text(if (pending.scope == null) "Review invitation" else "Confirm routing scope") },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("Gateway endpoint: ${pending.details.endpoint}")
+                        Text("Full gateway peer ID: ${pending.details.gatewayPeerId}")
+                        val scope = pending.scope
+                        if (scope == null) {
+                            Text("This identity comes from the invitation and is unauthenticated. Verify it with your administrator using a trusted channel.")
+                            Text(if (pending.loading) "Asking the gateway to prove its identity..." else "Next, the gateway must prove this identity and state its routes before your invitation is sent.")
+                        } else {
+                            Text("The gateway proved this identity. Routes it pushes to this phone:")
+                            Text(scope.routes.joinToString("\n").ifEmpty { "(none)" })
+                            if (scope.dnsServers.isNotEmpty()) Text("DNS: ${scope.dnsServers.joinToString(", ")}")
+                            if (scope.defaultRoute) Text("This gateway routes ALL of this phone's traffic through itself.", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = approval::approve, enabled = !pending.loading) {
+                        Text(
+                            when {
+                                pending.scope == null -> "Verify gateway"
+                                pending.scope!!.defaultRoute -> "Route all traffic and join"
+                                else -> "Join"
+                            },
+                        )
+                    }
+                },
+                dismissButton = { TextButton(onClick = approval::decline) { Text("Decline") } },
+            )
         }
     }
 

@@ -63,6 +63,7 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     // UniFFI's Kotlin runtime loads the library through JNA.
     implementation("net.java.dev.jna:jna:5.14.0@aar")
     implementation(platform("androidx.compose:compose-bom:2024.10.01"))

@@ -62,11 +62,14 @@ wait_for() {
 
 tap() { xy=$(wait_for "$1" "${2:-30}"); shot "tap-$1"; adb shell input tap $xy; log "tapped $1"; }
 
+# The join flow: review, let the gateway prove its identity and scope, then confirm.
+join() { tap 'Review invitation'; tap 'Verify gateway'; wait_for 'Confirm routing scope' 30 >/dev/null; shot join-scope; tap 'Join'; }
+
 adb uninstall "$PKG" >/dev/null 2>&1 || true  # start without a stored profile
 adb install -r "$APK" >/dev/null
 adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
 adb shell am start -a android.intent.action.VIEW -d "'$INVITE'" "$PKG" >/dev/null
-tap 'Join'
+join
 wait_for 'Not connected' 60 >/dev/null
 shot 3-joined
 log "joined"
@@ -160,7 +163,7 @@ log "reconnected with 4 shards"
 
 # A second connection, to another gateway, while the first is up.
 adb shell am start -a android.intent.action.VIEW -d "'$INVITE2'" "$PKG" >/dev/null
-tap 'Join'
+join
 wait_for 'Connected \(.*\)' 30 >/dev/null; sleep 2  # home screen is back
 adb shell input swipe 540 1800 540 600  # the second card is below the fold
 tap 'Switch here'

@@ -239,7 +239,7 @@ class PqpnVpnService : VpnService() {
             val store = ConnectionStore(this)
             val conn = connId?.let(store::get) ?: error("connection was removed")
             val route = engine.connect(store.profile(conn))
-            val fd = buildInterface(route, conn.split).establish() ?: error("VPN permission was revoked")
+            val fd = buildInterface(route, conn.split, conn.ipv4Exit).establish() ?: error("VPN permission was revoked")
             vpn = engine
             tun = fd
             // Ownership of the fd moves to the engine; it closes it on stop.
@@ -271,12 +271,12 @@ class PqpnVpnService : VpnService() {
         }
     }
 
-    private fun buildInterface(r: RouteInfo, split: SplitProfile): Builder = Builder().apply {
+    private fun buildInterface(r: RouteInfo, split: SplitProfile, ipv4Exit: Ipv4ExitMode): Builder = Builder().apply {
         setSession("PQPN")
         setMtu(r.mtu.toInt())
         r.assignedIpv4?.let { addAddress(it, 32) }
         r.assignedIpv6?.let { addAddress(it, 128) }
-        for (cidr in r.routes) {
+        for (cidr in ipv4ExitRoutes(r.routes, ipv4Exit)) {
             val parts = cidr.split('/')
             val len = parts.getOrNull(1)?.toIntOrNull()
             if (parts.size == 2 && len != null) addRoute(parts[0], len) else android.util.Log.w("pqpn", "ignoring malformed route: $cidr")

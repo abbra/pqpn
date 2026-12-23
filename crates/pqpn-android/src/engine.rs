@@ -27,7 +27,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::{Host, Profile, RouteInfo, State, Stats, VpnError};
+use crate::{Host, JoinScopeInfo, Profile, RouteInfo, State, Stats, VpnError};
 
 /// Suite for new identities and invite-derived profiles.
 const DEFAULT_SUITE: CipherSuite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
@@ -198,7 +198,12 @@ fn protect_hook(host: &Arc<dyn Host>) -> SocketHook {
 
 /// Settings an invite does not carry: the default suite and conservative
 /// battery-friendly liveness timing.
-fn profile_from_invite(invite: &Invite, identity: Vec<u8>, ca_pem: Option<Vec<u8>>) -> Profile {
+fn profile_from_invite(
+    invite: &Invite,
+    identity: Vec<u8>,
+    ca_pem: Option<Vec<u8>>,
+    allow_default_route: bool,
+) -> Profile {
     Profile {
         gateways: vec![crate::Gateway {
             addr: invite.server().to_owned(),
@@ -212,6 +217,7 @@ fn profile_from_invite(invite: &Invite, identity: Vec<u8>, ca_pem: Option<Vec<u8
         shards: 1,
         probe_interval_secs: 30,
         dead_after_secs: 90,
+        allow_default_route: Some(allow_default_route),
     }
 }
 
@@ -244,6 +250,7 @@ pub fn join(
     host: &Arc<dyn Host>,
     invite: &str,
     identity: Vec<u8>,
+    approved: &JoinScopeInfo,
 ) -> std::result::Result<Profile, VpnError> {
     let invite: Invite = invite
         .parse()
@@ -262,13 +269,52 @@ pub fn join(
         .block_on(async {
             tokio::time::timeout(
                 CONNECT_TIMEOUT,
-                pqpn_client::join_and_resolve_ca(&invite, my_id, Some(&hook)),
+                // The gateway must still state exactly the scope the user approved.
+                pqpn_client::join_and_resolve_ca(&invite, my_id, Some(&hook), |scope| {
+                    JoinScopeInfo::from(scope) == *approved
+                }),
             )
             .await
         })
         .map_err(|_| VpnError::Connect("timed out".into()))?
         .map_err(|e| VpnError::Connect(e.to_string()))?;
-    Ok(profile_from_invite(&invite, identity, ca_pem))
+    Ok(profile_from_invite(
+        &invite,
+        identity,
+        ca_pem,
+        approved.default_route,
+    ))
+}
+
+/// The routing scope `invite`'s gateway proves and signs, without sending the token.
+///
+/// # Errors
+///
+/// [`VpnError::InvalidProfile`] for a malformed invite, [`VpnError::Connect`]
+/// if the gateway is unreachable or cannot prove the invited identity.
+pub fn join_scope(
+    host: &Arc<dyn Host>,
+    invite: &str,
+) -> std::result::Result<JoinScopeInfo, VpnError> {
+    let invite: Invite = invite
+        .parse()
+        .map_err(|e: pqpn_client::InviteError| VpnError::InvalidProfile(e.to_string()))?;
+    let rt = Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| VpnError::Connect(e.to_string()))?;
+    let hook = protect_hook(host);
+    let scope = rt
+        .block_on(async {
+            tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                pqpn_client::fetch_scope(&invite, Some(&hook)),
+            )
+            .await
+        })
+        .map_err(|_| VpnError::Connect("timed out".into()))?
+        .map_err(|e| VpnError::Connect(e.to_string()))?;
+    Ok(JoinScopeInfo::from(&scope))
 }
 
 fn session_params(
@@ -294,6 +340,7 @@ fn session_params(
         client_cert_chain: p.client_cert_chain,
         shards: p.shards,
         socket_hook: Some(protect_hook(host)),
+        allow_default_route: p.allow_default_route,
         liveness: Liveness::new(
             Duration::from_secs(p.probe_interval_secs.into()),
             Duration::from_secs(p.dead_after_secs.into()),
@@ -347,7 +394,8 @@ impl Engine<Idle> {
             .map_err(|_| VpnError::Connect("timed out".into()))?
             .map_err(|e| match e {
                 pqpn_client::Error::Identity(e) => VpnError::Identity(e.to_string()),
-                pqpn_client::Error::Transport(e) => VpnError::Connect(e.to_string()),
+                e @ (pqpn_client::Error::Transport(_)
+                | pqpn_client::Error::DefaultRouteNotApproved) => VpnError::Connect(e.to_string()),
             })?
             .into_state();
         Ok(Engine {
@@ -479,6 +527,7 @@ mod tests {
             shards: 1,
             probe_interval_secs: 30,
             dead_after_secs: 90,
+            allow_default_route: None,
         }
     }
 
@@ -496,21 +545,27 @@ mod tests {
             &parsed,
             id.identity.clone(),
             parsed.ca_pem().map(<[u8]>::to_vec),
+            false,
         );
         assert_eq!(p.gateways[0].addr, "gw.test:8444");
         assert_eq!(p.server_peer_id, "ab".repeat(32));
         assert!(session_params(p, &host).is_ok());
         assert!(IdentityKeyPair::from_key_bytes(&id.identity).is_ok());
 
+        let approved = JoinScopeInfo {
+            routes: Vec::new(),
+            dns_servers: Vec::new(),
+            default_route: false,
+        };
         assert!(matches!(
-            join(&host, "https://nope", id.identity.clone()),
+            join(&host, "https://nope", id.identity.clone(), &approved),
             Err(VpnError::InvalidProfile(_))
         ));
         // Reaches the network: a refused connection is an error, not a panic
         // from a runtime-less `timeout`.
         let refused = uri.replace("gw.test:8444", "127.0.0.1:1");
         assert!(matches!(
-            join(&host, &refused, id.identity.clone()),
+            join(&host, &refused, id.identity.clone(), &approved),
             Err(VpnError::Connect(_))
         ));
         let mut p = profile();
@@ -521,7 +576,7 @@ mod tests {
             Err(VpnError::Connect(_))
         ));
         assert!(matches!(
-            join(&host, &uri, b"junk".to_vec()),
+            join(&host, &uri, b"junk".to_vec(), &approved),
             Err(VpnError::Identity(_))
         ));
     }
