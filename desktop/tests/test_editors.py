@@ -19,6 +19,90 @@ from pqpn_gui.backend import ClientProfile  # noqa: E402
 from pqpn_gui.mgmt_client import MgmtBridge, MgmtError, StatsHistory  # noqa: E402
 
 
+class TokenRowTests(unittest.TestCase):
+    def test_rows_show_label_expiry_and_last_use(self) -> None:
+        from pqpn_gui.mgmt_client import token_mint_params, token_rows
+
+        a, b = "aa" * 32, "bb" * 32
+        rows = token_rows(
+            {
+                "digests": [a, b],
+                "tokens": [{"digest": a, "label": "CI", "expires_at": 4600, "last_used": 910}],
+            },
+            now=1000,
+        )
+        self.assertEqual(rows[0]["title"], "CI")
+        self.assertTrue(rows[0]["detail"].startswith("expires in 1h 0m 0s · last used 1m 30s ago"))
+        self.assertTrue(rows[1]["title"].startswith("sha256:"))
+        self.assertTrue(rows[1]["detail"].startswith("no expiry · never used"))
+        self.assertEqual(token_mint_params("  ", 0), {})
+        self.assertEqual(token_mint_params(" CI ", 2), {"label": "CI", "ttl_secs": "120"})
+
+
+class AccessLifetimeTests(unittest.TestCase):
+    def test_peer_tags_show_deadline_and_invites_show_lifetime(self) -> None:
+        a, b = "aa" * 32, "bb" * 32
+        state = {
+            "unverifiable_peers": [a],
+            "peer_routes": {a: ["10.0.0.0/24"]},
+            "peer_expiry": {a: 4600, b: 900},
+        }
+        self.assertEqual(
+            mgmt_client.peer_tags(state, a, now=1000),
+            ["unverifiable", "routes: 10.0.0.0/24", "access ends in 1h 0m 0s"],
+        )
+        self.assertEqual(mgmt_client.peer_tags(state, b, now=1000), ["access expired"])
+        self.assertEqual(mgmt_client.peer_tags({}, a, now=1000), [])
+        inv = {"expires_in_secs": 60, "hash": "cd" * 32, "access_secs": 7200}
+        self.assertIn("access 2h 0m 0s after joining", mgmt_client.invite_detail(inv))
+        self.assertNotIn("access", mgmt_client.invite_detail({"hash": "cd" * 32}))
+
+
+class CliSessionOverviewTests(unittest.TestCase):
+    def test_session_is_found_by_profile_stem_and_summarised(self) -> None:
+        from pqpn_gui import backend
+
+        st = {
+            "pid": 42, "profile": "/home/u/.config/pqpn/work.toml", "mode": "tun",
+            "gateway_routes": ["10.0.0.0/8"], "latency_ms": 12, "dns_servers": ["10.0.0.1"],
+            "started_at_unix": 1000, "rx_bytes": 5, "tx_bytes": 7,
+        }
+        other = {"pid": 1, "profile": "/x/home.toml", "mode": "proxy"}
+        self.assertIs(backend.cli_session_for("work", [other, st]), st)
+        self.assertIsNone(backend.cli_session_for("missing", [other, st]))
+        label, scope, since, traffic = backend.cli_session_summary(st)
+        self.assertEqual(label, "pqpn connect (PID 42)")
+        self.assertIn("device-wide routes", scope)
+        self.assertIn("Routes: 10.0.0.0/8", scope)
+        self.assertIn("Latency: 12 ms", scope)
+        self.assertIn("DNS: 10.0.0.1", scope)
+        self.assertEqual((since, traffic), (1000, (5, 7)))
+        fresh = backend.cli_session_summary({"pid": 2, "mode": "proxy"})
+        self.assertIn("Latency: not yet measured", fresh[1])
+        self.assertIsNone(fresh[3])
+        self.assertIn("pqpn connect", backend.elapsed_text(0, now=120, cli=True))
+
+
+class SharesTextTests(unittest.TestCase):
+    def test_rows_are_summarised_and_empty_or_bad_input_says_nothing(self) -> None:
+        from pqpn_gui import backend
+
+        rows = [{"name": "demo", "address": "10.100.0.2", "port": 8080, "owner": "alice",
+                 "expires_in_secs": 61}]
+        self.assertEqual(
+            backend.shares_text(rows),
+            "Shared with you: demo at 10.100.0.2:8080 from alice (2m left)",
+        )
+        self.assertEqual(backend.shares_text([]), "Shared with you: nothing")
+        two = rows + [dict(rows[0], name="wiki", port=80)]
+        self.assertEqual(
+            backend.shares_text(two).splitlines()[1:],
+            ["  demo at 10.100.0.2:8080 from alice (2m left)",
+             "  wiki at 10.100.0.2:80 from alice (2m left)"],
+        )
+        self.assertEqual(backend.shares_text({"error": 1}), "Shared with you: nothing")
+
+
 class InviteQrTests(unittest.TestCase):
     def test_svg_encodes_invite_with_white_background(self) -> None:
         from xml.etree import ElementTree
@@ -157,11 +241,28 @@ class BackendTests(unittest.TestCase):
         self.assertIn("Invalid CIDRs", notes)
         self.assertIn("Gateway routes and other system routes are not checked", notes)
 
+    def test_routing_preview_uses_live_gateway_routes(self) -> None:
+        ipv4, ipv6, notes = backend.routing_preview(
+            [], ["192.168.1.0/24"], False, ["192.168.0.0/16"],
+            gateway_routes=["0.0.0.0/0", "10.100.0.0/16"],
+        )
+        self.assertIn("all IPv4 traffic is tunnelled", ipv4)
+        self.assertIn("IPv6 routes (live session): none", ipv6)
+        self.assertIn("gateway route 0.0.0.0/0 overlaps LANs: 192.168.0.0/16", notes)
+        self.assertIn("gateway route 0.0.0.0/0 overlaps exclusions: 192.168.1.0/24", notes)
+        self.assertNotIn("Gateway routes and other", notes)
+        # No live session: stays explicit about what is unknown.
+        ipv4, _, notes = backend.routing_preview([], [], False, [])
+        self.assertIn("unknown (connect to see them)", ipv4)
+        self.assertIn("Gateway routes and other", notes)
+        self.assertIsNone(backend.active_gateway_routes("not-a-path"))
+
     def test_gtk_routing_preview_uses_unsaved_form_values(self) -> None:
         from pqpn_gui.gtk_editor import PqpnGtkWindow
 
         window = SimpleNamespace(
             _loading=False,
+            _current=None,
             _routes_row=Mock(get_text=Mock(return_value="10.0.0.0/8, fd00::/8")),
             _exclude_row=Mock(get_text=Mock(return_value="10.1.0.0/16")),
             _exit_node_row=Mock(get_active=Mock(return_value=False)),
@@ -215,6 +316,7 @@ class BackendTests(unittest.TestCase):
 
         window = SimpleNamespace(
             _loading=False,
+            _current=None,
             _routes=Mock(text=Mock(return_value="10.0.0.0/8, fd00::/8")),
             _exclude=Mock(text=Mock(return_value="")),
             _exit_node=Mock(isChecked=Mock(return_value=False)),
@@ -330,6 +432,9 @@ class BackendTests(unittest.TestCase):
             self.assertIn("IPv6 reported routes: dst = fd00::/8", scope)
             self.assertIn("IP6.ROUTE", run.call_args_list[-1].args[0])
             self.assertIn("--escape", run.call_args_list[-1].args[0])
+            run.side_effect = [(True, "dst = 10.0.0.0/24, nh = 0.0.0.0 | dst = 192.0.2.1/32"), (True, "--")]
+            self.assertIn("IPv4 reported routes:\n  dst = 10.0.0.0/24, nh = 0.0.0.0\n  dst = 192.0.2.1/32",
+                          backend.nm_routing_scope("pqpn-work"))
             run.side_effect = [(True, "--"), (False, "no active connection")]
             scope = backend.nm_routing_scope("pqpn-work")
             self.assertEqual(scope.count("Unavailable from NetworkManager"), 2)
@@ -487,11 +592,15 @@ class BackendTests(unittest.TestCase):
         with patch.object(backend.threading, "Thread"), \
              patch.object(backend, "nm_connection_status", return_value="active"), \
              patch.object(backend, "_nm_active_path", side_effect=["/old", "/new"]), \
-             patch.object(backend, "nm_routing_scope", return_value="old routes"):
+             patch.object(backend, "nm_routing_scope", return_value="old routes"), \
+             patch.object(backend, "shared_services", return_value="Shared with you: nothing"), \
+             patch.object(backend, "tunnel_conflicts", return_value=[]):
             poller.request("pqpn-work")
             poller._run()
         callbacks[0]()
-        update.assert_called_once_with("pqpn-work", "active", "Unavailable from NetworkManager", None, None)
+        update.assert_called_once_with(
+            "pqpn-work", "active", "Unavailable from NetworkManager\nShared with you: nothing", None, None
+        )
         poller.close()
 
     def test_nm_switch_never_connects_after_failed_disconnect(self) -> None:
@@ -523,6 +632,38 @@ class BackendTests(unittest.TestCase):
                     self.assertIsNone(backend.nm_tunnel_traffic("c", Path(d)))
         self.assertEqual(backend.traffic_text((2048, 10)), "Received 2.0 KiB, sent 10 B (tunnel interface)")
         self.assertEqual(backend.traffic_text(None), "Unavailable unless connected")
+
+    def test_nm_tunnel_traffic_prefers_the_vpn_tun_device_over_the_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            for name, rx in (("enp0s2", "999999"), ("pqpn0", "84")):
+                stats = Path(d) / name / "statistics"
+                stats.mkdir(parents=True)
+                (stats / "rx_bytes").write_text(rx)
+                (stats / "tx_bytes").write_text("1")
+            replies = [
+                (True, "enp0s2\n"),  # GENERAL.IP-IFACE: the parent device
+                (True, "yes\n"),  # GENERAL.VPN
+                (True, "10.100.0.2/32\n"),  # connection IP4.ADDRESS
+                (True, "enp0s2:ethernet\npqpn0:tun\n"),  # devices
+                (True, "10.100.0.2/32\n"),  # pqpn0 IP4.ADDRESS
+            ]
+            with patch.object(backend, "_run", side_effect=replies):
+                self.assertEqual(backend.nm_tunnel_traffic("c", Path(d)), (84, 1))
+
+    def test_active_gateway_routes_falls_back_to_the_networkmanager_connection(self) -> None:
+        replies = [
+            (True, "[]"),  # pqpn status --json: no CLI session
+            (True, "activated\n"),  # connection state
+            (True, "dst = 10.100.0.0/24, nh = 0.0.0.0, mt = 50\n"),
+            (True, "dst = 2001:db8::/32, nh = ::, mt = 50 | dst = fe80::/64, nh = ::, mt = 256\n"),
+        ]
+        with patch.object(backend, "_run", side_effect=replies):
+            self.assertEqual(
+                backend.active_gateway_routes(Path("/x/work.toml")),
+                ["10.100.0.0/24", "2001:db8::/32"],
+            )
+        with patch.object(backend, "_run", side_effect=[(True, "[]"), (True, "--")]):
+            self.assertIsNone(backend.active_gateway_routes(Path("/x/work.toml")))
 
     def test_nm_dns_text_lists_reported_servers_only(self) -> None:
         with patch.object(backend, "_run", side_effect=[(True, "10.0.0.1 | 10.0.0.2\n"), (True, "--")]):
@@ -898,7 +1039,7 @@ class BackendTests(unittest.TestCase):
                 }
             ],
             "peers": {"mode": "dynamic", "peers": ["22" * 32], "unverifiable_peers": [], "peer_routes": {}},
-            "tokens": {"enabled": True, "count": 1, "digests": ["cc" * 32]},
+            "tokens": {"enabled": True, "count": 1, "digests": ["cc" * 32], "tokens": [{"digest": "cc" * 32, "label": "CI", "expired": False, "last_used": 1}]},
             "invites": {
                 "enabled": True,
                 "count": 1,
@@ -913,6 +1054,9 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(win._admin_pane._role_pill.text(), "Admin")
         self.assertEqual(win._admin_pane._sessions_table.rowCount(), 1)
         self.assertEqual(win._admin_pane._peers_table.rowCount(), 1)
+        self.assertEqual(win._admin_pane._tokens_table.rowCount(), 1)
+        self.assertEqual(win._admin_pane._tokens_table.item(0, 0).text(), "CI")
+        self.assertEqual(win._admin_pane._tokens_table.item(0, 1).text(), "no expiry")
         self.assertEqual(win._admin_pane._tokens_table.rowCount(), 1)
         self.assertEqual(win._admin_pane._invites_table.rowCount(), 1)
         self.assertIn("abab", win._admin_pane._invites_table.item(0, 3).text())

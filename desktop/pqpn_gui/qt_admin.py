@@ -38,6 +38,9 @@ from .mgmt_client import (
     format_rate,
     format_uptime,
     invite_qr_svg,
+    token_mint_params,
+    peer_tags,
+    token_rows,
     short_hex,
 )
 
@@ -267,6 +270,7 @@ class QtAdminPane(QWidget):
 
         cfg_box = QGroupBox("Gateway Configuration")
         cfg_form = QFormLayout(cfg_box)
+        cfg_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self._cfg_labels: dict[str, QLabel] = {}
         for key, title in (
             ("peer_id", "Gateway PeerId:"),
@@ -356,12 +360,27 @@ class QtAdminPane(QWidget):
         top.addWidget(self._mint_token_btn)
         layout.addLayout(top)
 
-        self._tokens_table = QTableWidget(0, 2)
-        self._tokens_table.setHorizontalHeaderLabels(["SHA-256 Digest", "Action"])
+        mint_row = QHBoxLayout()
+        self._token_label_edit = QLineEdit()
+        self._token_label_edit.setPlaceholderText("Label (e.g. CI runner)")
+        self._token_ttl_spin = QSpinBox()
+        self._token_ttl_spin.setRange(0, 525600)
+        self._token_ttl_spin.setSuffix(" min")
+        self._token_ttl_spin.setSpecialValueText("never expires")
+        mint_row.addWidget(self._token_label_edit, 1)
+        mint_row.addWidget(QLabel("Expires after:"))
+        mint_row.addWidget(self._token_ttl_spin)
+        layout.addLayout(mint_row)
+
+        self._tokens_table = QTableWidget(0, 5)
+        self._tokens_table.setHorizontalHeaderLabels(
+            ["Label", "Expiry", "Last Used", "SHA-256 Digest", "Action"]
+        )
         hdr = self._tokens_table.horizontalHeader()
         if hdr is not None:
-            hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-            hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            for col in (0, 1, 2, 4):
+                hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+            hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self._tokens_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         layout.addWidget(self._tokens_table, 1)
         return w
@@ -706,17 +725,11 @@ class QtAdminPane(QWidget):
         self._add_peer_btn.setEnabled(is_admin and mode == "dynamic")
 
         peers = p.get("peers") or []
-        peer_routes = p.get("peer_routes") or {}
-        unverifiable = set(p.get("unverifiable_peers") or [])
 
         self._peers_table.setColumnHidden(2, not (is_admin and mode == "dynamic"))
         self._peers_table.setRowCount(len(peers))
         for row_idx, peer_id in enumerate(peers):
-            tags: list[str] = []
-            if peer_id in unverifiable:
-                tags.append("unverifiable")
-            if peer_id in peer_routes:
-                tags.append("routes: " + ", ".join(peer_routes[peer_id]))
+            tags = peer_tags(p, peer_id)
             self._peers_table.setItem(row_idx, 0, QTableWidgetItem(peer_id))
             self._peers_table.setItem(
                 row_idx, 1, QTableWidgetItem(" · ".join(tags) if tags else "Authorized")
@@ -736,15 +749,19 @@ class QtAdminPane(QWidget):
         )
         self._mint_token_btn.setEnabled(is_admin and enabled)
 
-        digests = t.get("digests") or []
-        self._tokens_table.setColumnHidden(1, not is_admin)
-        self._tokens_table.setRowCount(len(digests))
-        for row_idx, digest in enumerate(digests):
-            self._tokens_table.setItem(row_idx, 0, QTableWidgetItem(f"sha256:{digest}"))
+        rows = token_rows(t)
+        self._tokens_table.setColumnHidden(4, not is_admin)
+        self._tokens_table.setRowCount(len(rows))
+        for row_idx, tok in enumerate(rows):
+            digest = tok["digest"]
+            expiry, last_used, _ = tok["detail"].split(" · ", 2)
+            label = tok["title"] if not tok["title"].startswith("sha256:") else "-"
+            for col, text in enumerate((label, expiry, last_used, f"sha256:{digest}")):
+                self._tokens_table.setItem(row_idx, col, QTableWidgetItem(text))
             if is_admin:
                 rev_btn = QPushButton("Revoke")
                 rev_btn.clicked.connect(lambda _c=False, d=digest: self._on_revoke_token(d))
-                self._tokens_table.setCellWidget(row_idx, 1, rev_btn)
+                self._tokens_table.setCellWidget(row_idx, 4, rev_btn)
 
     def _run_admin_rpc(
         self,
@@ -814,7 +831,8 @@ class QtAdminPane(QWidget):
         )
 
     def _on_mint_token(self) -> None:
-        self._run_admin_rpc("browser_tokens.create", {}, self._show_minted_token)
+        params = token_mint_params(self._token_label_edit.text(), self._token_ttl_spin.value())
+        self._run_admin_rpc("browser_tokens.create", params, self._show_minted_token)
 
     def _show_minted_token(self, res: dict[str, Any]) -> None:
         token = str(res.get("token", ""))
@@ -862,6 +880,14 @@ class QtAdminPane(QWidget):
             exp_in = format_uptime(int(inv.get("expires_in_secs", 0) or 0))
             self._invites_table.setItem(row_idx, 0, QTableWidgetItem(label))
             self._invites_table.setItem(row_idx, 1, QTableWidgetItem(exp_in))
+            if inv.get("access_secs"):
+                self._invites_table.setItem(
+                    row_idx,
+                    0,
+                    QTableWidgetItem(
+                        f"{label} (access {format_uptime(int(inv['access_secs']))} after joining)"
+                    ),
+                )
             self._invites_table.setItem(row_idx, 2, QTableWidgetItem(f"sha256:{inv_hash}"))
             by = inv.get("created_by")
             self._invites_table.setItem(

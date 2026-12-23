@@ -21,6 +21,10 @@ from .mgmt_client import (  # noqa: E402
     format_rate,
     format_uptime,
     invite_qr_svg,
+    token_mint_params,
+    invite_detail,
+    peer_tags,
+    token_rows,
     short_hex,
 )
 
@@ -393,6 +397,16 @@ class GtkAdminPane(Gtk.Box):
         top.append(self._mint_token_btn)
         box.append(top)
 
+        mint_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._token_label_entry = Gtk.Entry(placeholder_text="Label (e.g. CI runner)")
+        self._token_label_entry.set_hexpand(True)
+        self._token_ttl_spin = Gtk.SpinButton.new_with_range(0, 525600, 60)
+        self._token_ttl_spin.set_tooltip_text("Token lifetime in minutes; 0 never expires")
+        mint_row.append(self._token_label_entry)
+        mint_row.append(Gtk.Label(label="Expires after (min, 0 = never):"))
+        mint_row.append(self._token_ttl_spin)
+        box.append(mint_row)
+
         self._tokens_list = Gtk.ListBox()
         self._tokens_list.set_selection_mode(Gtk.SelectionMode.NONE)
         self._tokens_list.add_css_class("boxed-list")
@@ -755,19 +769,13 @@ class GtkAdminPane(Gtk.Box):
         self._add_peer_btn.set_sensitive(is_admin and mode == "dynamic")
 
         peers = p.get("peers") or []
-        peer_routes = p.get("peer_routes") or {}
-        unverifiable = set(p.get("unverifiable_peers") or [])
 
-        if not peers and not peer_routes:
+        if not peers and not p.get("peer_routes"):
             self._peers_list.append(Adw.ActionRow(title="No peers in allowlist"))
             return
 
         for peer_id in peers:
-            tags: list[str] = []
-            if peer_id in unverifiable:
-                tags.append("unverifiable")
-            if peer_id in peer_routes:
-                tags.append("routes: " + ", ".join(peer_routes[peer_id]))
+            tags = peer_tags(p, peer_id)
             row = Adw.ActionRow(
                 title=peer_id,
                 subtitle=" · ".join(tags) if tags else "Authorized",
@@ -789,13 +797,14 @@ class GtkAdminPane(Gtk.Box):
             f"Browser proxy: {'enabled' if enabled else 'disabled'} ({count} token(s))"
         )
         self._mint_token_btn.set_sensitive(self._role == "admin" and enabled)
-        digests = t.get("digests") or []
-        if not digests:
+        rows = token_rows(t)
+        if not rows:
             self._tokens_list.append(Adw.ActionRow(title="No browser-proxy tokens registered"))
             return
-        for digest in digests:
-            row = Adw.ActionRow(title=f"sha256:{digest}")
-            row.set_title_selectable(True)
+        for tok in rows:
+            digest = tok["digest"]
+            row = Adw.ActionRow(title=tok["title"], subtitle=tok["detail"])
+            row.set_subtitle_selectable(True)
             if self._role == "admin":
                 rev_btn = Gtk.Button(label="Revoke", valign=Gtk.Align.CENTER)
                 rev_btn.add_css_class("destructive-action")
@@ -873,7 +882,10 @@ class GtkAdminPane(Gtk.Box):
         )
 
     def _on_mint_token(self, _btn: Gtk.Button) -> None:
-        self._run_admin_rpc("browser_tokens.create", {}, self._show_minted_token)
+        params = token_mint_params(
+            self._token_label_entry.get_text(), int(self._token_ttl_spin.get_value())
+        )
+        self._run_admin_rpc("browser_tokens.create", params, self._show_minted_token)
 
     def _show_minted_token(self, res: dict[str, Any]) -> None:
         token = str(res.get("token", ""))
@@ -926,13 +938,7 @@ class GtkAdminPane(Gtk.Box):
         for inv in items:
             inv_hash = str(inv.get("hash", ""))
             label = str(inv.get("label", "-"))
-            exp_in = format_uptime(int(inv.get("expires_in_secs", 0) or 0))
-            by = inv.get("created_by")
-            made = f"by {short_hex(str(by), 12, 4)}" if by else "on the gateway"
-            row = Adw.ActionRow(
-                title=label,
-                subtitle=f"Expires in {exp_in} · created {made} · sha256:{short_hex(inv_hash, 14, 8)}",
-            )
+            row = Adw.ActionRow(title=label, subtitle=invite_detail(inv))
             row.set_subtitle_selectable(True)
             if self._role == "admin":
                 rev_btn = Gtk.Button(label="Revoke", valign=Gtk.Align.CENTER)
