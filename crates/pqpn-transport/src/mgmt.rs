@@ -8,6 +8,8 @@
 //! - `observer_peers` / `allow_any_observer`: read-only observability
 //!   (`gateway.info`, `gateway.stats`, `sessions.list`, `peers.list`,
 //!   `router.status`, `browser_tokens.list`, `invites.list`).
+//! - `member_peers`: may only mint short-lived one-time device invites
+//!   (`invites.create`, TTL capped at 24 hours) to connect another device.
 //! - `admin_peers` / `allow_any_admin`: full read/write administration
 //!   (automatically includes all observability methods, plus `sessions.kick`,
 //!   `peers.add`, `peers.remove`, `browser_tokens.create`,
@@ -36,6 +38,9 @@ pub const MGMT_TARGET: &str = "@pqpn-mgmt";
 
 const MAX_REQUEST_LINE: usize = 16 * 1024;
 
+/// Longest invite lifetime a [`MgmtRole::Member`] may request.
+pub const MEMBER_MAX_INVITE_TTL_SECS: u64 = 24 * 3600;
+
 /// Role granted to a peer opening [`MGMT_TARGET`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MgmtRole {
@@ -43,6 +48,9 @@ pub enum MgmtRole {
     /// `sessions.list`, `peers.list`, `router.status`,
     /// `browser_tokens.list`, `invites.list`).
     Observer,
+    /// May only mint short-lived one-time device invites (`invites.create`,
+    /// TTL capped at [`MEMBER_MAX_INVITE_TTL_SECS`]).
+    Member,
     /// Full observability plus live mutations (`sessions.kick`, `peers.add`,
     /// `peers.remove`, `browser_tokens.create`, `browser_tokens.revoke`,
     /// `invites.create`, `invites.revoke`).
@@ -55,6 +63,7 @@ impl MgmtRole {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Observer => "observer",
+            Self::Member => "member",
             Self::Admin => "admin",
         }
     }
@@ -68,6 +77,9 @@ pub struct MgmtConfig {
     pub admin_peers: HashSet<PeerId>,
     /// Peers granted read-only observability.
     pub observer_peers: HashSet<PeerId>,
+    /// Peers that may only mint short-lived one-time invites for their own
+    /// other devices (`invites.create`).
+    pub member_peers: HashSet<PeerId>,
     /// Allow any authenticated peer to act as admin (lab/demo only).
     pub allow_any_admin: bool,
     /// Allow any authenticated peer to act as read-only observer (lab/demo only).
@@ -82,6 +94,8 @@ impl MgmtConfig {
             Some(MgmtRole::Admin)
         } else if self.allow_any_observer || self.observer_peers.contains(&peer_id) {
             Some(MgmtRole::Observer)
+        } else if self.member_peers.contains(&peer_id) {
+            Some(MgmtRole::Member)
         } else {
             None
         }
@@ -248,6 +262,10 @@ async fn dispatch_method(
     role: MgmtRole,
     ctx: &MgmtContext,
 ) -> Result<String, String> {
+    if role == MgmtRole::Member && !matches!(req.method.as_str(), "gateway.info" | "invites.create")
+    {
+        return Err("forbidden: member role may only create invites".to_owned());
+    }
     match req.method.as_str() {
         "gateway.info" => Ok(handle_gateway_info(role, ctx).await),
         "gateway.stats" => Ok(handle_gateway_stats(ctx).await),
@@ -277,8 +295,8 @@ async fn dispatch_method(
             handle_browser_tokens_revoke(&req.params, ctx)
         }
         "invites.create" => {
-            require_admin(role)?;
-            handle_invites_create(&req.params, ctx).await
+            require_inviter(role)?;
+            handle_invites_create(&req.params, role, ctx).await
         }
         "invites.revoke" => {
             require_admin(role)?;
@@ -291,6 +309,13 @@ async fn dispatch_method(
 fn require_admin(role: MgmtRole) -> Result<(), String> {
     match role {
         MgmtRole::Admin => Ok(()),
+        MgmtRole::Observer | MgmtRole::Member => Err("forbidden: admin role required".to_owned()),
+    }
+}
+
+fn require_inviter(role: MgmtRole) -> Result<(), String> {
+    match role {
+        MgmtRole::Admin | MgmtRole::Member => Ok(()),
         MgmtRole::Observer => Err("forbidden: admin role required".to_owned()),
     }
 }
@@ -737,10 +762,15 @@ async fn handle_invites_list(ctx: &MgmtContext) -> Result<String, String> {
 
 async fn handle_invites_create(
     params: &HashMap<String, String>,
+    role: MgmtRole,
     ctx: &MgmtContext,
 ) -> Result<String, String> {
     const DEFAULT_TTL_SECS: u64 = 3600;
-    const MAX_TTL_SECS: u64 = 30 * 86_400;
+    let max_ttl_secs: u64 = if role == MgmtRole::Member {
+        MEMBER_MAX_INVITE_TTL_SECS
+    } else {
+        30 * 86_400
+    };
 
     let Some(join) = ctx.join.as_ref().map(Arc::clone) else {
         return Err(
@@ -758,8 +788,8 @@ async fn handle_invites_create(
             let v: u64 = raw
                 .parse()
                 .map_err(|_| format!("invalid ttl_secs `{raw}`"))?;
-            if v == 0 || v > MAX_TTL_SECS {
-                return Err(format!("ttl_secs must be between 1 and {MAX_TTL_SECS}"));
+            if v == 0 || v > max_ttl_secs {
+                return Err(format!("ttl_secs must be between 1 and {max_ttl_secs}"));
             }
             v
         }
@@ -1094,12 +1124,15 @@ mod tests {
         let admin = PeerId::from_bytes([0xaa; 32]);
         let observer = PeerId::from_bytes([0xbb; 32]);
         let other = PeerId::from_bytes([0xcc; 32]);
+        let member = PeerId::from_bytes([0xdd; 32]);
         let cfg = MgmtConfig {
             admin_peers: [admin].into(),
             observer_peers: [observer].into(),
+            member_peers: [member, admin].into(),
             allow_any_admin: false,
             allow_any_observer: false,
         };
+        assert_eq!(cfg.role_for(member), Some(MgmtRole::Member));
         assert_eq!(cfg.role_for(admin), Some(MgmtRole::Admin));
         assert_eq!(cfg.role_for(observer), Some(MgmtRole::Observer));
         assert_eq!(cfg.role_for(other), None);
@@ -1306,7 +1339,32 @@ mod tests {
             &ctx,
         )
         .await;
-        assert!(obs_create.is_err());
+        assert_eq!(obs_create.unwrap_err(), "forbidden: admin role required");
+        let obs_revoke = dispatch_method(
+            &RpcRequest {
+                id: 8,
+                method: "invites.revoke".to_owned(),
+                params: HashMap::from([("hash".to_owned(), "ab".repeat(32))]),
+            },
+            MgmtRole::Observer,
+            &ctx,
+        )
+        .await;
+        assert_eq!(obs_revoke.unwrap_err(), "forbidden: admin role required");
+
+        for ttl in ["0", "2592001", "invalid"] {
+            let result = dispatch_method(
+                &RpcRequest {
+                    id: 9,
+                    method: "invites.create".to_owned(),
+                    params: HashMap::from([("ttl_secs".to_owned(), ttl.to_owned())]),
+                },
+                MgmtRole::Admin,
+                &ctx,
+            )
+            .await;
+            assert!(result.is_err(), "accepted invalid TTL {ttl}");
+        }
 
         let created = dispatch_method(
             &RpcRequest {
@@ -1351,6 +1409,43 @@ mod tests {
         .await
         .expect("revoke");
         assert!(revoked.contains(r#""revoked":true"#), "{revoked}");
+
+        // Members mint short-lived invites and nothing else.
+        let member = async |method: &str, params: HashMap<String, String>| {
+            dispatch_method(
+                &RpcRequest {
+                    id: 10,
+                    method: method.to_owned(),
+                    params,
+                },
+                MgmtRole::Member,
+                &ctx,
+            )
+            .await
+        };
+        let ttl = |secs: u64| HashMap::from([("ttl_secs".to_owned(), secs.to_string())]);
+        assert!(
+            member("invites.create", ttl(MEMBER_MAX_INVITE_TTL_SECS))
+                .await
+                .is_ok()
+        );
+        assert!(
+            member("invites.create", ttl(MEMBER_MAX_INVITE_TTL_SECS + 1))
+                .await
+                .is_err()
+        );
+        for method in [
+            "invites.list",
+            "invites.revoke",
+            "peers.list",
+            "peers.add",
+            "sessions.kick",
+        ] {
+            assert!(
+                member(method, HashMap::new()).await.is_err(),
+                "member reached {method}"
+            );
+        }
 
         let disabled_ctx = MgmtContext { join: None, ..ctx };
         let dis_list = dispatch_method(

@@ -214,6 +214,9 @@ struct MgmtServerArgs {
     /// Peer ID granted read-only `@pqpn-mgmt` observability (repeatable).
     #[arg(long = "observer-peer")]
     observer_peers: Vec<String>,
+    /// Peer ID that may only mint short-lived one-time device invites (repeatable).
+    #[arg(long = "member-peer")]
+    member_peers: Vec<String>,
     /// Allow any authenticated peer to use `@pqpn-mgmt` as admin (lab/demo only).
     #[arg(long)]
     allow_any_admin: bool,
@@ -1033,6 +1036,17 @@ fn resolve_mgmt_config(
             .map_err(|e| format!("invalid observer_peer '{raw}': {e}"))?;
         observer_peers.insert(peer);
     }
+    let mut member_peers = HashSet::new();
+    for raw in config::merge_lists(&file.member_peers, &args.mgmt.member_peers) {
+        let peer: PeerId = raw
+            .trim()
+            .parse()
+            .map_err(|e| format!("invalid member_peer '{raw}': {e}"))?;
+        member_peers.insert(peer);
+    }
+    if !member_peers.is_empty() {
+        report.line("member_peers", member_peers.len(), "config");
+    }
     if !admin_peers.is_empty() {
         report.line(
             "admin_peers",
@@ -1068,6 +1082,7 @@ fn resolve_mgmt_config(
     Ok(pqpn_transport::MgmtConfig {
         admin_peers,
         observer_peers,
+        member_peers,
         allow_any_admin: args.mgmt.allow_any_admin,
         allow_any_observer: args.mgmt.allow_any_observer,
     })

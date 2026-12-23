@@ -201,6 +201,9 @@ pub struct ServerFile {
     pub admin_peers: Vec<String>,
     /// Peer IDs granted read-only `@pqpn-mgmt` observability.
     pub observer_peers: Vec<String>,
+    /// Peer IDs that may only mint short-lived one-time invites for their own
+    /// other devices (`pqpn mgmt invites create`).
+    pub member_peers: Vec<String>,
 }
 
 /// Contents of a client profile (`client.toml`, `<name>.toml`).

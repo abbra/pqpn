@@ -31,7 +31,7 @@ pub use join::{
     SCOPE_PATH, has_default_route,
 };
 pub use kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelayConfig};
-pub use mgmt::{MGMT_TARGET, MgmtConfig, MgmtRole};
+pub use mgmt::{MEMBER_MAX_INVITE_TTL_SECS, MGMT_TARGET, MgmtConfig, MgmtRole};
 pub use options::{Liveness, SocketHook};
 pub use router::{IpPool, L3Router, PeerPolicy, PeerRouteHandle, RegisterError, RouteOutcome};
 pub use tls::TlsCertPolicy;
@@ -1745,6 +1745,7 @@ mod tests {
                     mgmt: MgmtConfig {
                         admin_peers: [admin_peer].into(),
                         observer_peers: [observer_peer].into(),
+                        member_peers: HashSet::new(),
                         allow_any_admin: false,
                         allow_any_observer: false,
                     },
