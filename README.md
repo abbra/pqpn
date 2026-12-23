@@ -79,8 +79,8 @@ RustCrypto or BoringSSL/`ring` dependencies.
   `@pqpn-mgmt` for live session, peer, router, and browser-token management
   (see [Gateway API and management](docs/src/reference/gateway-api.md)).
 - **Formal verification** (`contrib/tamarin/`): Tamarin symbolic models
-  verifying all 28 lemmas across `handshake.spthy`, `rekey.spthy`, and
-  `replay.spthy` (`contrib/tamarin/prove.sh`).
+  verifying all 54 lemmas across `handshake.spthy`, `rekey.spthy`,
+  `replay.spthy`, `join.spthy`, and `join_lifecycle.spthy` (`contrib/tamarin/prove.sh`).
 - **Cross-platform core**: Pure I/O-free protocol core (`pqpn-proto`) and
   `PacketDevice` abstraction used by the Linux TUN dataplane and the Android
   `VpnService` app. iOS `NEPacketTunnelProvider`, Windows Wintun, and macOS

@@ -41,8 +41,8 @@ system crypto policy and FIPS provider.
   app, usable as gateway, client, or both.
 - **Resilient gateways** — shared virtual-IP pool, dead-peer timeout, client
   `fallback_servers`, PROXY protocol, and operation behind a fronting TLS proxy.
-- **Formally modelled** — Tamarin models of the handshake, rekey, and replay
-  protection (`contrib/tamarin/`).
+- **Formally modelled** — Tamarin models of the handshake, rekey, replay
+  protection, and invite join with operator approval (`contrib/tamarin/`).
 - **Not yet built** — native iOS, Windows, and macOS tunnels; the proxy mode and
   the browser extension work there meanwhile.
 - **Hardened Fedora/RHEL packaging** — dedicated `pqpn` system user, strict

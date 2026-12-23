@@ -282,12 +282,12 @@ must be configured on the gateway. See `crates/pqpn-transport/src/join.rs`,
 | Frame and routing tests | Batch parsing, wire handling and routing behavior | `crates/pqpn-proto/src/frame.rs`, `routing.rs` |
 | Transport integration tests | In-memory HTTP/2, route configuration, proxying, routing, admission and lifecycle cases | `crates/pqpn-transport/src/lib.rs` |
 | FreeIPA integration scenarios | Documented live deployment scenarios | [Testing and FreeIPA CI](../development/ci.md); not evidence of a particular run |
-| Formal verification | Symbolic handshake, rekey, and replay models (28 lemmas total) | `contrib/tamarin/README.md`; all 5 handshake, 16 rekey, and 7 replay lemmas verified with Tamarin 1.12.0; cross-theory composition and implementation correspondence remain outside the models |
+| Formal verification | Symbolic handshake, rekey, replay, and join models (54 lemmas total) | `contrib/tamarin/README.md`; all 5 handshake, 16 rekey, 7 replay, 18 join, and 8 join-lifecycle lemmas verified with Tamarin 1.12.0; cross-theory composition and implementation correspondence remain outside the models |
 
 Tests exercise particular implementations and inputs; they do not prove the
 security properties of the protocol or equivalence to a future implementation.
 The symbolic models make ideal-primitive and provisioning assumptions and do
-not prove that the implementation matches the models. The rekey and replay
+not prove that the implementation matches the models. The rekey, replay, and join
 theories are not composed with the handshake proof.
 The typestate API enforces some local state transitions, not remote behavior or
 a whole-system proof. Neither the gateway, OS routing, browser, DNS behavior,
