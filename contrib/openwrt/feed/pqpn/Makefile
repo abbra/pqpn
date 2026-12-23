@@ -47,6 +47,7 @@ define Package/pqpn/install
 	$(INSTALL_BIN) ./files/pqpn.init $(1)/etc/init.d/pqpn
 	$(INSTALL_DIR) $(1)/usr/libexec
 	$(INSTALL_BIN) ./files/pqpn-render $(1)/usr/libexec/pqpn-render
+	$(INSTALL_BIN) ./files/pqpn-lanroute $(1)/usr/libexec/pqpn-lanroute
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/99-pqpn-firewall $(1)/etc/uci-defaults/99-pqpn-firewall
 endef

@@ -42,6 +42,14 @@
 			"path": "pqpn/client"
 		}
 	},
+	"admin/services/pqpn/lan": {
+		"title": "LAN Devices",
+		"order": 45,
+		"action": {
+			"type": "view",
+			"path": "pqpn/lan"
+		}
+	},
 	"admin/services/pqpn/logs": {
 		"title": "Logs",
 		"order": 50,
