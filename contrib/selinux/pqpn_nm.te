@@ -20,10 +20,12 @@ role system_r types pqpn_nm_t;
 corecmd_exec_shell(pqpn_nm_t)
 corecmd_exec_bin(pqpn_nm_t)
 
-# Host TUN interface creation and networking.  dac_read_search lets the
-# root-run service read the activating user's profile and identity files
-# under a private ~/.config (mode 0700/0600) without write access.
-allow pqpn_nm_t self:capability { net_admin dac_read_search };
+# Host TUN interface creation and networking.  The root-run service must read
+# the activating user's profile and identity files under a private ~/.config
+# (mode 0700/0600).  NetworkManager.service bounds its children to
+# CAP_DAC_OVERRIDE (no CAP_DAC_READ_SEARCH), so dac_override is the capability
+# that works there; the rules below grant no write access to home content.
+allow pqpn_nm_t self:capability { net_admin dac_override dac_read_search };
 # kuipa runs as the identity's owner, so that user's device key and
 # user-scoped TPM credential are reachable: the service drops to that uid.
 allow pqpn_nm_t self:capability { setuid setgid };
