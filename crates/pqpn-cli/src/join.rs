@@ -59,6 +59,8 @@ struct Pending {
     hash: String,
     expiry: u64,
     label: String,
+    /// Hex peer ID of the management caller who minted it; `-` when unknown.
+    minter: String,
 }
 
 fn hash_token(token: &str) -> io::Result<String> {
@@ -81,6 +83,7 @@ fn read_tokens(dir: &Path) -> io::Result<Vec<Pending>> {
                 hash: f.next()?.to_owned(),
                 expiry: f.next()?.parse().ok()?,
                 label: f.next().unwrap_or("-").to_owned(),
+                minter: f.next().unwrap_or("-").to_owned(),
             })
         })
         .collect())
@@ -99,7 +102,7 @@ fn write_tokens(dir: &Path, tokens: &[Pending]) -> io::Result<()> {
             .open(&tmp)?
     };
     for t in tokens {
-        writeln!(f, "{} {} {}", t.hash, t.expiry, t.label)?;
+        writeln!(f, "{} {} {} {}", t.hash, t.expiry, t.label, t.minter)?;
     }
     f.sync_all()?;
     fs::rename(tmp, tokens_file(dir))
@@ -134,6 +137,7 @@ pub fn issue(dir: &Path, ttl_secs: u64, label: &str) -> Result<String, CliError>
         hash: hash_token(&token)?,
         expiry: now.saturating_add(ttl_secs),
         label: clean_label(label),
+        minter: "-".into(),
     });
     write_tokens(dir, &tokens)?;
     Ok(token)
@@ -240,11 +244,17 @@ impl JoinAuthority for JoinStore {
                 hash: t.hash,
                 expiry_unix: t.expiry,
                 label: t.label,
+                minter: Some(t.minter).filter(|m| m != "-"),
             })
             .collect())
     }
 
-    fn create_invite(&self, ttl_secs: u64, label: &str) -> Result<CreatedInvite, JoinRefusal> {
+    fn create_invite(
+        &self,
+        ttl_secs: u64,
+        label: &str,
+        minter: &str,
+    ) -> Result<CreatedInvite, JoinRefusal> {
         let unavailable = |e: io::Error| {
             tracing::error!(error = %e, dir = %self.dir.display(), "invite create failed");
             JoinRefusal::Unavailable
@@ -263,6 +273,7 @@ impl JoinAuthority for JoinStore {
             hash: hash.clone(),
             expiry: expiry_unix,
             label: clean.clone(),
+            minter: clean_label(minter),
         });
         write_tokens(&self.dir, &tokens).map_err(unavailable)?;
         Ok(CreatedInvite {
@@ -478,7 +489,9 @@ mod tests {
     fn create_list_and_revoke_invites_round_trips() {
         let d = dir("mgmt");
         let store = JoinStore::open(&d, None).unwrap();
-        let created = store.create_invite(600, "work laptop").unwrap();
+        let created = store
+            .create_invite(600, "work laptop", &"ab".repeat(32))
+            .unwrap();
         assert_eq!(created.label, "work_laptop");
         assert_eq!(created.hash.len(), 64);
 
@@ -486,10 +499,15 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].hash, created.hash);
         assert_eq!(listed[0].label, "work_laptop");
+        assert_eq!(listed[0].minter.as_deref(), Some("ab".repeat(32).as_str()));
+        // A locally issued invite has no minter.
+        issue(&d, 600, "local").unwrap();
+        let local = store.list_invites().unwrap();
+        assert_eq!(local.iter().filter(|i| i.minter.is_none()).count(), 1);
 
         assert!(store.revoke_invite(&created.hash).unwrap());
         assert!(!store.revoke_invite(&created.hash).unwrap());
-        assert!(store.list_invites().unwrap().is_empty());
+        assert_eq!(store.list_invites().unwrap().len(), 1);
         let _ = fs::remove_dir_all(&d);
     }
 }

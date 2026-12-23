@@ -103,6 +103,8 @@ impl MgmtConfig {
 }
 
 pub(crate) struct MgmtContext {
+    /// The authenticated peer making the calls.
+    pub(crate) caller: PeerId,
     pub(crate) gateway_peer_id: PeerId,
     pub(crate) started_at: Instant,
     pub(crate) mtu: u16,
@@ -754,6 +756,7 @@ async fn handle_invites_list(ctx: &MgmtContext) -> Result<String, String> {
             false,
         );
         push_kv_str(&mut out, "label", &inv.label, false);
+        push_kv_opt_str(&mut out, "created_by", inv.minter.as_deref(), false);
         out.push('}');
     }
     out.push_str("]}");
@@ -795,10 +798,12 @@ async fn handle_invites_create(
         }
         None => DEFAULT_TTL_SECS,
     };
-    let created = tokio::task::spawn_blocking(move || join.create_invite(ttl_secs, &label))
-        .await
-        .map_err(|_| "invite creation task failed".to_owned())?
-        .map_err(|_| "invite store unavailable".to_owned())?;
+    let minter = ctx.caller.to_string();
+    let created =
+        tokio::task::spawn_blocking(move || join.create_invite(ttl_secs, &label, &minter))
+            .await
+            .map_err(|_| "invite creation task failed".to_owned())?
+            .map_err(|_| "invite store unavailable".to_owned())?;
     let mut out = String::from("{");
     push_kv_str(&mut out, "token", &created.token, true);
     push_kv_str(&mut out, "hash", &created.hash, false);
@@ -1204,6 +1209,7 @@ mod tests {
             .await;
 
         let ctx = MgmtContext {
+            caller: PeerId::from_bytes([0xcc; 32]),
             gateway_peer_id: PeerId::from_bytes([0xaa; 32]),
             started_at: Instant::now(),
             mtu: 1400,
@@ -1279,6 +1285,7 @@ mod tests {
                 &self,
                 ttl_secs: u64,
                 label: &str,
+                minter: &str,
             ) -> Result<CreatedInvite, JoinRefusal> {
                 let hash = "ab".repeat(32);
                 let expiry_unix = unix_now_secs().saturating_add(ttl_secs);
@@ -1286,6 +1293,7 @@ mod tests {
                     hash: hash.clone(),
                     expiry_unix,
                     label: label.to_owned(),
+                    minter: Some(minter.to_owned()),
                 });
                 Ok(CreatedInvite {
                     token: "deadbeef".repeat(4),
@@ -1308,6 +1316,7 @@ mod tests {
             prefix_len: 24,
         };
         let ctx = MgmtContext {
+            caller: PeerId::from_bytes([0xcc; 32]),
             gateway_peer_id: PeerId::from_bytes([0xaa; 32]),
             started_at: Instant::now(),
             mtu: 1400,
@@ -1381,6 +1390,8 @@ mod tests {
         .await
         .expect("create");
         assert!(created.contains(r#""label":"laptop""#), "{created}");
+        let secret = "deadbeef".repeat(4);
+        assert!(created.contains(&secret), "{created}");
 
         let listed = dispatch_method(
             &RpcRequest {
@@ -1396,6 +1407,10 @@ mod tests {
         assert!(listed.contains(r#""enabled":true"#), "{listed}");
         assert!(listed.contains(r#""count":1"#), "{listed}");
         assert!(listed.contains(r#""label":"laptop""#), "{listed}");
+        assert!(
+            !listed.contains(&secret),
+            "observer received the invite token"
+        );
 
         let revoked = dispatch_method(
             &RpcRequest {

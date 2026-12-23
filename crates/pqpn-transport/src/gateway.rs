@@ -1692,6 +1692,7 @@ impl Gateway {
                 tcp_streams: Arc::clone(&ctx.tcp_streams),
                 tcp_budget: Arc::clone(&ctx.tcp_budget),
                 ctx: MgmtContext {
+                    caller: ctx.peer_id,
                     gateway_peer_id: self.identity.peer_id(),
                     started_at: self.started_at,
                     mtu: self.mtu,

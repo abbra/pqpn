@@ -262,6 +262,9 @@ pub struct PendingInvite {
     pub expiry_unix: u64,
     /// Human-readable device label.
     pub label: String,
+    /// Lowercase hex peer ID of the management caller who minted the invite;
+    /// `None` for invites minted locally (`pqpn invite`) or before this was recorded.
+    pub minter: Option<String>,
 }
 
 /// A newly minted one-time invite returned by [`JoinAuthority::create_invite`].
@@ -309,13 +312,19 @@ pub trait JoinAuthority: Send + Sync + fmt::Debug {
         Err(JoinRefusal::Unavailable)
     }
 
-    /// Mint a new one-time invite valid for `ttl_secs` with `label`.
+    /// Mint a new one-time invite valid for `ttl_secs` with `label`, recording `minter`
+    /// (the lowercase hex peer ID of the caller).
     ///
     /// # Errors
     ///
     /// [`JoinRefusal::Unavailable`] if creation is unsupported or the store
     /// cannot be updated.
-    fn create_invite(&self, _ttl_secs: u64, _label: &str) -> Result<CreatedInvite, JoinRefusal> {
+    fn create_invite(
+        &self,
+        _ttl_secs: u64,
+        _label: &str,
+        _minter: &str,
+    ) -> Result<CreatedInvite, JoinRefusal> {
         Err(JoinRefusal::Unavailable)
     }
 
