@@ -239,7 +239,7 @@ virtual `TcpOpen` stream to `@pqpn-mgmt` (port `0`) inside `/pqpn/v1/ws`:
 - **Identity & role display:** Shows the profile's ML-DSA-65 `PeerId` as a
   click-to-copy chip (ready to paste into `observer_peers` or `admin_peers` in
   `server.toml`) and a live role badge (`Observer` vs `Admin`).
-- **Four views:**
+- **Five views:**
   - **Overview:** Gateway `PeerId`, version, uptime, MTU, IPv4/IPv6 subnets,
     pushed routes, DNS servers, and enabled optional endpoints.
   - **Sessions:** Active authenticated sessions with IP assignments, epoch,
@@ -250,6 +250,36 @@ virtual `TcpOpen` stream to `@pqpn-mgmt` (port `0`) inside `/pqpn/v1/ws`:
   - **Tokens:** Registered browser-proxy SHA-256 token digests with one-click
     `browser_tokens.create` (revealing the raw token once) and
     `browser_tokens.revoke` (admin only).
+  - **Connect another device:** Create and revoke one-time device invites
+    (admin only; `member_peers` can create only), or view pending invite hashes.
+
+#### Connect another device
+
+A gateway administrator can open **Gateway → Connect another device**, enter a
+label and lifetime, and create a one-time invite. Copy it or scan its QR code on
+the new device. The device generates its own identity; the existing device's
+private key and browser-proxy token are never included. The invite is shown
+only in the current view, so copy it before switching tabs or closing the page.
+Treat it as a password: anyone who obtains it can join until it is redeemed or
+expires. Administrators can revoke pending invites from the same view.
+
+The gateway must have `join_dir` configured and the browser identity must be
+authorized as an administrator. Observers can list pending invite hashes but
+cannot create or revoke invites. A peer listed in the gateway's `member_peers`
+sees only this view and can create invites (at most 24 hours) but cannot list or
+revoke them; GTK and Qt Gateway Admin behave the same. Any other authorized peer
+has no invite minting permission; ask an administrator. This works with
+self-hosted gateways, including rootless deployments whose gateway process can
+write its configured `join_dir`.
+
+The default lifetime is 60 minutes; the browser console permits up to 24 hours.
+A private CA requires its certificate's
+SHA-256 digest in the optional CA field; a TLS leaf fingerprint is not
+necessarily the CA digest. Without a CA digest, the new device must already
+trust the gateway's TLS certificate. These device invites are for PQPN clients,
+not the browser proxy: browser enrollment uses a separate `pqpn-browser://`
+invite and requires browser-trusted TLS. If redemption or local setup fails,
+request a new invite; a successfully redeemed token cannot be reused.
 
 See [Gateway API and management](../reference/gateway-api.md) for the underlying
 `pqpn-mgmt/v1` wire protocol and `pqpn manage` CLI equivalents.
