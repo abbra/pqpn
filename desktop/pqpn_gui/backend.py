@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
 import shutil
@@ -308,13 +309,14 @@ def list_profiles(base_dir: Path | None = None) -> list[ClientProfile]:
     return profiles
 
 
-def _run(cmd: Iterable[str]) -> tuple[bool, str]:
+def _run(cmd: Iterable[str], *, input_text: str | None = None) -> tuple[bool, str]:
     args = list(cmd)
     try:
         res = subprocess.run(
             args,
             capture_output=True,
             text=True,
+            input=input_text,
             check=False,
             env={**os.environ, "LC_ALL": "C"} if args[0] == "nmcli" else None,
             timeout=2 if args[0] == "nmcli" and "show" in args else None,
@@ -678,6 +680,59 @@ def is_invite_uri(value: str) -> bool:
     return value.strip().startswith("pqpn://")
 
 
+def preview_invite(invite_url: str) -> tuple[bool, str]:
+    """Get the CLI's validated, token-free gateway preview."""
+    uri = invite_url.strip()
+    if not is_invite_uri(uri) or any(ch.isspace() for ch in uri):
+        return False, "Invite URL must start with pqpn:// and contain no whitespace."
+    ok, output = _run([find_pqpn_bin(), "join", uri, "--preview"])
+    if not ok:
+        return False, "Unable to preview invite. Check the URL and pqpn version."
+    try:
+        preview = json.loads(output)
+        server = preview["server"]
+        peer = preview["server_peer_id"]
+        if (not isinstance(server, str) or not re.fullmatch(r"[A-Za-z0-9._:\[\]-]+", server)
+                or not isinstance(peer, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", peer)
+                or preview["routing_scope"] is not None):
+            raise ValueError("invalid preview")
+    except (ValueError, KeyError, TypeError):
+        return False, "Unable to read the gateway preview."
+    return True, (
+        f"Gateway: {server}\nGateway peer ID: {peer}\n"
+        "The gateway's routing scope is shown after it proves this identity, before the invite is sent."
+    )
+
+
+def preview_scope(invite_url: str) -> tuple[bool, str, bool, str]:
+    """Fetch the gateway-signed routing scope (no token is sent).
+
+    Returns ``(ok, text, default_route, scope_id)``; ``text`` is the error when
+    not ok. Pass ``scope_id`` to ``join_invite`` so a changed scope is refused.
+    """
+    uri = invite_url.strip()
+    if not is_invite_uri(uri) or any(ch.isspace() for ch in uri):
+        return False, "Invite URL must start with pqpn:// and contain no whitespace.", False, ""
+    ok, output = _run([find_pqpn_bin(), "join", uri, "--scope"])
+    if not ok:
+        return False, "Gateway could not prove its identity or routing scope.\n" + output.replace(uri, "[invite redacted]"), False, ""
+    try:
+        scope = json.loads(output)
+        routes, dns, default = scope["routes"], scope["dns_servers"], scope["default_route"]
+        scope_id = scope["scope_id"]
+        if (not isinstance(default, bool) or not isinstance(scope_id, str)
+                or not all(isinstance(x, str) and re.fullmatch(r"[0-9a-fA-F:.\/]+", x) for x in routes + dns)):
+            raise ValueError("invalid scope")
+    except (ValueError, KeyError, TypeError):
+        return False, "Unable to read the gateway's routing scope.", False, ""
+    lines = ["Gateway identity verified.", "Routes the gateway pushes to clients:"]
+    lines += [f"  {r}" for r in routes] or ["  (none)"]
+    lines += [f"DNS server: {d}" for d in dns]
+    if default:
+        lines.append("\nWARNING: this gateway routes ALL traffic through itself.")
+    return True, "\n".join(lines), default, scope_id
+
+
 def join_invite(
     invite_url: str,
     name: str,
@@ -685,6 +740,9 @@ def join_invite(
     nm: bool = False,
     force: bool = False,
     base_dir: Path | None = None,
+    approved: bool = False,
+    accept_default_route: bool = False,
+    scope_id: str | None = None,
 ) -> tuple[bool, str]:
     """Redeem a ``pqpn://`` invite URI via ``pqpn join``."""
     uri = invite_url.strip()
@@ -693,10 +751,17 @@ def join_invite(
     clean_name = name.strip()
     if not clean_name or "/" in clean_name or clean_name in (".", ".."):
         return False, "Invalid profile name."
+    if not approved:
+        return False, "Gateway preview must be approved before joining."
     target_dir = base_dir or config_dir()
     cmd = [find_pqpn_bin(), "join", uri, "--name", clean_name, "--dir", str(target_dir)]
     if force:
         cmd.append("--force")
     if nm:
         cmd.append("--nm")
-    return _run(cmd)
+    if accept_default_route:
+        cmd.append("--accept-default-route")
+    if scope_id is not None:
+        cmd += ["--expect-scope", scope_id]
+    ok, output = _run(cmd, input_text="yes\n")
+    return ok, output.replace(uri, "[invite redacted]")

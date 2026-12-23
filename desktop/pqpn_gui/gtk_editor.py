@@ -551,12 +551,50 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
                 return
             name = name_entry.get_text().strip()
             uri = uri_entry.get_text().strip()
-            ok, out = backend.join_invite(uri, name, nm=nm_check.get_active())
-            if ok:
-                self._reload_profiles(select_name=name)
-                self._toast(f"Joined {name}")
-            else:
-                self._toast(f"Join failed: {out}")
+            nm = nm_check.get_active()
+            ok, preview = backend.preview_invite(uri)
+            if not ok:
+                self._toast(f"Invite preview failed: {preview}")
+                return
+            confirm = Adw.AlertDialog(heading="Confirm Gateway", body=preview)
+            confirm.add_response("cancel", "Cancel")
+            confirm.add_response("join", "Join")
+            confirm.set_default_response("cancel")
+            confirm.set_close_response("cancel")
+
+            def on_confirm(_dialog: Adw.AlertDialog, response: str) -> None:
+                if response != "join":
+                    return
+                # The gateway now proves the invited identity and states its routes.
+                s_ok, scope, default, scope_id = backend.preview_scope(uri)
+                if not s_ok:
+                    self._toast(f"Join failed: {scope}")
+                    return
+                scope_dlg = Adw.AlertDialog(heading="Confirm Routing Scope", body=scope)
+                scope_dlg.add_response("cancel", "Cancel")
+                scope_dlg.add_response("join", "Route all traffic and join" if default else "Join")
+                if default:
+                    scope_dlg.set_response_appearance("join", Adw.ResponseAppearance.DESTRUCTIVE)
+                scope_dlg.set_default_response("cancel")
+                scope_dlg.set_close_response("cancel")
+
+                def on_scope(_d: Adw.AlertDialog, resp: str) -> None:
+                    if resp != "join":
+                        return
+                    joined, out = backend.join_invite(
+                        uri, name, nm=nm, approved=True, accept_default_route=default,
+                        scope_id=scope_id)
+                    if joined:
+                        self._reload_profiles(select_name=name)
+                        self._toast(f"Joined {name}")
+                    else:
+                        self._toast(f"Join failed: {out}")
+
+                scope_dlg.connect("response", on_scope)
+                scope_dlg.present(self)
+
+            confirm.connect("response", on_confirm)
+            confirm.present(self)
 
         dlg.connect("response", on_resp)
         dlg.present(self)
@@ -711,6 +749,16 @@ class PqpnGtkApp(Adw.Application):
     def __init__(self, join_uri: str = "") -> None:
         super().__init__(application_id="org.pqpn.Editor")
         self._join_uri = join_uri
+        # A pqpn:// link clicked while the editor is already open starts a second
+        # process that hands the URI to this one through this action.
+        action = Gio.SimpleAction.new("join-invite", GLib.VariantType.new("s"))
+        action.connect("activate", lambda _a, v: self._join_in_window(v.get_string()))
+        self.add_action(action)
+
+    def _join_in_window(self, uri: str) -> None:
+        win = self.props.active_window or PqpnGtkWindow(self)
+        win.present()
+        win._on_join_invite(uri)
 
     def do_activate(self) -> None:
         win = self.props.active_window
@@ -736,6 +784,12 @@ def main(argv: list[str] | None = None) -> int:
             cleaned.append(raw[i])
             i += 1
     app = PqpnGtkApp(join_uri=join_uri)
+    if join_uri:
+        app.register(None)
+        if app.get_is_remote():
+            app.activate_action("join-invite", GLib.Variant.new_string(join_uri))
+            app.get_dbus_connection().flush_sync(None)
+            return 0
     return int(app.run(cleaned))
 
 
