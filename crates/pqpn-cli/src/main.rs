@@ -53,6 +53,8 @@ enum Command {
     /// Create keys, certificate and a ready-to-edit config (`init server` / `init client`).
     #[command(subcommand)]
     Init(InitCommand),
+    /// Interactively configure a gateway and preview its routing requirements.
+    Setup(init::SetupArgs),
     /// Authorize a client peer ID on the gateway.
     Authorize(init::AuthorizeArgs),
     /// Mint a one-time invite link (and QR code) for a new device.
@@ -2665,6 +2667,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Command::Init(InitCommand::Server(args)) => init::init_server(args)?,
         Command::Init(InitCommand::Client(args)) => init::init_client(args)?,
+        Command::Setup(args) => init::setup(args)?,
         Command::Authorize(args) => init::authorize(&args)?,
         Command::Invite(args) => join::invite(&args)?,
         Command::Join(args) => init::join(args).await?,
