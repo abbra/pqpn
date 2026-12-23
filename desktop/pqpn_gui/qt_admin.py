@@ -427,6 +427,12 @@ class QtAdminPane(QWidget):
                 "background-color: rgba(46, 194, 126, 0.22); color: #26a269; "
                 "padding: 3px 10px; border-radius: 10px; font-weight: 700;"
             )
+        elif role == "member":
+            self._role_pill.setText("Member (invites only)")
+            self._role_pill.setStyleSheet(
+                "background-color: rgba(229, 165, 10, 0.22); color: #c64600; "
+                "padding: 3px 10px; border-radius: 10px; font-weight: 700;"
+            )
         elif role == "observer":
             self._role_pill.setText("Observer (read-only)")
             self._role_pill.setStyleSheet(
@@ -439,6 +445,15 @@ class QtAdminPane(QWidget):
                 "background-color: rgba(128, 128, 128, 0.16); color: palette(text); "
                 "padding: 3px 10px; border-radius: 10px; font-weight: 600;"
             )
+
+    def _apply_member_view(self) -> None:
+        """A member sees only the invite tab, with the 24-hour lifetime cap."""
+        member = self._role == "member"
+        for idx in range(4):
+            self._tabs.setTabVisible(idx, not member)
+        if member:
+            self._tabs.setCurrentIndex(4)
+        self._invite_ttl_spin.setRange(1, 1440 if member else 43200)
 
     def _set_error(self, msg: str) -> None:
         self._error_banner.setVisible(bool(msg))
@@ -505,6 +520,7 @@ class QtAdminPane(QWidget):
         self._snapshot = {}
         self._session_rates = {}
         self._set_role(None)
+        self._apply_member_view()
         self._connect_btn.setEnabled(True)
         self._connect_btn.setText("Connect")
         self._refresh_btn.setEnabled(False)
@@ -575,6 +591,7 @@ class QtAdminPane(QWidget):
         sample, rates = self._history.record(stats, sessions)
         self._session_rates = rates
         self._set_role(info.get("role"))
+        self._apply_member_view()
         self._chart.set_history(self._history)
 
         cap = sample.pool_capacity
@@ -825,12 +842,15 @@ class QtAdminPane(QWidget):
         enabled = bool(inv_state.get("enabled", False))
         count = int(inv_state.get("count", 0) or 0)
         is_admin = self._role == "admin"
+        is_member = self._role == "member"
         self._invites_status_lbl.setText(
-            f"Invites: enabled ({count} pending)"
+            "Invites: create a one-time invite for another of your devices (valid up to 24 hours)"
+            if is_member
+            else f"Invites: enabled ({count} pending)"
             if enabled
             else "Invites: disabled (configure join_dir in server.toml)"
         )
-        self._create_invite_btn.setEnabled(is_admin and enabled)
+        self._create_invite_btn.setEnabled((is_admin or is_member) and enabled)
 
         items = inv_state.get("invites") or []
         self._invites_table.setColumnHidden(3, not is_admin)

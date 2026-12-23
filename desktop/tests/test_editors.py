@@ -798,6 +798,51 @@ class BackendTests(unittest.TestCase):
             bridge.close()
         self.assertFalse(bridge.is_connected)
 
+    def test_member_snapshot_requests_only_gateway_info(self) -> None:
+        mock_script = (
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    if req['method'] == 'gateway.info':\n"
+            "        res = {'id': req['id'], 'ok': True, 'result': {'role': 'member'}}\n"
+            "    else:\n"
+            "        res = {'id': req['id'], 'ok': False, 'error': 'forbidden: member role may only create invites'}\n"
+            "    print(json.dumps(res), flush=True)\n"
+        )
+        prof = ClientProfile.new_default("mock", self.cfg_dir)
+        bridge = MgmtBridge(prof, command_override=[sys.executable, "-c", mock_script])
+        bridge.connect()
+        try:
+            snap = bridge.poll_snapshot()
+        finally:
+            bridge.close()
+        self.assertEqual(snap["info"]["role"], "member")
+        self.assertTrue(snap["invites"]["enabled"])
+
+    def test_qt6_member_sees_only_the_invite_tab(self) -> None:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication
+        from pqpn_gui.qt_editor import PqpnQtWindow
+
+        app = QApplication.instance() or QApplication([])
+        win = PqpnQtWindow()
+        pane = win._admin_pane
+        pane.apply_snapshot(
+            {
+                "info": {"peer_id": "b" * 64, "role": "member"},
+                "invites": {"enabled": True, "count": 0, "invites": []},
+            }
+        )
+        self.assertEqual(pane._role_pill.text(), "Member (invites only)")
+        self.assertEqual([pane._tabs.isTabVisible(i) for i in range(5)], [False] * 4 + [True])
+        self.assertTrue(pane._create_invite_btn.isEnabled())
+        self.assertEqual(pane._invite_ttl_spin.maximum(), 1440)
+        pane._disconnect()
+        self.assertTrue(all(pane._tabs.isTabVisible(i) for i in range(5)))
+        self.assertEqual(pane._invite_ttl_spin.maximum(), 43200)
+        win.close()
+        app.processEvents()
+
     def test_qt6_admin_pane_offscreen(self) -> None:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         from PyQt6.QtWidgets import QApplication
