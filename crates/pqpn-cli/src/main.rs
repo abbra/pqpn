@@ -57,7 +57,7 @@ enum Command {
     Setup(init::SetupArgs),
     /// Authorize a client peer ID on the gateway.
     Authorize(init::AuthorizeArgs),
-    /// Mint a one-time invite link (and QR code) for a new device.
+    /// Mint a one-time invite link (and QR code) for a device or browser extension.
     Invite(join::InviteArgs),
     /// Join a gateway with an invite link and write a client profile.
     Join(init::JoinArgs),

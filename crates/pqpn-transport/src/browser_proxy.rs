@@ -181,6 +181,7 @@ pub(crate) struct BrowserProxyState {
     config: BrowserProxyConfig,
     streams: Arc<Semaphore>,
     tls_cert_sha256: RwLock<Option<[u8; 32]>>,
+    invite_tokens: RwLock<Vec<[u8; 32]>>,
 }
 
 impl BrowserProxyState {
@@ -191,6 +192,7 @@ impl BrowserProxyState {
             config,
             streams: Arc::new(Semaphore::new(max_streams)),
             tls_cert_sha256: RwLock::new(cert_hash),
+            invite_tokens: RwLock::new(Vec::new()),
         }
     }
 
@@ -207,11 +209,28 @@ impl BrowserProxyState {
     }
 
     pub(crate) fn list_digests(&self) -> Vec<[u8; 32]> {
-        self.config
+        let mut digests = self
+            .config
             .tokens
             .read()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if let Ok(invites) = self.invite_tokens.read() {
+            for digest in invites.iter() {
+                if !digests.contains(digest) {
+                    digests.push(*digest);
+                }
+            }
+        }
+        digests
+    }
+
+    pub(crate) fn add_invite_digest(&self, digest: [u8; 32]) {
+        if let Ok(mut tokens) = self.invite_tokens.write()
+            && !tokens.contains(&digest)
+        {
+            tokens.push(digest);
+        }
     }
 
     pub(crate) fn add_digest(&self, digest: [u8; 32]) {
@@ -228,14 +247,32 @@ impl BrowserProxyState {
         };
         let before = guard.len();
         guard.retain(|d| *d != digest);
-        guard.len() < before
+        let mut removed = guard.len() < before;
+        if let Ok(mut invites) = self.invite_tokens.write() {
+            let before = invites.len();
+            invites.retain(|d| *d != digest);
+            removed |= invites.len() < before;
+        }
+        removed
     }
 
     fn verify_header(&self, headers: &HeaderMap, name: &HeaderName) -> bool {
         let Some(token) = extract_auth_token(headers, name) else {
             return false;
         };
-        self.config.verify_token(&token)
+        if self.config.verify_token(&token) {
+            return true;
+        }
+        let Ok(candidate) = hash_browser_proxy_token(&token) else {
+            return false;
+        };
+        self.invite_tokens.read().is_ok_and(|tokens| {
+            let mut matched = false;
+            for stored in tokens.iter() {
+                matched |= ct_eq_32(&candidate, stored);
+            }
+            matched
+        })
     }
 
     fn tls_cert_sha256(&self) -> Option<[u8; 32]> {

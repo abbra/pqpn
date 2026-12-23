@@ -743,6 +743,14 @@ impl Gateway {
             .browser_proxy
             .map(BrowserProxyState::new)
             .map(Arc::new);
+        if let (Some(proxy), Some(join)) = (&browser_proxy, &config.join) {
+            for digest in join
+                .browser_digests()
+                .map_err(|_| Error::Protocol("cannot load browser invite tokens"))?
+            {
+                proxy.add_invite_digest(digest);
+            }
+        }
         Ok(Self {
             identity: Arc::new(identity),
             kem: Arc::new(kem),
@@ -1133,6 +1141,19 @@ impl Gateway {
             tokio::spawn(async move {
                 let _guard = guard;
                 join::handle_scope(identity, scope, req, respond).await;
+            });
+            return None;
+        }
+        if req.method() == Method::POST
+            && req.uri().path() == join::BROWSER_JOIN_PATH
+            && let (Some(authority), Some(proxy)) = (&self.join, &self.browser_proxy)
+        {
+            let authority = Arc::clone(authority);
+            let proxy = Arc::clone(proxy);
+            let guard = StreamGuard::new(activity);
+            tokio::spawn(async move {
+                let _guard = guard;
+                join::handle_browser(authority, proxy, req, respond).await;
             });
             return None;
         }

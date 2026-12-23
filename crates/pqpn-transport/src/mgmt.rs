@@ -715,6 +715,10 @@ fn handle_browser_tokens_revoke(
         .get("digest")
         .ok_or_else(|| "missing required param: digest".to_owned())?;
     let digest = decode_hex_array::<32>(digest_hex).map_err(|e| format!("invalid digest: {e}"))?;
+    if let Some(join) = &ctx.join {
+        join.revoke_browser_digest(digest)
+            .map_err(|_| "browser token store unavailable".to_owned())?;
+    }
     let revoked = bp.remove_digest(digest);
     let mut out = String::from("{");
     push_kv_bool(&mut out, "revoked", revoked, true);
