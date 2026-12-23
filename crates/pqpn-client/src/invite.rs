@@ -22,7 +22,7 @@ use std::str::FromStr;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use pqpn_crypto::{PeerId, cert_der_to_pem, kdf, pem_certs_to_der};
-use pqpn_transport::{H2Connection, SocketHook, TlsCertPolicy};
+use pqpn_transport::{H2Connection, JoinScope, SocketHook, TlsCertPolicy};
 
 use crate::Error;
 
@@ -302,8 +302,15 @@ impl FromStr for Invite {
 ///
 /// [`Error::Transport`] if the gateway is unreachable, its certificate does
 /// not verify, or it refuses the token.
-pub async fn join(invite: &Invite, my_id: PeerId, hook: Option<&SocketHook>) -> Result<(), Error> {
-    join_and_resolve_ca(invite, my_id, hook).await.map(|_| ())
+pub async fn join(
+    invite: &Invite,
+    my_id: PeerId,
+    hook: Option<&SocketHook>,
+    approve: impl FnOnce(&JoinScope) -> bool,
+) -> Result<(), Error> {
+    join_and_resolve_ca(invite, my_id, hook, approve)
+        .await
+        .map(|_| ())
 }
 
 /// Redeem `invite` and return the verified CA PEM bundle (if the invite pinned
@@ -317,12 +324,41 @@ pub async fn join(invite: &Invite, my_id: PeerId, hook: Option<&SocketHook>) -> 
 /// # Errors
 ///
 /// [`Error::Transport`] if the gateway is unreachable, the CA digest does not
-/// match, its certificate does not verify, or it refuses the token.
+/// match, its certificate does not verify, it cannot prove the invite's
+/// gateway identity, `approve` refuses its scope, or it refuses the token.
+///
+/// Before the token is sent, the gateway signs a fresh challenge with the key
+/// whose peer ID the invite names and states the routes it pushes. `approve`
+/// sees that authenticated scope; returning `false` aborts with nothing sent.
 pub async fn join_and_resolve_ca(
     invite: &Invite,
     my_id: PeerId,
     hook: Option<&SocketHook>,
+    approve: impl FnOnce(&JoinScope) -> bool,
 ) -> Result<Option<Vec<u8>>, Error> {
+    let (conn, ca) = connect_verified(invite, hook).await?;
+    approve_scope(&conn, invite, approve).await?;
+    conn.join(&invite.token, my_id).await?;
+    Ok(ca)
+}
+
+/// Fetch the gateway-signed routing scope of `invite` without sending the
+/// invite token, so a UI can show it before asking for approval.
+///
+/// # Errors
+///
+/// As [`join_and_resolve_ca`], minus the token and approval steps.
+pub async fn fetch_scope(invite: &Invite, hook: Option<&SocketHook>) -> Result<JoinScope, Error> {
+    let (conn, _) = connect_verified(invite, hook).await?;
+    Ok(conn.join_scope(invite.server_peer_id).await?)
+}
+
+/// Open a connection whose TLS certificate the invite vouches for, and the
+/// verified CA PEM (if the invite pinned one via `ca` or `ca_sha256`).
+async fn connect_verified(
+    invite: &Invite,
+    hook: Option<&SocketHook>,
+) -> Result<(H2Connection, Option<Vec<u8>>), Error> {
     if let Some(expected) = invite.ca_sha256 {
         let bootstrap = H2Connection::connect_https_with(
             &invite.server,
@@ -351,8 +387,7 @@ pub async fn join_and_resolve_ca(
         let conn =
             H2Connection::connect_https_with(&invite.server, invite.server_name(), &policy, hook)
                 .await?;
-        conn.join(&invite.token, my_id).await?;
-        return Ok(Some(pem));
+        return Ok((conn, Some(pem)));
     }
 
     let policy = invite
@@ -364,8 +399,22 @@ pub async fn join_and_resolve_ca(
     let conn =
         H2Connection::connect_https_with(&invite.server, invite.server_name(), &policy, hook)
             .await?;
-    conn.join(&invite.token, my_id).await?;
-    Ok(invite.ca_pem.clone())
+    Ok((conn, invite.ca_pem.clone()))
+}
+
+async fn approve_scope(
+    conn: &H2Connection,
+    invite: &Invite,
+    approve: impl FnOnce(&JoinScope) -> bool,
+) -> Result<(), Error> {
+    let scope = conn.join_scope(invite.server_peer_id).await?;
+    if approve(&scope) {
+        Ok(())
+    } else {
+        Err(Error::Transport(pqpn_transport::Error::Protocol(
+            "join declined: the gateway's routing scope was not approved",
+        )))
+    }
 }
 
 #[cfg(test)]

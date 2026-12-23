@@ -246,6 +246,10 @@ pub struct ClientFile {
     /// Route all internet traffic (`0.0.0.0/0`) through the gateway, keeping
     /// a `/32` bypass route to the gateway's outer IP in `--tun` mode.
     pub exit_node: Option<bool>,
+    /// The user's recorded decision on a gateway-pushed default route (all
+    /// traffic), written by `pqpn join`. `false` refuses one; absent allows
+    /// it with a warning.
+    pub allow_default_route: Option<bool>,
     /// Command to run in the namespace (`netns` mode; default `$SHELL`).
     pub command: Vec<String>,
     /// Path or name of the `kuipa` CLI binary when `identity` is `.sealed`.

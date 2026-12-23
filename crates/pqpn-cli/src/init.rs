@@ -880,6 +880,9 @@ pub struct InitClientArgs {
     /// The gateway already authorized this client (`pqpn join`).
     #[arg(skip)]
     joined: bool,
+    /// Gateway default-route decision recorded by `pqpn join`.
+    #[arg(skip)]
+    allow_default_route: Option<bool>,
 }
 
 /// `pqpn init client`.
@@ -941,6 +944,12 @@ pub fn init_client(args: InitClientArgs) -> Result<(), CliError> {
         let _ = writeln!(toml, "shards = {}", args.shards);
     }
     toml.push_str("# command = [\"ssh\", \"10.100.0.7\"]   # default: your $SHELL\n");
+    if let Some(allow) = args.allow_default_route {
+        let _ = writeln!(
+            toml,
+            "\n# Approved at join time; `false` refuses a gateway that later routes all traffic.\nallow_default_route = {allow}"
+        );
+    }
     toml.push_str("\n# routes = []          # extra CIDRs to send through the tunnel\n# exclude_routes = []  # CIDRs that bypass it (proxy mode)\n");
     write_text(&profile, &toml, args.force)?;
 
@@ -1051,6 +1060,45 @@ pub fn authorize(args: &AuthorizeArgs) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scope_id_ignores_order_but_not_content() {
+        let scope = |routes: &[&str], dns: &[&str]| pqpn_client::JoinScope {
+            routes: routes.iter().map(|r| r.parse().unwrap()).collect(),
+            dns_servers: dns.iter().map(|d| d.parse().unwrap()).collect(),
+        };
+        let a = scope(&["10.0.0.0/8", "192.168.0.0/16"], &["10.0.0.1"]);
+        let b = scope(&["192.168.0.0/16", "10.0.0.0/8"], &["10.0.0.1"]);
+        assert_eq!(scope_id(&a), scope_id(&b));
+        assert_ne!(
+            scope_id(&a),
+            scope_id(&scope(&["10.0.0.0/8"], &["10.0.0.1"]))
+        );
+        assert_ne!(
+            scope_id(&a),
+            scope_id(&scope(&["10.0.0.0/8", "192.168.0.0/16"], &[]))
+        );
+    }
+
+    #[test]
+    fn join_preview_redacts_token_and_decline_cancels() {
+        let invite = pqpn_client::Invite::new(
+            "vpn.example.com:443",
+            PeerId::from_bytes([7; 32]),
+            "secret123",
+            None,
+            None,
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        assert!(confirm_join(&invite, &mut std::io::Cursor::new("no\n"), &mut output).is_err());
+        let preview = String::from_utf8(output).unwrap();
+        assert!(preview.contains("vpn.example.com:443"));
+        assert!(preview.contains(&invite.server_peer_id().to_string()));
+        assert!(preview.contains("routing scope is shown after it proves"));
+        assert!(!preview.contains("secret123"));
+        assert!(confirm_join(&invite, &mut std::io::Cursor::new("yes\n"), &mut Vec::new()).is_ok());
+    }
 
     #[test]
     fn setup_selected_services_writes_restricted_policy() {
@@ -1284,6 +1332,19 @@ mod tests {
     }
 }
 
+/// Join modes that only look at the invite.
+#[derive(Debug, clap::Args)]
+pub struct JoinInspect {
+    /// Print a JSON preview without redeeming the invite or writing files.
+    /// It is offline, so the routing scope is only shown during the join.
+    #[arg(long)]
+    preview: bool,
+    /// Print the gateway-signed routing scope as JSON, without sending the
+    /// invite token or writing files. Needs network access.
+    #[arg(long, conflicts_with = "preview")]
+    scope: bool,
+}
+
 /// Arguments of `pqpn join`.
 #[derive(Debug, clap::Args)]
 pub struct JoinArgs {
@@ -1298,19 +1359,120 @@ pub struct JoinArgs {
     /// Overwrite an existing profile.
     #[arg(long)]
     force: bool,
+    #[command(flatten)]
+    inspect: JoinInspect,
+    /// Accept a gateway that routes all traffic (a default route) without asking.
+    #[arg(long)]
+    accept_default_route: bool,
+    /// Join only if the gateway's scope still matches this `scope_id` from
+    /// `--scope`, so a scope changed after the preview is refused.
+    #[arg(long)]
+    expect_scope: Option<String>,
     /// Also register the joined profile in `NetworkManager` (`pqpn nm add`).
     #[cfg(target_os = "linux")]
     #[arg(long)]
     nm: bool,
 }
 
+fn confirm_join(
+    invite: &pqpn_client::Invite,
+    input: &mut impl std::io::BufRead,
+    output: &mut impl std::io::Write,
+) -> Result<(), CliError> {
+    writeln!(output, "Gateway: {}", invite.server())?;
+    writeln!(output, "Gateway peer ID: {}", invite.server_peer_id())?;
+    writeln!(
+        output,
+        "Verify this peer ID with the gateway operator before joining."
+    )?;
+    writeln!(
+        output,
+        "The gateway's routing scope is shown after it proves this identity, before the invite is sent."
+    )?;
+    let answer = setup_prompt(input, output, "Join this gateway? [y/N] ")?;
+    if !answer.eq_ignore_ascii_case("y") && !answer.eq_ignore_ascii_case("yes") {
+        return Err("join cancelled".into());
+    }
+    Ok(())
+}
+
+/// Opaque, order-independent identifier of a scope (routes and DNS servers).
+fn scope_id(scope: &pqpn_client::JoinScope) -> String {
+    let sorted = |items: Vec<String>| {
+        let mut items = items;
+        items.sort();
+        items.join(" ")
+    };
+    format!(
+        "{}|{}",
+        sorted(scope.routes.iter().map(ToString::to_string).collect()),
+        sorted(scope.dns_servers.iter().map(ToString::to_string).collect())
+    )
+}
+
+/// Show the gateway-signed scope; a default route needs `accept_default` or a typed `yes`.
+fn approve_scope(
+    scope: &pqpn_client::JoinScope,
+    accept_default: bool,
+    input: &mut impl std::io::BufRead,
+    output: &mut impl std::io::Write,
+) -> bool {
+    let _ = writeln!(output, "Gateway identity verified.");
+    let _ = writeln!(output, "Routes the gateway pushes to clients:");
+    if scope.routes.is_empty() {
+        let _ = writeln!(output, "  (none)");
+    }
+    for route in &scope.routes {
+        let _ = writeln!(output, "  {route}");
+    }
+    for dns in &scope.dns_servers {
+        let _ = writeln!(output, "DNS server: {dns}");
+    }
+    if !scope.has_default_route() || accept_default {
+        return true;
+    }
+    let _ = writeln!(
+        output,
+        "WARNING: this gateway routes ALL traffic (a default route) through itself."
+    );
+    setup_prompt(
+        input,
+        output,
+        "Type `yes` to route all traffic through it: ",
+    )
+    .is_ok_and(|a| a.eq_ignore_ascii_case("yes"))
+}
+
 /// `pqpn join`: generate keys, redeem the invite, write the profile.
 pub async fn join(args: JoinArgs) -> Result<(), CliError> {
+    if args.inspect.preview {
+        println!(
+            "{}",
+            serde_json::json!({
+                "server": args.invite.server(),
+                "server_peer_id": args.invite.server_peer_id().to_string(),
+                "routing_scope": null,
+            })
+        );
+        return Ok(());
+    }
+    if args.inspect.scope {
+        let scope = pqpn_client::fetch_scope(&args.invite, None).await?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "routes": scope.routes.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "dns_servers": scope.dns_servers.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "default_route": scope.has_default_route(),
+                "scope_id": scope_id(&scope),
+            })
+        );
+        return Ok(());
+    }
     if args.name.contains('/') || args.name.is_empty() {
         return Err("--name must be a simple profile name".into());
     }
     let dir = args.dir.unwrap_or_else(config::config_dir);
-    fs::create_dir_all(&dir)?;
     let profile = dir.join(format!("{}.toml", args.name));
     if profile.exists() && !args.force {
         return Err(format!(
@@ -1320,8 +1482,33 @@ pub async fn join(args: JoinArgs) -> Result<(), CliError> {
         .into());
     }
     let invite = args.invite;
+    confirm_join(
+        &invite,
+        &mut std::io::stdin().lock(),
+        &mut std::io::stderr().lock(),
+    )?;
+    fs::create_dir_all(&dir)?;
     let my_id = ensure_keys(&dir.join(&args.name), CipherSuite::MlKem768MlDsa65Aes256Gcm)?;
-    let resolved_ca = pqpn_client::join_and_resolve_ca(&invite, my_id, None).await?;
+    let accept_default = args.accept_default_route;
+    let approved_default = std::cell::Cell::new(false);
+    let expect_scope = args.expect_scope;
+    let resolved_ca = pqpn_client::join_and_resolve_ca(&invite, my_id, None, |scope| {
+        if expect_scope
+            .as_deref()
+            .is_some_and(|e| e != scope_id(scope))
+        {
+            eprintln!("The gateway's routing scope changed after it was previewed; not joining.");
+            return false;
+        }
+        approved_default.set(scope.has_default_route());
+        approve_scope(
+            scope,
+            accept_default,
+            &mut std::io::stdin().lock(),
+            &mut std::io::stderr().lock(),
+        )
+    })
+    .await?;
     println!("Joined {}", invite.server());
     let ca_cert = match resolved_ca {
         Some(pem) => {
@@ -1344,6 +1531,7 @@ pub async fn join(args: JoinArgs) -> Result<(), CliError> {
         shards: 1,
         force: args.force,
         joined: true,
+        allow_default_route: Some(approved_default.get()),
     })?;
     #[cfg(target_os = "linux")]
     if args.nm {

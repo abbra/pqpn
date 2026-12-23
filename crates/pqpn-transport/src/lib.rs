@@ -26,7 +26,10 @@ pub use gateway::{
     ClientCertPolicy, DEFAULT_DEAD_PEER_TIMEOUT, Gateway, GatewayConfig, PeerAllowlist,
     SessionInfo, SessionTable,
 };
-pub use join::{CA_PEM_PATH, CreatedInvite, JOIN_PATH, JoinAuthority, JoinRefusal, PendingInvite};
+pub use join::{
+    CA_PEM_PATH, CreatedInvite, JOIN_PATH, JoinAuthority, JoinRefusal, JoinScope, PendingInvite,
+    SCOPE_PATH, has_default_route,
+};
 pub use kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelayConfig};
 pub use mgmt::{MGMT_TARGET, MgmtConfig, MgmtRole};
 pub use options::{Liveness, SocketHook};
@@ -686,6 +689,36 @@ mod tests {
         let off = join_conn(None).await;
         let err = off.join("good", me).await.expect_err("disabled");
         assert!(err.to_string().contains("does not accept invites"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn join_scope_is_signed_by_the_invited_gateway_only() {
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let id = IdentityKeyPair::generate(suite.sig()).expect("id");
+        let gw_id = id.peer_id();
+        let gateway = Arc::new(Gateway::with_config(
+            id,
+            KemKeyPair::generate(suite.kem()).expect("kem"),
+            PeerAllowlist::AllowSet(HashSet::new()),
+            GatewayConfig {
+                join: Some(Arc::new(OneToken(std::sync::Mutex::new(None)))),
+                pushed_routes: vec!["0.0.0.0/0".parse().unwrap()],
+                ..GatewayConfig::default()
+            },
+        ));
+        let (c, s) = tokio::io::duplex(65_536);
+        tokio::spawn(gateway.serve_h2_io(s));
+        let conn = H2Connection::connect_over_io(c, "gw.test")
+            .await
+            .expect("h2");
+        let scope = conn.join_scope(gw_id).await.expect("scope");
+        assert!(scope.has_default_route());
+        let other = IdentityKeyPair::generate(suite.sig())
+            .expect("id")
+            .peer_id();
+        conn.join_scope(other).await.expect_err("wrong identity");
+        let off = join_conn(None).await;
+        off.join_scope(gw_id).await.expect_err("disabled");
     }
 
     struct OnePacket(std::sync::Mutex<Option<Vec<u8>>>);

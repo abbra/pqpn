@@ -354,6 +354,47 @@ impl H2Connection {
         Ok(out)
     }
 
+    /// Ask the gateway to prove it holds the identity `expected` and to state
+    /// the routing scope it pushes to clients. No invite token is sent.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Protocol`] if the gateway has no join support, answers with a
+    /// different identity, or signs anything but this connection's challenge.
+    pub async fn join_scope(&self, expected: PeerId) -> Result<join::JoinScope> {
+        let nonce = join::new_nonce().ok_or(Error::Protocol("cannot generate a challenge"))?;
+        let mut send_req = self.send_req.clone().ready().await?;
+        let uri: Uri = format!("https://{}{}", self.authority, join::SCOPE_PATH)
+            .parse()
+            .map_err(|_| Error::Protocol("invalid scope URI"))?;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(())?;
+        let (resp_fut, mut send_stream) = send_req.send_request(req, false)?;
+        send_stream.send_data(Bytes::from(nonce.clone()), true)?;
+        let resp = resp_fut.await?;
+        if resp.status() != StatusCode::OK {
+            return Err(Error::Protocol(
+                "gateway does not support authenticated join scope",
+            ));
+        }
+        let mut body = resp.into_body();
+        let mut out = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk?;
+            if out.len() + chunk.len() > join::MAX_SCOPE_BYTES {
+                return Err(Error::Protocol("gateway join scope exceeds size limit"));
+            }
+            out.extend_from_slice(&chunk);
+            let _ = body.flow_control().release_capacity(chunk.len());
+        }
+        let text =
+            std::str::from_utf8(&out).map_err(|_| Error::Protocol("malformed join scope"))?;
+        join::verify_scope(text, &nonce, expected).map_err(Error::Protocol)
+    }
+
     /// Redeem a one-time invite token, authorizing `peer` on the gateway.
     ///
     /// # Errors
