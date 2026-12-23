@@ -85,6 +85,13 @@ enum Command {
     Server(Box<ServerArgs>),
     /// Connect to a gateway (local SOCKS5/CONNECT proxy, or `--netns` rootless L3 mode).
     Connect(Box<ConnectArgs>),
+    /// Run a command in a rootless network namespace using a client profile.
+    Run(RunArgs),
+    /// Start a shell in a rootless network namespace using a client profile.
+    Shell {
+        /// Profile name or path to a client config file.
+        profile: String,
+    },
     /// Query or administer a running gateway over `@pqpn-mgmt`.
     Manage(mgmt_cli::MgmtArgs),
     /// Run diagnostic checks on PQPN crypto, config, and connectivity.
@@ -293,7 +300,7 @@ struct ClientCertArgs {
 
 /// Client options. Anything not given here is read from the profile
 /// (`pqpn connect [PROFILE]`: `~/.config/pqpn/<PROFILE>.toml`, default `client`).
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Default, clap::Args)]
 struct ConnectArgs {
     /// Profile name (`~/.config/pqpn/<name>.toml`) or path to a config file.
     profile: Option<String>,
@@ -396,10 +403,48 @@ struct ConnectArgs {
     /// Command to run (`--netns` default `$SHELL`; optional in `--tun` mode).
     #[arg(last = true)]
     command: Vec<OsString>,
+    #[arg(skip)]
+    origin: ConnectOrigin,
+}
+
+/// How a [`ConnectArgs`] came about.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum ConnectOrigin {
+    #[default]
+    Command,
+    /// `pqpn run` / `pqpn shell`, which never start on demand.
+    RootlessShortcut,
+}
+
+#[derive(Debug, clap::Args)]
+struct RunArgs {
+    /// Profile name or path to a client config file.
+    profile: String,
+    /// Command and arguments to run inside the namespace.
+    #[arg(last = true, required = true)]
+    command: Vec<OsString>,
+}
+
+fn rootless_args(profile: String, command: Vec<OsString>) -> ConnectArgs {
+    ConnectArgs {
+        profile: Some(profile),
+        command,
+        mode: ConnectModeArgs {
+            netns: true,
+            ..Default::default()
+        },
+        origin: ConnectOrigin::RootlessShortcut,
+        ..Default::default()
+    }
+}
+
+fn shell_args(profile: String) -> ConnectArgs {
+    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+    rootless_args(profile, vec![shell])
 }
 
 /// Mutually-exclusive dataplane mode flags for `pqpn connect`.
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Default, clap::Args)]
 struct ConnectModeArgs {
     /// Rootless full L3 mode: run COMMAND in a private user+network namespace whose
     /// routes go through the tunnel, so any program works unmodified. No root needed.
@@ -1504,6 +1549,9 @@ fn resolve_on_demand(
 fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliError> {
     let hint = "Run `pqpn init client --server HOST:PORT --server-peer-id ID` to create a profile.";
     let (mut file, source, profile_path) = load_client_profile(&args)?;
+    if args.origin == ConnectOrigin::RootlessShortcut {
+        file.on_demand = false;
+    }
     let mut report = Report::new(&format!("Client configuration ({source})"));
 
     let (server, o) = pick(args.server.clone(), file.server.clone(), None)
@@ -2736,6 +2784,14 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
             run_connect(settings).await?;
         }
+        Command::Run(args) => {
+            let (settings, _) = resolve_connect(rootless_args(args.profile, args.command))?;
+            run_connect(settings).await?;
+        }
+        Command::Shell { profile } => {
+            let (settings, _) = resolve_connect(shell_args(profile))?;
+            run_connect(settings).await?;
+        }
         Command::Manage(args) => mgmt_cli::run_mgmt(args).await?,
         Command::Doctor(args) => doctor::run_doctor(&args).await?,
         Command::Status(args) => status::run_status(&args)?,
@@ -2879,6 +2935,63 @@ mod tests {
         );
         assert!(auth.contains(&format!("pqpn authorize {pid}")), "{auth}");
         assert!(auth.contains(&pid.short_fingerprint()), "{auth}");
+    }
+
+    #[test]
+    fn rootless_shortcuts_parse_commands_and_force_namespace_mode() {
+        use clap::Parser;
+
+        let cli = crate::Cli::try_parse_from(["pqpn", "run", "work", "--", "curl", "--help", "-v"])
+            .unwrap();
+        let crate::Command::Run(args) = cli.command else {
+            panic!("expected run");
+        };
+        let args = crate::rootless_args(args.profile, args.command);
+        assert_eq!(args.profile.as_deref(), Some("work"));
+        assert_eq!(args.command, ["curl", "--help", "-v"]);
+        let file: crate::config::ClientFile =
+            toml::from_str("tun = true\non_demand = true").unwrap();
+        let mut report = crate::config::Report::new("test");
+        let mode = crate::resolve_client_mode(&args, &file, &mut report).unwrap();
+        assert_eq!(mode.dataplane, crate::DataplaneMode::Netns);
+
+        assert!(crate::Cli::try_parse_from(["pqpn", "run", "work"]).is_err());
+        assert!(crate::Cli::try_parse_from(["pqpn", "run", "work", "curl"]).is_err());
+        assert!(crate::Cli::try_parse_from(["pqpn", "run", "--", "curl"]).is_err());
+        let cli = crate::Cli::try_parse_from(["pqpn", "shell", "work"]).unwrap();
+        assert!(matches!(cli.command, crate::Command::Shell { profile } if profile == "work"));
+        assert!(crate::Cli::try_parse_from(["pqpn", "shell"]).is_err());
+    }
+
+    #[test]
+    fn rootless_shortcuts_override_profile_command_and_on_demand() {
+        let path =
+            std::env::temp_dir().join(format!("pqpn-rootless-profile-{}.toml", std::process::id()));
+        std::fs::write(
+            &path,
+            format!(
+                "server = \"localhost:8444\"\nserver_peer_id = \"{}\"\nidentity = {:?}\ntun = true\non_demand = true\ncommand = [\"wrong\"]\n",
+                "00".repeat(32),
+                path.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let profile = path.to_str().unwrap().to_owned();
+        let command = vec!["printf".into(), "--help".into()];
+        let (run, _) =
+            crate::resolve_connect(crate::rootless_args(profile.clone(), command.clone())).unwrap();
+        let (shell, _) = crate::resolve_connect(crate::shell_args(profile)).unwrap();
+        std::fs::remove_file(path).unwrap();
+
+        assert_eq!(run.mode, crate::DataplaneMode::Netns);
+        assert!(run.on_demand.is_none());
+        assert_eq!(run.command, command);
+        assert_eq!(shell.mode, crate::DataplaneMode::Netns);
+        assert!(shell.on_demand.is_none());
+        assert_eq!(
+            shell.command,
+            vec![std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into())]
+        );
     }
 
     #[test]
