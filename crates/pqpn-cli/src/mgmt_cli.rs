@@ -945,7 +945,14 @@ fn format_invites_list(v: &Value) -> String {
                 .get("expires_in_secs")
                 .and_then(Value::as_u64)
                 .map_or_else(|| "-".to_owned(), format_uptime);
-            let _ = write!(out, "\n  {label:<18} expires in {exp_in:<10} sha256:{hash}");
+            let by = item
+                .get("created_by")
+                .and_then(Value::as_str)
+                .map_or_else(String::new, |p| format!(" by {}", &p[..p.len().min(12)]));
+            let _ = write!(
+                out,
+                "\n  {label:<18} expires in {exp_in:<10} sha256:{hash}{by}"
+            );
         }
     }
     out
