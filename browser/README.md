@@ -85,6 +85,13 @@ or local storage fails after redemption, issue a new invite. Protect invites
 like passwords until they are used or expire. Browser invites cannot install
 a CA or override TLS verification; use a browser-trusted gateway certificate.
 
+Gateway administrators can also open **Gateway → Connect another device** to
+create a short-lived, single-use `pqpn://` invite for a PQPN client. The new
+device creates its own identity; no existing private key or proxy token is
+copied. Observers and ordinary authorized peers cannot mint invites. Share the
+link privately and use the CA digest field when the new device needs to trust a
+private gateway CA. This device invite is different from the browser invite.
+
 Alternatively:
 
 1. Open **Options** and create a profile with the gateway **host**, **port**,

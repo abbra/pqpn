@@ -147,7 +147,7 @@ fi
 
 if $APP_MGMT; then
   cp -r "$SCRIPT_DIR/mgmt" "$OUT_DIR/"
-  cp "$SCRIPT_DIR/lib/mgmt.js" "$OUT_DIR/lib/"
+  cp "$SCRIPT_DIR/lib/mgmt.js" "$SCRIPT_DIR/lib/qrcode.js" "$OUT_DIR/lib/"
 fi
 
 if $APP_IPA || $APP_LDAP || $APP_SSH || $APP_MGMT; then
