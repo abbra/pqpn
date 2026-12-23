@@ -165,6 +165,7 @@ render_client() {
 	config_get shards "$section" shards "2"
 	config_get on_demand "$section" on_demand "0"
 	config_get exit_node "$section" exit_node "0"
+	config_get allow_default "$section" allow_default_route ""
 	config_get proxy_listen "$section" proxy_listen "127.0.0.1:1080"
 	config_get routes "$section" route ""
 	config_get data_dir "$section" data_dir "$def_dir"
@@ -221,6 +222,10 @@ render_client() {
 				printf 'on_demand = true\n'
 			fi
 		fi
+		case "$allow_default" in
+			1) printf 'allow_default_route = true\n' ;;
+			0) printf 'allow_default_route = false\n' ;;
+		esac
 		if [ "$exit_node" = "1" ]; then
 			printf 'exit_node = true\n'
 		fi

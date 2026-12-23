@@ -12,10 +12,17 @@ var callInitClient = rpc.declare({
 	expect: {}
 });
 
+var callClientJoinPreview = rpc.declare({
+	object: 'luci.pqpn',
+	method: 'client_join_preview',
+	params: [ 'invite_url' ],
+	expect: {}
+});
+
 var callClientJoin = rpc.declare({
 	object: 'luci.pqpn',
 	method: 'client_join',
-	params: [ 'name', 'invite_url' ],
+	params: [ 'name', 'invite_url', 'confirmed', 'accept_default_route', 'scope_id' ],
 	expect: {}
 });
 
@@ -63,13 +70,24 @@ return view.extend({
 								ui.addNotification(null, E('p', _('Profile Name and Invite URL are required.')), 'error');
 								return;
 							}
-							callClientJoin(name, url).then(function(res) {
-								if (res && res.ok) {
-									ui.addNotification(null, E('p', _('Joined %s as profile "%s" (Peer ID: %s).').format(res.server, res.name, res.peer_id)), 'info');
-									window.location.reload();
-								} else {
-									ui.addNotification(null, E('p', _('Join failed: %s').format((res && res.error) || 'unknown')), 'error');
+							callClientJoinPreview(url).then(function(preview) {
+								if (!preview || !preview.server || !preview.server_peer_id) {
+									ui.addNotification(null, E('p', _('Invalid invite.')), 'error');
+									return;
 								}
+								var message = _('Gateway: %s\nGateway peer ID: %s\nIdentity verified by the gateway.\nRoutes it pushes: %s\nDNS servers: %s\nVerify the peer ID with the gateway operator. Join?').format(preview.server, preview.server_peer_id, preview.routes || _('(none)'), preview.dns_servers || _('(none)'));
+								if (!window.confirm(message))
+									return;
+								if (preview.default_route && !window.confirm(_('WARNING: this gateway routes ALL traffic from this router through itself. Route all traffic through it?')))
+									return;
+								return callClientJoin(name, url, true, !!preview.default_route, preview.scope_id).then(function(res) {
+									if (res && res.ok) {
+										ui.addNotification(null, E('p', _('Joined %s as profile "%s" (Peer ID: %s).').format(res.server, res.name, res.peer_id)), 'info');
+										window.location.reload();
+									} else {
+										ui.addNotification(null, E('p', _('Join failed: %s').format((res && res.error) || 'unknown')), 'error');
+									}
+								});
 							});
 						}
 					}, _('Join Gateway'))
@@ -146,6 +164,11 @@ return view.extend({
 		o = s.option(form.Flag, 'exit_node', _('Use as Exit Node (Default Route)'),
 			_('Route all internet traffic through this gateway (pins a /32 bypass route to the gateway IP automatically).'));
 		o.default = '0';
+		o.modalonly = true;
+
+		o = s.option(form.Flag, 'allow_default_route', _('Allow Gateway Default Route'),
+			_('Approval recorded when joining. When off, the connection is refused if the gateway pushes a default route (all traffic).'));
+		o.optional = true;
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'proxy_listen', _('Proxy Listen Address'));

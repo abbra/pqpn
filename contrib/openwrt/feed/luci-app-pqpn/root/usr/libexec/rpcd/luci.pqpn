@@ -190,7 +190,8 @@ case "${1:-}" in
 	"status": {},
 	"init_gateway": {},
 	"init_client": { "section": "string" },
-	"client_join": { "name": "string", "invite_url": "string" },
+	"client_join_preview": { "invite_url": "string" },
+	"client_join": { "name": "string", "invite_url": "string", "confirmed": "boolean", "accept_default_route": "boolean", "scope_id": "string" },
 	"peers_list": {},
 	"peer_add": { "peer_id": "string", "name": "string" },
 	"peer_remove": { "peer_id": "string" },
@@ -267,10 +268,39 @@ EOF
 				json_dump
 				;;
 
+			client_join_preview)
+				json_load "$input"
+				json_get_var invite_url invite_url ""
+				if ! preview="$("$PQPN_BIN" join "$invite_url" --preview 2>/dev/null)"; then
+					json_err "invalid invite"
+					exit 0
+				fi
+				# The gateway proves its identity and signs its routing scope; no token is sent.
+				if ! scope="$("$PQPN_BIN" join "$invite_url" --scope 2>/dev/null)"; then
+					json_err "could not verify the gateway's routing scope"
+					exit 0
+				fi
+				json_init
+				json_add_string server "$(printf '%s' "$preview" | jsonfilter -e '@.server')"
+				json_add_string server_peer_id "$(printf '%s' "$preview" | jsonfilter -e '@.server_peer_id')"
+				json_add_string routes "$(printf '%s' "$scope" | jsonfilter -e '@.routes[*]' | tr '\n' ' ')"
+				json_add_string dns_servers "$(printf '%s' "$scope" | jsonfilter -e '@.dns_servers[*]' | tr '\n' ' ')"
+				json_add_string scope_id "$(printf '%s' "$scope" | jsonfilter -e '@.scope_id')"
+				json_add_boolean default_route "$(printf '%s' "$scope" | jsonfilter -e '@.default_route' | grep -qx true && echo 1 || echo 0)"
+				json_dump
+				;;
+
 			client_join)
 				json_load "$input"
 				json_get_var name name ""
 				json_get_var invite_url invite_url ""
+				json_get_var confirmed confirmed 0
+				json_get_var accept_default accept_default_route 0
+				json_get_var scope_id scope_id ""
+				if [ "$confirmed" != "1" ]; then
+					json_err "gateway preview must be confirmed before joining"
+					exit 0
+				fi
 				if ! is_section_name "$name"; then
 					json_err "invalid profile name (use [a-zA-Z0-9_], max 32 chars)"
 					exit 0
@@ -291,8 +321,15 @@ EOF
 				mkdir -p "$join_base"
 				chmod 700 "$join_base"
 
-				if ! "$PQPN_BIN" join "$invite_url" --name "$name" --dir "$join_base" --force >/dev/null 2>&1; then
-					json_err "failed to redeem invite (check URL, expiry, and network connectivity)"
+				accept_flag=""
+				[ "$accept_default" = "1" ] && accept_flag="--accept-default-route"
+				if [ -z "$scope_id" ]; then
+					json_err "missing scope identifier; preview the gateway again"
+					exit 0
+				fi
+				# shellcheck disable=SC2086
+				if ! printf 'yes\n' | "$PQPN_BIN" join "$invite_url" --name "$name" --dir "$join_base" --force $accept_flag --expect-scope "$scope_id" >/dev/null 2>&1; then
+					json_err "failed to redeem invite (check URL, expiry, network, or default-route approval)"
 					exit 0
 				fi
 
@@ -306,6 +343,7 @@ EOF
 				j_sni="$(toml_get_str "$prof_toml" "sni")"
 				j_peer_id="$(toml_get_str "$prof_toml" "server_peer_id")"
 				j_ca="$(toml_get_str "$prof_toml" "ca_cert")"
+				j_allow="$(sed -n 's/^allow_default_route = \(true\|false\)$/\1/p' "$prof_toml" | head -n 1)"
 				j_ifname="$(default_client_ifname "$name")"
 
 				uci set "pqpn.${name}=client"
@@ -321,6 +359,11 @@ EOF
 					uci set "pqpn.${name}.ca_cert=${join_base}/${j_ca}"
 				else
 					uci -q delete "pqpn.${name}.ca_cert" || true
+				fi
+				if [ "$j_allow" = "true" ]; then
+					uci set "pqpn.${name}.allow_default_route=1"
+				else
+					uci set "pqpn.${name}.allow_default_route=0"
 				fi
 				uci set "pqpn.${name}.suite=768"
 				uci set "pqpn.${name}.mode=tun"

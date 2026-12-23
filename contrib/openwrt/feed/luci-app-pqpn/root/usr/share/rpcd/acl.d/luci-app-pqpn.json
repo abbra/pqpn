@@ -18,6 +18,7 @@
 				"luci.pqpn": [
 					"init_gateway",
 					"init_client",
+					"client_join_preview",
 					"client_join",
 					"peer_add",
 					"peer_remove",
