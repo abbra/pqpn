@@ -70,6 +70,74 @@ _PEM_CERT_RE = re.compile(
 )
 
 
+def peer_tags(state: dict[str, Any], peer_id: str, now: float | None = None) -> list[str]:
+    """Short notes for one `peers.list` entry: routes, unverifiable, access deadline."""
+    now = time.time() if now is None else now
+    tags: list[str] = []
+    if peer_id in (state.get("unverifiable_peers") or []):
+        tags.append("unverifiable")
+    routes = (state.get("peer_routes") or {}).get(peer_id)
+    if routes:
+        tags.append("routes: " + ", ".join(routes))
+    deadline = (state.get("peer_expiry") or {}).get(peer_id)
+    if deadline is not None:
+        left = int(deadline - now)
+        tags.append(f"access ends in {format_uptime(left)}" if left > 0 else "access expired")
+    return tags
+
+
+def invite_detail(inv: dict[str, Any]) -> str:
+    """Subtitle for one pending invite, including the access lifetime it grants."""
+    by = inv.get("created_by")
+    made = f"by {short_hex(str(by), 12, 4)}" if by else "on the gateway"
+    text = (
+        f"Expires in {format_uptime(int(inv.get('expires_in_secs', 0) or 0))} · created {made} · "
+        f"sha256:{short_hex(str(inv.get('hash', '')), 14, 8)}"
+    )
+    if inv.get("access_secs"):
+        text += f" · access {format_uptime(int(inv['access_secs']))} after joining"
+    return text
+
+
+def token_rows(state: dict[str, Any], now: float | None = None) -> list[dict[str, str]]:
+    """Rows `{digest, title, detail}` for `browser_tokens.list`: label, expiry, last use.
+
+    Gateways that predate token metadata only send `digests`.
+    """
+    now = time.time() if now is None else now
+    metas = {str(t.get("digest")): t for t in state.get("tokens") or []}
+    rows = []
+    for digest in state.get("digests") or []:
+        meta = metas.get(digest, {})
+        label = str(meta.get("label") or "")
+        if meta.get("expired"):
+            expiry = "expired"
+        elif meta.get("expires_at"):
+            expiry = f"expires in {format_uptime(int(meta['expires_at'] - now))}"
+        else:
+            expiry = "no expiry"
+        used = meta.get("last_used")
+        last = f"last used {format_uptime(int(now - used))} ago" if used else "never used"
+        rows.append(
+            {
+                "digest": digest,
+                "title": label or f"sha256:{short_hex(digest, 14, 8)}",
+                "detail": f"{expiry} · {last} · sha256:{short_hex(digest, 14, 8)}",
+            }
+        )
+    return rows
+
+
+def token_mint_params(label: str, ttl_minutes: int) -> dict[str, str]:
+    """`browser_tokens.create` params; a zero TTL means the token never expires."""
+    params: dict[str, str] = {}
+    if label.strip():
+        params["label"] = label.strip()
+    if ttl_minutes > 0:
+        params["ttl_secs"] = str(ttl_minutes * 60)
+    return params
+
+
 def build_invite_uri(profile: ClientProfile, token: str) -> str:
     """Build a `pqpn://join?...` invite URI matching `pqpn_client::Invite`."""
     server = profile.server.strip()

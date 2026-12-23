@@ -50,6 +50,7 @@ class PqpnQtWindow(QMainWindow):
         self._current: ClientProfile | None = None
         self._loading = False
         self._nm_active = False
+        self._cli_active = False
         self._outage = backend.NmOutageTracker()
         self._tray = None
         self._quitting = False
@@ -89,6 +90,7 @@ class PqpnQtWindow(QMainWindow):
         overview_layout = QVBoxLayout(overview)
         overview_box = QGroupBox("Connection")
         overview_form = QFormLayout(overview_box)
+        overview_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         overview_form.addRow(QLabel("Select a profile in the sidebar. Connections use the saved NetworkManager profile."))
         self._overview_status = QLabel("Checking…")
         self._overview_status.setWordWrap(True)
@@ -110,6 +112,8 @@ class PqpnQtWindow(QMainWindow):
         # Wrapped labels in a QFormLayout otherwise get a one-line height and clip.
         for label in overview_box.findChildren(QLabel):
             label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
+            # Expanding labels would otherwise centre their text in the taller row.
+            label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         overview_layout.addWidget(overview_box)
         overview_layout.addStretch(1)
         tabs.addTab(overview, "Overview")
@@ -122,6 +126,7 @@ class PqpnQtWindow(QMainWindow):
 
         gw_box = QGroupBox("Gateway")
         gw_form = QFormLayout(gw_box)
+        gw_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self._server = QLineEdit()
         self._server.setPlaceholderText("vpn.example.com:8444")
         self._peer_id = QLineEdit()
@@ -138,6 +143,7 @@ class PqpnQtWindow(QMainWindow):
 
         id_box = QGroupBox("Client Identity && Post-Quantum Crypto")
         id_form = QFormLayout(id_box)
+        id_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self._suite = QComboBox()
         self._suite.addItem("768 — ML-KEM-768 / ML-DSA-65 / AES-256-GCM", "768")
         self._suite.addItem("1024 — ML-KEM-1024 / ML-DSA-87 / AES-256-GCM", "1024")
@@ -180,6 +186,7 @@ class PqpnQtWindow(QMainWindow):
         # Tab 2: Routing & Mode
         route_tab = QWidget()
         route_form = QFormLayout(route_tab)
+        route_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self._routes = QLineEdit()
         self._routes.setPlaceholderText("10.100.0.0/16, 192.168.50.0/24")
         self._exclude = QLineEdit()
@@ -205,6 +212,7 @@ class PqpnQtWindow(QMainWindow):
         preview_layout = QVBoxLayout(preview)
         preview_box = QGroupBox("Routing preview")
         preview_form = QFormLayout(preview_box)
+        preview_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         preview_notice = QLabel(
             "Unsaved form values, not active routes. Gateway routes, system routing and "
             "authorization are unknown. Proxy exclusions do not apply to NetworkManager."
@@ -222,6 +230,7 @@ class PqpnQtWindow(QMainWindow):
             label.setWordWrap(True)
             label.setTextFormat(Qt.TextFormat.PlainText)
             label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
+            label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
             preview_form.addRow(title, label)
         preview_layout.addWidget(preview_box)
         preview_layout.addStretch(1)
@@ -235,6 +244,7 @@ class PqpnQtWindow(QMainWindow):
         kuipa_layout = QVBoxLayout(kuipa_tab)
         seal_box = QGroupBox("kuipa Sealed Identity (kuipa seal open)")
         seal_form = QFormLayout(seal_box)
+        seal_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self._kuipa_bin = QLineEdit()
         self._kuipa_bin.setPlaceholderText("kuipa")
         self._kuipa_pw = QLineEdit()
@@ -255,6 +265,7 @@ class PqpnQtWindow(QMainWindow):
 
         enroll_box = QGroupBox("Unenrolled Host Bootstrap (kuipa enroll)")
         enroll_form = QFormLayout(enroll_box)
+        enroll_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self._kuipa_enroll_file = QLineEdit()
         self._kuipa_enroll_file.setPlaceholderText("Path to ipa-ku1 / ipa-ku2 enrollment string file")
         self._kuipa_enroll_srv = QLineEdit()
@@ -281,6 +292,7 @@ class PqpnQtWindow(QMainWindow):
         nm_layout = QVBoxLayout(nm_tab)
         nm_box = QGroupBox("NetworkManager Integration")
         nm_form = QFormLayout(nm_box)
+        nm_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self._nm_status = QLabel("Checking…")
         self._nm_inline = QCheckBox(
             "Store all settings inline in NetworkManager vpn.data (instead of referencing .toml)"
@@ -497,6 +509,7 @@ class PqpnQtWindow(QMainWindow):
             self._exit_node.isChecked(),
             backend.parse_csv(self._preview_lans.text()),
             self._detected_lans,
+            backend.active_gateway_routes(getattr(self._current, "path", None)),
         )
         self._preview_ipv4.setText(ipv4)
         self._preview_ipv6.setText(ipv6)
@@ -570,6 +583,7 @@ class PqpnQtWindow(QMainWindow):
             )
             self._tray.showMessage("PQPN NetworkManager connection", message)
         self._nm_active = status == "active"
+        self._cli_active = status.startswith("cli:")
         labels = {
             "active": f"{con} — Connected",
             "inactive": f"{con} — Disconnected",
@@ -577,15 +591,17 @@ class PqpnQtWindow(QMainWindow):
             "unavailable": "NetworkManager is unavailable",
             "transitioning": f"{con} — Connecting or disconnecting",
         }
+        if status.startswith("cli:"):
+            labels[status] = f"{con} — Connected by {status[4:]}"
         label = labels.get(status, status)
         self._nm_status.setText(label)
         self._overview_status.setText(label)
         self._overview_scope.setText(scope)
-        self._overview_elapsed.setText(backend.elapsed_text(since))
+        self._overview_elapsed.setText(backend.elapsed_text(since, cli=status.startswith("cli:")))
         self._overview_traffic.setText(backend.traffic_text(traffic))
         for button in (self._nm_toggle_btn, self._overview_toggle):
-            button.setText("Disconnect" if self._nm_active else "Connect")
-            button.setEnabled(status in ("active", "inactive"))
+            button.setText("Disconnect" if self._nm_active or self._cli_active else "Connect")
+            button.setEnabled(status in ("active", "inactive") or self._cli_active)
 
     def _on_join_invite(self, prefill_uri: str = "") -> None:
         from PyQt6.QtWidgets import QDialog, QDialogButtonBox
@@ -593,6 +609,7 @@ class PqpnQtWindow(QMainWindow):
         dlg = QDialog(self)
         dlg.setWindowTitle("Join PQPN Gateway")
         layout = QFormLayout(dlg)
+        layout.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         name_edit = QLineEdit("client")
         uri_edit = QLineEdit(prefill_uri)
         uri_edit.setPlaceholderText("pqpn://join?...")
@@ -734,6 +751,14 @@ class PqpnQtWindow(QMainWindow):
         if self._current is None:
             return
         con = self._current.nm_connection_name()
+        if self._cli_active:
+            ok, out = backend.cli_down(self._current.name)
+            self._refresh_nm_status()
+            if ok:
+                self._status(f"Stopped the `pqpn connect` session of {self._current.name}")
+            else:
+                QMessageBox.warning(self, "pqpn down failed", out)
+            return
         ok, out = backend.nm_set_active(con, not self._nm_active)
         if ok and self._nm_active:
             self._outage.reset()

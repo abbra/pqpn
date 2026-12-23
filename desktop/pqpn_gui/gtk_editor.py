@@ -25,6 +25,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._current: ClientProfile | None = None
         self._loading = False
         self._nm_active = False
+        self._cli_active = False
 
         self._toast_overlay = Adw.ToastOverlay()
         self.set_content(self._toast_overlay)
@@ -425,6 +426,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             self._exit_node_row.get_active(),
             backend.parse_csv(self._preview_lans.get_text()),
             self._detected_lans,
+            backend.active_gateway_routes(getattr(self._current, "path", None)),
         )
         self._preview_ipv4.set_subtitle(ipv4)
         self._preview_ipv6.set_subtitle(ipv6)
@@ -489,6 +491,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
     def _apply_nm_status(self, con: str, status: str, scope: str, since: int | None = None,
                          traffic: tuple[int, int] | None = None) -> None:
         self._nm_active = status == "active"
+        self._cli_active = status.startswith("cli:")
         labels = {
             "active": f"{con} — Connected",
             "inactive": f"{con} — Disconnected",
@@ -496,15 +499,17 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             "unavailable": "NetworkManager is unavailable",
             "transitioning": f"{con} — Connecting or disconnecting",
         }
+        if status.startswith("cli:"):
+            labels[status] = f"{con} — Connected by {status[4:]}"
         label = labels.get(status, status)
         self._nm_status_row.set_subtitle(label)
         self._overview_status.set_subtitle(label)
         self._overview_scope.set_subtitle(scope)
-        self._overview_elapsed.set_subtitle(backend.elapsed_text(since))
+        self._overview_elapsed.set_subtitle(backend.elapsed_text(since, cli=status.startswith("cli:")))
         self._overview_traffic.set_subtitle(backend.traffic_text(traffic))
         for button in (self._nm_toggle_btn, self._overview_toggle):
-            button.set_label("Disconnect" if self._nm_active else "Connect")
-            button.set_sensitive(status in ("active", "inactive"))
+            button.set_label("Disconnect" if self._nm_active or self._cli_active else "Connect")
+            button.set_sensitive(status in ("active", "inactive") or self._cli_active)
 
     def _add_browse(self, row: Adw.EntryRow, title: str) -> None:
         btn = Gtk.Button(icon_name="document-open-symbolic", valign=Gtk.Align.CENTER)
@@ -711,6 +716,15 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         if self._current is None:
             return
         con = self._current.nm_connection_name()
+        if self._cli_active:
+            ok, out = backend.cli_down(self._current.name)
+            self._refresh_nm_status()
+            self._toast(
+                f"Stopped the `pqpn connect` session of {self._current.name}"
+                if ok
+                else f"Failed: {out.splitlines()[-1] if out else 'error'}"
+            )
+            return
         active = not self._nm_active
         ok, out = backend.nm_set_active(con, active)
         self._refresh_nm_status()
