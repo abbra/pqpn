@@ -91,7 +91,18 @@ forwarding (`lan ↔ pqpn`).
      add/edit multiple named client profiles manually (with `fallback_servers`,
      inline pasted `ca_cert_pem`, **Use as Exit Node**, and L3 TUN or
      SOCKS5/CONNECT proxy mode).
-4. **Overview & Status** (**Services → PQPN → Overview & Status**) & **Logs**:
+4. **LAN Devices** (**Services → PQPN → LAN Devices**):
+   - Pick, per DHCP client, which tunnel-mode client profile its internet
+     traffic uses, or leave it **Direct**. Devices are matched by MAC address,
+     so a renewed lease follows them. Local-network traffic stays on the normal
+     routing table. If the chosen connection is down, the device has no
+     internet access (an `unreachable` default in its table) instead of using
+     the WAN. The profile's gateway must allow default-route traffic for the
+     router. From a shell, `/usr/libexec/pqpn-lanroute preview` prints one line
+     per assigned device: profile, interface, `up`/`blocked`/`unresolved`, name,
+     IP, MAC. Rules are IPv4 only and are re-applied every 10 seconds while any
+     device is assigned.
+5. **Overview & Status** (**Services → PQPN → Overview & Status**) & **Logs**:
    - Start, restart, or stop the Gateway and each Client profile independently,
      apply one-click router presets (*Home Gateway*, *Site-to-Site Client*,
      *Exit-Node Client*), monitor live RX/TX traffic and connected sessions

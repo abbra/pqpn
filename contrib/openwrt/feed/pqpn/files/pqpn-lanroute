@@ -1,0 +1,164 @@
+#!/bin/sh
+# Send chosen LAN devices through a chosen PQPN client tunnel (policy routing).
+#
+#   pqpn-lanroute apply     make the rules match the `lan_route` sections of /etc/config/pqpn
+#   pqpn-lanroute preview   one line per device: client, interface, state, name, ip, mac
+#   pqpn-lanroute clear     remove every rule and table this script made
+#   pqpn-lanroute watch     apply every $INTERVAL seconds (tunnels and leases change)
+#
+# With LANROUTE_STDIN=1, rows `name ip mac client ifname` (space separated,
+# `-` for empty) are read from it instead of UCI; the tests use that.
+#
+# Per device: priority 4999 `from IP lookup main suppress_prefixlength 0` keeps
+# the LAN and other specific routes on the normal table; priority 5000
+# `from IP lookup T` sends the rest to table T. Table T holds the tunnel's default
+# route and, behind it, an `unreachable` default: with the tunnel down the device
+# loses internet instead of silently using the WAN.
+
+set -eu
+
+LEASES="${LEASES:-/tmp/dhcp.leases}"
+IP="${IP_BIN:-ip}"
+PRIO_MAIN=4999
+PRIO_TUNNEL=5000
+TABLE_BASE=5000
+INTERVAL="${INTERVAL:-10}"
+
+collect() {
+	. /lib/functions.sh
+	config_load pqpn
+	emit() {
+		local s="$1" name ip mac client ifname
+		config_get name "$s" name "$s"
+		config_get ip "$s" ip "-"
+		config_get mac "$s" mac "-"
+		config_get client "$s" client ""
+		[ -n "$client" ] || return 0
+		config_get ifname "$client" ifname ""
+		if [ -z "$ifname" ]; then
+			if [ "$client" = "client" ]; then ifname=pqpn0; else ifname=$(printf '%.15s' "pqpn-$client"); fi
+		fi
+		printf '%s %s %s %s %s\n' "$name" "$ip" "$mac" "$client" "$ifname"
+	}
+	config_foreach emit lan_route
+}
+
+input() {
+	if [ "${LANROUTE_STDIN:-}" = 1 ]; then cat; else collect; fi
+}
+
+# A MAC address wins over a stored IP, so a changed DHCP lease follows the device.
+resolve_ip() {
+	local ip="$1" mac found=""
+	mac=$(printf '%s' "$2" | tr 'A-F' 'a-f')
+	if [ "$mac" != "-" ] && [ -r "$LEASES" ]; then
+		found=$(awk -v m="$mac" 'tolower($2) == m { print $3; exit }' "$LEASES")
+	fi
+	printf '%s' "${found:-$ip}"
+}
+
+valid_ipv4() {
+	printf '%s' "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+}
+
+iface_up() {
+	"$IP" -o link show dev "$1" 2>/dev/null | grep -q '<[^>]*UP'
+}
+
+# stdin rows -> `name ip mac client ifname table`; ip is `-` when unresolved.
+plan() {
+	local tables="" n=0 name ip mac client ifname kv t
+	while read -r name ip mac client ifname; do
+		[ -n "$ifname" ] || continue
+		ip=$(resolve_ip "$ip" "$mac")
+		if ! valid_ipv4 "$ip"; then
+			printf '%s - %s %s %s -\n' "$name" "$mac" "$client" "$ifname"
+			continue
+		fi
+		case " $tables " in
+		*" $client="*) ;;
+		*) n=$((n + 1)); tables="$tables $client=$((TABLE_BASE + n))" ;;
+		esac
+		t=""
+		for kv in $tables; do [ "${kv%%=*}" = "$client" ] && t=${kv#*=}; done
+		printf '%s %s %s %s %s %s\n' "$name" "$ip" "$mac" "$client" "$ifname" "$t"
+	done
+}
+
+cmd_preview() {
+	local name ip mac client ifname table state
+	plan | while read -r name ip mac client ifname table; do
+		if [ "$ip" = "-" ]; then
+			state=unresolved
+		elif iface_up "$ifname"; then
+			state=up
+		else
+			state=blocked
+		fi
+		printf '%s %s %s %s %s %s\n' "$client" "$ifname" "$state" "$name" "$ip" "$mac"
+	done
+}
+
+our_rules() {
+	"$IP" rule show | sed 's/[[:space:]][[:space:]]*/ /g; s/ *$//' |
+		grep -E "^($PRIO_MAIN|$PRIO_TUNNEL):" || true
+}
+
+del_rule() { # <normalised rule line>
+	"$IP" rule del priority "${1%%:*}" from "$(printf '%s' "$1" | awk '{print $3}')" 2>/dev/null || true
+}
+
+cmd_apply() {
+	local rows want="" tables="" name ip mac client ifname table line
+	rows=$(plan)
+	while read -r name ip mac client ifname table; do
+		[ -n "$name" ] && [ "$ip" != "-" ] || continue
+		want="$want
+$PRIO_MAIN: from $ip lookup main suppress_prefixlength 0
+$PRIO_TUNNEL: from $ip lookup $table"
+		case " $tables " in *" $table:$ifname "*) ;; *) tables="$tables $table:$ifname" ;; esac
+	done <<EOF
+$rows
+EOF
+	have=$(our_rules)
+	printf '%s\n' "$have" | while read -r line; do
+		[ -n "$line" ] || continue
+		printf '%s\n' "$want" | grep -Fxq -- "$line" || del_rule "$line"
+	done
+	# Tables first, so a rule never points at an empty one.
+	for entry in $tables; do
+		table=${entry%%:*}
+		ifname=${entry#*:}
+		# replace, never flush: no moment where the table is empty and traffic leaks
+		"$IP" route replace unreachable default metric 1000 table "$table"
+		if iface_up "$ifname"; then
+			"$IP" route replace default dev "$ifname" metric 10 table "$table"
+		fi
+	done
+	printf '%s\n' "$want" | while read -r line; do
+		[ -n "$line" ] || continue
+		printf '%s\n' "$have" | grep -Fxq -- "$line" && continue
+		# shellcheck disable=SC2086
+		"$IP" rule add priority "${line%%:*}" ${line#*: }
+	done
+}
+
+cmd_clear() {
+	our_rules | while read -r line; do del_rule "$line"; done
+	for i in $(seq 1 99); do
+		"$IP" route flush table $((TABLE_BASE + i)) 2>/dev/null || true
+	done
+}
+
+case "${1:-}" in
+apply) input | cmd_apply ;;
+preview) input | cmd_preview ;;
+clear) cmd_clear ;;
+watch)
+	while :; do
+		input | cmd_apply || true
+		sleep "$INTERVAL"
+	done
+	;;
+*) echo "usage: pqpn-lanroute apply|preview|clear|watch" >&2; exit 2 ;;
+esac

@@ -199,7 +199,9 @@ case "${1:-}" in
 	"session_kick": { "session_id": "string" },
 	"service_action": { "action": "string", "target": "string" },
 	"logs": { "lines": 200 },
-	"apply_preset": { "preset": "string" }
+	"apply_preset": { "preset": "string" },
+	"lan_devices": {},
+	"lan_route_set": { "mac": "string", "ip": "string", "name": "string", "client": "string" }
 }
 EOF
 		;;
@@ -574,6 +576,68 @@ EOF
 				json_init
 				json_add_boolean ok 1
 				json_add_string log "$log_text"
+				json_dump
+				;;
+
+			lan_devices)
+				# DHCP leases, each with the client profile it is routed through ("" = direct).
+				json_init
+				json_add_array devices
+				if [ -r /tmp/dhcp.leases ]; then
+					while read -r _exp mac ip host _rest; do
+						printf '%s' "$mac" | grep -Eq '^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$' || continue
+						mac="$(printf '%s' "$mac" | tr 'A-F' 'a-f')"
+						sec="lan_$(printf '%s' "$mac" | tr -d ':')"
+						client="$(uci -q get "pqpn.${sec}.client" || true)"
+						json_add_object ""
+						json_add_string mac "$mac"
+						json_add_string ip "$ip"
+						json_add_string name "$host"
+						json_add_string client "$client"
+						json_close_object
+					done < /tmp/dhcp.leases
+				fi
+				json_close_array
+				json_dump
+				;;
+
+			lan_route_set)
+				json_load "$input"
+				json_get_var mac mac ""
+				json_get_var ip ip ""
+				json_get_var name name ""
+				json_get_var client client ""
+				mac="$(printf '%s' "$mac" | tr 'A-F' 'a-f')"
+				if ! printf '%s' "$mac" | grep -Eq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$'; then
+					json_err "invalid MAC address"
+					exit 0
+				fi
+				sec="lan_$(printf '%s' "$mac" | tr -d ':')"
+				if [ -z "$client" ]; then
+					uci -q delete "pqpn.${sec}" || true
+				else
+					if ! is_section_name "$client" || [ "$(uci -q get "pqpn.${client}")" != "client" ]; then
+						json_err "unknown client profile"
+						exit 0
+					fi
+					if [ -n "$ip" ] && ! printf '%s' "$ip" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
+						json_err "invalid IP address"
+						exit 0
+					fi
+					if [ -n "$name" ] && ! is_safe_label "$name"; then
+						name=""
+					fi
+					uci -q delete "pqpn.${sec}" || true
+					uci set "pqpn.${sec}=lan_route"
+					uci set "pqpn.${sec}.mac=${mac}"
+					[ -z "$ip" ] || uci set "pqpn.${sec}.ip=${ip}"
+					[ -z "$name" ] || uci set "pqpn.${sec}.name=${name}"
+					uci set "pqpn.${sec}.client=${client}"
+				fi
+				uci commit pqpn
+				/etc/init.d/pqpn reload >/dev/null 2>&1 || true
+				json_init
+				json_add_boolean ok 1
 				json_dump
 				;;
 

@@ -7,6 +7,7 @@
 				"luci.pqpn": [
 					"status",
 					"peers_list",
+					"lan_devices",
 					"logs"
 				],
 				"service": [ "list" ]
@@ -25,7 +26,8 @@
 					"invite_create",
 					"session_kick",
 					"service_action",
-					"apply_preset"
+					"apply_preset",
+					"lan_route_set"
 				]
 			}
 		}
