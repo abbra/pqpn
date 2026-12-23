@@ -27,7 +27,7 @@ pub use kuipa::{
 };
 pub use routing::{
     AclRule, DEFAULT_MTU, DestinationAcl, IpNet, IpPacketMeta, RouteAction, RouteConfig,
-    RoutingTable, SplitAction, SplitTunnelPolicy, flow_hash, inspect_ip_packet,
+    RoutingTable, SplitAction, SplitTunnelPolicy, flow_hash, inspect_ip_packet, valid_dns_domain,
 };
 pub use session::{PeerAuthorizer, Session};
 pub use state::{
