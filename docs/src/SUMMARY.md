@@ -39,6 +39,7 @@
 - [Admin access with a passkey](scenarios/admin-access.md)
 - [FreeIPA in the cloud, enrolled hosts worldwide](scenarios/ipa-cloud.md)
 - [From blank VM to enrolled fleet member](scenarios/ipa-bootstrap.md)
+- [FreeIPA Web UI through a gateway](scenarios/ipa-web-ui.md)
 - [A pool of gateways behind a load balancer](scenarios/ipa-gateway-pool.md)
 - [Multi-region FreeIPA](scenarios/ipa-multiregion.md)
 - [CI runners and build farms](scenarios/ci-runners.md)
@@ -59,3 +60,4 @@
 # Development
 
 - [Testing and FreeIPA CI](development/ci.md)
+- [Direct paths and federation (evaluation)](development/direct-paths-and-federation.md)
