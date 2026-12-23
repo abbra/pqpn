@@ -182,6 +182,24 @@ pub(crate) struct BrowserProxyState {
     streams: Arc<Semaphore>,
     tls_cert_sha256: RwLock<Option<[u8; 32]>>,
     invite_tokens: RwLock<Vec<[u8; 32]>>,
+    meta: std::sync::Mutex<std::collections::HashMap<[u8; 32], TokenMeta>>,
+}
+
+/// Administrative metadata of one browser token; kept in memory only, so it
+/// resets when the gateway restarts.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TokenMeta {
+    pub(crate) label: Option<String>,
+    /// Unix seconds after which the token is refused.
+    pub(crate) expires_at: Option<u64>,
+    /// Unix seconds of the last accepted request.
+    pub(crate) last_used: Option<u64>,
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 impl BrowserProxyState {
@@ -193,7 +211,29 @@ impl BrowserProxyState {
             streams: Arc::new(Semaphore::new(max_streams)),
             tls_cert_sha256: RwLock::new(cert_hash),
             invite_tokens: RwLock::new(Vec::new()),
+            meta: std::sync::Mutex::default(),
         }
+    }
+
+    pub(crate) fn set_meta(
+        &self,
+        digest: [u8; 32],
+        label: Option<String>,
+        expires_at: Option<u64>,
+    ) {
+        if let Ok(mut m) = self.meta.lock() {
+            let e = m.entry(digest).or_default();
+            e.label = label;
+            e.expires_at = expires_at;
+        }
+    }
+
+    pub(crate) fn meta_of(&self, digest: &[u8; 32]) -> TokenMeta {
+        self.meta
+            .lock()
+            .ok()
+            .and_then(|m| m.get(digest).cloned())
+            .unwrap_or_default()
     }
 
     pub(crate) fn set_tls_cert_sha256_if_unset(&self, digest: [u8; 32]) {
@@ -206,6 +246,21 @@ impl BrowserProxyState {
 
     pub(crate) fn reload_hashes(&self, hashes: Vec<[u8; 32]>) {
         self.config.reload_hashes(hashes);
+    }
+
+    /// The stored digest equal to `candidate` (constant-time compare).
+    fn matching_digest(&self, candidate: &[u8; 32]) -> Option<[u8; 32]> {
+        let mut found = None;
+        let lists = [
+            self.config.tokens.read().ok().map(|g| g.clone()),
+            self.invite_tokens.read().ok().map(|g| g.clone()),
+        ];
+        for stored in lists.iter().flatten().flatten() {
+            if ct_eq_32(candidate, stored) {
+                found = Some(*stored);
+            }
+        }
+        found
     }
 
     pub(crate) fn list_digests(&self) -> Vec<[u8; 32]> {
@@ -260,19 +315,22 @@ impl BrowserProxyState {
         let Some(token) = extract_auth_token(headers, name) else {
             return false;
         };
-        if self.config.verify_token(&token) {
-            return true;
-        }
         let Ok(candidate) = hash_browser_proxy_token(&token) else {
             return false;
         };
-        self.invite_tokens.read().is_ok_and(|tokens| {
-            let mut matched = false;
-            for stored in tokens.iter() {
-                matched |= ct_eq_32(&candidate, stored);
-            }
-            matched
-        })
+        let Some(digest) = self.matching_digest(&candidate) else {
+            return false;
+        };
+        let now = now_unix();
+        let Ok(mut meta) = self.meta.lock() else {
+            return false;
+        };
+        let entry = meta.entry(digest).or_default();
+        if entry.expires_at.is_some_and(|t| t <= now) {
+            return false;
+        }
+        entry.last_used = Some(now);
+        true
     }
 
     fn tls_cert_sha256(&self) -> Option<[u8; 32]> {
@@ -556,6 +614,27 @@ fn send_empty(mut respond: SendResponse<Bytes>, status: StatusCode) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_expiry_and_last_used_are_enforced() {
+        let state =
+            BrowserProxyState::new(BrowserProxyConfig::from_tokens(&["live", "old"]).unwrap());
+        let live = hash_browser_proxy_token("live").unwrap();
+        let old = hash_browser_proxy_token("old").unwrap();
+        state.set_meta(live, Some("laptop".into()), Some(now_unix() + 60));
+        state.set_meta(old, None, Some(now_unix() - 1));
+        let hdr = |t: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(AUTHORIZATION, format!("Bearer {t}").parse().unwrap());
+            h
+        };
+        assert!(state.meta_of(&live).last_used.is_none());
+        assert!(state.verify_header(&hdr("live"), &AUTHORIZATION));
+        assert!(state.meta_of(&live).last_used.is_some());
+        assert!(!state.verify_header(&hdr("old"), &AUTHORIZATION), "expired");
+        assert!(state.meta_of(&old).last_used.is_none());
+        assert!(!state.verify_header(&hdr("unknown"), &AUTHORIZATION));
+    }
 
     #[test]
     fn parse_token_or_hash_accepts_raw_and_digest() {

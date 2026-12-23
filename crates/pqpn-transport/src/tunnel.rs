@@ -401,7 +401,7 @@ impl H2Connection {
     ///
     /// [`Error::Protocol`] if the gateway refuses (invalid, expired or used
     /// token, or invites are disabled); otherwise [`Error::H2`] / [`Error::Http`].
-    pub async fn join(&self, token: &str, peer: PeerId) -> Result<()> {
+    pub async fn join(&self, token: &str, peer: PeerId) -> Result<crate::join::JoinOutcome> {
         let mut send_req = self.send_req.clone().ready().await?;
         let uri: Uri = format!("https://{}{JOIN_PATH}", self.authority)
             .parse()
@@ -415,7 +415,8 @@ impl H2Connection {
         send_stream.send_data(Bytes::from(join::request_body(token, peer)), true)?;
         let status = resp_fut.await?.status();
         match status {
-            StatusCode::NO_CONTENT => Ok(()),
+            StatusCode::NO_CONTENT => Ok(crate::join::JoinOutcome::Admitted { retired: None }),
+            StatusCode::ACCEPTED => Ok(crate::join::JoinOutcome::Pending),
             StatusCode::FORBIDDEN => Err(Error::Protocol(
                 "invite is invalid, expired or already used",
             )),

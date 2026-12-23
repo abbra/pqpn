@@ -3,7 +3,10 @@
 
 mod browser_proxy;
 mod dataplane;
+mod directory;
+mod dns;
 mod error;
+mod events;
 mod framing;
 mod gateway;
 mod join;
@@ -12,6 +15,8 @@ mod mgmt;
 mod options;
 mod proxy_protocol;
 mod router;
+mod shares;
+mod suspend;
 pub mod tls;
 mod tunnel;
 mod ws;
@@ -21,14 +26,17 @@ pub use browser_proxy::{
     hash_browser_proxy_token, parse_token_or_hash,
 };
 pub use dataplane::{PacketDevice, ProxyServer};
+pub use directory::NameConfig;
+pub use dns::DnsConfig;
 pub use error::{Error, Result};
+pub use events::Event;
 pub use gateway::{
     ClientCertPolicy, DEFAULT_DEAD_PEER_TIMEOUT, Gateway, GatewayConfig, PeerAllowlist,
     SessionInfo, SessionTable,
 };
 pub use join::{
-    CA_PEM_PATH, CreatedInvite, JOIN_PATH, JoinAuthority, JoinRefusal, JoinScope, PendingInvite,
-    SCOPE_PATH, has_default_route,
+    CA_PEM_PATH, CreatedInvite, JOIN_PATH, JoinAuthority, JoinEvent, JoinOutcome, JoinRefusal,
+    JoinScope, PendingEnrollment, PendingInvite, SCOPE_PATH, has_default_route,
 };
 pub use kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelayConfig};
 pub use mgmt::{MEMBER_MAX_INVITE_TTL_SECS, MGMT_TARGET, MgmtConfig, MgmtRole};
@@ -44,7 +52,7 @@ pub use ws::WS_TUNNEL_PATH;
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
 
     use pqpn_crypto::{CipherSuite, IdentityKeyPair, KemKeyPair, PeerId};
@@ -293,6 +301,102 @@ mod tests {
 
         gw_a.abort();
         gw_b.abort();
+    }
+
+    fn dns_query_packet(src: Ipv4Addr, dst: Ipv4Addr, name: &str) -> Vec<u8> {
+        let mut dns = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in name.split('.') {
+            dns.push(u8::try_from(label.len()).expect("label"));
+            dns.extend_from_slice(label.as_bytes());
+        }
+        dns.extend_from_slice(&[0, 0, 1, 0, 1]);
+        let mut udp = Vec::new();
+        udp.extend_from_slice(&40000u16.to_be_bytes());
+        udp.extend_from_slice(&53u16.to_be_bytes());
+        udp.extend_from_slice(&u16::try_from(8 + dns.len()).expect("len").to_be_bytes());
+        udp.extend_from_slice(&[0, 0]);
+        udp.extend_from_slice(&dns);
+        build_ipv4_packet(src, dst, &udp)
+    }
+
+    #[tokio::test]
+    async fn dns_stub_answers_device_and_alias_names_inside_the_tunnel() {
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let server_identity = IdentityKeyPair::generate(suite.sig()).expect("server id");
+        let server_kem = KemKeyPair::generate(suite.kem()).expect("server kem");
+        let client = IdentityKeyPair::generate(suite.sig()).expect("client");
+        let client_id = client.peer_id();
+        let gw_peer_id = server_identity.peer_id();
+        let gateway = Arc::new(Gateway::with_config(
+            server_identity,
+            server_kem,
+            PeerAllowlist::AllowAny,
+            GatewayConfig {
+                names: NameConfig {
+                    suffix: Some("pqpn.internal".into()),
+                    aliases: [("db".to_owned(), "10.0.0.5".to_owned())].into(),
+                },
+                dns: DnsConfig {
+                    stub: true,
+                    ..DnsConfig::default()
+                },
+                ..GatewayConfig::default()
+            },
+        ));
+        gateway.reload_peer_labels([(client_id, "My Laptop".to_owned())].into());
+        let (c_stream, s_stream) = tokio::io::duplex(65_536);
+        let gw_task = tokio::spawn({
+            let gw = Arc::clone(&gateway);
+            async move { gw.serve_h2_io(s_stream).await }
+        });
+        let mut mux = Tunnel::new()
+            .connect_over_io(c_stream, "gw.test")
+            .await
+            .expect("h2")
+            .handshake(suite, &client, gw_peer_id)
+            .await
+            .expect("hs")
+            .into_multiplexed();
+        let cfg = mux.wait_route_config().await.expect("cfg");
+        let ip = cfg.assigned_ipv4.expect("ipv4");
+        let stub = Ipv4Addr::new(10, 100, 0, 1);
+        assert_eq!(
+            cfg.dns_servers,
+            vec![IpAddr::V4(stub)],
+            "stub is the only resolver"
+        );
+        assert_eq!(
+            cfg.dns_domains,
+            vec!["pqpn.internal".to_owned()],
+            "split DNS without upstream"
+        );
+        let mut rx = mux.take_ip_receiver().await.expect("ip rx");
+
+        let mut ask = async |name: &str| {
+            mux.send_ip_packet(dns_query_packet(ip, stub, name))
+                .await
+                .expect("send query");
+            let pkt = rx.recv().await.expect("reply");
+            assert_eq!(
+                (pkt[12..16].to_vec(), pkt[16..20].to_vec()),
+                (stub.octets().to_vec(), ip.octets().to_vec())
+            );
+            assert_eq!(u16::from_be_bytes([pkt[20], pkt[21]]), 53);
+            assert_eq!(u16::from_be_bytes([pkt[22], pkt[23]]), 40000);
+            pkt[28..].to_vec()
+        };
+        let alias = ask("db.pqpn.internal").await;
+        assert_eq!(&alias[..2], &[0x12, 0x34]);
+        assert_eq!(alias[3] & 0x0f, 0);
+        assert_eq!(&alias[alias.len() - 4..], &[10, 0, 0, 5]);
+        let device = ask("my-laptop.pqpn.internal").await;
+        assert_eq!(&device[device.len() - 4..], &ip.octets());
+        let nobody = ask("nobody.pqpn.internal").await;
+        assert_eq!(nobody[3] & 0x0f, 3, "NXDOMAIN");
+        let outside = ask("example.com").await;
+        assert_eq!(outside[3] & 0x0f, 5, "REFUSED without upstream");
+
+        gw_task.abort();
     }
 
     #[tokio::test]
@@ -636,11 +740,15 @@ mod tests {
     struct OneToken(std::sync::Mutex<Option<PeerId>>);
 
     impl JoinAuthority for OneToken {
-        fn redeem(&self, token: &str, peer: PeerId) -> std::result::Result<(), JoinRefusal> {
+        fn redeem(
+            &self,
+            token: &str,
+            peer: PeerId,
+        ) -> std::result::Result<JoinOutcome, JoinRefusal> {
             let mut slot = self.0.lock().unwrap();
             if token == "good" && slot.is_none() {
                 *slot = Some(peer);
-                Ok(())
+                Ok(JoinOutcome::Admitted { retired: None })
             } else {
                 Err(JoinRefusal::Rejected)
             }
@@ -680,7 +788,10 @@ mod tests {
             "{err}"
         );
         assert!(auth.0.lock().unwrap().is_none());
-        conn.join("good", me).await.expect("good token");
+        assert_eq!(
+            conn.join("good", me).await.expect("good token"),
+            JoinOutcome::Admitted { retired: None }
+        );
         assert_eq!(*auth.0.lock().unwrap(), Some(me));
         conn.join("good", me)
             .await
@@ -689,6 +800,25 @@ mod tests {
         let off = join_conn(None).await;
         let err = off.join("good", me).await.expect_err("disabled");
         assert!(err.to_string().contains("does not accept invites"), "{err}");
+    }
+
+    #[derive(Debug)]
+    struct Holds;
+
+    impl JoinAuthority for Holds {
+        fn redeem(&self, _: &str, _: PeerId) -> std::result::Result<JoinOutcome, JoinRefusal> {
+            Ok(JoinOutcome::Pending)
+        }
+    }
+
+    #[tokio::test]
+    async fn join_reports_a_device_held_for_approval() {
+        let conn = join_conn(Some(Arc::new(Holds))).await;
+        let me = PeerId::from_bytes([7; 32]);
+        assert_eq!(
+            conn.join("any", me).await.expect("held, not refused"),
+            JoinOutcome::Pending
+        );
     }
 
     #[tokio::test]
@@ -741,12 +871,12 @@ mod tests {
     struct EndingDevice(bool);
 
     impl PacketDevice for EndingDevice {
-        async fn read_packet(&self, _: &mut [u8]) -> Result<usize> {
-            if self.0 { Err(Error::Closed) } else { Ok(0) }
+        fn read_packet(&self, _: &mut [u8]) -> impl std::future::Future<Output = Result<usize>> {
+            std::future::ready(if self.0 { Err(Error::Closed) } else { Ok(0) })
         }
 
-        async fn write_packet(&self, _: &[u8]) -> Result<()> {
-            Ok(())
+        fn write_packet(&self, _: &[u8]) -> impl std::future::Future<Output = Result<()>> {
+            std::future::ready(Ok(()))
         }
     }
 
@@ -1437,7 +1567,7 @@ mod tests {
         #[derive(Debug)]
         struct Authority(std::sync::Mutex<bool>);
         impl JoinAuthority for Authority {
-            fn redeem(&self, _: &str, _: PeerId) -> std::result::Result<(), JoinRefusal> {
+            fn redeem(&self, _: &str, _: PeerId) -> std::result::Result<JoinOutcome, JoinRefusal> {
                 Err(JoinRefusal::Rejected)
             }
             fn redeem_browser(
@@ -1763,85 +1893,330 @@ mod tests {
         mux.send_tcp_data(stream_id, req_line.as_bytes().to_vec())
             .await
             .expect("send mgmt req");
-        let chunk = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
-            .await
-            .expect("mgmt reply timeout");
+        // A reply may span several frames; it ends at the newline.
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut buf = Vec::new();
+            while let Some(chunk) = rx.recv().await {
+                buf.extend_from_slice(&chunk);
+                if buf.ends_with(b"\n") {
+                    break;
+                }
+            }
+            buf
+        })
+        .await
+        .expect("mgmt reply timeout");
         mux.close_tcp_stream(stream_id).await;
-        match chunk {
-            Some(bytes) => Ok(String::from_utf8(bytes).expect("utf8")),
-            None => Err("closed"),
+        if reply.is_empty() {
+            Err("closed")
+        } else {
+            Ok(String::from_utf8(reply).expect("utf8"))
         }
+    }
+
+    const SUITE: CipherSuite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+
+    /// A gateway whose allow-list is `allowed`, plus its peer id.
+    fn mgmt_gateway(
+        allowed: &[PeerId],
+        mgmt: MgmtConfig,
+        browser_proxy: Option<BrowserProxyConfig>,
+    ) -> (
+        Arc<Gateway>,
+        PeerId,
+        Arc<std::sync::RwLock<HashSet<PeerId>>>,
+    ) {
+        let gw_id = IdentityKeyPair::generate(SUITE.sig()).expect("gw id");
+        let gw_kem = KemKeyPair::generate(SUITE.kem()).expect("gw kem");
+        let gw_peer = gw_id.peer_id();
+        let allow = Arc::new(std::sync::RwLock::new(
+            allowed.iter().copied().collect::<HashSet<_>>(),
+        ));
+        let gateway = Gateway::try_with_config(
+            gw_id,
+            gw_kem,
+            PeerAllowlist::Dynamic(Arc::clone(&allow)),
+            GatewayConfig {
+                browser_proxy,
+                mgmt,
+                ..GatewayConfig::default()
+            },
+        )
+        .expect("gateway");
+        (Arc::new(gateway), gw_peer, allow)
+    }
+
+    async fn connect_mux(
+        gw: &Arc<Gateway>,
+        gw_peer: PeerId,
+        id: &IdentityKeyPair,
+    ) -> (TunnelMux, tokio::task::JoinHandle<Result<()>>) {
+        let (c_stream, s_stream) = tokio::io::duplex(65_536);
+        let srv = tokio::spawn(Arc::clone(gw).serve_h2_io(s_stream));
+        let mux = Tunnel::new()
+            .connect_over_io(c_stream, "gw.test")
+            .await
+            .expect("h2")
+            .handshake(SUITE, id, gw_peer)
+            .await
+            .expect("hs")
+            .into_multiplexed();
+        (mux, srv)
+    }
+
+    #[tokio::test]
+    async fn published_shares_are_discoverable_only_by_their_audience() {
+        let owner = IdentityKeyPair::generate(SUITE.sig()).expect("owner");
+        let friend = IdentityKeyPair::generate(SUITE.sig()).expect("friend");
+        let other = IdentityKeyPair::generate(SUITE.sig()).expect("other");
+        let (owner_peer, friend_peer) = (owner.peer_id(), friend.peer_id());
+        let mgmt = MgmtConfig {
+            observer_peers: [owner_peer].into(),
+            ..MgmtConfig::default()
+        };
+        let (gateway, gw_peer, _) =
+            mgmt_gateway(&[owner_peer, friend_peer, other.peer_id()], mgmt, None);
+        let (owner_mux, _o) = connect_mux(&gateway, gw_peer, &owner).await;
+        let (friend_mux, _f) = connect_mux(&gateway, gw_peer, &friend).await;
+        let (other_mux, _x) = connect_mux(&gateway, gw_peer, &other).await;
+
+        // The owner (an observer, so it can see every device) shares with `friend`.
+        let dir = mgmt_rpc_call(&owner_mux, "{\"id\":9,\"method\":\"directory.list\"}\n")
+            .await
+            .expect("directory");
+        let from_owner = &dir[dir.find(&owner_peer.to_string()).expect("owner listed")..];
+        let marker = "\"assigned_ipv4\":\"";
+        let start = from_owner.find(marker).expect("owner address") + marker.len();
+        let owner_ip = &from_owner[start..start + from_owner[start..].find('"').unwrap()];
+        let spoof = mgmt_rpc_call(
+            &owner_mux,
+            &format!(
+                "{{\"id\":8,\"method\":\"shares.publish\",\"params\":{{\"name\":\"demo\",\"address\":\"10.200.0.9\",\"port\":\"8080\",\"to\":\"{friend_peer}\",\"expires_secs\":\"600\"}}}}\n"
+            ),
+        )
+        .await
+        .expect("spoof");
+        assert!(spoof.contains("not a VPN address"), "{spoof}");
+        let publish = mgmt_rpc_call(
+            &owner_mux,
+            &format!(
+                "{{\"id\":1,\"method\":\"shares.publish\",\"params\":{{\"name\":\"demo\",\"address\":\"{owner_ip}\",\"port\":\"8080\",\"to\":\"{friend_peer}\",\"expires_secs\":\"600\"}}}}\n"
+            ),
+        )
+        .await
+        .expect("publish");
+        assert!(publish.contains("\"published\":true"), "{publish}");
+        let list = r#"{"id":2,"method":"shares.list"}"#.to_owned() + "\n";
+        let seen = mgmt_rpc_call(&friend_mux, &list)
+            .await
+            .expect("friend list");
+        assert!(
+            seen.contains("\"name\":\"demo\"")
+                && seen.contains(&owner_peer.to_string())
+                && seen.contains("\"port\":8080")
+                && seen.contains(&format!("\"address\":\"{owner_ip}\"")),
+            "{seen}"
+        );
+        let unseen = mgmt_rpc_call(&other_mux, &list).await.expect("other list");
+        assert!(unseen.contains("\"result\":[]"), "{unseen}");
+        // An ordinary device cannot name devices it may not see as the audience.
+        let bad = mgmt_rpc_call(
+            &other_mux,
+            &format!(
+                "{{\"id\":3,\"method\":\"shares.publish\",\"params\":{{\"name\":\"x\",\"address\":\"10.42.0.1\",\"port\":\"1\",\"to\":\"{friend_peer}\",\"expires_secs\":\"60\"}}}}\n"
+            ),
+        )
+        .await
+        .expect("bad publish");
+        assert!(
+            bad.contains("\"ok\":false") && bad.contains("no device"),
+            "{bad}"
+        );
+        // Only the owner withdraws.
+        let withdraw =
+            r#"{"id":4,"method":"shares.withdraw","params":{"name":"demo"}}"#.to_owned() + "\n";
+        let not_mine = mgmt_rpc_call(&friend_mux, &withdraw)
+            .await
+            .expect("withdraw");
+        assert!(not_mine.contains("\"withdrawn\":false"), "{not_mine}");
+        let mine = mgmt_rpc_call(&owner_mux, &withdraw)
+            .await
+            .expect("withdraw");
+        assert!(mine.contains("\"withdrawn\":true"), "{mine}");
+        let gone = mgmt_rpc_call(&friend_mux, &list).await.expect("list");
+        assert!(gone.contains("\"result\":[]"), "{gone}");
+    }
+
+    #[tokio::test]
+    async fn suspension_refuses_the_handshake_and_is_logged() {
+        let admin_id = IdentityKeyPair::generate(SUITE.sig()).expect("admin id");
+        let extra_id = IdentityKeyPair::generate(SUITE.sig()).expect("extra id");
+        let (admin_peer, extra_peer) = (admin_id.peer_id(), extra_id.peer_id());
+        let mgmt = MgmtConfig {
+            admin_peers: [admin_peer].into(),
+            ..MgmtConfig::default()
+        };
+        let (gateway, gw_peer, _) = mgmt_gateway(&[admin_peer, extra_peer], mgmt, None);
+        let (admin_mux, admin_srv) = connect_mux(&gateway, gw_peer, &admin_id).await;
+
+        // Suspension refuses the device at the handshake until it is resumed.
+        let try_connect = || async {
+            let (c_stream, s_stream) = tokio::io::duplex(65_536);
+            let srv = tokio::spawn(Arc::clone(&gateway).serve_h2_io(s_stream));
+            let res = Tunnel::new()
+                .connect_over_io(c_stream, "gw.test")
+                .await
+                .expect("h2")
+                .handshake(SUITE, &extra_id, gw_peer)
+                .await;
+            srv.abort();
+            res.is_ok()
+        };
+        assert!(try_connect().await, "listed device connects");
+        let susp = mgmt_rpc_call(
+            &admin_mux,
+            &format!("{{\"id\":5,\"method\":\"peers.suspend\",\"params\":{{\"peer_id\":\"{extra_peer}\"}}}}\n"),
+        )
+        .await
+        .expect("peers.suspend");
+        assert!(
+            susp.contains("\"suspended\":true")
+                && susp.contains("\"state\":\"suspended\"")
+                && susp.contains("\"may_reconnect\":false")
+                && susp.contains("\"persistent\":false"),
+            "{susp}"
+        );
+        assert!(!try_connect().await, "suspended device must be refused");
+        let listed = mgmt_rpc_call(&admin_mux, "{\"id\":6,\"method\":\"peers.list\"}\n")
+            .await
+            .expect("peers.list");
+        assert!(listed.contains("\"suspended_peers\":[\""), "{listed}");
+        let own = mgmt_rpc_call(
+            &admin_mux,
+            &format!("{{\"id\":7,\"method\":\"peers.suspend\",\"params\":{{\"peer_id\":\"{admin_peer}\"}}}}\n"),
+        )
+        .await
+        .expect("self suspend");
+        assert!(own.contains("\"ok\":false"), "{own}");
+        let resumed = mgmt_rpc_call(
+            &admin_mux,
+            &format!("{{\"id\":8,\"method\":\"peers.resume\",\"params\":{{\"peer_id\":\"{extra_peer}\"}}}}\n"),
+        )
+        .await
+        .expect("peers.resume");
+        assert!(resumed.contains("\"resumed\":true"), "{resumed}");
+        assert!(try_connect().await, "resumed device connects again");
+
+        // The administrative actions above are in the event log, newest first.
+        let events = mgmt_rpc_call(
+            &admin_mux,
+            "{\"id\":9,\"method\":\"events.list\",\"params\":{\"limit\":\"5\"}}\n",
+        )
+        .await
+        .expect("events.list");
+        let resume_at = events.find("peers.resume").expect(&events);
+        let suspend_at = events.find("\"action\":\"peers.suspend\"").expect(&events);
+        assert!(resume_at < suspend_at, "{events}");
+        assert!(
+            events.contains("\"ok\":false"),
+            "failed self-suspend: {events}"
+        );
+        for method in ["routes.list", "usage.list"] {
+            let r = mgmt_rpc_call(
+                &admin_mux,
+                &format!("{{\"id\":10,\"method\":\"{method}\"}}\n"),
+            )
+            .await
+            .expect(method);
+            assert!(r.contains("\"ok\":true"), "{method}: {r}");
+        }
+
+        let metrics = gateway.metrics_text().await;
+        assert!(metrics.contains("pqpn_handshakes_ok_total "), "{metrics}");
+        assert!(metrics.contains("pqpn_device_online{peer=\""), "{metrics}");
+
+        admin_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn perf_payload_is_open_to_any_device_within_its_cap() {
+        let plain_id = IdentityKeyPair::generate(SUITE.sig()).expect("plain id");
+        let (gateway, gw_peer, _) =
+            mgmt_gateway(&[plain_id.peer_id()], MgmtConfig::default(), None);
+        let (plain_mux, plain_srv) = connect_mux(&gateway, gw_peer, &plain_id).await;
+        // Any authenticated device may run the throughput probe, within its cap.
+        let perf = mgmt_rpc_call(
+            &plain_mux,
+            "{\"id\":20,\"method\":\"perf.payload\",\"params\":{\"bytes\":\"1000\"}}\n",
+        )
+        .await
+        .expect("perf.payload");
+        assert!(perf.contains("\"bytes\":1000"), "{perf}");
+        assert!(perf.len() > 1000, "payload present");
+        let big = mgmt_rpc_call(
+            &plain_mux,
+            "{\"id\":22,\"method\":\"perf.payload\",\"params\":{\"bytes\":\"300000\"}}\n",
+        )
+        .await
+        .expect("multi-frame reply");
+        assert!(
+            big.len() > 300_000 && big.contains("\"bytes\":300000"),
+            "multi-frame reply arrives whole"
+        );
+        let too_big = mgmt_rpc_call(
+            &plain_mux,
+            "{\"id\":21,\"method\":\"perf.payload\",\"params\":{\"bytes\":\"99999999\"}}\n",
+        )
+        .await
+        .expect("perf.payload cap");
+        assert!(too_big.contains("\"ok\":false"), "{too_big}");
+        plain_srv.abort();
     }
 
     #[tokio::test]
     async fn mgmt_protocol_enforces_observer_and_admin_gates() {
-        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
-        let gw_id = IdentityKeyPair::generate(suite.sig()).expect("gw id");
-        let gw_kem = KemKeyPair::generate(suite.kem()).expect("gw kem");
-        let gw_peer = gw_id.peer_id();
-
-        let admin_id = IdentityKeyPair::generate(suite.sig()).expect("admin id");
-        let observer_id = IdentityKeyPair::generate(suite.sig()).expect("observer id");
-        let plain_id = IdentityKeyPair::generate(suite.sig()).expect("plain id");
-        let extra_id = IdentityKeyPair::generate(suite.sig()).expect("extra id");
-
-        let admin_peer = admin_id.peer_id();
-        let observer_peer = observer_id.peer_id();
-        let plain_peer = plain_id.peer_id();
-        let extra_peer = extra_id.peer_id();
-
-        let dyn_peers = Arc::new(std::sync::RwLock::new(
-            [admin_peer, observer_peer, plain_peer]
-                .into_iter()
-                .collect::<HashSet<_>>(),
-        ));
-        let gateway = Arc::new(
-            Gateway::try_with_config(
-                gw_id,
-                gw_kem,
-                PeerAllowlist::Dynamic(Arc::clone(&dyn_peers)),
-                GatewayConfig {
-                    browser_proxy: Some(BrowserProxyConfig::from_hashes(Vec::new())),
-                    mgmt: MgmtConfig {
-                        admin_peers: [admin_peer].into(),
-                        observer_peers: [observer_peer].into(),
-                        member_peers: HashSet::new(),
-                        allow_any_admin: false,
-                        allow_any_observer: false,
-                    },
-                    ..GatewayConfig::default()
-                },
-            )
-            .expect("gateway"),
-        );
-
-        let connect_mux = |client_id: IdentityKeyPair| {
-            let gw = Arc::clone(&gateway);
-            async move {
-                let (c_stream, s_stream) = tokio::io::duplex(65_536);
-                let srv = tokio::spawn(gw.serve_h2_io(s_stream));
-                let mux = Tunnel::new()
-                    .connect_over_io(c_stream, "gw.test")
-                    .await
-                    .expect("h2")
-                    .handshake(suite, &client_id, gw_peer)
-                    .await
-                    .expect("hs")
-                    .into_multiplexed();
-                (mux, srv)
-            }
+        let admin_id = IdentityKeyPair::generate(SUITE.sig()).expect("admin id");
+        let observer_id = IdentityKeyPair::generate(SUITE.sig()).expect("observer id");
+        let plain_id = IdentityKeyPair::generate(SUITE.sig()).expect("plain id");
+        let extra_id = IdentityKeyPair::generate(SUITE.sig()).expect("extra id");
+        let (admin_peer, observer_peer) = (admin_id.peer_id(), observer_id.peer_id());
+        let (plain_peer, extra_peer) = (plain_id.peer_id(), extra_id.peer_id());
+        let mgmt = MgmtConfig {
+            admin_peers: [admin_peer].into(),
+            observer_peers: [observer_peer].into(),
+            ..MgmtConfig::default()
         };
-
-        let (plain_mux, plain_srv) = connect_mux(plain_id).await;
-        let (obs_mux, obs_srv) = connect_mux(observer_id).await;
-        let (admin_mux, admin_srv) = connect_mux(admin_id).await;
-
-        // 1. Unauthorized peer is refused with TcpClose.
-        let (_sid, mut unauth_rx) = plain_mux.open_tcp_stream(MGMT_TARGET).await.expect("open");
-        assert!(
-            unauth_rx.recv().await.is_none(),
-            "unauthorized peer must get TcpClose"
+        let (gateway, gw_peer, dyn_peers) = mgmt_gateway(
+            &[admin_peer, observer_peer, plain_peer],
+            mgmt,
+            Some(BrowserProxyConfig::from_hashes(Vec::new())),
         );
+        let (plain_mux, plain_srv) = connect_mux(&gateway, gw_peer, &plain_id).await;
+        let (obs_mux, obs_srv) = connect_mux(&gateway, gw_peer, &observer_id).await;
+        let (admin_mux, admin_srv) = connect_mux(&gateway, gw_peer, &admin_id).await;
+
+        // 1. An ordinary peer may only call whoami / directory.list and sees
+        //    only its own device.
+        let plain_info = mgmt_rpc_call(&plain_mux, "{\"id\":1,\"method\":\"gateway.info\"}\n")
+            .await
+            .expect("plain info");
+        assert!(
+            plain_info.contains("\"ok\":false") && plain_info.contains("forbidden"),
+            "{plain_info}"
+        );
+        let plain_dir = mgmt_rpc_call(&plain_mux, "{\"id\":2,\"method\":\"directory.list\"}\n")
+            .await
+            .expect("plain directory");
+        assert!(
+            plain_dir.contains(&plain_peer.to_string())
+                && !plain_dir.contains(&observer_peer.to_string())
+                && plain_dir.contains("\"online\":true"),
+            "{plain_dir}"
+        );
+        let obs_dir = mgmt_rpc_call(&obs_mux, "{\"id\":3,\"method\":\"directory.list\"}\n")
+            .await
+            .expect("observer directory");
+        assert!(obs_dir.contains(&plain_peer.to_string()), "{obs_dir}");
 
         // 2. Observer can read gateway.info / sessions.list / peers.list / router.status / browser_tokens.list
         //    but is forbidden from mutations.
@@ -1895,6 +2270,11 @@ mod tests {
         .await
         .expect("sessions.kick");
         assert!(kick_res.contains("\"kicked\":1"), "{kick_res}");
+        assert!(
+            kick_res.contains("\"state\":\"allowlist\"")
+                && kick_res.contains("\"may_reconnect\":true"),
+            "a kick leaves admission untouched: {kick_res}"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(
             plain_mux.send_ip_packet(vec![0x45]).await.is_err(),

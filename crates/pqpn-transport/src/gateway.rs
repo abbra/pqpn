@@ -27,7 +27,9 @@ use crate::error::{Error, Result};
 use crate::framing::{H2FrameReader, H2FrameWriter};
 use crate::join::{self, JOIN_PATH, JoinAuthority};
 use crate::kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelay, KuipaRelayConfig, UnlockedPrincipals};
-use crate::mgmt::{MGMT_TARGET, MgmtConfig, MgmtContext, MgmtStreamParams, spawn_mgmt_stream};
+use crate::mgmt::{
+    MGMT_TARGET, MgmtConfig, MgmtContext, MgmtRole, MgmtStreamParams, spawn_mgmt_stream,
+};
 use crate::proxy_protocol;
 use crate::router::{IpPool, L3Router, PeerPolicy, RegisterError, RouteOutcome};
 use crate::tunnel::TUNNEL_PATH;
@@ -38,6 +40,10 @@ const SESSION_SHARDS: usize = 16;
 
 /// Maximum number of queued frames coalesced into a single HTTP/2 write.
 const WRITE_BATCH: usize = 32;
+
+/// DNS stub queries being answered at once, across all clients; excess queries
+/// are dropped (clients retry).
+const DNS_STUB_MAX_INFLIGHT: usize = 256;
 
 use crate::tunnel::{IP_BATCH_BYTES, IP_BATCH_MAX};
 
@@ -423,6 +429,20 @@ pub struct GatewayConfig {
     /// Access control for the in-band `pqpn-mgmt/v1` management & observability
     /// protocol (`@pqpn-mgmt`).
     pub mgmt: MgmtConfig,
+    /// File persisting device last-seen times across restarts (in-memory only
+    /// when unset).
+    pub directory_file: Option<std::path::PathBuf>,
+    /// File persisting suspended devices across restarts (suspensions last only
+    /// until the gateway restarts when unset).
+    pub suspended_file: Option<std::path::PathBuf>,
+    /// File keeping the administrative event log across restarts.
+    pub events_file: Option<std::path::PathBuf>,
+    /// How many administrative events to keep (newest win); 0 means 1000.
+    pub events_keep: usize,
+    /// Private DNS suffix and service aliases resolved on the gateway.
+    pub names: crate::directory::NameConfig,
+    /// DNS stub for device-wide clients (see [`crate::DnsConfig`]).
+    pub dns: crate::dns::DnsConfig,
 }
 
 impl Default for GatewayConfig {
@@ -447,6 +467,12 @@ impl Default for GatewayConfig {
             dead_peer_timeout: DEFAULT_DEAD_PEER_TIMEOUT,
             browser_proxy: None,
             mgmt: MgmtConfig::default(),
+            directory_file: None,
+            suspended_file: None,
+            events_file: None,
+            events_keep: 0,
+            names: crate::directory::NameConfig::default(),
+            dns: crate::dns::DnsConfig::default(),
         }
     }
 }
@@ -494,12 +520,17 @@ pub struct Gateway {
     router: Arc<L3Router>,
     pushed_routes: Vec<IpNet>,
     dns_servers: Vec<IpAddr>,
+    dns_domains: Vec<String>,
     mtu: u16,
     kuipa_relay: Option<Arc<KuipaRelay>>,
     join: Option<Arc<dyn JoinAuthority>>,
     client_cert: Option<Arc<ActiveClientCertPolicy>>,
     peer_routes: Arc<std::sync::RwLock<HashMap<PeerId, Vec<IpNet>>>>,
     peer_labels: Arc<std::sync::RwLock<HashMap<PeerId, String>>>,
+    peer_owners: Arc<std::sync::RwLock<HashMap<PeerId, String>>>,
+    directory: Arc<crate::directory::DeviceDirectory>,
+    dns: Arc<crate::dns::DnsResolver>,
+    dns_slots: Arc<tokio::sync::Semaphore>,
     proxy_protocol: bool,
     proxy_protocol_from: Vec<IpNet>,
     forwarded_from: Vec<IpNet>,
@@ -509,6 +540,11 @@ pub struct Gateway {
     /// Peers whose `principal=` binding arrived by reload on a gateway that
     /// has no kuipa relay to verify it; they are refused (fail closed).
     unverifiable_peers: Arc<std::sync::RwLock<HashSet<PeerId>>>,
+    suspended: Arc<crate::suspend::Suspensions>,
+    shares: Arc<crate::shares::ShareRegistry>,
+    events: Arc<crate::events::EventLog>,
+    /// `notAfter` of the gateway's TLS certificate (Unix seconds); 0 if unknown.
+    tls_not_after: Arc<AtomicU64>,
     browser_proxy: Option<Arc<BrowserProxyState>>,
     mgmt: MgmtConfig,
     tls_cert_resolver: std::sync::RwLock<Option<Arc<crate::tls::DynamicServerCertResolver>>>,
@@ -520,6 +556,8 @@ pub struct Gateway {
 struct ConnectionAuthorizer<'a> {
     allowlist: &'a PeerAllowlist,
     unverifiable: &'a std::sync::RwLock<HashSet<PeerId>>,
+    suspended: &'a crate::suspend::Suspensions,
+    router: &'a L3Router,
     kuipa_relay: Option<&'a KuipaRelay>,
     client_cert: Option<&'a ActiveClientCertPolicy>,
     unlocked: &'a UnlockedPrincipals,
@@ -529,7 +567,10 @@ struct ConnectionAuthorizer<'a> {
 
 impl PeerAuthorizer for ConnectionAuthorizer<'_> {
     fn is_authorized(&self, peer_id: PeerId) -> bool {
-        if !self.allowlist_admits(peer_id) {
+        if self.suspended.contains(peer_id)
+            || self.router.peer_expired(peer_id)
+            || !self.allowlist_admits(peer_id)
+        {
             return false;
         }
         if let Some(relay) = self.kuipa_relay
@@ -545,6 +586,14 @@ impl PeerAuthorizer for ConnectionAuthorizer<'_> {
     }
 
     fn authorize_hello(&self, hello: &ClientHello, peer_id: PeerId) -> bool {
+        if self.suspended.contains(peer_id) {
+            tracing::warn!(%peer_id, "rejected suspended peer");
+            return false;
+        }
+        if self.router.peer_expired(peer_id) {
+            tracing::warn!(%peer_id, "rejected peer: time-limited access has ended");
+            return false;
+        }
         // 1. Static or live-reloaded PeerId allowlist (with optional kuipa
         //    principal fresh-unlock binding).
         if self.allowlist_admits(peer_id) {
@@ -695,6 +744,22 @@ impl Gateway {
         Self::try_with_config(identity, kem, allowlist, config).expect("valid gateway config")
     }
 
+    fn client_cert_policy(c: ClientCertPolicy) -> Result<Arc<ActiveClientCertPolicy>> {
+        let policy = ActiveClientCertPolicy {
+            verifier: ClientCertVerifier::from_ca_pem(&c.ca_pem)
+                .map_err(|_| Error::Protocol("invalid client_ca PEM"))?,
+            allowed_san_suffixes: c.allowed_san_suffixes,
+            require_kuipa_match: c.require_kuipa_match,
+            crl_file: c.crl_file,
+            crl_mtime: std::sync::Mutex::new(None),
+        };
+        policy.reload_crl().map_err(|e| {
+            tracing::error!(error = %e, "cannot load client certificate CRL");
+            Error::Protocol("invalid or unreadable client_crl")
+        })?;
+        Ok(Arc::new(policy))
+    }
+
     /// Create a new gateway with an explicit [`GatewayConfig`], returning an
     /// error if `config.kuipa_relay` has invalid upstream endpoints.
     ///
@@ -712,24 +777,10 @@ impl Gateway {
             .map(KuipaRelay::new)
             .transpose()?
             .map(Arc::new);
-        let client_cert = match config.client_cert {
-            Some(c) => {
-                let policy = ActiveClientCertPolicy {
-                    verifier: ClientCertVerifier::from_ca_pem(&c.ca_pem)
-                        .map_err(|_| Error::Protocol("invalid client_ca PEM"))?,
-                    allowed_san_suffixes: c.allowed_san_suffixes,
-                    require_kuipa_match: c.require_kuipa_match,
-                    crl_file: c.crl_file,
-                    crl_mtime: std::sync::Mutex::new(None),
-                };
-                policy.reload_crl().map_err(|e| {
-                    tracing::error!(error = %e, "cannot load client certificate CRL");
-                    Error::Protocol("invalid or unreadable client_crl")
-                })?;
-                Some(Arc::new(policy))
-            }
-            None => None,
-        };
+        let client_cert = config
+            .client_cert
+            .map(Self::client_cert_policy)
+            .transpose()?;
         let mut router = L3Router::new(config.subnet, config.acl);
         if let Some(prefix) = config.ipv6_subnet {
             router = router.with_ipv6_prefix(prefix).map_err(Error::Protocol)?;
@@ -739,6 +790,26 @@ impl Gateway {
         }
         let router = Arc::new(router);
         router.set_peer_policies(config.peer_policies);
+        let sessions = Arc::new(SessionTable::new());
+        let peer_labels = Arc::default();
+        let peer_owners = Arc::default();
+        let mut dns_servers = config.dns_servers;
+        if config.dns.stub {
+            // The stub is the clients' only resolver, so no name bypasses its rules.
+            dns_servers = vec![IpAddr::V4(router.gateway_ip())];
+        }
+        let dns = Arc::new(crate::dns::DnsResolver::new(
+            config.names,
+            config.dns,
+            Arc::clone(&sessions),
+            Arc::clone(&router),
+            Arc::clone(&peer_labels),
+            Arc::clone(&peer_owners),
+            config.mtu,
+        ));
+        let dns_domains = dns
+            .split_domains()
+            .map_err(|_| Error::Protocol("dns suffix or zone is not a valid DNS domain"))?;
         let browser_proxy = config
             .browser_proxy
             .map(BrowserProxyState::new)
@@ -755,22 +826,40 @@ impl Gateway {
             identity: Arc::new(identity),
             kem: Arc::new(kem),
             allowlist: Arc::new(allowlist),
-            sessions: Arc::new(SessionTable::new()),
+            sessions,
             router,
             pushed_routes: config.pushed_routes,
-            dns_servers: config.dns_servers,
+            dns_servers,
+            dns_domains,
             mtu: config.mtu,
             kuipa_relay,
             join: config.join,
             client_cert,
             peer_routes: Arc::new(std::sync::RwLock::new(config.peer_routes)),
-            peer_labels: Arc::default(),
+            peer_labels,
+            peer_owners,
+            directory: Arc::new(crate::directory::DeviceDirectory::load(
+                config.directory_file,
+            )),
+            dns,
+            dns_slots: Arc::new(tokio::sync::Semaphore::new(DNS_STUB_MAX_INFLIGHT)),
             proxy_protocol: config.proxy_protocol,
             proxy_protocol_from: config.proxy_protocol_from,
             forwarded_from: config.forwarded_from,
             dead_peer_timeout: config.dead_peer_timeout,
             peers_generation: tokio::sync::watch::channel(0).0,
             unverifiable_peers: Arc::default(),
+            suspended: Arc::new(crate::suspend::Suspensions::load(config.suspended_file)),
+            shares: Arc::default(),
+            events: Arc::new(crate::events::EventLog::load(
+                config.events_file,
+                if config.events_keep == 0 {
+                    1000
+                } else {
+                    config.events_keep
+                },
+            )),
+            tls_not_after: Arc::new(AtomicU64::new(0)),
             browser_proxy,
             mgmt: config.mgmt,
             tls_cert_resolver: std::sync::RwLock::new(None),
@@ -799,6 +888,7 @@ impl Gateway {
         {
             resolver.reload(tls_cert_pem, tls_key_pem)?;
         }
+        self.record_tls_expiry(tls_cert_pem);
         if let Ok(mut guard) = self.join_ca_pem.write() {
             *guard = Some(tls_cert_pem.to_vec());
         }
@@ -815,6 +905,7 @@ impl Gateway {
         {
             *guard = peers;
         }
+        self.reload_peer_owners(peer_principals.clone());
         if let Some(relay) = &self.kuipa_relay {
             relay.update_peer_principals(peer_principals);
         } else if let Ok(mut guard) = self.unverifiable_peers.write() {
@@ -827,6 +918,205 @@ impl Gateway {
     pub fn reload_peer_labels(&self, labels: HashMap<PeerId, String>) {
         if let Ok(mut guard) = self.peer_labels.write() {
             *guard = labels;
+        }
+    }
+
+    /// Replace the device owners (the `principal=` of each peer) shown by the
+    /// device directory.
+    pub fn reload_peer_owners(&self, owners: HashMap<PeerId, String>) {
+        if let Ok(mut guard) = self.peer_owners.write() {
+            *guard = owners;
+        }
+    }
+
+    fn write_device_metrics(&self, live: &[(SessionId, SessionInfo)], out: &mut String) {
+        use std::fmt::Write as _;
+        let mut peers: HashSet<PeerId> = self.directory.known().into_iter().collect();
+        peers.extend(live.iter().map(|(_, i)| i.peer_id));
+        let _ = writeln!(
+            out,
+            "# TYPE pqpn_device_rx_bytes_total counter\n# TYPE pqpn_device_tx_bytes_total counter\n# TYPE pqpn_device_online gauge"
+        );
+        for p in peers {
+            let (mut rx, mut tx) = self.directory.usage_of(p);
+            let mut n = 0;
+            for (_, i) in live.iter().filter(|(_, i)| i.peer_id == p) {
+                rx += i.counters.rx_bytes.load(Ordering::Relaxed);
+                tx += i.counters.tx_bytes.load(Ordering::Relaxed);
+                n += 1;
+            }
+            let _ = write!(
+                out,
+                "pqpn_device_rx_bytes_total{{peer=\"{p}\"}} {rx}\npqpn_device_tx_bytes_total{{peer=\"{p}\"}} {tx}\npqpn_device_online{{peer=\"{p}\"}} {}\n",
+                u8::from(n > 0)
+            );
+        }
+    }
+
+    /// Prometheus text exposition of the gateway's counters and per-device usage.
+    pub async fn metrics_text(&self) -> String {
+        use std::fmt::Write as _;
+        let c = &self.counters;
+        let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let live = self.sessions.snapshot().await;
+        let mut out = String::new();
+        let mut gauge = |name: &str, help: &str, kind: &str, v: u64| {
+            let _ = write!(
+                out,
+                "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {v}\n"
+            );
+        };
+        for (name, help, kind, v) in [
+            (
+                "pqpn_uptime_seconds",
+                "Seconds since the gateway started.",
+                "gauge",
+                self.started_at.elapsed().as_secs(),
+            ),
+            (
+                "pqpn_active_sessions",
+                "Connected sessions.",
+                "gauge",
+                live.len() as u64,
+            ),
+            (
+                "pqpn_active_leases",
+                "Virtual IPs in use.",
+                "gauge",
+                self.router.active_lease_count() as u64,
+            ),
+            (
+                "pqpn_pool_capacity",
+                "Virtual IPs the pool can hold.",
+                "gauge",
+                self.router.pool_capacity(),
+            ),
+            (
+                "pqpn_rx_bytes_total",
+                "Bytes received from clients.",
+                "counter",
+                load(&c.rx_bytes),
+            ),
+            (
+                "pqpn_tx_bytes_total",
+                "Bytes sent to clients.",
+                "counter",
+                load(&c.tx_bytes),
+            ),
+            (
+                "pqpn_rx_packets_total",
+                "Packets received from clients.",
+                "counter",
+                load(&c.rx_packets),
+            ),
+            (
+                "pqpn_tx_packets_total",
+                "Packets sent to clients.",
+                "counter",
+                load(&c.tx_packets),
+            ),
+            (
+                "pqpn_dropped_packets_total",
+                "Packets dropped by policy.",
+                "counter",
+                load(&c.dropped_packets),
+            ),
+            (
+                "pqpn_handshakes_ok_total",
+                "Accepted handshakes.",
+                "counter",
+                load(&c.handshakes_ok),
+            ),
+            (
+                "pqpn_handshakes_failed_total",
+                "Refused handshakes.",
+                "counter",
+                load(&c.handshakes_failed),
+            ),
+            (
+                "pqpn_rekeys_total",
+                "Session rekeys.",
+                "counter",
+                load(&c.rekeys),
+            ),
+        ] {
+            gauge(name, help, kind, v);
+        }
+        let tls = self.tls_not_after.load(Ordering::Relaxed);
+        if tls != 0 {
+            gauge(
+                "pqpn_tls_cert_not_after_seconds",
+                "Unix time the TLS certificate expires.",
+                "gauge",
+                tls,
+            );
+        }
+        self.write_device_metrics(&live, &mut out);
+        out
+    }
+
+    /// Serve [`metrics_text`](Self::metrics_text) as `GET /metrics` on `listener`
+    /// (plain HTTP: bind it to loopback only).
+    pub async fn serve_metrics(self: Arc<Self>, listener: TcpListener) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                continue;
+            };
+            let gw = Arc::clone(&self);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let n = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut buf))
+                    .await
+                    .ok()
+                    .and_then(std::result::Result::ok)
+                    .unwrap_or(0);
+                let (status, body) = if buf[..n].starts_with(b"GET /metrics ") {
+                    ("200 OK", gw.metrics_text().await)
+                } else {
+                    ("404 Not Found", String::from("not found\n"))
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    }
+
+    fn record_tls_expiry(&self, pem: &[u8]) {
+        let t = native_ossl::x509::X509::from_pem(pem)
+            .ok()
+            .and_then(|c| c.not_after_tm())
+            .and_then(|t| u64::try_from(t.as_unix()).ok())
+            .unwrap_or(0);
+        self.tls_not_after.store(t, Ordering::Relaxed);
+    }
+
+    /// Resolves once `peer_id`'s time-limited access has ended; follows reloads
+    /// that move the deadline.
+    async fn wait_expired(&self, peer_id: PeerId) {
+        let mut rx = self.peers_generation.subscribe();
+        loop {
+            let wait = match self.router.peer_expiry(peer_id) {
+                Some(t) => {
+                    let now = crate::router::unix_now();
+                    if now >= t {
+                        return;
+                    }
+                    Duration::from_secs(t - now)
+                }
+                None => Duration::MAX,
+            };
+            tokio::select! {
+                () = tokio::time::sleep(wait.min(Duration::from_secs(86_400))) => {}
+                r = rx.changed() => {
+                    if r.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
         }
     }
 
@@ -944,6 +1234,7 @@ impl Gateway {
         if let Ok(mut guard) = self.join_ca_pem.write() {
             *guard = Some(tls_cert_pem.to_vec());
         }
+        self.record_tls_expiry(tls_cert_pem);
         let acceptor = TlsAcceptor::from(tls_cfg);
         let listener = TcpListener::bind(bind_addr).await?;
         let local: SocketAddr = listener.local_addr()?;
@@ -1162,10 +1453,11 @@ impl Gateway {
             && let Some(authority) = &self.join
         {
             let authority = Arc::clone(authority);
+            let sessions = Arc::clone(&self.sessions);
             let guard = StreamGuard::new(activity);
             tokio::spawn(async move {
                 let _guard = guard;
-                join::handle(authority, req, respond).await;
+                join::handle(authority, sessions, req, respond).await;
             });
             return None;
         }
@@ -1351,6 +1643,8 @@ impl Gateway {
         let authorizer = ConnectionAuthorizer {
             allowlist: self.allowlist.as_ref(),
             unverifiable: &self.unverifiable_peers,
+            suspended: &self.suspended,
+            router: &self.router,
             kuipa_relay: self.kuipa_relay.as_deref(),
             client_cert: self.client_cert.as_deref(),
             unlocked,
@@ -1457,6 +1751,7 @@ impl Gateway {
             tcp_budget: Arc::clone(&tcp_budget),
         };
         self.sessions.insert(session_id, session_info).await;
+        self.directory.touch(peer_id);
         tracing::info!(
             %session_id, %peer_id, %assigned_ip, %client_ip,
             suite = ?established.suite(),
@@ -1522,10 +1817,17 @@ impl Gateway {
         let loop_result = tokio::select! {
             r = self.run_session_loop(&mut reader, &mut ctx) => r,
             () = async {
-                if admitted_by_allowlist {
-                    self.wait_revoked(init.peer_id).await;
-                } else {
-                    std::future::pending::<()>().await;
+                tokio::select! {
+                    () = async {
+                        if admitted_by_allowlist {
+                            self.wait_revoked(init.peer_id).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
+                    () = self.wait_expired(init.peer_id) => {
+                        tracing::info!(peer_id = %init.peer_id, "time-limited access ended");
+                    }
                 }
             } => {
                 tracing::info!(session_id = %init.session_id, peer_id = %init.peer_id, "peer removed from allowlist, closing tunnel");
@@ -1547,6 +1849,12 @@ impl Gateway {
             self.router.unregister_peer(ctx.assigned_ip).await;
         }
         self.sessions.remove(ctx.session_id).await;
+        self.directory.add_usage(
+            ctx.peer_id,
+            ctx.counters.rx_bytes.load(Ordering::Relaxed),
+            ctx.counters.tx_bytes.load(Ordering::Relaxed),
+        );
+        self.directory.touch(ctx.peer_id);
         tracing::info!(
             session_id = %ctx.session_id,
             peer_id = %ctx.peer_id,
@@ -1611,7 +1919,16 @@ impl Gateway {
         Ok(())
     }
 
-    async fn route_ip(&self, assigned_ip: Ipv4Addr, session_id: SessionId, packet: Bytes) {
+    async fn route_ip(
+        &self,
+        peer: PeerId,
+        assigned_ip: Ipv4Addr,
+        session_id: SessionId,
+        packet: Bytes,
+    ) {
+        if self.serve_dns_stub(peer, assigned_ip, &packet) {
+            return;
+        }
         let noise = is_link_noise(&packet, self.router.ipv6_prefix().is_some());
         let outcome = self.router.route_packet(assigned_ip, packet).await;
         self.log_route_outcome(assigned_ip, session_id, outcome, noise);
@@ -1619,11 +1936,27 @@ impl Gateway {
 
     async fn route_ip_batch(
         &self,
+        peer: PeerId,
         assigned_ip: Ipv4Addr,
         session_id: SessionId,
         backing: &Bytes,
         packets: &[&[u8]],
     ) {
+        if self.dns.stub_addr().is_some() {
+            // Rare path: answer DNS queries, route the rest one by one.
+            let rest: Vec<&[u8]> = packets
+                .iter()
+                .copied()
+                .filter(|pkt| !self.serve_dns_stub(peer, assigned_ip, pkt))
+                .collect();
+            if rest.len() != packets.len() {
+                for pkt in rest {
+                    let pkt = Bytes::copy_from_slice(pkt);
+                    self.route_ip(peer, assigned_ip, session_id, pkt).await;
+                }
+                return;
+            }
+        }
         let ipv6_enabled = self.router.ipv6_prefix().is_some();
         for (idx, outcome) in self.router.route_batch(assigned_ip, backing, packets).await {
             let noise = is_link_noise(packets[idx], ipv6_enabled);
@@ -1674,6 +2007,7 @@ impl Gateway {
             assigned_ipv6: self.router.v6_of(assigned_ip),
             routes: self.pushed_routes.clone(),
             dns_servers: self.dns_servers.clone(),
+            dns_domains: self.dns_domains.clone(),
             mtu: self.mtu,
         };
         let cfg_wire = {
@@ -1692,11 +2026,7 @@ impl Gateway {
 
     async fn handle_tcp_open(&self, stream_id: u32, target: String, ctx: &TunnelSessionCtx) {
         if target == MGMT_TARGET {
-            let Some(role) = self.mgmt.role_for(ctx.peer_id) else {
-                tracing::warn!(session_id = %ctx.session_id, peer_id = %ctx.peer_id, "unauthorized @pqpn-mgmt stream refused");
-                send_tcp_close(&ctx.session, stream_id, &ctx.out_tx, None).await;
-                return;
-            };
+            let role = self.mgmt.role_for(ctx.peer_id);
             if ctx.tcp_budget.fetch_add(1, Ordering::AcqRel) >= MAX_TCP_STREAMS_PER_SESSION {
                 ctx.tcp_budget.fetch_sub(1, Ordering::AcqRel);
                 send_tcp_close(&ctx.session, stream_id, &ctx.out_tx, None).await;
@@ -1726,8 +2056,16 @@ impl Gateway {
                     join: self.join.clone(),
                     allowlist: Arc::clone(&self.allowlist),
                     unverifiable_peers: Arc::clone(&self.unverifiable_peers),
+                    suspended: Arc::clone(&self.suspended),
+                    shares: Arc::clone(&self.shares),
+                    events: Arc::clone(&self.events),
+                    tls_not_after: Arc::clone(&self.tls_not_after),
+                    client_cert_enabled: self.client_cert.is_some(),
                     peer_routes: Arc::clone(&self.peer_routes),
                     peer_labels: Arc::clone(&self.peer_labels),
+                    peer_owners: Arc::clone(&self.peer_owners),
+                    directory: Arc::clone(&self.directory),
+                    dns: Arc::clone(&self.dns),
                     peers_generation: self.peers_generation.clone(),
                     sessions: Arc::clone(&self.sessions),
                     router: Arc::clone(&self.router),
@@ -1749,6 +2087,14 @@ impl Gateway {
             .await;
             return;
         }
+        let target = match self.rewrite_private_target(ctx.peer_id, target).await {
+            Ok(t) => t,
+            Err(reason) => {
+                ctx.tcp_budget.fetch_sub(1, Ordering::AcqRel);
+                send_tcp_close(&ctx.session, stream_id, &ctx.out_tx, Some(reason)).await;
+                return;
+            }
+        };
         // Register before the dial so client data that follows the open is
         // queued instead of dropped.
         let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
@@ -1768,6 +2114,73 @@ impl Gateway {
             },
             Arc::clone(&ctx.tcp_budget),
         );
+    }
+
+    /// Replace a service alias or `<device>.<suffix>` host with the device's
+    /// current virtual address. Looked up on every open, so disconnects and
+    /// address reuse are always reflected; only devices `caller` may see in the
+    /// directory resolve.
+    async fn rewrite_private_target(
+        &self,
+        caller: PeerId,
+        target: String,
+    ) -> std::result::Result<String, OpenFailure> {
+        use crate::dns::PrivateHost;
+        if self.dns.names.suffix.is_none() {
+            return Ok(target);
+        }
+        let Some((host, port)) = target.rsplit_once(':') else {
+            return Ok(target);
+        };
+        let Some(label) = self.dns.names.private_label(host) else {
+            return Ok(target);
+        };
+        match self
+            .dns
+            .private_host(caller, self.sees_all(caller), &label)
+            .await
+        {
+            PrivateHost::Alias(host) => Ok(format!("{host}:{port}")),
+            PrivateHost::Device(ip) => Ok(format!("{ip}:{port}")),
+            PrivateHost::Missing => Err(OpenFailure::ResolveFailed),
+        }
+    }
+
+    fn sees_all(&self, peer: PeerId) -> bool {
+        matches!(
+            self.mgmt.role_for(peer),
+            MgmtRole::Observer | MgmtRole::Admin
+        )
+    }
+
+    /// Answer `packet` in the gateway when it is a DNS query to the stub.
+    fn serve_dns_stub(&self, peer: PeerId, assigned_ip: Ipv4Addr, packet: &[u8]) -> bool {
+        let Some(stub) = self.dns.stub_addr() else {
+            return false;
+        };
+        let Some(q) = crate::dns::udp_query(packet, stub) else {
+            return false;
+        };
+        if q.src != assigned_ip {
+            return false; // the router drops it as a spoofed source
+        }
+        let Ok(slot) = Arc::clone(&self.dns_slots).try_acquire_owned() else {
+            return true;
+        };
+        let (dns, router, see_all) = (
+            Arc::clone(&self.dns),
+            Arc::clone(&self.router),
+            self.sees_all(peer),
+        );
+        let (payload, sport) = (q.payload.to_vec(), q.sport);
+        tokio::spawn(async move {
+            if let Some(resp) = dns.answer(peer, see_all, &payload).await {
+                let pkt = crate::dns::udp_reply(stub, assigned_ip, sport, &resp);
+                let _ = router.deliver_from_egress(pkt).await;
+            }
+            drop(slot);
+        });
+        true
     }
 
     fn record_rx(&self, ctx: &TunnelSessionCtx, packets: u64, bytes: u64) {
@@ -1795,6 +2208,7 @@ impl Gateway {
             FrameKind::IpPacket => {
                 self.record_rx(ctx, 1, pt_len as u64);
                 self.route_ip(
+                    ctx.peer_id,
                     ctx.assigned_ip,
                     ctx.session_id,
                     wire.slice(FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len),
@@ -1808,7 +2222,7 @@ impl Gateway {
                 }
                 let byte_count: u64 = pkts.iter().map(|p| p.len() as u64).sum();
                 self.record_rx(ctx, pkts.len() as u64, byte_count);
-                self.route_ip_batch(ctx.assigned_ip, ctx.session_id, wire, &pkts)
+                self.route_ip_batch(ctx.peer_id, ctx.assigned_ip, ctx.session_id, wire, &pkts)
                     .await;
             }
             FrameKind::TcpOpen => {
@@ -2061,16 +2475,22 @@ async fn run_outbound_tcp(job: OutboundTcp) {
             if addrs.is_empty() {
                 return Err(OpenFailure::ResolveFailed);
             }
-            let dial_addr = addrs
+            let allowed: Vec<_> = addrs
                 .into_iter()
-                .find(|addr| router.dest_allowed(peer_id, addr.ip(), Some(addr.port())));
-            let Some(dial_addr) = dial_addr else {
+                .filter(|addr| router.dest_allowed(peer_id, addr.ip(), Some(addr.port())))
+                .collect();
+            if allowed.is_empty() {
                 tracing::warn!(%target, "outbound TcpOpen blocked by gateway ACL");
                 return Err(OpenFailure::Denied);
-            };
-            TcpStream::connect(dial_addr)
-                .await
-                .map_err(|_| OpenFailure::ConnectFailed)
+            }
+            // A dual-stack name may list an address family the target does not
+            // serve (e.g. `localhost` -> `::1` first); try each in resolver order.
+            for addr in allowed {
+                if let Ok(stream) = TcpStream::connect(addr).await {
+                    return Ok(stream);
+                }
+            }
+            Err(OpenFailure::ConnectFailed)
         })
         .await
         .unwrap_or(Err(OpenFailure::Timeout));
