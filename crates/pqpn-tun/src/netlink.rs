@@ -21,6 +21,7 @@ const RTM_NEWLINK: u16 = 16;
 const RTM_NEWADDR: u16 = 20;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
+const RTM_GETROUTE: u16 = 26;
 
 const IFLA_MTU: u16 = 4;
 const IFA_ADDRESS: u16 = 1;
@@ -34,6 +35,8 @@ const RTPROT_BOOT: u8 = 3;
 const RT_SCOPE_UNIVERSE: u8 = 0;
 const RT_SCOPE_LINK: u8 = 253;
 const RTN_UNICAST: u8 = 1;
+const RTN_UNREACHABLE: u8 = 7;
+const RTA_PRIORITY: u16 = 6;
 const IFF_UP: u32 = 0x1;
 
 /// A connected `AF_NETLINK`/`NETLINK_ROUTE` socket.
@@ -132,6 +135,74 @@ impl Netlink {
         self.request(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &body, &attrs)
     }
 
+    /// Install an `unreachable` route (packets get ICMP unreachable) at `metric`.
+    pub(crate) fn route_add_unreachable(
+        &mut self,
+        net: IpAddr,
+        prefix: u8,
+        metric: u32,
+    ) -> io::Result<()> {
+        let (body, attrs) = unreachable_msg(net, prefix, metric);
+        self.request(RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &body, &attrs)
+    }
+
+    /// Remove an `unreachable` route installed by [`Self::route_add_unreachable`].
+    pub(crate) fn route_del_unreachable(
+        &mut self,
+        net: IpAddr,
+        prefix: u8,
+        metric: u32,
+    ) -> io::Result<()> {
+        let (body, attrs) = unreachable_msg(net, prefix, metric);
+        self.request(RTM_DELROUTE, 0, &body, &attrs)
+    }
+
+    /// Index of the interface the kernel currently routes `dest` through.
+    pub(crate) fn route_oif(&mut self, dest: IpAddr) -> io::Result<u32> {
+        self.seq += 1;
+        let mut body = vec![0u8; 12]; // struct rtmsg
+        body[0] = family(dest);
+        body[1] = if dest.is_ipv4() { 32 } else { 128 };
+        let msg = build_message(
+            RTM_GETROUTE,
+            NLM_F_REQUEST,
+            self.seq,
+            &body,
+            &[(RTA_DST, octets(dest))],
+        )?;
+        // SAFETY: `msg` is a valid readable buffer of `msg.len()` bytes.
+        let sent = unsafe { libc::send(self.fd.as_raw_fd(), msg.as_ptr().cast(), msg.len(), 0) };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = [0u8; 4096];
+        // SAFETY: `buf` is a valid writable buffer of `buf.len()` bytes.
+        let got = unsafe { libc::recv(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+        let got = usize::try_from(got).map_err(|_| io::Error::last_os_error())?;
+        let reply = &buf[..got];
+        if reply.len() >= 6 && u16::from_ne_bytes([reply[4], reply[5]]) == NLMSG_ERROR {
+            parse_ack(reply)?;
+        }
+        // Walk the rtattrs after nlmsghdr (16) + rtmsg (12).
+        let mut off = 16 + 12;
+        while off + 4 <= reply.len() {
+            let len = usize::from(u16::from_ne_bytes([reply[off], reply[off + 1]]));
+            let ty = u16::from_ne_bytes([reply[off + 2], reply[off + 3]]);
+            if len < 4 || off + len > reply.len() {
+                break;
+            }
+            if ty == RTA_OIF && len == 8 {
+                let v = &reply[off + 4..off + 8];
+                return Ok(u32::from_ne_bytes([v[0], v[1], v[2], v[3]]));
+            }
+            off += (len + 3) & !3;
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "route reply has no output interface",
+        ))
+    }
+
     /// Remove `net/prefix` through `ifindex` and optional next-hop `gateway`.
     pub(crate) fn route_del_via(
         &mut self,
@@ -173,6 +244,22 @@ fn route_msg(
     (body, attrs)
 }
 
+fn unreachable_msg(net: IpAddr, prefix: u8, metric: u32) -> (Vec<u8>, Vec<(u16, Vec<u8>)>) {
+    let mut body = vec![0u8; 12];
+    body[0] = family(net);
+    body[1] = prefix;
+    body[4] = RT_TABLE_MAIN;
+    body[5] = RTPROT_BOOT;
+    body[6] = RT_SCOPE_UNIVERSE;
+    body[7] = RTN_UNREACHABLE;
+    let mut attrs = Vec::new();
+    if prefix > 0 {
+        attrs.push((RTA_DST, octets(net)));
+    }
+    attrs.push((RTA_PRIORITY, metric.to_ne_bytes().to_vec()));
+    (body, attrs)
+}
+
 const fn family(addr: IpAddr) -> u8 {
     match addr {
         IpAddr::V4(_) => AF_INET,
@@ -198,6 +285,18 @@ pub(crate) fn if_index(name: &str) -> io::Result<u32> {
     } else {
         Ok(idx)
     }
+}
+
+/// Resolve an interface index to its name.
+pub(crate) fn if_name(ifindex: u32) -> io::Result<String> {
+    let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
+    // SAFETY: `name` is IF_NAMESIZE bytes, as if_indextoname requires.
+    if unsafe { libc::if_indextoname(ifindex, name.as_mut_ptr()) }.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a non-null return means `name` holds a NUL-terminated string.
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    Ok(name.to_string_lossy().into_owned())
 }
 
 fn build_message(
@@ -255,6 +354,15 @@ fn parse_ack(mut buf: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreachable_route_has_type_metric_and_no_interface() {
+        let (body, attrs) = unreachable_msg(IpAddr::V4([128, 0, 0, 0].into()), 1, 8000);
+        assert_eq!(body[7], RTN_UNREACHABLE);
+        assert_eq!(body[1], 1);
+        assert!(attrs.contains(&(RTA_PRIORITY, 8000u32.to_ne_bytes().to_vec())));
+        assert!(attrs.iter().all(|(k, _)| *k != RTA_OIF));
+    }
 
     #[test]
     fn message_layout_is_aligned_and_sized() {
