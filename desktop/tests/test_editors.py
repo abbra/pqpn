@@ -301,6 +301,96 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(scope.count("Unavailable from NetworkManager"), 2)
             self.assertNotIn("no active connection", scope)
 
+    def test_invite_preview_and_join_require_approval(self) -> None:
+        uri = "pqpn://join?server=vpn.example:443&peer=" + "a" * 64 + "&token=secret"
+        result = '{"server":"vpn.example:443","server_peer_id":"' + "a" * 64 + '","routing_scope":null}'
+        with patch.object(backend, "_run", return_value=(True, result)) as run:
+            ok, preview = backend.preview_invite(uri)
+            self.assertTrue(ok)
+            self.assertIn("vpn.example:443", preview)
+            self.assertIn("a" * 64, preview)
+            self.assertIn("after it proves", preview)
+            self.assertNotIn("secret", preview)
+            self.assertEqual(run.call_args.args[0][-2:], [uri, "--preview"])
+            run.reset_mock()
+            self.assertFalse(backend.join_invite(uri, "home")[0])
+            run.assert_not_called()
+            backend.join_invite(uri, "home", approved=True)
+            self.assertIn(uri, run.call_args.args[0])
+            self.assertEqual(run.call_args.kwargs["input_text"], "yes\n")
+            run.return_value = (True, '{"server":"x","server_peer_id":"bad","routing_scope":null}')
+            self.assertFalse(backend.preview_invite(uri)[0])
+            run.return_value = (False, uri)
+            self.assertNotIn("secret", backend.preview_invite(uri)[1])
+            self.assertNotIn("secret", backend.join_invite(uri, "home", approved=True)[1])
+
+    def test_scope_preview_and_default_route_flag(self) -> None:
+        uri = "pqpn://join?server=vpn.example:443&peer=" + "a" * 64 + "&token=secret"
+        scope = '{"routes":["0.0.0.0/0"],"dns_servers":["10.0.0.1"],"default_route":true,"scope_id":"0.0.0.0/0|10.0.0.1"}'
+        with patch.object(backend, "_run", return_value=(True, scope)) as run:
+            ok, text, default, sid = backend.preview_scope(uri)
+            self.assertEqual((ok, default, sid), (True, True, "0.0.0.0/0|10.0.0.1"))
+            self.assertIn("0.0.0.0/0", text)
+            self.assertIn("ALL traffic", text)
+            self.assertEqual(run.call_args.args[0][-2:], [uri, "--scope"])
+            backend.join_invite(uri, "home", approved=True)
+            self.assertNotIn("--accept-default-route", run.call_args.args[0])
+            backend.join_invite(uri, "home", approved=True, accept_default_route=True)
+            self.assertIn("--accept-default-route", run.call_args.args[0])
+            backend.join_invite(uri, "home", approved=True, scope_id="x|y")
+            self.assertEqual(run.call_args.args[0][-2:], ["--expect-scope", "x|y"])
+            run.return_value = (True, '{"routes":["bad route"],"dns_servers":[],"default_route":false,"scope_id":""}')
+            self.assertFalse(backend.preview_scope(uri)[0])
+            run.return_value = (False, "failed for " + uri)
+            ok, text, _, _ = backend.preview_scope(uri)
+            self.assertFalse(ok)
+            self.assertNotIn("secret", text)
+
+    def test_qt_declined_invite_is_not_redeemed(self) -> None:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox, QSystemTrayIcon
+        from pqpn_gui.qt_editor import PqpnQtWindow
+
+        app = QApplication.instance() or QApplication([])
+        uri = "pqpn://join?server=vpn.example:443&peer=" + "a" * 64 + "&token=secret"
+        with patch.object(backend, "NmStatusPoller"), \
+             patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=False), \
+             patch.object(QDialog, "exec", return_value=QDialog.DialogCode.Accepted), \
+             patch.object(backend, "preview_invite", return_value=(True, "Gateway: vpn.example:443")) as preview, \
+             patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No), \
+             patch.object(backend, "join_invite") as join:
+            win = PqpnQtWindow()
+            win._on_join_invite(uri)
+            preview.assert_called_once_with(uri)
+            join.assert_not_called()
+            win.close()
+            app.processEvents()
+
+    def test_qt_default_route_scope_must_be_confirmed_before_redeeming(self) -> None:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox, QSystemTrayIcon
+        from pqpn_gui.qt_editor import PqpnQtWindow
+
+        app = QApplication.instance() or QApplication([])
+        uri = "pqpn://join?server=vpn.example:443&peer=" + "a" * 64 + "&token=secret"
+        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+        with patch.object(backend, "NmStatusPoller"), \
+             patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=False), \
+             patch.object(QDialog, "exec", return_value=QDialog.DialogCode.Accepted), \
+             patch.object(backend, "preview_invite", return_value=(True, "Gateway: vpn.example:443")), \
+             patch.object(backend, "preview_scope", return_value=(True, "0.0.0.0/0", True, "0.0.0.0/0|")), \
+             patch.object(QMessageBox, "question", side_effect=[yes, no, yes, yes]) as question, \
+             patch.object(backend, "join_invite", return_value=(False, "x")) as join, \
+             patch.object(QMessageBox, "critical"):
+            win = PqpnQtWindow()
+            win._on_join_invite(uri)
+            join.assert_not_called()
+            win._on_join_invite(uri)
+            self.assertIn("ALL traffic", question.call_args_list[-1].args[2])
+            self.assertTrue(join.call_args.kwargs["accept_default_route"])
+            win.close()
+            app.processEvents()
+
     def test_nm_poller_discards_routes_if_connection_drops_during_query(self) -> None:
         callbacks = []
         update = Mock()

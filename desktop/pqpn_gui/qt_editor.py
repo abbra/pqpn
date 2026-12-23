@@ -529,9 +529,33 @@ class PqpnQtWindow(QMainWindow):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         name = name_edit.text().strip()
+        uri = uri_edit.text().strip()
+        ok, preview = backend.preview_invite(uri)
+        if not ok:
+            QMessageBox.warning(self, "Invite Preview Failed", preview)
+            return
+        if QMessageBox.question(
+            self, "Confirm Gateway", preview + "\n\nJoin this gateway?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        # The gateway now proves the invited identity and states its routes.
+        ok, scope, default, scope_id = backend.preview_scope(uri)
+        if not ok:
+            QMessageBox.critical(self, "Join Failed", scope)
+            return
+        if QMessageBox.question(
+            self, "Confirm Routing Scope",
+            scope + ("\n\nRoute ALL traffic through this gateway and join?" if default
+                     else "\n\nJoin with this scope?"),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
         ok, out = backend.join_invite(
-            uri_edit.text().strip(), name, nm=nm_box.isChecked()
-        )
+            uri, name, nm=nm_box.isChecked(), approved=True, accept_default_route=default,
+            scope_id=scope_id)
         if ok:
             self._reload_profiles(select_name=name)
             QMessageBox.information(self, "Joined", f"Joined profile '{name}'.")
