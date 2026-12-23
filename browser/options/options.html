@@ -114,6 +114,16 @@
         </div>
       </div>
 
+      <form id="invite-form" class="card stack">
+        <h2 class="form-title">Join with a browser invite</h2>
+        <label class="field">
+          <span class="field-label">One-time invite</span>
+          <input name="invite" type="password" required autocomplete="off" placeholder="Paste the pqpn-browser:// invite" />
+        </label>
+        <button class="btn btn-primary" type="submit">Redeem invite</button>
+        <p id="invite-result" role="status"></p>
+      </form>
+
       <form id="profile-form" class="card stack">
         <input type="hidden" name="id" />
         <h2 id="form-title" class="form-title">Add gateway profile</h2>
