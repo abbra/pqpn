@@ -254,6 +254,10 @@ import_from_file(NMVpnEditorPlugin *plugin, const char *path, GError **error)
             g_autofree char *v = parse_toml_string_list(val);
             if (v && *v)
                 nm_setting_vpn_add_data_item(s_vpn, NM_PQPN_KEY_ROUTES, v);
+        } else if (g_strcmp0(key, "exit_node") == 0) {
+            if (g_strcmp0(val, "true") == 0 || g_strcmp0(val, "false") == 0)
+                nm_setting_vpn_add_data_item(s_vpn, NM_PQPN_KEY_EXIT_NODE,
+                                             g_strcmp0(val, "true") == 0 ? "yes" : "no");
         } else if (g_strcmp0(key, "kuipa_bin") == 0) {
             g_autofree char *v = unquote_toml_scalar(val);
             if (*v)
@@ -336,6 +340,8 @@ export_to_file(NMVpnEditorPlugin *plugin,
         }
         g_string_append(out, "]\n");
     }
+    if ((v = nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_EXIT_NODE)) && *v)
+        g_string_append_printf(out, "exit_node = %s\n", g_strcmp0(v, "yes") == 0 ? "true" : "false");
     if ((v = nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_KUIPA_BIN)) && *v)
         g_string_append_printf(out, "kuipa_bin = \"%s\"\n", v);
     if ((v = nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_KUIPA_PASSPHRASE_FILE)) && *v)

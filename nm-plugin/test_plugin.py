@@ -51,6 +51,7 @@ ca_cert = "ca.pem"
 suite = 1024
 shards = 4
 routes = ["10.100.0.0/16", "192.168.50.0/24"]
+exit_node = true
 kuipa_bin = "/usr/bin/kuipa"
 kuipa_passphrase_file = "office/pass.txt"
 kuipa_passkey_pin_file = "office/pin.txt"
@@ -83,6 +84,7 @@ kuipa_request = "pqpn:vpn.example.test"
             self.assertEqual(
                 s_vpn.get_data_item("routes"), "10.100.0.0/16,192.168.50.0/24"
             )
+            self.assertEqual(s_vpn.get_data_item("exit-node"), "yes")
             self.assertEqual(s_vpn.get_data_item("kuipa-bin"), "/usr/bin/kuipa")
             self.assertEqual(
                 s_vpn.get_data_item("kuipa-passphrase-file"),
@@ -106,6 +108,7 @@ kuipa_request = "pqpn:vpn.example.test"
             self.assertEqual(parsed["suite"], 1024)
             self.assertEqual(parsed["shards"], 4)
             self.assertEqual(parsed["routes"], ["10.100.0.0/16", "192.168.50.0/24"])
+            self.assertIs(parsed["exit_node"], True)
             self.assertEqual(parsed["kuipa_bin"], "/usr/bin/kuipa")
             self.assertEqual(
                 parsed["kuipa_passphrase_file"], str(tmp_dir / "office/pass.txt")
@@ -158,6 +161,9 @@ def test_editor_widget_gtk(version: str) -> None:
     s_vpn.add_data_item("identity", "/tmp/identity.json")
     s_vpn.add_data_item("client-cert", "/tmp/client.pem")
     s_vpn.add_data_item("shards", "4")
+    s_vpn.add_data_item("exit-node", "no")
+    s_vpn.add_data_item("kuipa-host-keytab", "/tmp/host.keytab")
+    s_vpn.add_secret("kuipa-passphrase", "secret")
     s_vpn.add_data_item("suite", "1024")
     s_vpn.add_data_item("kuipa-bin", "/usr/bin/kuipa")
     s_vpn.add_data_item("kuipa-passphrase-file", "/tmp/pass.txt")
@@ -181,6 +187,12 @@ def test_editor_widget_gtk(version: str) -> None:
     assert out_vpn.get_data_item("identity") == "/tmp/identity.json"
     assert out_vpn.get_data_item("client-cert") == "/tmp/client.pem"
     assert out_vpn.get_data_item("shards") == "4"
+    assert out_vpn.get_data_item("exit-node") == "no"
+
+    # Updating the original preserves unedited VPN data and secrets.
+    assert editor.update_connection(con)
+    assert con.get_setting_vpn().get_data_item("kuipa-host-keytab") == "/tmp/host.keytab"
+    assert con.get_setting_vpn().get_secret("kuipa-passphrase") == "secret"
     assert out_vpn.get_data_item("suite") == "1024"
     assert out_vpn.get_data_item("kuipa-bin") == "/usr/bin/kuipa"
     assert out_vpn.get_data_item("kuipa-passphrase-file") == "/tmp/pass.txt"

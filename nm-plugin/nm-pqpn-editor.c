@@ -33,6 +33,7 @@ struct _PqpnEditor {
     GtkWidget *suite_combo;
     GtkWidget *shards_spin;
     GtkWidget *routes_entry;
+    GtkWidget *exit_combo;
     GtkWidget *kuipa_bin_entry;
     GtkWidget *kuipa_passphrase_file_entry;
     GtkWidget *kuipa_passkey_pin_file_entry;
@@ -108,6 +109,44 @@ suite_combo_get(GtkWidget *w)
     return gtk_drop_down_get_selected(GTK_DROP_DOWN(w)) == 1 ? "1024" : "768";
 #else
     return gtk_combo_box_get_active(GTK_COMBO_BOX(w)) == 1 ? "1024" : "768";
+#endif
+}
+
+static GtkWidget *
+make_exit_combo(void)
+{
+#ifdef PQPN_GTK4
+    const char *const items[] = {
+        "Follow gateway and profile routes", "Use IPv4 exit node", "Do not use IPv4 exit node", NULL
+    };
+    return gtk_drop_down_new_from_strings(items);
+#else
+    GtkWidget *c = gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(c), "Follow gateway and profile routes");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(c), "Use IPv4 exit node");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(c), "Do not use IPv4 exit node");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(c), 0);
+    return c;
+#endif
+}
+
+static guint
+exit_combo_get(GtkWidget *w)
+{
+#ifdef PQPN_GTK4
+    return gtk_drop_down_get_selected(GTK_DROP_DOWN(w));
+#else
+    return (guint)gtk_combo_box_get_active(GTK_COMBO_BOX(w));
+#endif
+}
+
+static void
+exit_combo_set(GtkWidget *w, guint selected)
+{
+#ifdef PQPN_GTK4
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(w), selected);
+#else
+    gtk_combo_box_set_active(GTK_COMBO_BOX(w), (gint)selected);
 #endif
 }
 
@@ -274,8 +313,22 @@ update_connection(NMVpnEditor *iface, NMConnection *connection, GError **error)
     if (!check_validity(self, error))
         return FALSE;
 
-    NMSettingVpn *s_vpn = NM_SETTING_VPN(nm_setting_vpn_new());
+    NMSettingVpn *existing = nm_connection_get_setting_vpn(connection);
+    NMSettingVpn *s_vpn = existing
+        ? NM_SETTING_VPN(nm_setting_duplicate(NM_SETTING(existing)))
+        : NM_SETTING_VPN(nm_setting_vpn_new());
     g_object_set(s_vpn, NM_SETTING_VPN_SERVICE_TYPE, NM_PQPN_SERVICE_TYPE, NULL);
+    const char *edited_keys[] = {
+        NM_PQPN_KEY_CONFIG, NM_PQPN_KEY_GATEWAY, NM_PQPN_KEY_SERVER_PEER_ID,
+        NM_PQPN_KEY_IDENTITY, NM_PQPN_KEY_CLIENT_CERT, NM_PQPN_KEY_SNI,
+        NM_PQPN_KEY_CA_CERT, NM_PQPN_KEY_SUITE, NM_PQPN_KEY_SHARDS,
+        NM_PQPN_KEY_ROUTES, NM_PQPN_KEY_EXIT_NODE, NM_PQPN_KEY_KUIPA_BIN,
+        NM_PQPN_KEY_KUIPA_PASSPHRASE_FILE, NM_PQPN_KEY_KUIPA_PASSKEY_PIN_FILE,
+        NM_PQPN_KEY_KUIPA_REQUEST, NM_PQPN_KEY_KUIPA_ASK_PASSPHRASE,
+        NM_PQPN_KEY_KUIPA_ASK_PASSKEY_PIN, NULL
+    };
+    for (int i = 0; edited_keys[i]; i++)
+        nm_setting_vpn_remove_data_item(s_vpn, edited_keys[i]);
 
     set_or_skip(s_vpn, NM_PQPN_KEY_CONFIG, entry_get_text(self->config_entry));
     set_or_skip(s_vpn, NM_PQPN_KEY_GATEWAY, entry_get_text(self->gateway_entry));
@@ -296,6 +349,9 @@ update_connection(NMVpnEditor *iface, NMConnection *connection, GError **error)
     }
 
     set_or_skip(s_vpn, NM_PQPN_KEY_ROUTES, entry_get_text(self->routes_entry));
+    guint exit_mode = exit_combo_get(self->exit_combo);
+    if (exit_mode == 1 || exit_mode == 2)
+        nm_setting_vpn_add_data_item(s_vpn, NM_PQPN_KEY_EXIT_NODE, exit_mode == 1 ? "yes" : "no");
     set_or_skip(s_vpn, NM_PQPN_KEY_KUIPA_BIN, entry_get_text(self->kuipa_bin_entry));
     set_or_skip(s_vpn, NM_PQPN_KEY_KUIPA_PASSPHRASE_FILE, entry_get_text(self->kuipa_passphrase_file_entry));
     set_or_skip(s_vpn, NM_PQPN_KEY_KUIPA_PASSKEY_PIN_FILE, entry_get_text(self->kuipa_passkey_pin_file_entry));
@@ -358,6 +414,7 @@ init_ui(PqpnEditor *self, NMConnection *connection)
     self->shards_spin = gtk_spin_button_new_with_range(1, 16, 1);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(self->shards_spin), 1);
     self->routes_entry = make_entry(self, "10.100.0.0/16, 192.168.50.0/24 (optional)");
+    self->exit_combo = make_exit_combo();
     self->kuipa_bin_entry = make_entry(self, "kuipa (optional binary override)");
     self->kuipa_passphrase_file_entry = make_entry(self, "optional passphrase file for sealed identity");
     self->kuipa_passkey_pin_file_entry = make_entry(self, "optional FIDO2 passkey PIN file");
@@ -367,8 +424,10 @@ init_ui(PqpnEditor *self, NMConnection *connection)
 
 #ifdef PQPN_GTK4
     g_signal_connect(self->suite_combo, "notify::selected", G_CALLBACK(dropdown_changed_cb), self);
+    g_signal_connect(self->exit_combo, "notify::selected", G_CALLBACK(dropdown_changed_cb), self);
 #else
     g_signal_connect(self->suite_combo, "changed", G_CALLBACK(stuff_changed_cb), self);
+    g_signal_connect(self->exit_combo, "changed", G_CALLBACK(stuff_changed_cb), self);
 #endif
     g_signal_connect(self->shards_spin, "value-changed", G_CALLBACK(stuff_changed_cb), self);
 
@@ -383,6 +442,8 @@ init_ui(PqpnEditor *self, NMConnection *connection)
     add_row(GTK_GRID(grid), row++, "Cipher Suite:", self->suite_combo);
     add_row(GTK_GRID(grid), row++, "Parallel Shards:", self->shards_spin);
     add_row(GTK_GRID(grid), row++, "Extra Routes:", self->routes_entry);
+    add_row(GTK_GRID(grid), row++, "IPv4 exit node:", self->exit_combo);
+    add_section_header(GTK_GRID(grid), row++, "IPv6: not routed by this NetworkManager plugin");
 
     add_section_header(GTK_GRID(grid), row++, "FreeIPA & kuipa");
     add_row(GTK_GRID(grid), row++, "kuipa Binary:", self->kuipa_bin_entry);
@@ -410,6 +471,9 @@ init_ui(PqpnEditor *self, NMConnection *connection)
                 gtk_spin_button_set_value(GTK_SPIN_BUTTON(self->shards_spin), n);
         }
         entry_set_text(self->routes_entry, nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_ROUTES));
+        const char *exit_node = nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_EXIT_NODE);
+        exit_combo_set(self->exit_combo, g_strcmp0(exit_node, "yes") == 0 ? 1 :
+                                          g_strcmp0(exit_node, "no") == 0 ? 2 : 0);
         entry_set_text(self->kuipa_bin_entry, nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_KUIPA_BIN));
         entry_set_text(self->kuipa_passphrase_file_entry, nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_KUIPA_PASSPHRASE_FILE));
         entry_set_text(self->kuipa_passkey_pin_file_entry, nm_setting_vpn_get_data_item(s_vpn, NM_PQPN_KEY_KUIPA_PASSKEY_PIN_FILE));

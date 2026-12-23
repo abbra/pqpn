@@ -19,6 +19,7 @@
 #define NM_PQPN_KEY_SUITE                   "suite"
 #define NM_PQPN_KEY_SHARDS                  "shards"
 #define NM_PQPN_KEY_ROUTES                  "routes"
+#define NM_PQPN_KEY_EXIT_NODE               "exit-node"
 #define NM_PQPN_KEY_KUIPA_BIN               "kuipa-bin"
 #define NM_PQPN_KEY_KUIPA_PASSPHRASE_FILE   "kuipa-passphrase-file"
 #define NM_PQPN_KEY_KUIPA_PASSKEY_PIN_FILE  "kuipa-passkey-pin-file"
