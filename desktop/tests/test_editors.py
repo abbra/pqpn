@@ -902,7 +902,7 @@ class BackendTests(unittest.TestCase):
             "invites": {
                 "enabled": True,
                 "count": 1,
-                "invites": [{"hash": "dd" * 32, "expiry_unix": 9999999999, "expires_in_secs": 3600, "label": "laptop"}],
+                "invites": [{"hash": "dd" * 32, "expiry_unix": 9999999999, "expires_in_secs": 3600, "label": "laptop", "created_by": "ab" * 32}],
             },
         }
         win._admin_pane.apply_snapshot(snap1)
@@ -915,6 +915,7 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(win._admin_pane._peers_table.rowCount(), 1)
         self.assertEqual(win._admin_pane._tokens_table.rowCount(), 1)
         self.assertEqual(win._admin_pane._invites_table.rowCount(), 1)
+        self.assertIn("abab", win._admin_pane._invites_table.item(0, 3).text())
         pixmap = win._admin_pane._chart.grab()
         self.assertFalse(pixmap.isNull())
         win.close()
