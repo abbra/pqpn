@@ -29,6 +29,7 @@ member_peers = []
 browser_proxy_tokens = []
 # browser_proxy_tokens_file = "/etc/pqpn/browser_tokens"
 # join_dir = "/var/lib/pqpn/invites"
+# join_approval = true   # hold redeemed invites until `pqpn manage enrollments approve`
 # tun_ifname = "pqpn-gw0"
 
 # FreeIPA CA-signed ML-DSA client certificate authorization:
@@ -48,6 +49,25 @@ allow_cidrs = []
 proxy_protocol = false   # expect a PROXY v1/v2 header before TLS (behind a balancer only)
 proxy_protocol_from = []   # CIDRs allowed to send it (implies proxy_protocol); others are served as direct clients
 forwarded_from = []        # CIDRs whose X-Forwarded-For is trusted as the client address (Unix sockets always)
+# dns_suffix = "pqpn.internal"   # `laptop.pqpn.internal` in a proxy/isolated-mode connection resolves to that device
+# service_aliases = { db = "10.0.0.5" }   # `db.pqpn.internal`; needs dns_suffix, beats device names
+# dns_stub = true                  # answer DNS for device-wide clients; pushes the gateway's tunnel address as their only DNS
+# dns_upstream = ["9.9.9.9"]       # names no rule claims (with dns_stub; REFUSED when empty)
+# dns_zones = { "ipa.test" = ["10.0.0.2"] }   # zone -> resolvers, longest zone wins (with dns_stub)
+# suspended_file = "/var/lib/pqpn/suspended"   # keeps `peers suspend` across restarts
+# directory_file = "/var/lib/pqpn/directory"   # keeps device last-seen times across restarts
+# events_file = "/var/lib/pqpn/events"         # keeps the admin event log across restarts
+# events_keep = 1000                            # newest N admin events are retained (memory and file)
+# metrics_listen = "127.0.0.1:9464"             # Prometheus GET /metrics; plain HTTP, loopback only
+# Named resources and group rules (restrict a device to what its person's groups allow).
+# A device whose `principal=` is in a group is limited to that group's resources, unless
+# its authorized_peers line has its own allow_cidrs. Devices no rule mentions are unrestricted.
+# [access.resources]
+# db = ["10.0.5.0/24"]
+# [access.groups]
+# dba = ["alice@CORP.EXAMPLE"]
+# [access.allow]
+# dba = ["db"]
 # shared_pool_dir = "/srv/pqpn-pool"   # set on gateways sharing one `subnet`: virtual-IP leases live here
 dead_peer_timeout_secs = 90   # drop a tunnel silent for this long (3-86400)
 
@@ -79,9 +99,9 @@ per /64 prefix. The gateway also closes HTTP/2 connections that stay idle with
 no open stream for 30 seconds.
 
 `authorized_peers` lines are `<peer-id> [name] [principal=..] [routes=CIDR,..]
-[allow_cidrs=CIDR,..] [deny_cidrs=CIDR,..] [ip=A.B.C.D]`. `allow_cidrs`/`deny_cidrs`
+[allow_cidrs=CIDR,..] [deny_cidrs=CIDR,..] [ip=A.B.C.D] [expires=UNIX_SECONDS]`. `allow_cidrs`/`deny_cidrs`
 limit that peer's destinations (deny wins; both apply on top of the global ACL),
-`ip` pins its virtual address. Removing a line closes the peer's tunnel on
+`ip` pins its virtual address. `expires` ends the device's access at that time: a live tunnel closes, and the device is refused until the line is changed or removed. Removing a line closes the peer's tunnel on
 reload. The gateway drops a tunnel that sends nothing for `dead_peer_timeout_secs` (default 90).
 
 `admin_peers` and `observer_peers` gate access to the in-band `@pqpn-mgmt`
@@ -94,7 +114,7 @@ management stream (`pqpn-mgmt/v1`); see
 
 ```toml
 server = "vpn.ipa.test:8444"
-fallback_servers = ["vpn2.ipa.test:8444"]   # tried in order if `server` fails
+fallback_servers = ["vpn2.ipa.test:8444"]   # tried in configured order if `server` fails; gateways that do not answer a 3 s TCP probe go last
 sni = "vpn.ipa.test"
 server_peer_id = "<64-hex-char-gateway-peer-id>"
 identity = "work/identity.json.sealed"   # or identity.json, or host.key (PKCS#8 PEM)
@@ -111,6 +131,7 @@ shards = 4
 ifname = "pqpn0"
 # tun = true
 # exit_node = true            # route 0.0.0.0/0 through the gateway (pins /32 bypass in tun mode)
+# fail_closed = true          # with tun + exit_node: keep blocking internet traffic if the tunnel drops
 # on_demand = true            # connect on the first packet; needs tun, address, routes
 # address = "10.100.0.50"     # must match `ip=` in the gateway authorized_peers
 command = ["ssh", "10.100.0.7"]

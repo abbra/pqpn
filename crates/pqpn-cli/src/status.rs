@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Args;
+use pqpn_proto::IpNet;
 use serde::{Deserialize, Serialize};
 
 use crate::config::CliError;
@@ -16,6 +17,10 @@ pub(crate) struct StatusArgs {
     /// Emit machine-readable JSON output.
     #[arg(long)]
     json: bool,
+    /// Print only route and DNS conflicts between simultaneous tunnels (with
+    /// `--json`, an array of strings; empty when there are none).
+    #[arg(long)]
+    conflicts: bool,
 }
 
 /// Snapshot written by an active `pqpn connect` process.
@@ -44,6 +49,12 @@ pub(crate) struct ClientStatus {
     pub(crate) exclude_routes: Option<Vec<String>>,
     #[serde(default)]
     pub(crate) dns_servers: Option<Vec<String>>,
+    /// Resolvers the gateway pushed, whether or not this session applied them.
+    #[serde(default)]
+    pub(crate) gateway_dns: Option<Vec<String>>,
+    /// Domains the pushed resolvers are limited to (split DNS); empty = all names.
+    #[serde(default)]
+    pub(crate) dns_domains: Option<Vec<String>>,
     #[serde(default)]
     pub(crate) latency_ms: Option<u64>,
     #[serde(default)]
@@ -305,7 +316,7 @@ impl Drop for StatusFileGuard {
     }
 }
 
-fn status_dir() -> PathBuf {
+pub(crate) fn status_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
         return PathBuf::from(dir).join("pqpn");
     }
@@ -468,10 +479,50 @@ fn format_idle(idle: &[IdleStatus]) -> String {
     out
 }
 
+/// Active `NetworkManager` PQPN connections; their tunnels run in a root-owned
+/// service that publishes no status record, so `pqpn status` lists them by name.
+#[cfg(target_os = "linux")]
+fn nm_active_connections() -> Vec<String> {
+    let mut names: Vec<String> = crate::nm::pqpn_connection_states()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, active)| active.then_some(name))
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(not(target_os = "linux"))]
+fn nm_active_connections() -> Vec<String> {
+    Vec::new()
+}
+
+fn print_nm_connections(names: &[String]) {
+    println!("NetworkManager-managed connections (device-wide routing):");
+    for name in names {
+        println!("  {name}");
+    }
+    println!(
+        "Telemetry for these is in the GTK/Qt Overview or `nmcli connection show {}`.",
+        names[0]
+    );
+}
+
 /// Entry point for `pqpn status`.
 pub(crate) fn run_status(args: &StatusArgs) -> Result<(), CliError> {
     let active = active_clients();
     let idle = collect_idle(&status_dir());
+    if args.conflicts {
+        let found = conflicts(&active);
+        if args.json {
+            println!("{}", serde_json::to_string(&found)?);
+        } else {
+            for line in &found {
+                println!("{line}");
+            }
+        }
+        return Ok(());
+    }
     if args.json {
         // Idle on-demand clients carry a `state` key and are listed after connected ones.
         let mut all = serde_json::to_value(&active)?;
@@ -483,16 +534,176 @@ pub(crate) fn run_status(args: &StatusArgs) -> Result<(), CliError> {
         println!("{}", serde_json::to_string_pretty(&all)?);
         return Ok(());
     }
+    let nm = nm_active_connections();
     if active.is_empty() && idle.is_empty() {
-        println!("No active PQPN client connections.");
+        if nm.is_empty() {
+            println!("No active PQPN client connections.");
+        } else {
+            print_nm_connections(&nm);
+        }
         return Ok(());
     }
     print!("{}", format_status(&active, now_unix()));
+    if !nm.is_empty() {
+        println!();
+        print_nm_connections(&nm);
+    }
+    let found = conflicts(&active);
+    if !found.is_empty() {
+        println!("\nSimultaneous connections:");
+        for line in &found {
+            println!("  {line}");
+        }
+    }
     if !active.is_empty() && !idle.is_empty() {
         println!();
     }
     print!("{}", format_idle(&idle));
     Ok(())
+}
+
+/// How a session is named in conflict messages.
+fn who(st: &ClientStatus) -> String {
+    let name = st
+        .profile
+        .as_deref()
+        .and_then(|p| Path::new(p).file_stem())
+        .map_or_else(|| st.server.clone(), |n| n.to_string_lossy().into_owned());
+    format!("{name} (PID {})", st.pid)
+}
+
+/// `a` is `b` or a subdomain of it.
+fn within_domain(a: &str, b: &str) -> bool {
+    let (a, b) = (
+        a.trim_matches('.').to_lowercase(),
+        b.trim_matches('.').to_lowercase(),
+    );
+    a == b || a.ends_with(&format!(".{b}"))
+}
+
+/// Route and DNS overlaps between device-wide (TUN) sessions that are active
+/// at once. Namespace and proxy sessions are isolated and never conflict.
+/// Equal routes and DNS scopes are real conflicts (the kernel or resolver
+/// picks, not the user); a more specific route inside a broader one is listed
+/// as a note because longest-prefix match makes the outcome predictable.
+pub(crate) fn conflicts(active: &[ClientStatus]) -> Vec<String> {
+    conflicts_involving(active, None)
+}
+
+/// Like [`conflicts`], limited to pairs that include the session `pid` when given.
+pub(crate) fn conflicts_involving(active: &[ClientStatus], pid: Option<u32>) -> Vec<String> {
+    let tuns: Vec<&ClientStatus> = active.iter().filter(|s| s.mode == "tun").collect();
+    let mut out = Vec::new();
+    for (i, a) in tuns.iter().enumerate() {
+        for b in &tuns[i + 1..] {
+            if pid.is_some_and(|p| a.pid != p && b.pid != p) {
+                continue;
+            }
+            if a.exit_node && b.exit_node {
+                out.push(format!(
+                    "CONFLICT: {} and {} are both exit nodes (all internet traffic); only one can carry the default route. Disconnect one.",
+                    who(a),
+                    who(b)
+                ));
+            }
+            let nets = |s: &ClientStatus| -> Vec<IpNet> {
+                s.routes.iter().filter_map(|r| r.parse().ok()).collect()
+            };
+            for na in nets(a) {
+                for nb in nets(b) {
+                    if na == nb {
+                        out.push(format!(
+                            "CONFLICT: {} and {} both route {na}; which one carries it is decided by route order, not by you. Remove it from one profile (`exclude_routes`) or disconnect one.",
+                            who(a),
+                            who(b)
+                        ));
+                    } else if na.contains(nb.network()) || nb.contains(na.network()) {
+                        let (wide, narrow, wide_owner, narrow_owner) =
+                            if na.prefix_len() < nb.prefix_len() {
+                                (na, nb, a, b)
+                            } else {
+                                (nb, na, b, a)
+                            };
+                        out.push(format!(
+                            "note: {narrow} from {} is inside {wide} from {}; the more specific route wins, so {} carries {narrow}.",
+                            who(narrow_owner),
+                            who(wide_owner),
+                            who(narrow_owner)
+                        ));
+                    }
+                }
+            }
+            let scope = |s: &ClientStatus| -> Option<Vec<String>> {
+                s.dns_servers
+                    .as_ref()
+                    .filter(|d| !d.is_empty())
+                    .map(|_| s.dns_domains.clone().unwrap_or_default())
+            };
+            if let (Some(da), Some(db)) = (scope(a), scope(b)) {
+                if da.is_empty() && db.is_empty() {
+                    out.push(format!(
+                        "CONFLICT: {} and {} both set DNS servers for every name; the system resolver chooses one. Give one profile `dns_domains` (split DNS) or disconnect one.",
+                        who(a),
+                        who(b)
+                    ));
+                } else if da.is_empty() || db.is_empty() {
+                    let (scoped, owner) = if da.is_empty() { (&db, b) } else { (&da, a) };
+                    out.push(format!(
+                        "note: {} resolves only {}; all other names use the other session's DNS.",
+                        who(owner),
+                        scoped.join(", ")
+                    ));
+                } else {
+                    for x in &da {
+                        for y in &db {
+                            if within_domain(x, y) || within_domain(y, x) {
+                                out.push(format!(
+                                    "CONFLICT: {} ({x}) and {} ({y}) both resolve overlapping DNS domains; the more specific domain wins, equal ones are chosen by the system resolver.",
+                                    who(a),
+                                    who(b)
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How DNS is handled for this session, for `pqpn status`.
+fn dns_text(st: &ClientStatus) -> String {
+    let dns = st.dns_servers.as_ref().filter(|dns| !dns.is_empty());
+    match (dns, st.mode.as_str()) {
+        (Some(dns), _) => match st.dns_domains.as_ref().filter(|d| !d.is_empty()) {
+            Some(domains) => format!("{} (only for {})", dns.join(", "), domains.join(", ")),
+            None => dns.join(", "),
+        },
+        // Names sent to the proxy (SOCKS5h, HTTP CONNECT) are resolved by the gateway.
+        (None, "proxy") => "names sent to the proxy are resolved by the gateway; \
+            applications that resolve names themselves use their own resolver"
+            .to_owned(),
+        (None, "tun") => {
+            let pushed = st.gateway_dns.as_ref().filter(|d| !d.is_empty());
+            pushed.map_or_else(
+                || "not managed by `pqpn connect --tun` (the gateway pushed none)".to_owned(),
+                |d| {
+                    let only = st
+                        .dns_domains
+                        .as_ref()
+                        .filter(|d| !d.is_empty())
+                        .map_or(String::new(), |d| format!(" (only for {})", d.join(", ")));
+                    format!(
+                        "not applied by `pqpn connect --tun`; the gateway pushed {}{only}. \
+                         NetworkManager (`pqpn nm`) applies it",
+                        d.join(", ")
+                    )
+                },
+            )
+        }
+        (None, _) => "not managed or unavailable".to_owned(),
+    }
 }
 
 fn format_status(active: &[ClientStatus], now: u64) -> String {
@@ -543,28 +754,29 @@ fn format_status(active: &[ClientStatus], now: u64) -> String {
         let _ = writeln!(
             out,
             "  Latency: {} | Sent: {} | Received: {}",
-            st.latency_ms
-                .map_or_else(|| "unavailable".to_owned(), |v| format!("{v} ms")),
+            st.latency_ms.map_or_else(
+                || "not yet measured (first keepalive reply, up to 30 s after connecting)"
+                    .to_owned(),
+                |v| format!("{v} ms")
+            ),
             st.tx_bytes
                 .map_or_else(|| "unavailable".to_owned(), |v| format!("{v} bytes")),
             st.rx_bytes
                 .map_or_else(|| "unavailable".to_owned(), |v| format!("{v} bytes")),
         );
-        let dns = st.dns_servers.as_ref().filter(|dns| !dns.is_empty());
-        let dns = match (dns, st.mode.as_str()) {
-            (Some(dns), _) => dns.join(", "),
-            // Names sent to the proxy (SOCKS5h, HTTP CONNECT) are resolved by the gateway.
-            (None, "proxy") => "names sent to the proxy are resolved by the gateway; \
-                applications that resolve names themselves use their own resolver"
-                .to_owned(),
-            (None, _) => "not managed or unavailable".to_owned(),
-        };
+        let dns = dns_text(st);
         let _ = writeln!(out, "  DNS: {dns}");
         if let Some(v4) = &st.assigned_ipv4 {
+            // Proxy mode creates no interface; naming one would mislead.
+            let iface = if st.mode == "proxy" {
+                String::new()
+            } else {
+                format!("Interface: {} | ", st.ifname)
+            };
             let _ = writeln!(
                 out,
-                "  Interface: {} | IPv4: {v4} | MTU: {} | Exit node: {}",
-                st.ifname, st.mtu, st.exit_node
+                "  {iface}IPv4: {v4} | MTU: {} | Exit node: {}",
+                st.mtu, st.exit_node
             );
         }
         if !st.routes.is_empty() {
@@ -577,6 +789,102 @@ fn format_status(active: &[ClientStatus], now: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tun(
+        pid: u32,
+        profile: &str,
+        routes: &[&str],
+        dns: &[&str],
+        domains: &[&str],
+    ) -> ClientStatus {
+        ClientStatus {
+            pid,
+            server: "gw:443".into(),
+            gateway_peer_id: String::new(),
+            gateway_fingerprint: String::new(),
+            session_id: String::new(),
+            suite: String::new(),
+            mode: "tun".into(),
+            ifname: format!("pqpn{pid}"),
+            assigned_ipv4: None,
+            assigned_ipv6: None,
+            mtu: 1400,
+            shards: 1,
+            exit_node: false,
+            started_at_unix: 0,
+            routes: routes.iter().map(|r| (*r).to_owned()).collect(),
+            gateway_routes: None,
+            local_routes: None,
+            exclude_routes: None,
+            dns_servers: (!dns.is_empty()).then(|| dns.iter().map(|d| (*d).to_owned()).collect()),
+            gateway_dns: None,
+            dns_domains: (!domains.is_empty())
+                .then(|| domains.iter().map(|d| (*d).to_owned()).collect()),
+            latency_ms: None,
+            tx_bytes: None,
+            rx_bytes: None,
+            last_reconnect: None,
+            profile: Some(format!("/cfg/{profile}.toml")),
+        }
+    }
+
+    #[test]
+    fn simultaneous_sessions_report_route_and_dns_conflicts() {
+        let work = tun(
+            1,
+            "work",
+            &["10.0.0.0/8", "192.168.1.0/24"],
+            &["10.0.0.2"],
+            &["corp.example"],
+        );
+        let home = tun(
+            2,
+            "home",
+            &["192.168.1.0/24", "10.1.0.0/16"],
+            &["192.168.1.1"],
+            &["home.lan", "dev.corp.example"],
+        );
+        let found = conflicts(&[work.clone(), home.clone()]);
+        let text = found.join("\n");
+        assert!(
+            text.contains("CONFLICT: work (PID 1) and home (PID 2) both route 192.168.1.0/24"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "note: 10.1.0.0/16 from home (PID 2) is inside 10.0.0.0/8 from work (PID 1)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("corp.example")
+                && text.contains("dev.corp.example")
+                && text.contains("overlapping DNS"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("home.lan) and"),
+            "disjoint domains are not a conflict"
+        );
+
+        // Both unscoped resolvers: a conflict. One scoped: a note.
+        let a = tun(1, "a", &[], &["1.1.1.1"], &[]);
+        let b = tun(2, "b", &[], &["9.9.9.9"], &[]);
+        assert!(
+            conflicts(&[a.clone(), b])
+                .iter()
+                .any(|l| l.contains("every name"))
+        );
+        let scoped = tun(3, "c", &[], &["10.0.0.2"], &["corp.example"]);
+        let r = conflicts(&[a, scoped]);
+        assert!(r.len() == 1 && r[0].starts_with("note:"), "{r:?}");
+
+        // Isolated sessions never conflict; one session never conflicts with itself.
+        let mut ns = work.clone();
+        ns.mode = "netns".into();
+        assert_eq!(conflicts(&[ns, home]).len(), 0);
+        assert_eq!(conflicts(&[work]).len(), 0);
+    }
 
     #[test]
     fn status_guard_writes_and_cleans_up_file() {
@@ -602,6 +910,8 @@ mod tests {
             local_routes: None,
             exclude_routes: None,
             dns_servers: Some(vec!["10.100.0.1".to_owned()]),
+            gateway_dns: None,
+            dns_domains: None,
             latency_ms: Some(12),
             tx_bytes: Some(1024),
             rx_bytes: Some(2048),
@@ -632,7 +942,7 @@ mod tests {
         assert_eq!(json["last_reconnect"]["reason"], "packet_bridge_ended");
         assert_eq!(json["last_reconnect"]["reconnected_at_unix"], 30);
         drop(guard);
-        assert!(collect_active(&dir).is_empty());
+        assert_eq!(collect_active(&dir).len(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -686,9 +996,9 @@ mod tests {
         assert!(text.contains("waiting for the next IPv4 packet"));
         assert!(text.contains("gateway silent (timeout) at Unix 30"));
         assert!(text.contains("Last failed connect attempt: Unix 40"));
-        assert!(collect_active(&dir).is_empty());
+        assert_eq!(collect_active(&dir).len(), 0);
         drop(file);
-        assert!(collect_idle(&dir).is_empty());
+        assert_eq!(collect_idle(&dir).len(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -712,7 +1022,7 @@ mod tests {
             profile: Some("/cfg/work.toml".into()),
         });
         assert_eq!(sessions_in(&dir, "/cfg/work.toml"), vec![me]);
-        assert!(sessions_in(&dir, "/cfg/home.toml").is_empty());
+        assert_eq!(sessions_in(&dir, "/cfg/home.toml").len(), 0);
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 
@@ -734,12 +1044,48 @@ mod tests {
         let mut status: ClientStatus = serde_json::from_str(json).expect("old status is readable");
         let text = format_status(&[status.clone()], 0);
         assert!(text.contains("proxy only"));
-        assert!(text.contains("Latency: unavailable | Sent: unavailable | Received: unavailable"));
+        assert!(text.contains("Latency: not yet measured"));
+        assert!(text.contains("Sent: unavailable | Received: unavailable"));
         assert!(text.contains("DNS: names sent to the proxy are resolved by the gateway"));
         assert!(text.contains("Last reconnect: unsupported in this mode"));
         status.mode = "netns".to_owned();
         let text = format_status(&[status], 0);
         assert!(text.contains("isolated command network namespace"));
         assert!(text.contains("Last reconnect: unsupported in this mode"));
+        assert!(text.contains("Latency: not yet measured"));
+    }
+
+    #[test]
+    fn tun_status_says_pushed_dns_is_not_applied() {
+        let mut st = tun(1, "a", &["10.0.0.0/8"], &[], &["corp.test"]);
+        st.gateway_dns = Some(vec!["10.100.0.1".to_owned()]);
+        let text = format_status(&[st], 0);
+        assert!(
+            text.contains("DNS: not applied by `pqpn connect --tun`; the gateway pushed 10.100.0.1 (only for corp.test)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn exit_nodes_conflict_and_the_filter_limits_pairs_to_one_session() {
+        let mut a = tun(1, "a", &["10.0.0.0/8"], &[], &[]);
+        let mut b = tun(2, "b", &["172.16.0.0/12"], &[], &[]);
+        let c = tun(3, "c", &["10.0.0.0/8"], &[], &[]);
+        a.exit_node = true;
+        b.exit_node = true;
+        let all = [a, b, c];
+        assert!(
+            conflicts(&all)
+                .iter()
+                .any(|l| l.contains("both exit nodes"))
+        );
+        // Session 3 only clashes with session 1 on 10.0.0.0/8.
+        let for_c = conflicts_involving(&all, Some(3));
+        assert_eq!(
+            for_c.iter().filter(|l| l.starts_with("CONFLICT")).count(),
+            1,
+            "{for_c:?}"
+        );
+        assert!(!for_c.iter().any(|l| l.contains("exit nodes")));
     }
 }

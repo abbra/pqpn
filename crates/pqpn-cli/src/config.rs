@@ -47,7 +47,7 @@ pub fn config_dir() -> PathBuf {
     home_dir().join(".config").join("pqpn")
 }
 
-fn home_dir() -> PathBuf {
+pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
 
@@ -143,6 +143,9 @@ pub struct ServerFile {
     /// Directory for one-time invites (`pqpn invite`): pending tokens and the
     /// devices that joined. Must be writable by the gateway. Unset disables invites.
     pub join_dir: Option<PathBuf>,
+    /// Hold redeemed invites until an administrator approves the device
+    /// (`pqpn manage enrollments approve`). Needs `join_dir`.
+    pub join_approval: Option<bool>,
     /// Accept any valid ML-DSA identity (development only).
     pub allow_any: bool,
     /// Expect a PROXY protocol v1/v2 header from a layer-4 load balancer.
@@ -160,6 +163,35 @@ pub struct ServerFile {
     pub dead_peer_timeout_secs: Option<u64>,
     /// Directory shared with other gateways on the same `subnet` for virtual-IP leases.
     pub shared_pool_dir: Option<PathBuf>,
+    /// File keeping device last-seen times across restarts (device directory).
+    pub directory_file: Option<PathBuf>,
+    /// File keeping suspended devices across restarts (`peers suspend`).
+    pub suspended_file: Option<PathBuf>,
+    /// File keeping the administrative event log (`pqpn manage events`).
+    pub events_file: Option<PathBuf>,
+    /// Administrative events to keep, newest win (default 1000).
+    pub events_keep: Option<usize>,
+    /// Serve Prometheus metrics as plain HTTP `GET /metrics` here (loopback only).
+    pub metrics_listen: Option<std::net::SocketAddr>,
+    /// Private DNS suffix: `<device>.<suffix>` in a `TcpOpen` target resolves to
+    /// the device's current virtual address (proxy and isolated modes).
+    pub dns_suffix: Option<String>,
+    /// Service aliases under `dns_suffix`: `db = "10.0.0.5"` makes `db.<suffix>` resolve there.
+    #[serde(default)]
+    pub service_aliases: std::collections::HashMap<String, String>,
+    /// Answer DNS queries sent to the gateway's tunnel address and push it as
+    /// the clients' only DNS server. Resolves `dns_suffix` names itself, sends
+    /// `dns_zones` to their resolvers and everything else to `dns_upstream`.
+    #[serde(default)]
+    pub dns_stub: Option<bool>,
+    /// Resolvers (port 53) for names no other DNS rule claims.
+    #[serde(default)]
+    pub dns_upstream: Vec<std::net::IpAddr>,
+    /// Zone -> resolvers (port 53), e.g. `"ipa.test" = ["10.0.0.2"]`.
+    #[serde(default)]
+    pub dns_zones: std::collections::HashMap<String, Vec<std::net::IpAddr>>,
+    /// Named resources and group rules compiled into per-device limits.
+    pub access: crate::access::AccessFile,
     /// CRL for `client_ca` certificates (PEM or DER); fail closed.
     pub client_crl: Option<PathBuf>,
     /// Virtual IPv4 pool.
@@ -249,6 +281,9 @@ pub struct ClientFile {
     /// Route all internet traffic (`0.0.0.0/0`) through the gateway, keeping
     /// a `/32` bypass route to the gateway's outer IP in `--tun` mode.
     pub exit_node: Option<bool>,
+    /// With `exit_node` in `--tun` mode: keep refusing internet traffic when
+    /// the tunnel drops (see `pqpn connect --fail-closed`).
+    pub fail_closed: Option<bool>,
     /// The user's recorded decision on a gateway-pushed default route (all
     /// traffic), written by `pqpn join`. `false` refuses one; absent allows
     /// it with a warning.
@@ -302,6 +337,9 @@ impl Rebase for ServerFile {
             &mut self.client_ca,
             &mut self.client_crl,
             &mut self.shared_pool_dir,
+            &mut self.directory_file,
+            &mut self.suspended_file,
+            &mut self.events_file,
             &mut self.browser_proxy_tokens_file,
         ] {
             rebase_opt(p, base);
@@ -421,7 +459,7 @@ fn parse_cidrs(list: &str, origin: &str) -> Result<Vec<IpNet>, CliError> {
 
 /// Read an authorized-peers file: one peer ID per line, optional
 /// `principal=<IPA_PRINCIPAL>`, `routes=<CIDR,...>`, `allow_cidrs=<CIDR,...>`,
-/// `deny_cidrs=<CIDR,...>` and `ip=<IPV4>` tokens, and `#` comments.
+/// `deny_cidrs=<CIDR,...>`, `ip=<IPV4>` and `expires=<UNIX_SECONDS>` tokens, and `#` comments.
 pub fn read_peers_file_entries(path: &Path) -> Result<Vec<AuthorizedPeerEntry>, CliError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read allow_peers_file {}: {e}", path.display()))?;
@@ -461,6 +499,11 @@ pub fn read_peers_file_entries(path: &Path) -> Result<Vec<AuthorizedPeerEntry>, 
                 policy.allow_cidrs = parse_cidrs(list, &origin)?;
             } else if let Some(list) = tok.strip_prefix("deny_cidrs=") {
                 policy.deny_cidrs = parse_cidrs(list, &origin)?;
+            } else if let Some(t) = tok.strip_prefix("expires=") {
+                policy.expires_at =
+                    Some(t.parse().map_err(|e| {
+                        format!("{origin}: invalid expires `{t}` (Unix seconds): {e}")
+                    })?);
             } else if let Some(ip) = tok.strip_prefix("ip=") {
                 policy.ip = Some(
                     ip.parse()
@@ -635,6 +678,20 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].label.as_deref(), Some("site-a-router"));
         assert_eq!(entries[0].routes.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peers_file_reads_expiry_and_rejects_garbage() {
+        let dir = std::env::temp_dir().join(format!("pqpn-exp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("peers");
+        let id = "ab".repeat(32);
+        std::fs::write(&file, format!("{id} expires=1700000000 # temp\n")).unwrap();
+        let e = read_peers_file_entries(&file).unwrap();
+        assert_eq!(e[0].policy.expires_at, Some(1_700_000_000));
+        std::fs::write(&file, format!("{id} expires=tomorrow\n")).unwrap();
+        assert!(read_peers_file_entries(&file).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -6,8 +6,9 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
 use pqpn_crypto::{CipherSuite, IdentityKeyPair, PeerId, pem_certs_to_der};
@@ -15,6 +16,7 @@ use pqpn_transport::{Liveness, MGMT_TARGET, TunnelMux};
 use serde_json::{Map, Value};
 
 use crate::config::{self, CliError, ClientFile, SuiteArg};
+use crate::fleet;
 use crate::kuipa_shim::{self, KuipaClientOptions};
 use crate::{file_problem, missing, pick, read_secret_file, require_file};
 
@@ -67,6 +69,20 @@ enum MgmtCommand {
     Info,
     /// Show live gateway traffic, handshake, and pool statistics.
     Stats,
+    /// Show which device and role the gateway sees for this profile.
+    Whoami,
+    /// List devices you may see: owner, name, online state and last seen.
+    Devices,
+    /// Check whether a named device is online (`pqpn manage ping NAME`).
+    Ping {
+        /// Device name (case-insensitive) or a unique peer-ID prefix.
+        name: String,
+    },
+    /// Show which resolver handles NAME on the gateway's DNS stub.
+    Dns {
+        /// Name to look up, e.g. `laptop.pqpn.internal` or `host.ipa.test`.
+        name: String,
+    },
     /// Inspect or disconnect active client sessions.
     Sessions {
         #[command(subcommand)]
@@ -79,6 +95,18 @@ enum MgmtCommand {
     },
     /// Show L3 router pool and lease status.
     Router,
+    /// Show who owns each routed prefix: the gateway or a device behind which it sits.
+    Routes,
+    /// Show traffic per device since the gateway started.
+    Usage,
+    /// List services other devices published to you with `pqpn share`.
+    Shares,
+    /// Show recent administrative actions (kicks, suspensions, invites, tokens, ...).
+    Events {
+        /// How many events to show (1-500).
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
     /// Inspect, mint, or revoke browser-proxy bearer tokens.
     #[command(alias = "browser-tokens")]
     Tokens {
@@ -89,6 +117,16 @@ enum MgmtCommand {
     Invites {
         #[command(subcommand)]
         command: InvitesCommand,
+    },
+    /// Enroll many devices: one one-time invite each, so no device key is ever shared.
+    Fleet {
+        #[command(subcommand)]
+        command: FleetCommand,
+    },
+    /// List, approve or deny devices waiting for enrollment approval.
+    Enrollments {
+        #[command(subcommand)]
+        command: EnrollmentsCommand,
     },
     /// Send a raw `pqpn-mgmt/v1` RPC method with optional `KEY=VALUE` params.
     Raw {
@@ -134,9 +172,22 @@ enum PeersCommand {
         /// Peer ID to authorize.
         peer_id: PeerId,
     },
-    /// Remove a peer ID from the gateway's dynamic allowlist.
+    /// Remove a peer ID from the running gateway's allowlist. Live only: a reload
+    /// of `authorized_peers` or the join store brings it back, and certificate or
+    /// kuipa admission is unaffected. Delete the file entry to revoke for good.
     Remove {
-        /// Peer ID to revoke.
+        /// Peer ID to remove.
+        peer_id: PeerId,
+    },
+    /// Suspend a device: close its sessions and refuse it at every admission
+    /// source until `resume`. Persists across restarts with `suspended_file`.
+    Suspend {
+        /// Peer ID to suspend.
+        peer_id: PeerId,
+    },
+    /// Lift a suspension; the device reconnects under its normal admission.
+    Resume {
+        /// Peer ID to resume.
         peer_id: PeerId,
     },
 }
@@ -146,7 +197,14 @@ enum TokensCommand {
     /// List registered browser-proxy token SHA-256 digests.
     List,
     /// Mint a new browser-proxy bearer token on the running gateway.
-    Create,
+    Create {
+        /// Label shown in `tokens list` (up to 64 bytes).
+        #[arg(long)]
+        label: Option<String>,
+        /// Refuse the token after this many minutes.
+        #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u64).range(1..=525_600))]
+        ttl: Option<u64>,
+    },
     /// Revoke a browser-proxy token by its SHA-256 digest.
     Revoke {
         /// 64-hex SHA-256 digest (optional `sha256:` prefix).
@@ -166,11 +224,64 @@ enum InvitesCommand {
         /// Minutes the invite stays valid (1-43200) [default: 60].
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=43200))]
         ttl: u64,
+        /// Peer ID of a device this invite replaces: the new device takes over its
+        /// entry (label, principal) and the old identity is retired and disconnected.
+        /// Admin only; works for devices that joined with an invite.
+        #[arg(long, value_name = "PEER_ID")]
+        replaces: Option<String>,
+        /// End the device's access this long after it joins (e.g. `7d`): for contractors.
+        #[arg(long, value_name = "DURATION")]
+        access_for: Option<String>,
+    },
+    /// Show the newest invite events: minted, redeemed, approved, revoked, replaced.
+    History {
+        /// Most events to show (1-500).
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=500))]
+        limit: u32,
     },
     /// Revoke a pending invite by its SHA-256 hash.
     Revoke {
         /// 64-hex SHA-256 hash (optional `sha256:` prefix).
         hash: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FleetCommand {
+    /// Mint one invite per device and write `NAME.invite` files plus `fleet.json`.
+    Create {
+        /// Device names (also the label each device is recorded under).
+        names: Vec<String>,
+        /// File with one device name per line (`#` starts a comment).
+        #[arg(long, value_name = "FILE")]
+        names_file: Option<PathBuf>,
+        /// Directory to create for the invite files (mode 0700; must not exist).
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+        /// Minutes each invite stays valid (1-43200) [default: 1440].
+        #[arg(long, default_value_t = 1440, value_parser = clap::value_parser!(u64).range(1..=43200))]
+        ttl: u64,
+    },
+    /// Show which devices of a fleet have enrolled.
+    Status {
+        /// The `fleet.json` written by `fleet create`.
+        manifest: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum EnrollmentsCommand {
+    /// List devices that redeemed an invite and wait for approval.
+    List,
+    /// Let a waiting device connect (retiring the device it replaces, if any).
+    Approve {
+        /// Peer ID of the waiting device.
+        peer_id: String,
+    },
+    /// Turn a waiting device away.
+    Deny {
+        /// Peer ID of the waiting device.
+        peer_id: String,
     },
 }
 
@@ -229,6 +340,201 @@ pub(crate) async fn probe_through_gateway(
     };
     let mux = open_mgmt_mux(&resolve_mgmt_settings(&args)?).await?;
     Ok(mux.probe_tcp(target, wait).await?)
+}
+
+/// Measurements from [`measure_through_gateway`].
+pub(crate) struct PerfReport {
+    /// Round trips of a trivial RPC: client to gateway and back, nothing else.
+    pub rpc_rtts: Vec<Duration>,
+    /// Download rate of gateway replies, in bits per second.
+    pub download_bps: Option<f64>,
+    /// Time for the gateway to connect to the destination (acknowledgement
+    /// arrival), when one was given; `None` entries mean refused or no answer.
+    pub dest_connects: Vec<Option<Duration>>,
+    /// Kernel-discovered path MTU of a plain TCP connection to the gateway.
+    pub outer_path_mtu: Option<u32>,
+}
+
+/// Opt-in performance probes over one fresh session. Latency and throughput
+/// are between this client and the gateway only; `dest` adds the gateway's
+/// connect time to that destination so the two can be told apart.
+pub(crate) async fn measure_through_gateway(
+    profile: Option<String>,
+    config: Option<PathBuf>,
+    dest: Option<&str>,
+) -> Result<PerfReport, CliError> {
+    let args = MgmtArgs {
+        profile,
+        config,
+        server: None,
+        sni: None,
+        server_peer_id: None,
+        identity: None,
+        client_cert: None,
+        ca_cert: None,
+        suite: None,
+        timeout: 10,
+        json: false,
+        command: MgmtCommand::Info,
+    };
+    let settings = resolve_mgmt_settings(&args)?;
+    let outer_path_mtu = path_mtu_to(&settings.server).await;
+    let mux = open_mgmt_mux(&settings).await?;
+    let wait = Duration::from_secs(10);
+    let none = Map::new();
+    let mut rpc_rtts = Vec::new();
+    for _ in 0..10 {
+        let t = Instant::now();
+        mgmt_rpc_call(&mux, "whoami", &none, wait).await?;
+        rpc_rtts.push(t.elapsed());
+    }
+    let mut p = Map::new();
+    p.insert("bytes".into(), Value::String("524288".into()));
+    let (mut bytes, t) = (0u64, Instant::now());
+    let mut download_bps = None;
+    for _ in 0..4 {
+        match mgmt_rpc_call(&mux, "perf.payload", &p, wait).await {
+            Ok(v) => bytes += v.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+            // An older gateway has no perf.payload: report latency only.
+            Err(_) if bytes == 0 => break,
+            Err(e) => return Err(e),
+        }
+    }
+    if bytes > 0 {
+        download_bps = Some(
+            f64::from(u32::try_from(bytes).unwrap_or(u32::MAX)) * 8.0 / t.elapsed().as_secs_f64(),
+        );
+    }
+    let mut dest_connects = Vec::new();
+    if let Some(dest) = dest {
+        for _ in 0..5 {
+            let t = Instant::now();
+            dest_connects.push(match mux.probe_tcp(dest, wait).await? {
+                pqpn_transport::TcpProbe::Connected => Some(t.elapsed()),
+                _ => None,
+            });
+        }
+    }
+    Ok(PerfReport {
+        rpc_rtts,
+        download_bps,
+        dest_connects,
+        outer_path_mtu,
+    })
+}
+
+/// Path MTU the kernel has learned for a TCP connection to `server` (Linux).
+async fn path_mtu_to(server: &str) -> Option<u32> {
+    let stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect(server),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let v6 = stream.peer_addr().ok()?.is_ipv6();
+    let (level, opt) = if v6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_MTU)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_MTU)
+    };
+    let mut mtu: libc::c_int = 0;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).ok()?;
+    // SAFETY: `mtu` and `len` are valid for the call; the fd is a live socket.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            level,
+            opt,
+            std::ptr::addr_of_mut!(mtu).cast(),
+            &raw mut len,
+        )
+    };
+    (rc == 0 && mtu > 0).then_some(mtu.unsigned_abs())
+}
+
+/// Profile selection shared by `pqpn whoami` and `pqpn ping`.
+#[derive(Debug, Clone, Args)]
+pub(crate) struct DirectoryArgs {
+    /// Profile name (`~/.config/pqpn/<name>.toml`) or path to a config file
+    /// [default: `client` if present].
+    #[arg(short, long)]
+    profile: Option<String>,
+    /// Config file (TOML); same as giving a path as `--profile`.
+    #[arg(short, long, conflicts_with = "profile")]
+    config: Option<PathBuf>,
+    /// Output raw pretty-printed JSON from the gateway.
+    #[arg(long)]
+    json: bool,
+}
+
+/// `pqpn ping NAME`: look a device up in the gateway's directory.
+#[derive(Debug, Args)]
+pub(crate) struct PingArgs {
+    /// Device name (case-insensitive) or a unique peer-ID prefix.
+    name: String,
+    #[command(flatten)]
+    dir: DirectoryArgs,
+}
+
+pub(crate) async fn run_whoami(args: DirectoryArgs) -> Result<(), CliError> {
+    run_directory(args, MgmtCommand::Whoami).await
+}
+
+pub(crate) async fn run_ping(args: PingArgs) -> Result<(), CliError> {
+    run_directory(args.dir, MgmtCommand::Ping { name: args.name }).await
+}
+
+/// One read-only RPC `method` over a fresh management session (for callers
+/// that need the raw reply).
+pub(crate) async fn query(args: &DirectoryArgs, method: &str) -> Result<Value, CliError> {
+    query_with(args, method, &Map::new()).await
+}
+
+/// [`query`] with request parameters.
+pub(crate) async fn query_with(
+    args: &DirectoryArgs,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<Value, CliError> {
+    let margs = MgmtArgs {
+        profile: args.profile.clone(),
+        config: args.config.clone(),
+        server: None,
+        sni: None,
+        server_peer_id: None,
+        identity: None,
+        client_cert: None,
+        ca_cert: None,
+        suite: None,
+        timeout: 10,
+        json: true,
+        command: MgmtCommand::Whoami,
+    };
+    let settings = resolve_mgmt_settings(&margs)?;
+    let timeout = Duration::from_secs(margs.timeout);
+    let mux = open_mgmt_mux(&settings).await?;
+    let res = mgmt_rpc_call(&mux, method, params, timeout).await;
+    drop(mux);
+    res
+}
+
+async fn run_directory(args: DirectoryArgs, command: MgmtCommand) -> Result<(), CliError> {
+    run_mgmt(MgmtArgs {
+        profile: args.profile,
+        config: args.config,
+        server: None,
+        sni: None,
+        server_peer_id: None,
+        identity: None,
+        client_cert: None,
+        ca_cert: None,
+        suite: None,
+        timeout: 10,
+        json: args.json,
+        command,
+    })
+    .await
 }
 
 pub(crate) async fn run_mgmt(args: MgmtArgs) -> Result<(), CliError> {
@@ -376,6 +682,136 @@ async fn open_mgmt_mux(settings: &MgmtSettings) -> Result<TunnelMux, CliError> {
     Ok(est.mux)
 }
 
+type Formatter = fn(&Value) -> String;
+type Request = (&'static str, Map<String, Value>, Formatter);
+
+fn one_param(key: &str, value: impl Into<String>) -> Map<String, Value> {
+    let mut p = Map::new();
+    p.insert(key.into(), Value::String(value.into()));
+    p
+}
+
+fn sessions_request(command: &SessionsCommand) -> Request {
+    match command {
+        SessionsCommand::List => ("sessions.list", Map::new(), format_sessions),
+        SessionsCommand::Kick(kick) => {
+            let mut p = Map::new();
+            if let Some(sid) = &kick.session_id {
+                p.insert("session_id".into(), Value::String(sid.clone()));
+            } else if let Some(pid) = kick.peer_id {
+                p.insert("peer_id".into(), Value::String(pid.to_string()));
+            }
+            ("sessions.kick", p, format_kick)
+        }
+    }
+}
+
+fn peers_request(command: &PeersCommand) -> Request {
+    match command {
+        PeersCommand::List => ("peers.list", Map::new(), format_peers),
+        PeersCommand::Suspend { peer_id } => (
+            "peers.suspend",
+            one_param("peer_id", peer_id.to_string()),
+            format_peer_suspend,
+        ),
+        PeersCommand::Resume { peer_id } => (
+            "peers.resume",
+            one_param("peer_id", peer_id.to_string()),
+            format_peer_suspend,
+        ),
+        PeersCommand::Add { peer_id } => (
+            "peers.add",
+            one_param("peer_id", peer_id.to_string()),
+            format_peer_add,
+        ),
+        PeersCommand::Remove { peer_id } => (
+            "peers.remove",
+            one_param("peer_id", peer_id.to_string()),
+            format_peer_remove,
+        ),
+    }
+}
+
+fn enrollments_request(command: &EnrollmentsCommand) -> Request {
+    match command {
+        EnrollmentsCommand::List => ("enrollments.list", Map::new(), format_enrollments_list),
+        EnrollmentsCommand::Approve { peer_id } => (
+            "enrollments.approve",
+            one_param("peer_id", peer_id.clone()),
+            format_enrollment_decision,
+        ),
+        EnrollmentsCommand::Deny { peer_id } => (
+            "enrollments.deny",
+            one_param("peer_id", peer_id.clone()),
+            format_enrollment_decision,
+        ),
+    }
+}
+
+fn tokens_request(command: &TokensCommand) -> Result<Request, CliError> {
+    Ok(match command {
+        TokensCommand::List => ("browser_tokens.list", Map::new(), format_tokens_list),
+        TokensCommand::Create { label, ttl } => {
+            let mut p = Map::new();
+            if let Some(label) = label {
+                p.insert("label".into(), Value::String(label.clone()));
+            }
+            if let Some(ttl) = ttl {
+                p.insert("ttl_secs".into(), Value::String((ttl * 60).to_string()));
+            }
+            ("browser_tokens.create", p, format_token_create)
+        }
+        TokensCommand::Revoke { digest } => (
+            "browser_tokens.revoke",
+            one_param("digest", normalize_digest(digest)?),
+            format_token_revoke,
+        ),
+    })
+}
+
+async fn fleet_command(
+    mux: &TunnelMux,
+    settings: Option<&MgmtSettings>,
+    command: &FleetCommand,
+    timeout: Duration,
+) -> Result<String, CliError> {
+    match command {
+        FleetCommand::Create {
+            names,
+            names_file,
+            out,
+            ttl,
+        } => {
+            fleet_create(
+                mux,
+                settings,
+                names,
+                names_file.as_deref(),
+                out,
+                *ttl,
+                timeout,
+            )
+            .await
+        }
+        FleetCommand::Status { manifest } => {
+            let text = fs::read_to_string(manifest)
+                .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
+            let manifest: fleet::Manifest = serde_json::from_str(&text)
+                .map_err(|e| format!("{} is not a fleet manifest: {e}", manifest.display()))?;
+            let list = mgmt_rpc_call(mux, "invites.list", &Map::new(), timeout).await?;
+            let mut p = Map::new();
+            p.insert("limit".into(), Value::String("500".into()));
+            let history = mgmt_rpc_call(mux, "invites.history", &p, timeout).await?;
+            Ok(fleet::format_status(
+                &manifest,
+                &list,
+                &history,
+                crate::status::now_unix(),
+            ))
+        }
+    }
+}
+
 async fn dispatch_command(
     mux: &TunnelMux,
     command: &MgmtCommand,
@@ -383,51 +819,53 @@ async fn dispatch_command(
     json_output: bool,
     timeout: Duration,
 ) -> Result<String, CliError> {
-    type Formatter = fn(&Value) -> String;
-    let (method, params, formatter): (&str, Map<String, Value>, Formatter) = match command {
+    let (method, params, formatter): Request = match command {
         MgmtCommand::Info => ("gateway.info", Map::new(), format_info),
+        MgmtCommand::Whoami => ("whoami", Map::new(), format_whoami),
+        MgmtCommand::Devices => ("directory.list", Map::new(), format_devices),
+        MgmtCommand::Ping { name } => {
+            let val = mgmt_rpc_call(mux, "directory.list", &Map::new(), timeout).await?;
+            let (text, up) = ping_report(&val, name);
+            if !up {
+                return Err(text.into());
+            }
+            return Ok(text);
+        }
+        MgmtCommand::Dns { name } => {
+            let mut p = Map::new();
+            p.insert("name".into(), Value::String(name.clone()));
+            ("dns.resolve", p, format_dns)
+        }
         MgmtCommand::Stats => ("gateway.stats", Map::new(), format_stats),
-        MgmtCommand::Sessions { command } => match command {
-            SessionsCommand::List => ("sessions.list", Map::new(), format_sessions),
-            SessionsCommand::Kick(kick) => {
-                let mut p = Map::new();
-                if let Some(sid) = &kick.session_id {
-                    p.insert("session_id".into(), Value::String(sid.clone()));
-                } else if let Some(pid) = kick.peer_id {
-                    p.insert("peer_id".into(), Value::String(pid.to_string()));
-                }
-                ("sessions.kick", p, format_kick)
-            }
-        },
-        MgmtCommand::Peers { command } => match command {
-            PeersCommand::List => ("peers.list", Map::new(), format_peers),
-            PeersCommand::Add { peer_id } => {
-                let mut p = Map::new();
-                p.insert("peer_id".into(), Value::String(peer_id.to_string()));
-                ("peers.add", p, format_peer_add)
-            }
-            PeersCommand::Remove { peer_id } => {
-                let mut p = Map::new();
-                p.insert("peer_id".into(), Value::String(peer_id.to_string()));
-                ("peers.remove", p, format_peer_remove)
-            }
-        },
+        MgmtCommand::Sessions { command } => sessions_request(command),
+        MgmtCommand::Peers { command } => peers_request(command),
         MgmtCommand::Router => ("router.status", Map::new(), format_router),
-        MgmtCommand::Tokens { command } => match command {
-            TokensCommand::List => ("browser_tokens.list", Map::new(), format_tokens_list),
-            TokensCommand::Create => ("browser_tokens.create", Map::new(), format_token_create),
-            TokensCommand::Revoke { digest } => {
-                let norm = normalize_digest(digest)?;
-                let mut p = Map::new();
-                p.insert("digest".into(), Value::String(norm));
-                ("browser_tokens.revoke", p, format_token_revoke)
-            }
-        },
+        MgmtCommand::Routes => ("routes.list", Map::new(), format_routes),
+        MgmtCommand::Usage => ("usage.list", Map::new(), format_usage),
+        MgmtCommand::Shares => ("shares.list", Map::new(), format_shares),
+        MgmtCommand::Events { limit } => {
+            let mut p = Map::new();
+            p.insert("limit".into(), Value::String(limit.to_string()));
+            ("events.list", p, format_events)
+        }
+        MgmtCommand::Tokens { command } => tokens_request(command)?,
         MgmtCommand::Invites { command } => match command {
             InvitesCommand::List => ("invites.list", Map::new(), format_invites_list),
-            InvitesCommand::Create { name, ttl } => {
+            InvitesCommand::Create {
+                name,
+                ttl,
+                replaces,
+                access_for,
+            } => {
                 let mut p = Map::new();
+                if let Some(a) = access_for {
+                    let secs = crate::share::parse_duration(a)?.as_secs();
+                    p.insert("access_secs".into(), Value::String(secs.to_string()));
+                }
                 p.insert("label".into(), Value::String(name.clone()));
+                if let Some(old) = replaces {
+                    p.insert("replaces".into(), Value::String(old.clone()));
+                }
                 p.insert("ttl_secs".into(), Value::String((ttl * 60).to_string()));
                 let val = mgmt_rpc_call(mux, "invites.create", &p, timeout).await?;
                 if json_output {
@@ -436,6 +874,11 @@ async fn dispatch_command(
                 }
                 return Ok(format_invite_create(&val, settings));
             }
+            InvitesCommand::History { limit } => {
+                let mut p = Map::new();
+                p.insert("limit".into(), Value::String(limit.to_string()));
+                ("invites.history", p, format_invites_history)
+            }
             InvitesCommand::Revoke { hash } => {
                 let norm = normalize_digest(hash)?;
                 let mut p = Map::new();
@@ -443,6 +886,10 @@ async fn dispatch_command(
                 ("invites.revoke", p, format_invite_revoke)
             }
         },
+        MgmtCommand::Fleet { command } => {
+            return fleet_command(mux, settings, command, timeout).await;
+        }
+        MgmtCommand::Enrollments { command } => enrollments_request(command),
         MgmtCommand::Raw { method, params } => {
             let p = parse_kv_params(params)?;
             let val = mgmt_rpc_call(mux, method, &p, timeout).await?;
@@ -463,6 +910,72 @@ async fn dispatch_command(
     } else {
         Ok(formatter(&val))
     }
+}
+
+/// Mint one invite per name; on any failure the invites already minted are revoked.
+async fn fleet_create(
+    mux: &TunnelMux,
+    settings: Option<&MgmtSettings>,
+    names: &[String],
+    names_file: Option<&Path>,
+    out: &Path,
+    ttl: u64,
+    timeout: Duration,
+) -> Result<String, CliError> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let names = fleet::collect_names(names, names_file)?;
+    let settings = settings.ok_or("fleet create needs a client profile to build invite URIs")?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(out)
+        .map_err(|e| format!("cannot create {}: {e}", out.display()))?;
+    let mut members = Vec::new();
+    let mut result = Ok(());
+    for name in &names {
+        let mut p = Map::new();
+        p.insert("label".into(), Value::String(name.clone()));
+        p.insert("ttl_secs".into(), Value::String((ttl * 60).to_string()));
+        let step = async {
+            let val = mgmt_rpc_call(mux, "invites.create", &p, timeout).await?;
+            let text = format_invite_create(&val, Some(settings));
+            let uri = text
+                .lines()
+                .find_map(|l| l.strip_prefix("Invite URI (one-time): "))
+                .ok_or("could not build an invite URI")?;
+            fleet::write_private(&out.join(format!("{name}.invite")), &format!("{uri}\n"))?;
+            members.push(fleet::Member {
+                name: name.clone(),
+                hash: str_field(&val, "hash").to_owned(),
+                expiry_unix: val.get("expiry_unix").and_then(Value::as_u64).unwrap_or(0),
+            });
+            Ok::<(), CliError>(())
+        };
+        if let Err(e) = step.await {
+            result = Err(e);
+            break;
+        }
+    }
+    if let Err(e) = result {
+        for m in &members {
+            let mut p = Map::new();
+            p.insert("hash".into(), Value::String(m.hash.clone()));
+            let _ = mgmt_rpc_call(mux, "invites.revoke", &p, timeout).await;
+            let _ = fs::remove_file(out.join(format!("{}.invite", m.name)));
+        }
+        let _ = fs::remove_dir(out);
+        return Err(format!("fleet create failed, minted invites were revoked: {e}").into());
+    }
+    let manifest = serde_json::to_string_pretty(&fleet::Manifest { devices: members })
+        .map_err(|e| format!("JSON formatting error: {e}"))?;
+    fleet::write_private(&out.join("fleet.json"), &manifest)?;
+    Ok(format!(
+        "Wrote {} one-time invite(s) to {} (valid {ttl} min). Give each device only its own file;\n\
+         each generates its own key when it redeems it (`pqpn join`). Check progress with\n\
+         `pqpn manage fleet status {}`.",
+        names.len(),
+        out.display(),
+        out.join("fleet.json").display()
+    ))
 }
 
 pub(crate) async fn mgmt_rpc_call(
@@ -749,6 +1262,17 @@ fn format_info(v: &Value) -> String {
         }
     );
     let _ = writeln!(out, "Dead-peer timeout: {timeout}s");
+    if let Some(at) = v.get("tls_not_after").and_then(Value::as_u64) {
+        let _ = writeln!(
+            out,
+            "TLS certificate:   {}",
+            if at <= now_secs() {
+                "EXPIRED".to_owned()
+            } else {
+                format!("expires in {}", format_uptime(at - now_secs()))
+            }
+        );
+    }
     let _ = write!(
         out,
         "Features:          {}",
@@ -793,16 +1317,241 @@ fn format_sessions(v: &Value) -> String {
 
 fn format_kick(v: &Value) -> String {
     let kicked = v.get("kicked").and_then(Value::as_u64).unwrap_or(0);
-    format!("Kicked {kicked} session(s).")
+    format!("Kicked {kicked} session(s).{}", admission_text(v))
+}
+
+/// One line saying whether the device may reconnect and which source decides.
+fn admission_text(v: &Value) -> String {
+    let Some(a) = v.get("admission") else {
+        return String::new();
+    };
+    let other = a.get("other_sources").and_then(Value::as_bool) == Some(true);
+    let tail = if other {
+        " A certificate or kuipa policy may also admit it."
+    } else {
+        ""
+    };
+    match str_field(a, "state") {
+        "suspended" => "\nReconnect: refused (suspended; `peers resume` lifts it).".to_owned(),
+        "allowlist" => format!("\nReconnect: allowed (on the allowlist).{tail}"),
+        _ if other => "\nReconnect: only through certificate or kuipa admission.".to_owned(),
+        _ => "\nReconnect: refused (not on the allowlist).".to_owned(),
+    }
+}
+
+fn format_peer_suspend(v: &Value) -> String {
+    let peer = str_field(v, "peer_id");
+    let closed = v
+        .get("sessions_closed")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let head = if v.get("suspended").is_some() {
+        let changed = v.get("suspended").and_then(Value::as_bool) == Some(true);
+        let persistent = v.get("persistent").and_then(Value::as_bool) == Some(true);
+        format!(
+            "{} {peer}; closed {closed} session(s).{}",
+            if changed {
+                "Suspended"
+            } else {
+                "Already suspended:"
+            },
+            if persistent {
+                ""
+            } else {
+                " Lasts until the gateway restarts (set `suspended_file` to keep it)."
+            }
+        )
+    } else if v.get("resumed").and_then(Value::as_bool) == Some(true) {
+        format!("Resumed {peer}.")
+    } else {
+        format!("{peer} was not suspended.")
+    };
+    format!("{head}{}", admission_text(v))
+}
+
+fn device_name(d: &Value) -> String {
+    d.get("name")
+        .and_then(Value::as_str)
+        .map_or_else(|| str_field(d, "peer_id").to_owned(), str::to_owned)
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn age_text(unix_secs: u64) -> String {
+    format!(
+        "{} ago",
+        format_uptime(now_secs().saturating_sub(unix_secs))
+    )
+}
+
+fn device_state(d: &Value) -> String {
+    if d.get("online").and_then(Value::as_bool) == Some(true) {
+        let ip = d
+            .get("assigned_ipv4")
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let up = d
+            .get("connected_secs")
+            .and_then(Value::as_u64)
+            .map_or_else(String::new, |s| format!(", connected {}", format_uptime(s)));
+        format!("online ({ip}{up})")
+    } else if let Some(t) = d.get("last_seen").and_then(Value::as_u64) {
+        format!("offline (last seen {})", age_text(t))
+    } else {
+        "offline (never seen)".to_owned()
+    }
+}
+
+/// `, access ends in 6d` / `, access expired` for time-limited devices.
+fn access_note(d: &Value) -> String {
+    let Some(t) = d.get("access_expires").and_then(Value::as_u64) else {
+        return String::new();
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if t <= now {
+        ", access expired".to_owned()
+    } else {
+        format!(", access ends in {}", format_uptime(t - now))
+    }
+}
+
+fn format_devices(v: &Value) -> String {
+    let devices = v.as_array().map_or(&[][..], Vec::as_slice);
+    let mut out = format!("{} device(s)", devices.len());
+    for d in devices {
+        let owner = d.get("owner").and_then(Value::as_str).unwrap_or("-");
+        let _ = write!(
+            out,
+            "\n  {}  owner {owner}  {}{}\n    {}",
+            device_name(d),
+            device_state(d),
+            access_note(d),
+            str_field(d, "peer_id"),
+        );
+    }
+    out
+}
+
+fn format_dns(v: &Value) -> String {
+    let mut out = format!(
+        "{}: handled by {}",
+        str_field(v, "name"),
+        str_field(v, "handler")
+    );
+    let detail = str_field(v, "detail");
+    if !detail.is_empty() {
+        let _ = write!(out, " ({detail})");
+    }
+    let addrs = str_array(v, "addresses");
+    if !addrs.is_empty() {
+        let _ = write!(out, "\nAddresses: {}", addrs.join(", "));
+    }
+    out
+}
+
+fn format_whoami(v: &Value) -> String {
+    let mut out = format!(
+        "Role: {}\nGateway: {}",
+        str_field(v, "role"),
+        str_field(v, "gateway_peer_id")
+    );
+    if let Some(d) = v.get("device").filter(|d| !d.is_null()) {
+        let owner = d.get("owner").and_then(Value::as_str).unwrap_or("-");
+        let _ = write!(
+            out,
+            "\nDevice: {}\nPeer ID: {}\nOwner: {owner}\nState: {}",
+            device_name(d),
+            str_field(d, "peer_id"),
+            device_state(d),
+        );
+    }
+    out
+}
+
+/// Resolve `name` against a `directory.list` result and describe the device.
+/// The flag is true when the device is online.
+///
+/// A device the caller may not see looks the same as one that does not exist,
+/// so the directory does not confirm devices outside the caller's policy.
+fn ping_report(list: &Value, name: &str) -> (String, bool) {
+    let needle = name.to_lowercase();
+    let devices = list.as_array().map_or(&[][..], Vec::as_slice);
+    let mut hits: Vec<&Value> = devices
+        .iter()
+        .filter(|d| {
+            d.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.to_lowercase() == needle)
+        })
+        .collect();
+    if hits.is_empty() {
+        hits = devices
+            .iter()
+            .filter(|d| str_field(d, "peer_id").to_lowercase().starts_with(&needle))
+            .collect();
+    }
+    match hits.as_slice() {
+        [] => (
+            format!("no device `{name}` (it does not exist, or you may not see it)"),
+            false,
+        ),
+        [d] => {
+            let online = d.get("online").and_then(Value::as_bool) == Some(true);
+            if online && d.get("reachable").and_then(Value::as_bool) == Some(false) {
+                return (
+                    format!(
+                        "{}: {}, but your access policy does not allow traffic to its address",
+                        device_name(d),
+                        device_state(d)
+                    ),
+                    false,
+                );
+            }
+            (format!("{}: {}", device_name(d), device_state(d)), online)
+        }
+        many => (
+            format!(
+                "`{name}` is ambiguous: {}",
+                many.iter()
+                    .map(|d| str_field(d, "peer_id"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            false,
+        ),
+    }
 }
 
 fn format_peers(v: &Value) -> String {
     let mode = str_field(v, "mode");
     let peers = str_array(v, "peers");
     let unverifiable = str_array(v, "unverifiable_peers");
+    let suspended = str_array(v, "suspended_peers");
     let mut out = format!("Allowlist mode: {mode} ({} peer(s))", peers.len());
     for peer in &peers {
-        let _ = write!(out, "\n  {peer}");
+        let mark = if suspended.contains(peer) {
+            "  [suspended]"
+        } else {
+            ""
+        };
+        let _ = write!(out, "\n  {peer}{mark}");
+    }
+    let unlisted: Vec<_> = suspended.iter().filter(|p| !peers.contains(p)).collect();
+    if !unlisted.is_empty() {
+        let _ = write!(
+            out,
+            "\nSuspended, not on the allowlist ({}):",
+            unlisted.len()
+        );
+        for peer in unlisted {
+            let _ = write!(out, "\n  {peer}");
+        }
     }
     if !unverifiable.is_empty() {
         let _ = write!(out, "\nUnverifiable peers ({}):", unverifiable.len());
@@ -838,11 +1587,140 @@ fn format_peer_add(v: &Value) -> String {
 fn format_peer_remove(v: &Value) -> String {
     let removed = v.get("removed").and_then(Value::as_bool) == Some(true);
     let peer = str_field(v, "peer_id");
-    if removed {
-        format!("Removed peer {peer}.")
+    let sessions = v.get("sessions").and_then(Value::as_u64).unwrap_or(0);
+    let head = if removed {
+        format!(
+            "Removed peer {peer} from the live allowlist ({sessions} session(s) end when the gateway notices). \
+             A reload of authorized_peers or the join store re-adds it; delete the file entry to revoke permanently."
+        )
     } else {
         format!("Peer {peer} was not in the dynamic allowlist.")
+    };
+    format!("{head}{}", admission_text(v))
+}
+
+fn format_routes(v: &Value) -> String {
+    let rows = v.as_array().map_or(&[][..], Vec::as_slice);
+    let mut out = format!("{} prefix(es)", rows.len());
+    for r in rows {
+        let owner = match r.get("label").and_then(Value::as_str) {
+            Some(l) => format!("{l} ({})", short_id(str_field(r, "owner"))),
+            None if str_field(r, "owner") == "gateway" => "gateway".to_owned(),
+            None => short_id(str_field(r, "owner")).to_owned(),
+        };
+        let state = match r.get("online").and_then(Value::as_bool) {
+            Some(true) => "  online",
+            Some(false) => "  offline",
+            None => "",
+        };
+        let _ = write!(out, "\n  {:<20} {owner}{state}", str_field(r, "prefix"));
     }
+    out
+}
+
+fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    // Tenths of the current unit, in integers (no lossy float casts).
+    let mut tenths = u128::from(n) * 10;
+    let mut u = 0;
+    while tenths >= 10 * 1024 && u < UNITS.len() - 1 {
+        tenths /= 1024;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} B")
+    } else {
+        format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[u])
+    }
+}
+
+fn format_shares(v: &Value) -> String {
+    let rows = v.as_array().map_or(&[][..], Vec::as_slice);
+    if rows.is_empty() {
+        return "No shared services are published to you.".to_owned();
+    }
+    let mut out = format!("{} shared service(s)", rows.len());
+    for r in rows {
+        let owner = r
+            .get("owner")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| short_id(str_field(r, "owner_peer_id")));
+        let left = r
+            .get("expires_in_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let _ = write!(
+            out,
+            "\n  {:<20} {}:{}  from {owner}  ({}m left)",
+            str_field(r, "name"),
+            str_field(r, "address"),
+            r.get("port").and_then(Value::as_u64).unwrap_or(0),
+            left.div_ceil(60)
+        );
+    }
+    out
+}
+
+fn format_usage(v: &Value) -> String {
+    let rows = v.as_array().map_or(&[][..], Vec::as_slice);
+    let mut out = format!(
+        "{} device(s), traffic since the gateway started",
+        rows.len()
+    );
+    for r in rows {
+        let u = |k| r.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let name = r
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| short_id(str_field(r, "peer_id")));
+        let state = if r.get("online").and_then(Value::as_bool) == Some(true) {
+            "online".to_owned()
+        } else {
+            r.get("last_seen")
+                .and_then(Value::as_u64)
+                .map_or_else(|| "offline".to_owned(), |t| format!("seen {}", age_text(t)))
+        };
+        let _ = write!(
+            out,
+            "\n  {name:<20} rx {:>10}  tx {:>10}  {state}",
+            human_bytes(u("rx_bytes")),
+            human_bytes(u("tx_bytes"))
+        );
+    }
+    out
+}
+
+fn format_events(v: &Value) -> String {
+    let rows = v.as_array().map_or(&[][..], Vec::as_slice);
+    if rows.is_empty() {
+        return "No administrative events recorded.".to_owned();
+    }
+    let mut out = format!("{} event(s), newest first", rows.len());
+    for e in rows {
+        let ts = e.get("ts").and_then(Value::as_u64).unwrap_or(0);
+        let ok = e.get("ok").and_then(Value::as_bool) == Some(true);
+        let target = str_field(e, "target");
+        let detail = str_field(e, "detail");
+        let _ = write!(
+            out,
+            "\n  {:<12} {:<22} {}{}{}{}",
+            age_text(ts),
+            str_field(e, "action"),
+            if ok { "ok" } else { "FAILED" },
+            if target == "-" || target.is_empty() {
+                String::new()
+            } else {
+                format!("  {}", short_id(target))
+            },
+            format_args!("  by {}", short_id(str_field(e, "actor"))),
+            if detail == "-" || detail.is_empty() {
+                String::new()
+            } else {
+                format!("  ({detail})")
+            },
+        );
+    }
+    out
 }
 
 fn format_router(v: &Value) -> String {
@@ -901,23 +1779,58 @@ fn format_stats(v: &Value) -> String {
 fn format_tokens_list(v: &Value) -> String {
     let enabled = v.get("enabled").and_then(Value::as_bool) == Some(true);
     let count = v.get("count").and_then(Value::as_u64).unwrap_or(0);
-    let digests = str_array(v, "digests");
     let mut out = format!(
         "Browser proxy: {} ({count} token(s))",
         if enabled { "enabled" } else { "disabled" }
     );
-    for d in &digests {
-        let _ = write!(out, "\n  sha256:{d}");
+    for t in v
+        .get("tokens")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let label = t.get("label").and_then(Value::as_str).unwrap_or("-");
+        let expiry = match (
+            t.get("expired").and_then(Value::as_bool),
+            t.get("expires_at").and_then(Value::as_u64),
+        ) {
+            (Some(true), _) => "expired".to_owned(),
+            (_, Some(at)) => format!(
+                "expires in {}",
+                format_uptime(at.saturating_sub(now_secs()))
+            ),
+            _ => "no expiry".to_owned(),
+        };
+        let used = t.get("last_used").and_then(Value::as_u64).map_or_else(
+            || "never used".to_owned(),
+            |at| format!("used {}", age_text(at)),
+        );
+        let _ = write!(
+            out,
+            "\n  {label}  {expiry}, {used}\n    sha256:{}",
+            str_field(t, "digest")
+        );
     }
     out
 }
 
 fn format_token_create(v: &Value) -> String {
-    format!(
+    let mut out = format!(
         "Token (one-time): {}\nDigest:           sha256:{}",
         str_field(v, "token"),
         str_field(v, "digest")
-    )
+    );
+    if let Some(label) = v.get("label").and_then(Value::as_str) {
+        let _ = write!(out, "\nLabel:            {label}");
+    }
+    if let Some(at) = v.get("expires_at").and_then(Value::as_u64) {
+        let _ = write!(
+            out,
+            "\nExpires:          in {}",
+            format_uptime(at.saturating_sub(now_secs()))
+        );
+    }
+    out
 }
 
 fn format_token_revoke(v: &Value) -> String {
@@ -945,13 +1858,23 @@ fn format_invites_list(v: &Value) -> String {
                 .get("expires_in_secs")
                 .and_then(Value::as_u64)
                 .map_or_else(|| "-".to_owned(), format_uptime);
+            let replaces = item
+                .get("replaces")
+                .and_then(Value::as_str)
+                .map_or_else(String::new, |p| format!(" replaces {}", short_id(p)));
             let by = item
                 .get("created_by")
                 .and_then(Value::as_str)
                 .map_or_else(String::new, |p| format!(" by {}", &p[..p.len().min(12)]));
+            let access = item
+                .get("access_secs")
+                .and_then(Value::as_u64)
+                .map_or_else(String::new, |s| {
+                    format!(" access {} after joining", format_uptime(s))
+                });
             let _ = write!(
                 out,
-                "\n  {label:<18} expires in {exp_in:<10} sha256:{hash}{by}"
+                "\n  {label:<18} expires in {exp_in:<10} sha256:{hash}{by}{replaces}{access}"
             );
         }
     }
@@ -979,6 +1902,80 @@ fn format_invite_create(v: &Value, settings: Option<&MgmtSettings>) -> String {
     out
 }
 
+fn short_id(id: &str) -> &str {
+    &id[..id.len().min(12)]
+}
+
+fn format_invites_history(v: &Value) -> String {
+    let events = v.get("events").and_then(Value::as_array);
+    let Some(events) = events.filter(|e| !e.is_empty()) else {
+        return "No invite events recorded.".to_owned();
+    };
+    let mut out = String::new();
+    for e in events {
+        let unix = e.get("unix").and_then(Value::as_u64).unwrap_or(0);
+        let mut line = format!(
+            "{:<12} {:<9} {}",
+            age_text(unix),
+            str_field(e, "event"),
+            str_field(e, "label")
+        );
+        if let Some(p) = e.get("peer_id").and_then(Value::as_str) {
+            let _ = write!(line, " device {}", short_id(p));
+        }
+        if let Some(r) = e.get("replaces").and_then(Value::as_str) {
+            let _ = write!(line, " replaces {}", short_id(r));
+        }
+        if let Some(i) = e.get("invite").and_then(Value::as_str) {
+            let _ = write!(line, " invite sha256:{i}");
+        }
+        if let Some(a) = e.get("actor").and_then(Value::as_str) {
+            let _ = write!(line, " by {}", short_id(a));
+        }
+        let _ = writeln!(out, "{line}");
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+fn format_enrollments_list(v: &Value) -> String {
+    let Some(items) = v
+        .get("enrollments")
+        .and_then(Value::as_array)
+        .filter(|e| !e.is_empty())
+    else {
+        return "No devices are waiting for approval.".to_owned();
+    };
+    let mut out = format!("{} device(s) waiting for approval:", items.len());
+    for e in items {
+        let unix = e.get("requested_unix").and_then(Value::as_u64).unwrap_or(0);
+        let replaces = e
+            .get("replaces")
+            .and_then(Value::as_str)
+            .map_or_else(String::new, |r| format!(" replaces {r}"));
+        let _ = write!(
+            out,
+            "\n  {} {:<18} requested {}{replaces}",
+            str_field(e, "peer_id"),
+            str_field(e, "label"),
+            age_text(unix)
+        );
+    }
+    out
+}
+
+fn format_enrollment_decision(v: &Value) -> String {
+    let peer = str_field(v, "peer_id");
+    if v.get("approved").and_then(Value::as_bool) == Some(true) {
+        match v.get("retired").and_then(Value::as_str) {
+            Some(old) => format!("Approved {peer}; retired {old} and disconnected it."),
+            None => format!("Approved {peer}."),
+        }
+    } else {
+        format!("Denied {peer}.")
+    }
+}
+
 fn format_invite_revoke(v: &Value) -> String {
     let revoked = v.get("revoked").and_then(Value::as_bool) == Some(true);
     let hash = str_field(v, "hash");
@@ -1000,6 +1997,17 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn devices_show_when_time_limited_access_ends() {
+        let later =
+            serde_json::json!([{"peer_id": "ab", "online": false, "access_expires": u64::MAX / 2}]);
+        let past = serde_json::json!([{"peer_id": "cd", "online": false, "access_expires": 1}]);
+        let none = serde_json::json!([{"peer_id": "ef", "online": false}]);
+        assert!(format_devices(&later).contains(", access ends in "));
+        assert!(format_devices(&past).contains(", access expired"));
+        assert!(!format_devices(&none).contains("access"));
+    }
 
     #[test]
     fn normalize_digest_accepts_prefixed_and_raw_hex() {
@@ -1024,6 +2032,31 @@ mod tests {
         assert_eq!(map.get("a").and_then(Value::as_str), Some("b=c"));
         assert!(parse_kv_params(&["missing_eq".to_owned()]).is_err());
         assert!(parse_kv_params(&["=val".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn ping_reports_offline_ambiguous_and_hidden_devices() {
+        let list = serde_json::json!([
+            {"peer_id": "aaaa11", "name": "Laptop", "online": true, "assigned_ipv4": "10.8.0.2"},
+            {"peer_id": "aaaa22", "name": "phone", "online": false, "last_seen": 1},
+            {"peer_id": "bbbb33", "online": false},
+            {"peer_id": "cccc44", "name": "db", "online": true, "assigned_ipv4": "10.8.0.9", "reachable": false},
+        ]);
+        let (text, up) = ping_report(&list, "db");
+        assert!(
+            !up && text.contains("online (10.8.0.9") && text.contains("does not allow"),
+            "{text}"
+        );
+        let (text, up) = ping_report(&list, "laptop");
+        assert!(up && text.contains("online (10.8.0.2"), "{text}");
+        let (text, up) = ping_report(&list, "PHONE");
+        assert!(!up && text.contains("offline (last seen"), "{text}");
+        let (text, up) = ping_report(&list, "aaaa");
+        assert!(!up && text.contains("ambiguous"), "{text}");
+        let (text, up) = ping_report(&list, "tablet");
+        assert!(!up && text.contains("may not see"), "{text}");
+        let (text, up) = ping_report(&list, "bbbb");
+        assert!(!up && text.contains("never seen"), "{text}");
     }
 
     #[test]
@@ -1094,24 +2127,40 @@ mod tests {
         assert!(format_invite_revoke(&rev_val).contains("Revoked invite sha256:"));
     }
 
-    #[tokio::test]
-    async fn mgmt_cli_rpc_and_formatters_work_end_to_end() {
-        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
-        let gw_id = IdentityKeyPair::generate(suite.sig()).expect("gw id");
-        let gw_kem = KemKeyPair::generate(suite.kem()).expect("gw kem");
+    const SUITE: CipherSuite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+
+    async fn run(mux: &TunnelMux, command: MgmtCommand, json: bool) -> Result<String, CliError> {
+        dispatch_command(mux, &command, None, json, Duration::from_secs(5)).await
+    }
+
+    /// A gateway with an admin, an observer and an ordinary device connected.
+    struct Lab {
+        plain_peer: PeerId,
+        extra_peer: PeerId,
+        plain: TunnelMux,
+        obs: TunnelMux,
+        admin: TunnelMux,
+        servers: Vec<tokio::task::JoinHandle<pqpn_transport::Result<()>>>,
+    }
+
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            for s in &self.servers {
+                s.abort();
+            }
+        }
+    }
+
+    async fn lab() -> Lab {
+        let admin_id = IdentityKeyPair::generate(SUITE.sig()).expect("admin id");
+        let observer_id = IdentityKeyPair::generate(SUITE.sig()).expect("observer id");
+        let plain_id = IdentityKeyPair::generate(SUITE.sig()).expect("plain id");
+        let (admin_peer, observer_peer) = (admin_id.peer_id(), observer_id.peer_id());
+        let (plain_peer, extra_peer) = (plain_id.peer_id(), PeerId::from_bytes([7; 32]));
+        let gw_id = IdentityKeyPair::generate(SUITE.sig()).expect("gw id");
+        let gw_kem = KemKeyPair::generate(SUITE.kem()).expect("gw kem");
         let gw_peer = gw_id.peer_id();
-
-        let admin_id = IdentityKeyPair::generate(suite.sig()).expect("admin id");
-        let observer_id = IdentityKeyPair::generate(suite.sig()).expect("observer id");
-        let plain_id = IdentityKeyPair::generate(suite.sig()).expect("plain id");
-        let extra_id = IdentityKeyPair::generate(suite.sig()).expect("extra id");
-
-        let admin_peer = admin_id.peer_id();
-        let observer_peer = observer_id.peer_id();
-        let plain_peer = plain_id.peer_id();
-        let extra_peer = extra_id.peer_id();
-
-        let dyn_peers = Arc::new(RwLock::new(
+        let allow = Arc::new(RwLock::new(
             [admin_peer, observer_peer, plain_peer]
                 .into_iter()
                 .collect::<HashSet<_>>(),
@@ -1120,22 +2169,19 @@ mod tests {
             Gateway::try_with_config(
                 gw_id,
                 gw_kem,
-                PeerAllowlist::Dynamic(dyn_peers),
+                PeerAllowlist::Dynamic(allow),
                 GatewayConfig {
                     browser_proxy: Some(BrowserProxyConfig::from_hashes(Vec::new())),
                     mgmt: MgmtConfig {
                         admin_peers: [admin_peer].into(),
                         observer_peers: [observer_peer].into(),
-                        member_peers: HashSet::new(),
-                        allow_any_admin: false,
-                        allow_any_observer: false,
+                        ..MgmtConfig::default()
                     },
                     ..GatewayConfig::default()
                 },
             )
             .expect("gateway"),
         );
-
         let connect_mux = |client_id: IdentityKeyPair| {
             let gw = Arc::clone(&gateway);
             async move {
@@ -1145,7 +2191,7 @@ mod tests {
                     .connect_over_io(c_stream, "gw.test")
                     .await
                     .expect("h2")
-                    .handshake(suite, &client_id, gw_peer)
+                    .handshake(SUITE, &client_id, gw_peer)
                     .await
                     .expect("hs")
                     .into_multiplexed();
@@ -1156,15 +2202,28 @@ mod tests {
         let (plain_mux, plain_srv) = connect_mux(plain_id).await;
         let (obs_mux, obs_srv) = connect_mux(observer_id).await;
         let (admin_mux, admin_srv) = connect_mux(admin_id).await;
+        Lab {
+            plain_peer,
+            extra_peer,
+            plain: plain_mux,
+            obs: obs_mux,
+            admin: admin_mux,
+            servers: vec![plain_srv, obs_srv, admin_srv],
+        }
+    }
 
+    #[tokio::test]
+    async fn mgmt_cli_refuses_plain_peers_and_observer_mutations() {
+        let lab = lab().await;
+        let (plain_mux, obs_mux, plain_peer) = (&lab.plain, &lab.obs, lab.plain_peer);
         let timeout = Duration::from_secs(5);
 
         // Unauthorized peer is refused.
-        let unauth = mgmt_rpc_call(&plain_mux, "gateway.info", &Map::new(), timeout).await;
+        let unauth = mgmt_rpc_call(plain_mux, "gateway.info", &Map::new(), timeout).await;
         assert!(unauth.is_err(), "unauthorized peer must fail");
 
         // Observer can read observability endpoints, but is forbidden from mutations.
-        let obs_info = dispatch_command(&obs_mux, &MgmtCommand::Info, None, false, timeout)
+        let obs_info = run(obs_mux, MgmtCommand::Info, false)
             .await
             .expect("obs info");
         assert!(
@@ -1172,115 +2231,125 @@ mod tests {
             "{obs_info}"
         );
 
-        let obs_kick = dispatch_command(
-            &obs_mux,
-            &MgmtCommand::Sessions {
+        let obs_kick = run(
+            obs_mux,
+            MgmtCommand::Sessions {
                 command: SessionsCommand::Kick(KickArgs {
                     session_id: None,
                     peer_id: Some(plain_peer),
                 }),
             },
-            None,
             false,
-            timeout,
         )
         .await;
         assert!(obs_kick.is_err());
+    }
 
+    #[tokio::test]
+    async fn mgmt_cli_admin_manages_tokens_peers_and_sessions() {
+        let lab = lab().await;
+        let (admin_mux, plain_peer, extra_peer) = (&lab.admin, lab.plain_peer, lab.extra_peer);
         // Admin can mint/list/revoke browser tokens, add/remove peers, and kick sessions.
-        let created = dispatch_command(
-            &admin_mux,
-            &MgmtCommand::Tokens {
-                command: TokensCommand::Create,
+        let created = run(
+            admin_mux,
+            MgmtCommand::Tokens {
+                command: TokensCommand::Create {
+                    label: Some("ci".into()),
+                    ttl: Some(5),
+                },
             },
-            None,
             true,
-            timeout,
         )
         .await
         .expect("token create");
         let created_val: Value = serde_json::from_str(&created).expect("json");
         let digest = created_val["digest"].as_str().expect("digest").to_owned();
 
-        let listed = dispatch_command(
-            &admin_mux,
-            &MgmtCommand::Tokens {
+        let listed = run(
+            admin_mux,
+            MgmtCommand::Tokens {
                 command: TokensCommand::List,
             },
-            None,
             false,
-            timeout,
         )
         .await
         .expect("tokens list");
         assert!(listed.contains(&format!("sha256:{digest}")), "{listed}");
 
-        let revoked = dispatch_command(
-            &admin_mux,
-            &MgmtCommand::Tokens {
+        let revoked = run(
+            admin_mux,
+            MgmtCommand::Tokens {
                 command: TokensCommand::Revoke {
                     digest: format!("sha256:{digest}"),
                 },
             },
-            None,
             false,
-            timeout,
         )
         .await
         .expect("token revoke");
         assert!(revoked.contains("Revoked token"), "{revoked}");
 
-        let added = dispatch_command(
-            &admin_mux,
-            &MgmtCommand::Peers {
+        let added = run(
+            admin_mux,
+            MgmtCommand::Peers {
                 command: PeersCommand::Add {
                     peer_id: extra_peer,
                 },
             },
-            None,
             false,
-            timeout,
         )
         .await
         .expect("peers add");
         assert!(added.contains("Added peer"), "{added}");
 
-        let removed = dispatch_command(
-            &admin_mux,
-            &MgmtCommand::Peers {
+        let removed = run(
+            admin_mux,
+            MgmtCommand::Peers {
                 command: PeersCommand::Remove {
                     peer_id: extra_peer,
                 },
             },
-            None,
             false,
-            timeout,
         )
         .await
         .expect("peers remove");
         assert!(removed.contains("Removed peer"), "{removed}");
 
-        let kicked = dispatch_command(
-            &admin_mux,
-            &MgmtCommand::Sessions {
+        let kicked = run(
+            admin_mux,
+            MgmtCommand::Sessions {
                 command: SessionsCommand::Kick(KickArgs {
                     session_id: None,
                     peer_id: Some(plain_peer),
                 }),
             },
-            None,
             false,
-            timeout,
         )
         .await
         .expect("kick");
-        assert_eq!(kicked, "Kicked 1 session(s).");
+        assert_eq!(
+            kicked,
+            "Kicked 1 session(s).\nReconnect: allowed (on the allowlist)."
+        );
+    }
 
-        drop(plain_mux);
-        drop(obs_mux);
-        drop(admin_mux);
-        plain_srv.abort();
-        obs_srv.abort();
-        admin_srv.abort();
+    #[test]
+    fn admission_lines_say_who_decides_reconnection() {
+        let kick = |state: &str, other: bool| {
+            format_kick(
+                &serde_json::json!({"kicked": 1, "admission": {"state": state, "other_sources": other}}),
+            )
+        };
+        assert!(kick("suspended", true).contains("refused (suspended"));
+        assert!(kick("allowlist", false).contains("allowed (on the allowlist)."));
+        assert!(kick("unlisted", true).contains("only through certificate or kuipa"));
+        assert!(kick("unlisted", false).contains("refused (not on the allowlist)"));
+        let s = format_peer_suspend(
+            &serde_json::json!({"suspended": true, "peer_id": "aa", "sessions_closed": 2, "persistent": false}),
+        );
+        assert!(
+            s.starts_with("Suspended aa; closed 2") && s.contains("suspended_file"),
+            "{s}"
+        );
     }
 }

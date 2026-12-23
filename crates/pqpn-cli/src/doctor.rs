@@ -58,6 +58,11 @@ enum DoctorTarget {
         /// Works in every mode (proxy, namespace, TUN); the name is resolved by the gateway.
         #[arg(long)]
         probe: Option<String>,
+        /// Measure latency to the gateway, download throughput, and path MTU
+        /// (opens a session and moves about 2 MiB). With `--probe`, also the
+        /// gateway's connect time to that destination, reported separately.
+        #[arg(long)]
+        perf: bool,
     },
 }
 
@@ -122,11 +127,21 @@ pub(crate) async fn run_doctor(args: &DoctorArgs) -> Result<(), CliError> {
             dns_name,
             destination,
             probe,
+            perf,
         }) => {
             doctor_client(profile.as_deref(), config.as_deref(), &mut checks).await;
             if let Some(target) = probe {
                 check_gateway_probe(profile.as_deref(), config.as_deref(), target, &mut checks)
                     .await;
+            }
+            if *perf {
+                check_perf(
+                    profile.as_deref(),
+                    config.as_deref(),
+                    probe.as_deref(),
+                    &mut checks,
+                )
+                .await;
             }
             if dns_server.is_some() || destination.is_some() {
                 check_tunnel(
@@ -501,6 +516,110 @@ async fn check_gateway_probe(
             "the connection may be slow or filtered, or the gateway predates connection acknowledgements; upgrade it",
         ),
     });
+}
+
+async fn check_perf(
+    profile: Option<&str>,
+    config: Option<&Path>,
+    dest: Option<&str>,
+    checks: &mut Vec<CheckReport>,
+) {
+    let profile = config
+        .is_none()
+        .then(|| profile.unwrap_or("client").to_owned());
+    let r = tokio::time::timeout(
+        Duration::from_secs(90),
+        crate::mgmt_cli::measure_through_gateway(profile, config.map(Path::to_path_buf), dest),
+    )
+    .await;
+    let r = match r {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            checks.push(CheckReport::fail(
+                "perf",
+                format!("could not measure: {e}"),
+                "run the client checks above: reachability, identity and authorization",
+            ));
+            return;
+        }
+        Err(_) => {
+            checks.push(CheckReport::fail(
+                "perf",
+                "measurements did not finish within 90s",
+                "the path to the gateway is very slow or lossy",
+            ));
+            return;
+        }
+    };
+    checks.extend(perf_checks(&r));
+}
+
+fn perf_checks(r: &crate::mgmt_cli::PerfReport) -> Vec<CheckReport> {
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    let mut out = Vec::new();
+    let mut rtts: Vec<f64> = r.rpc_rtts.iter().map(|d| ms(*d)).collect();
+    rtts.sort_by(f64::total_cmp);
+    let (min, median, max) = (rtts[0], rtts[rtts.len() / 2], rtts[rtts.len() - 1]);
+    let detail = format!(
+        "client to gateway round trip over {} requests: min {min:.0} ms, median {median:.0} ms, max {max:.0} ms (excludes any destination)",
+        rtts.len()
+    );
+    out.push(if median > 300.0 {
+        CheckReport::warn("perf_latency", detail, "a high delay to the gateway slows every connection; try a closer gateway or a different network")
+    } else {
+        CheckReport::ok("perf_latency", detail)
+    });
+    out.push(match r.download_bps {
+        Some(bps) => CheckReport::ok(
+            "perf_throughput",
+            format!(
+                "download from the gateway {:.1} Mbit/s over one stream (a single-connection lower bound; the gateway's own work, not any destination)",
+                bps / 1e6
+            ),
+        ),
+        None => CheckReport::warn(
+            "perf_throughput",
+            "the gateway does not offer the throughput test",
+            "upgrade the gateway to measure throughput",
+        ),
+    });
+    out.push(match r.outer_path_mtu {
+        Some(m) if m < 1280 => CheckReport::warn(
+            "perf_path_mtu",
+            format!("path MTU to the gateway is {m} bytes"),
+            "very small; tunnels over this path may fragment or stall. Check for PPPoE or nested VPNs",
+        ),
+        Some(m) => CheckReport::ok(
+            "perf_path_mtu",
+            format!("path MTU to the gateway is {m} bytes (the TCP connection's outer path; the tunnel MTU pushed by the gateway should be at most {} to avoid fragmentation)", m.saturating_sub(100)),
+        ),
+        None => CheckReport::warn(
+            "perf_path_mtu",
+            "could not read the path MTU (not Linux, or the gateway did not accept a plain connection)",
+            "run `pqpn doctor client` reachability checks",
+        ),
+    });
+    if !r.dest_connects.is_empty() {
+        let ok: Vec<f64> = r.dest_connects.iter().flatten().map(|d| ms(*d)).collect();
+        out.push(if ok.is_empty() {
+            CheckReport::fail(
+                "perf_destination",
+                "the gateway could not connect to the destination in any of 5 attempts",
+                "this is a destination problem, not gateway speed: use `--probe` alone for the stage",
+            )
+        } else {
+            let avg = ok.iter().sum::<f64>() / f64::from(u32::try_from(ok.len()).unwrap_or(u32::MAX));
+            CheckReport::ok(
+                "perf_destination",
+                format!(
+                    "gateway connected to the destination in {avg:.0} ms on average ({}/5 succeeded), of which about {median:.0} ms is the client-gateway round trip; the rest ({:.0} ms) is gateway to destination",
+                    ok.len(),
+                    (avg - median).max(0.0)
+                ),
+            )
+        });
+    }
+    out
 }
 
 async fn check_tunnel(
@@ -933,6 +1052,51 @@ fn parse_cap_eff(proc_status: &str, bit: u32) -> bool {
         return false;
     };
     bit < 64 && (mask & (1u64 << bit)) != 0
+}
+
+#[cfg(test)]
+#[test]
+fn perf_report_separates_gateway_speed_from_destination_time() {
+    use crate::mgmt_cli::PerfReport;
+    let ms = Duration::from_millis;
+    let r = PerfReport {
+        rpc_rtts: vec![ms(40); 10],
+        download_bps: Some(80e6),
+        dest_connects: vec![
+            Some(ms(100)),
+            None,
+            Some(ms(120)),
+            Some(ms(100)),
+            Some(ms(100)),
+        ],
+        outer_path_mtu: Some(1500),
+    };
+    let c = perf_checks(&r);
+    let by = |n: &str| {
+        c.iter()
+            .find(|c| c.name == n)
+            .unwrap_or_else(|| panic!("{n}"))
+    };
+    assert_eq!(by("perf_latency").status, CheckStatus::Ok);
+    assert!(by("perf_throughput").detail.contains("80.0 Mbit/s"));
+    assert!(
+        by("perf_destination").detail.contains("4/5"),
+        "{:?}",
+        by("perf_destination").detail
+    );
+    assert!(by("perf_destination").detail.contains("about 40 ms"));
+    let slow = PerfReport {
+        rpc_rtts: vec![ms(500); 10],
+        download_bps: None,
+        dest_connects: vec![None; 5],
+        outer_path_mtu: Some(1000),
+    };
+    let c = perf_checks(&slow);
+    let by = |n: &str| c.iter().find(|c| c.name == n).unwrap();
+    assert_eq!(by("perf_latency").status, CheckStatus::Warn);
+    assert_eq!(by("perf_throughput").status, CheckStatus::Warn);
+    assert_eq!(by("perf_path_mtu").status, CheckStatus::Warn);
+    assert_eq!(by("perf_destination").status, CheckStatus::Fail);
 }
 
 #[cfg(test)]
