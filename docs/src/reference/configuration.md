@@ -25,6 +25,7 @@ allow_peers = []
 allow_peers_file = "/etc/pqpn/authorized_peers"
 admin_peers = []
 observer_peers = []
+member_peers = []
 browser_proxy_tokens = []
 # browser_proxy_tokens_file = "/etc/pqpn/browser_tokens"
 # join_dir = "/var/lib/pqpn/invites"

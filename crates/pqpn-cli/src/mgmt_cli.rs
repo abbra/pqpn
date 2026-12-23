@@ -1119,6 +1119,7 @@ mod tests {
                     mgmt: MgmtConfig {
                         admin_peers: [admin_peer].into(),
                         observer_peers: [observer_peer].into(),
+                        member_peers: HashSet::new(),
                         allow_any_admin: false,
                         allow_any_observer: false,
                     },

@@ -63,6 +63,10 @@ Access is **fail-closed** and determined by the client's authenticated ML-DSA
 - **`observer` role** (`observer_peers` in `server.toml`, `--observer-peer`, or
   CLI-only `--allow-any-observer` for lab/demo use): read-only observability
   only.
+- **`member` role** (`member_peers` in `server.toml` or `--member-peer`): may
+  only call `invites.create`, with a TTL of at most 24 hours, so an authorized
+  user can connect another device (`pqpn mgmt invites create`). Members cannot
+  list or revoke invites or see anything else.
 - **Unauthorized peers**: If the peer is in neither set, the gateway closes the
   `@pqpn-mgmt` stream immediately.
 
@@ -99,7 +103,7 @@ Available to both `observer` and `admin` roles:
 | `router.status` | none | `{subnet, ipv6_subnet, active_leases, pushed_routes}` |
 | `browser_tokens.list` | none | `{enabled, count, digests}` (64-hex SHA-256 digests) |
 | `gateway.stats` | none | `{uptime_secs, active_sessions, active_tcp_streams, active_leases, pool_capacity, rx_bytes, tx_bytes, rx_packets, tx_packets, dropped_packets, handshakes_ok, handshakes_failed, rekeys}` |
-| `invites.list` | none | `{enabled, count, invites}`; each invite is `{hash, expiry_unix, expires_in_secs, label}` (`enabled` is `false` without `join_dir`) |
+| `invites.list` | none | `{enabled, count, invites}`; each invite is `{hash, expiry_unix, expires_in_secs, label, created_by}`; `created_by` is the minting caller's peer ID, or `null` for invites made locally with `pqpn invite` (`enabled` is `false` without `join_dir`) |
 
 ### Admin methods (mutating)
 
