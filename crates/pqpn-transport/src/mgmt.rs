@@ -1340,23 +1340,65 @@ async fn handle_sessions_kick(
     Ok(out)
 }
 
+/// Admission state of a peer, centralized so every report agrees on whether
+/// the peer may reconnect. Precedence: suspended, then expired, then
+/// allowlist, then unlisted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdmissionState {
+    Suspended,
+    Expired,
+    Allowlist,
+    Unlisted,
+}
+
+impl AdmissionState {
+    #[must_use]
+    fn decide(ctx: &MgmtContext, peer: PeerId) -> Self {
+        if ctx.suspended.contains(peer) {
+            Self::Suspended
+        } else if ctx.router.peer_expired(peer) {
+            Self::Expired
+        } else if pqpn_proto::PeerAuthorizer::is_authorized(ctx.allowlist.as_ref(), peer) {
+            Self::Allowlist
+        } else {
+            Self::Unlisted
+        }
+    }
+
+    #[must_use]
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Suspended => "suspended",
+            Self::Expired => "expired",
+            Self::Allowlist => "allowlist",
+            Self::Unlisted => "unlisted",
+        }
+    }
+
+    /// Whether the peer may reconnect, given other admission sources.
+    #[must_use]
+    fn may_reconnect(self, other_sources: bool) -> bool {
+        match self {
+            Self::Suspended | Self::Expired => false,
+            Self::Allowlist => true,
+            Self::Unlisted => other_sources,
+        }
+    }
+}
+
 /// Append `"admission":{...}`: whether `peer` may reconnect and which source decides.
-/// `state` is `suspended` (refused everywhere), `allowlist` (in the live allowlist)
-/// or `unlisted`; `other_sources` is true when a client-certificate or kuipa policy
-/// could still admit the device.
+/// `state` is `suspended` (refused everywhere), `expired` (time-limited access
+/// ended), `allowlist` (in the live allowlist) or `unlisted`; `other_sources`
+/// is true when a client-certificate or kuipa policy could still admit the device.
 fn push_admission(out: &mut String, ctx: &MgmtContext, peer: PeerId) {
-    let state = if ctx.suspended.contains(peer) {
-        "suspended"
-    } else if pqpn_proto::PeerAuthorizer::is_authorized(ctx.allowlist.as_ref(), peer) {
-        "allowlist"
-    } else {
-        "unlisted"
-    };
+    let state = AdmissionState::decide(ctx, peer);
     let other = ctx.client_cert_enabled || ctx.kuipa_relay_enabled;
     let _ = write!(
         out,
-        ",\"admission\":{{\"state\":\"{state}\",\"may_reconnect\":{},\"other_sources\":{other}}}",
-        state == "allowlist" || (state == "unlisted" && other)
+        ",\"admission\":{{\"state\":\"{}\",\"may_reconnect\":{},\"other_sources\":{}}}",
+        state.name(),
+        state.may_reconnect(other),
+        other
     );
 }
 
@@ -2219,6 +2261,54 @@ mod tests {
             browser_proxy: None,
             counters,
         }
+    }
+
+    #[test]
+    fn admission_reports_expired_peers_as_unreconnectable() {
+        use crate::router::PeerPolicy;
+        use pqpn_proto::{DestinationAcl, IpNet};
+
+        let subnet = IpNet::V4 {
+            network: std::net::Ipv4Addr::new(10, 42, 0, 0),
+            prefix_len: 24,
+        };
+        let router = Arc::new(L3Router::new(subnet, DestinationAcl::allow_all()));
+        let expired = PeerId::from_bytes([0x11; 32]);
+        let live = PeerId::from_bytes([0x22; 32]);
+        router.set_peer_policies(HashMap::from([
+            (
+                expired,
+                PeerPolicy {
+                    expires_at: Some(unix_now() - 5),
+                    ..Default::default()
+                },
+            ),
+            (
+                live,
+                PeerPolicy {
+                    expires_at: Some(unix_now() + 3600),
+                    ..Default::default()
+                },
+            ),
+        ]));
+        let ctx = test_ctx(
+            Arc::new(SessionTable::new()),
+            Arc::clone(&router),
+            Arc::new(GatewayCounters::default()),
+            None,
+        );
+        let mut out = String::new();
+        push_admission(&mut out, &ctx, expired);
+        assert!(
+            out.contains(r#""state":"expired""#) && out.contains(r#""may_reconnect":false"#),
+            "{out}"
+        );
+        let mut out = String::new();
+        push_admission(&mut out, &ctx, live);
+        assert!(
+            out.contains(r#""state":"allowlist""#) && out.contains(r#""may_reconnect":true"#),
+            "{out}"
+        );
     }
 
     #[tokio::test]
