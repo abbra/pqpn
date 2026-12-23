@@ -79,6 +79,9 @@ pub struct Profile {
     /// Seconds of silence after which the tunnel is dropped; at least twice
     /// `probe_interval_secs`.
     pub dead_after_secs: u32,
+    /// Default-route decision recorded at join time; `Some(false)` refuses a
+    /// gateway that later pushes a default route. `None` imposes no limit.
+    pub allow_default_route: Option<bool>,
 }
 
 impl fmt::Debug for Profile {
@@ -115,6 +118,52 @@ impl fmt::Debug for NewIdentity {
 #[uniffi::export]
 pub fn new_identity() -> Result<NewIdentity, VpnError> {
     engine::new_identity()
+}
+
+/// Public invitation details available before any enrollment or network access.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct InvitePreview {
+    /// Gateway endpoint from the invitation.
+    pub endpoint: String,
+    /// Full gateway peer ID claimed by the invitation.
+    pub gateway_peer_id: String,
+}
+
+/// Parse an invitation without generating an identity or contacting the gateway.
+///
+/// # Errors
+///
+/// [`VpnError::InvalidProfile`] if the invitation is malformed.
+#[uniffi::export]
+pub fn preview_invite(invite: &str) -> Result<InvitePreview, VpnError> {
+    let invite: pqpn_client::Invite = invite
+        .parse()
+        .map_err(|e: pqpn_client::InviteError| VpnError::InvalidProfile(e.to_string()))?;
+    Ok(InvitePreview {
+        endpoint: invite.server().to_owned(),
+        gateway_peer_id: invite.server_peer_id().to_string(),
+    })
+}
+
+/// Routing scope a gateway proved and signed during an invitation, shown before enrollment.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct JoinScopeInfo {
+    /// CIDRs the gateway pushes to every client.
+    pub routes: Vec<String>,
+    /// DNS resolvers the gateway pushes.
+    pub dns_servers: Vec<String>,
+    /// Whether the routes include a default route (all traffic).
+    pub default_route: bool,
+}
+
+impl From<&pqpn_client::JoinScope> for JoinScopeInfo {
+    fn from(s: &pqpn_client::JoinScope) -> Self {
+        Self {
+            routes: s.routes.iter().map(ToString::to_string).collect(),
+            dns_servers: s.dns_servers.iter().map(ToString::to_string).collect(),
+            default_route: s.has_default_route(),
+        }
+    }
 }
 
 /// Interface configuration pushed by the gateway.
@@ -181,8 +230,8 @@ enum Slot {
     Idle,
     /// A blocking call owns the engine; `stop` ends up here only to flag it.
     Busy,
-    Connected(Engine<Connected>),
-    Running(Engine<Running>),
+    Connected(Box<Engine<Connected>>),
+    Running(Box<Engine<Running>>),
 }
 
 /// A VPN session.
@@ -243,8 +292,25 @@ impl Vpn {
     /// [`VpnError::InvalidProfile`] for a malformed invite,
     /// [`VpnError::Identity`] for an unusable identity, [`VpnError::Connect`]
     /// if the gateway is unreachable or refuses the invite.
-    pub fn join(&self, invite: &str, identity: Vec<u8>) -> Result<Profile, VpnError> {
-        engine::join(&self.host, invite, identity)
+    pub fn join(
+        &self,
+        invite: &str,
+        identity: Vec<u8>,
+        approved: &JoinScopeInfo,
+    ) -> Result<Profile, VpnError> {
+        engine::join(&self.host, invite, identity, approved)
+    }
+
+    /// Ask the invite's gateway to prove its identity and state its routing
+    /// scope, without sending the invite token (blocks, at most 30 s). Show
+    /// the result, then pass what the user approved to [`Vpn::join`].
+    ///
+    /// # Errors
+    ///
+    /// [`VpnError::InvalidProfile`] for a malformed invite, [`VpnError::Connect`]
+    /// if the gateway is unreachable or cannot prove the invited identity.
+    pub fn join_scope(&self, invite: &str) -> Result<JoinScopeInfo, VpnError> {
+        engine::join_scope(&self.host, invite)
     }
 
     /// Connect to the gateway (blocks, at most 30 s) and return the interface
@@ -268,7 +334,7 @@ impl Vpn {
         match result {
             Ok(engine) => {
                 let route = engine.route();
-                *slot = Slot::Connected(engine);
+                *slot = Slot::Connected(Box::new(engine));
                 Ok(route)
             }
             Err(e) => {
@@ -319,7 +385,7 @@ impl Vpn {
         let mut slot = self.slot();
         match result {
             Ok(engine) => {
-                *slot = Slot::Running(engine);
+                *slot = Slot::Running(Box::new(engine));
                 Ok(())
             }
             Err(e) => {
@@ -378,6 +444,19 @@ mod tests {
             true
         }
         fn on_state(&self, _: State, _: String) {}
+    }
+
+    #[test]
+    fn invite_preview_returns_full_public_details_and_rejects_bad_invites() {
+        let peer = "cd".repeat(32);
+        let uri = format!("pqpn://join?server=[::1]:8444&peer={peer}&token=Secret123");
+        let preview = preview_invite(&uri).unwrap();
+        assert_eq!(preview.endpoint, "[::1]:8444");
+        assert_eq!(preview.gateway_peer_id, peer);
+        assert!(matches!(
+            preview_invite("pqpn://join?server=bad"),
+            Err(VpnError::InvalidProfile(_))
+        ));
     }
 
     #[test]

@@ -15,6 +15,24 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+enum class Ipv4ExitMode(val label: String) {
+    GATEWAY("Follow gateway routes"),
+    ON("Use IPv4 exit node"),
+    OFF("Do not use IPv4 exit node"),
+}
+
+internal fun ipv4ExitRoutes(routes: List<String>, mode: Ipv4ExitMode): List<String> {
+    fun isDefault(cidr: String): Boolean {
+        val address = cidr.substringBefore('/')
+        return '.' in address && ':' !in address && cidr.substringAfter('/', "") == "0"
+    }
+    return when (mode) {
+        Ipv4ExitMode.GATEWAY -> routes
+        Ipv4ExitMode.ON -> if (routes.any(::isDefault)) routes else routes + "0.0.0.0/0"
+        Ipv4ExitMode.OFF -> routes.filterNot(::isDefault)
+    }
+}
+
 enum class SplitMode(val label: String) {
     ALL("All apps"),
     ONLY("Only selected apps"),
@@ -38,6 +56,7 @@ data class Connection(
     val activeSplit: String,
     /** Parallel data connections to the gateway; more can raise throughput at some battery cost. */
     val shards: Int = 1,
+    val ipv4Exit: Ipv4ExitMode = Ipv4ExitMode.GATEWAY,
 ) {
     val split get() = splits.firstOrNull { it.id == activeSplit } ?: splits.first()
 }
@@ -125,6 +144,7 @@ class ConnectionStore(private val context: Context) {
 
     private fun connToJson(c: Connection) = JSONObject()
         .put("id", c.id).put("name", c.name).put("address", c.address).put("active", c.activeSplit).put("shards", c.shards)
+        .put("ipv4Exit", c.ipv4Exit.name)
         .put(
             "splits",
             JSONArray(
@@ -153,6 +173,7 @@ class ConnectionStore(private val context: Context) {
             },
             activeSplit = j.getString("active"),
             shards = j.optInt("shards", 1),
+            ipv4Exit = runCatching { Ipv4ExitMode.valueOf(j.optString("ipv4Exit")) }.getOrDefault(Ipv4ExitMode.GATEWAY),
         )
     }
 
@@ -168,6 +189,7 @@ class ConnectionStore(private val context: Context) {
         put("shards", p.shards.toInt())
         put("probe", p.probeIntervalSecs.toLong())
         put("dead", p.deadAfterSecs.toLong())
+        p.allowDefaultRoute?.let { put("allow_default_route", it) }
     }
 
     private fun profileFromJson(j: JSONObject): Profile {
@@ -184,6 +206,7 @@ class ConnectionStore(private val context: Context) {
             shards = j.getInt("shards").toUByte(),
             probeIntervalSecs = j.getLong("probe").toUInt(),
             deadAfterSecs = j.getLong("dead").toUInt(),
+            allowDefaultRoute = if (j.has("allow_default_route")) j.getBoolean("allow_default_route") else null,
         )
     }
 
