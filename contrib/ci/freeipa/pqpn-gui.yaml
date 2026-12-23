@@ -1,0 +1,62 @@
+# Like pqpn-ipa.yaml, but client2 has a GNOME desktop on a virgl GPU (VNC on
+# loopback) so the GTK/Qt editors can be driven and screenshotted.
+# FreeIPA master (with kuipad) + PQPN VPN gateway + roaming client on qemu VMs
+# (Fedora 45, SELinux enforcing).
+#
+# - `abbra/pqc` provides FreeIPA with PQC support, `ipacta`, and `kuipa`/`kuipad`.
+# - `abbra/pqpn` provides `pqpn`, `pqpn-server`, and `NetworkManager-pqpn`.
+#
+# Usage with ci-freeipa's `freeipa-env`:
+#   freeipa-env up contrib/ci/freeipa/pqpn-ipa.yaml --workdir ~/tmp/pqpn-ipa
+#   # Optional: upgrade VMs to locally built RPMs from this checkout:
+#   #   contrib/ci/freeipa/build-rpms.sh ~/tmp/pqpn-rpms
+#   #   contrib/ci/freeipa/upgrade-pqpn.sh ~/tmp/pqpn-ipa ~/tmp/pqpn-rpms
+#   freeipa-env run contrib/ci/freeipa/pqpn-ipa.yaml --workdir ~/tmp/pqpn-ipa
+#   contrib/ci/freeipa/test-pqpn-kuipa.sh ~/tmp/pqpn-ipa
+#   freeipa-env down contrib/ci/freeipa/pqpn-ipa.yaml --workdir ~/tmp/pqpn-ipa
+name: pqpn-gui
+domain: ipa.test
+provider: nested
+inner: external
+hosts:
+  - {role: master, name: master1}
+  - {role: client, name: client1}
+  - {role: client, name: client2}
+resources:
+  master: {memory: 2500m, memory-swap: 5000m}
+  client: {memory: 4096m, memory-swap: 6000m}
+run:
+  mode: integration
+  tests:
+    - test_integration/test_kuipa_realm.py::TestKuipaRealm::test_install
+vm:
+  backend: qemu
+  image: containerdisk:ghcr.io/freeipa/ci-freeipa-vm-images/fedora-45:latest
+  cpus: 4
+  disk: 40G
+  selinux: enforcing
+  copr:
+    - abbra/pqc
+    - abbra/pqpn
+  vms:
+    - {name: client2, tpm: true, gpu: virgl}
+  guest_packages:
+    - ipa-distro
+    - ipacta
+    - pqpn
+    - pqpn-server
+    - NetworkManager-pqpn
+    - NetworkManager-pqpn-gnome
+    - pqpn-editor
+    # Graphical session for driving the GTK and Qt editors over VNC.
+    - gpu
+    - gnome-shell
+    - gdm
+    - gnome-terminal
+    - gnome-control-center
+    - libadwaita
+    - python3-gobject
+    - python3-pyqt6
+    - qt6-qtsvg
+    - python3-qrcode
+    - zbar
