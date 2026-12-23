@@ -17,7 +17,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use h2::server::SendResponse;
 use http::{Request, Response, StatusCode};
-use pqpn_crypto::PeerId;
+use pqpn_crypto::{IdentityKeyPair, IdentityPublicKey, PeerId, SigAlg, kdf};
+use pqpn_proto::IpNet;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
@@ -26,6 +27,214 @@ pub const JOIN_PATH: &str = "/pqpn/v1/join";
 
 /// Request path returning the gateway's PEM certificate when invites are enabled.
 pub const CA_PEM_PATH: &str = "/pqpn/v1/ca.pem";
+
+/// Token-free endpoint where a gateway proves its identity and states the
+/// routing scope it pushes to clients, before the client sends its invite token.
+pub const SCOPE_PATH: &str = "/pqpn/v1/join/scope";
+
+/// FIPS 204 context string of the scope signature.
+const SCOPE_CONTEXT: &[u8] = b"pqpn join scope v1";
+const SCOPE_MAGIC: &str = "pqpn-join-scope-v1";
+/// Hex characters of the client's random challenge.
+const NONCE_HEX_LEN: usize = 64;
+/// Largest accepted scope response.
+pub(crate) const MAX_SCOPE_BYTES: usize = 64 * 1024;
+/// Most routes or DNS servers a scope response may list.
+const MAX_SCOPE_ITEMS: usize = 1024;
+
+/// The routing scope a gateway pushes to its clients, as it states it before joining.
+///
+/// It describes the gateway's configured routes at that moment; a peer-specific
+/// route override or a later reconfiguration can differ, which is why clients
+/// also check the routes actually pushed when they connect.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct JoinScope {
+    /// Routes the gateway pushes to every client.
+    pub routes: Vec<IpNet>,
+    /// DNS servers the gateway pushes to every client.
+    pub dns_servers: Vec<std::net::IpAddr>,
+}
+
+impl JoinScope {
+    /// Whether any route covers all IPv4 or all IPv6 addresses.
+    #[must_use]
+    pub fn has_default_route(&self) -> bool {
+        has_default_route(&self.routes)
+    }
+}
+
+/// Whether any of `routes` is a `/0` prefix.
+#[must_use]
+pub fn has_default_route(routes: &[IpNet]) -> bool {
+    routes.iter().any(|r| match r {
+        IpNet::V4 { prefix_len, .. } | IpNet::V6 { prefix_len, .. } => *prefix_len == 0,
+    })
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    use fmt::Write as _;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    s.as_bytes()
+        .chunks(2)
+        .map(|p| u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok())
+        .collect()
+}
+
+/// Gateway side: the signed scope document answering `nonce_hex`.
+pub(crate) fn sign_scope(
+    identity: &IdentityKeyPair,
+    scope: &JoinScope,
+    nonce_hex: &str,
+) -> Option<String> {
+    use fmt::Write as _;
+    let public = identity.public();
+    let mut doc = format!(
+        "{SCOPE_MAGIC}\nalg={}\npublic_key={}\n",
+        public.alg().as_str(),
+        encode_hex(public.as_bytes())
+    );
+    for route in &scope.routes {
+        let _ = writeln!(doc, "route={route}");
+    }
+    for dns in &scope.dns_servers {
+        let _ = writeln!(doc, "dns={dns}");
+    }
+    let signature = identity
+        .sign_with_context(format!("{nonce_hex}\n{doc}").as_bytes(), SCOPE_CONTEXT)
+        .ok()?;
+    let _ = writeln!(doc, "signature={}", encode_hex(&signature));
+    Some(doc)
+}
+
+/// Client side: check that `body` answers `nonce_hex`, was signed by the key
+/// whose peer ID is `expected`, and return the scope it states.
+pub(crate) fn verify_scope(
+    body: &str,
+    nonce_hex: &str,
+    expected: PeerId,
+) -> std::result::Result<JoinScope, &'static str> {
+    let (signed, signature) = body.rsplit_once("signature=").ok_or("missing signature")?;
+    if !signed.is_empty() && !signed.ends_with('\n') {
+        return Err("malformed scope");
+    }
+    let mut lines = signed.lines();
+    if lines.next() != Some(SCOPE_MAGIC) {
+        return Err("unknown scope version");
+    }
+    let alg = match lines.next().and_then(|l| l.strip_prefix("alg=")) {
+        Some("ML-DSA-65") => SigAlg::MlDsa65,
+        Some("ML-DSA-87") => SigAlg::MlDsa87,
+        _ => return Err("unsupported gateway key algorithm"),
+    };
+    let key = lines
+        .next()
+        .and_then(|l| l.strip_prefix("public_key="))
+        .and_then(decode_hex)
+        .ok_or("malformed gateway key")?;
+    let key = IdentityPublicKey::from_bytes(alg, &key).map_err(|_| "malformed gateway key")?;
+    if key.peer_id() != expected {
+        return Err("gateway identity does not match the invite");
+    }
+    let signature = decode_hex(signature.trim_end()).ok_or("malformed signature")?;
+    key.verify_with_context(
+        format!("{nonce_hex}\n{signed}").as_bytes(),
+        SCOPE_CONTEXT,
+        &signature,
+    )
+    .map_err(|_| "invalid gateway signature")?;
+
+    let mut scope = JoinScope::default();
+    for line in lines {
+        if scope.routes.len() + scope.dns_servers.len() >= MAX_SCOPE_ITEMS {
+            return Err("scope lists too many entries");
+        }
+        if let Some(route) = line.strip_prefix("route=") {
+            scope
+                .routes
+                .push(route.parse().map_err(|_| "malformed route")?);
+        } else if let Some(dns) = line.strip_prefix("dns=") {
+            scope
+                .dns_servers
+                .push(dns.parse().map_err(|_| "malformed DNS server")?);
+        } else {
+            return Err("unknown scope entry");
+        }
+    }
+    Ok(scope)
+}
+
+/// Client side: a fresh random challenge, hex encoded.
+pub(crate) fn new_nonce() -> Option<String> {
+    let mut nonce = [0u8; NONCE_HEX_LEN / 2];
+    kdf::fill_random(&mut nonce).ok()?;
+    Some(encode_hex(&nonce))
+}
+
+/// Serve one scope request: sign the client's challenge with the gateway identity.
+pub(crate) async fn handle_scope(
+    identity: Arc<IdentityKeyPair>,
+    scope: JoinScope,
+    req: Request<h2::RecvStream>,
+    mut respond: SendResponse<Bytes>,
+) {
+    let result = timeout(JOIN_TIMEOUT, async {
+        let mut recv = req.into_body();
+        let mut body = Vec::new();
+        while let Some(chunk) = recv.data().await {
+            let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
+            let _ = recv.flow_control().release_capacity(chunk.len());
+            if body.len() + chunk.len() > NONCE_HEX_LEN {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let nonce = String::from_utf8(body)
+            .ok()
+            .filter(|n| n.len() == NONCE_HEX_LEN && n.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        // Signing is CPU work any unauthenticated caller can request: bound it like redemption.
+        let slot = JOIN_SLOTS
+            .try_acquire()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            sign_scope(&identity, &scope, &nonce)
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+    })
+    .await
+    .unwrap_or(Err(StatusCode::REQUEST_TIMEOUT));
+    match result {
+        Ok(doc) => {
+            if let Ok(resp) = Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "text/plain")
+                .body(())
+                && let Ok(mut stream) = respond.send_response(resp, false)
+            {
+                let _ = stream.send_data(Bytes::from(doc), true);
+            }
+        }
+        Err(status) => {
+            if let Ok(resp) = Response::builder().status(status).body(()) {
+                let _ = respond.send_response(resp, true);
+            }
+        }
+    }
+}
 
 /// Largest accepted request body (token, newline, hex peer ID).
 const MAX_JOIN_BODY: usize = 512;
@@ -182,6 +391,28 @@ pub(crate) fn request_body(token: &str, peer: PeerId) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scope_is_bound_to_identity_and_challenge() {
+        let id = IdentityKeyPair::generate(SigAlg::MlDsa65).unwrap();
+        let other = IdentityKeyPair::generate(SigAlg::MlDsa65).unwrap();
+        let scope = JoinScope {
+            routes: vec!["10.0.0.0/8".parse().unwrap(), "0.0.0.0/0".parse().unwrap()],
+            dns_servers: vec!["10.0.0.1".parse().unwrap()],
+        };
+        let nonce = "ab".repeat(32);
+        let doc = sign_scope(&id, &scope, &nonce).unwrap();
+        let got = verify_scope(&doc, &nonce, id.peer_id()).unwrap();
+        assert_eq!(got, scope);
+        assert!(got.has_default_route());
+        // A different gateway key, a replayed answer and an edited scope all fail.
+        assert!(verify_scope(&doc, &nonce, other.peer_id()).is_err());
+        assert!(verify_scope(&doc, &"cd".repeat(32), id.peer_id()).is_err());
+        let edited = doc.replace("route=0.0.0.0/0\n", "");
+        assert!(verify_scope(&edited, &nonce, id.peer_id()).is_err());
+        let extra = doc.replace("dns=", "route=192.168.0.0/16\ndns=");
+        assert!(verify_scope(&extra, &nonce, id.peer_id()).is_err());
+    }
 
     #[test]
     fn body_round_trips_and_rejects_garbage() {

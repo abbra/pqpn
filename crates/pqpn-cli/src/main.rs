@@ -482,6 +482,8 @@ struct ConnectSettings {
     on_demand: Option<std::net::Ipv4Addr>,
     /// Route all IPv4 internet traffic through the gateway.
     exit_node: bool,
+    /// Recorded approval of a gateway-pushed default route (see `SessionParams`).
+    allow_default_route: Option<bool>,
     command: Vec<OsString>,
     kuipa: KuipaClientOptions,
     kuipa_enroll: Option<KuipaEnrollmentOptions>,
@@ -1570,6 +1572,7 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
             ifname: mode.ifname,
             on_demand,
             exit_node,
+            allow_default_route: file.allow_default_route,
             command,
             kuipa,
             kuipa_enroll,
@@ -2069,6 +2072,7 @@ async fn open_session(args: &ConnectSettings, shards: u8) -> Result<Established,
         shards,
         socket_hook: None,
         liveness: pqpn_transport::Liveness::DEFAULT,
+        allow_default_route: args.allow_default_route,
     };
     let est = pqpn_client::open_session(&params, &CliIdentity { args, suite })
         .await
@@ -2078,6 +2082,12 @@ async fn open_session(args: &ConnectSettings, shards: u8) -> Result<Established,
         "Connected to PQPN gateway {} (session {}, suite {suite})",
         est.peer_id, est.session_id
     );
+    if args.allow_default_route.is_none() && pqpn_client::has_default_route(&est.route.routes) {
+        eprintln!(
+            "warning: this gateway routes all traffic through itself and the profile records no \
+             approval; set `allow_default_route = true` (or `false` to refuse it) in the profile"
+        );
+    }
     if let Some(ip) = est.route.assigned_ipv4 {
         println!("Assigned virtual IP: {ip} (MTU {})", est.route.mtu);
     }

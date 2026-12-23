@@ -1102,6 +1102,55 @@ impl Gateway {
         }
     }
 
+    /// Spawn the join, scope or browser-join handler for `req` if it is one.
+    /// Returns the request and responder untouched when it is not.
+    fn dispatch_join(
+        &self,
+        req: http::Request<h2::RecvStream>,
+        respond: h2::server::SendResponse<Bytes>,
+        activity: &Arc<ConnActivity>,
+    ) -> Option<(
+        http::Request<h2::RecvStream>,
+        h2::server::SendResponse<Bytes>,
+    )> {
+        if req.method() == Method::GET
+            && req.uri().path() == crate::join::CA_PEM_PATH
+            && self.join.is_some()
+        {
+            self.serve_join_ca_pem(respond);
+            return None;
+        }
+        if req.method() == Method::POST
+            && req.uri().path() == join::SCOPE_PATH
+            && self.join.is_some()
+        {
+            let identity = Arc::clone(&self.identity);
+            let scope = join::JoinScope {
+                routes: self.pushed_routes.clone(),
+                dns_servers: self.dns_servers.clone(),
+            };
+            let guard = StreamGuard::new(activity);
+            tokio::spawn(async move {
+                let _guard = guard;
+                join::handle_scope(identity, scope, req, respond).await;
+            });
+            return None;
+        }
+        if req.method() == Method::POST
+            && req.uri().path() == JOIN_PATH
+            && let Some(authority) = &self.join
+        {
+            let authority = Arc::clone(authority);
+            let guard = StreamGuard::new(activity);
+            tokio::spawn(async move {
+                let _guard = guard;
+                join::handle(authority, req, respond).await;
+            });
+            return None;
+        }
+        Some((req, respond))
+    }
+
     async fn serve_h2_io_with_remote<IO>(
         self: Arc<Self>,
         io: IO,
@@ -1136,7 +1185,7 @@ impl Gateway {
                 }
                 Err(_) => continue,
             };
-            let (req, mut respond) = accepted?;
+            let (req, respond) = accepted?;
             let remote_ip = trust_forwarded
                 .then(|| forwarded_client_ip(req.headers()))
                 .flatten()
@@ -1155,25 +1204,9 @@ impl Gateway {
                 });
                 continue;
             }
-            if req.method() == Method::GET
-                && req.uri().path() == crate::join::CA_PEM_PATH
-                && self.join.is_some()
-            {
-                self.serve_join_ca_pem(respond);
+            let Some((req, mut respond)) = self.dispatch_join(req, respond, &activity) else {
                 continue;
-            }
-            if req.method() == Method::POST
-                && req.uri().path() == JOIN_PATH
-                && let Some(authority) = &self.join
-            {
-                let authority = Arc::clone(authority);
-                let guard = StreamGuard::new(&activity);
-                tokio::spawn(async move {
-                    let _guard = guard;
-                    join::handle(authority, req, respond).await;
-                });
-                continue;
-            }
+            };
             if req.method() == Method::CONNECT
                 && req
                     .extensions()

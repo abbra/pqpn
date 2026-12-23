@@ -26,7 +26,8 @@
 
 mod invite;
 
-pub use invite::{Invite, InviteError, join, join_and_resolve_ca};
+pub use invite::{Invite, InviteError, fetch_scope, join, join_and_resolve_ca};
+pub use pqpn_transport::{JoinScope, has_default_route};
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -44,6 +45,9 @@ pub enum Error {
     Transport(pqpn_transport::Error),
     /// The identity hook (enrollment, unlock, key load) failed.
     Identity(Box<dyn StdError + Send + Sync>),
+    /// The gateway pushes a default route (all traffic) that the profile's
+    /// recorded approval does not cover.
+    DefaultRouteNotApproved,
 }
 
 impl std::fmt::Display for Error {
@@ -51,6 +55,10 @@ impl std::fmt::Display for Error {
         match self {
             Self::Transport(e) => e.fmt(f),
             Self::Identity(e) => e.fmt(f),
+            Self::DefaultRouteNotApproved => f.write_str(
+                "the gateway now routes all traffic through itself, which this profile did not approve; \
+                 set `allow_default_route = true` only if you trust it",
+            ),
         }
     }
 }
@@ -60,6 +68,7 @@ impl StdError for Error {
         match self {
             Self::Transport(e) => Some(e),
             Self::Identity(e) => Some(e.as_ref()),
+            Self::DefaultRouteNotApproved => None,
         }
     }
 }
@@ -104,6 +113,10 @@ pub struct SessionParams {
     pub socket_hook: Option<SocketHook>,
     /// Dead-peer detection for every connection.
     pub liveness: Liveness,
+    /// Whether the user approved a gateway-pushed default route when the
+    /// profile was created. `Some(false)` refuses one; `None` (a profile
+    /// without a recorded approval) allows it.
+    pub allow_default_route: Option<bool>,
 }
 
 mod private {
@@ -289,6 +302,9 @@ impl Session<Identified> {
         let (peer_id, session_id) = (active.peer_id(), active.session_id());
         let mut mux = active.into_multiplexed_with(p.liveness);
         let route = mux.wait_route_config().await?;
+        if p.allow_default_route == Some(false) && has_default_route(&route.routes) {
+            return Err(Error::DefaultRouteNotApproved);
+        }
         for n in 1..p.shards {
             let shard = Tunnel::new()
                 .connect_https_with(&server, &sni, &tls_policy, p.socket_hook.as_ref())
@@ -383,4 +399,73 @@ pub async fn open_session(
         }
     }
     Err(last_err.expect("SessionParams::gateways must not be empty"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use pqpn_crypto::{CipherSuite, KemKeyPair};
+    use pqpn_transport::{Gateway, GatewayConfig, H2Connection, Liveness, PeerAllowlist};
+
+    use super::*;
+
+    /// Handshake with a gateway that pushes `0.0.0.0/0`, with the given recorded approval.
+    async fn connect_to_default_route_gateway(
+        allow_default_route: Option<bool>,
+    ) -> Result<Session<Established>, Error> {
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let gw_id = IdentityKeyPair::generate(suite.sig()).expect("gateway id");
+        let me = IdentityKeyPair::generate(suite.sig()).expect("client id");
+        let server_peer_id = gw_id.peer_id();
+        let gateway = Arc::new(Gateway::with_config(
+            gw_id,
+            KemKeyPair::generate(suite.kem()).expect("kem"),
+            PeerAllowlist::AllowSet(HashSet::from([me.peer_id()])),
+            GatewayConfig {
+                pushed_routes: vec!["0.0.0.0/0".parse().expect("route")],
+                ..GatewayConfig::default()
+            },
+        ));
+        let (c, s) = tokio::io::duplex(65_536);
+        tokio::spawn(gateway.serve_h2_io(s));
+        let h2 = H2Connection::connect_over_io(c, "gw.test")
+            .await
+            .expect("h2");
+        let params = Arc::new(SessionParams {
+            gateways: vec![("gw.test:1".into(), "gw.test".into())],
+            server_peer_id,
+            suite,
+            ca_pem: None,
+            client_cert_chain: Vec::new(),
+            shards: 1,
+            socket_hook: None,
+            liveness: Liveness::DEFAULT,
+            allow_default_route,
+        });
+        Session {
+            params,
+            state: Connected {
+                h2,
+                tls_policy: TlsCertPolicy::SystemRoots,
+                server: "gw.test:1".into(),
+                sni: "gw.test".into(),
+            },
+        }
+        .with_identity(me)
+        .handshake()
+        .await
+    }
+
+    #[tokio::test]
+    async fn unapproved_default_route_is_refused_but_approved_or_unrecorded_connects() {
+        let refused = connect_to_default_route_gateway(Some(false)).await;
+        assert!(matches!(refused, Err(Error::DefaultRouteNotApproved)));
+        for recorded in [Some(true), None] {
+            let est = connect_to_default_route_gateway(recorded)
+                .await
+                .expect("connects");
+            assert!(has_default_route(&est.state().route.routes));
+        }
+    }
 }

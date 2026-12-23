@@ -357,6 +357,7 @@ async fn open_mgmt_mux(settings: &MgmtSettings) -> Result<TunnelMux, CliError> {
         shards: 1,
         socket_hook: None,
         liveness: Liveness::DEFAULT,
+        allow_default_route: None,
     };
     let est = pqpn_client::open_session(
         &params,

@@ -833,6 +833,7 @@ async fn check_tls_h2(cfg: &ClientFile, server: &str, checks: &mut Vec<CheckRepo
         shards: 1,
         socket_hook: None,
         liveness: pqpn_transport::Liveness::DEFAULT,
+        allow_default_route: None,
     };
     let start = Instant::now();
     let res = tokio::time::timeout(
