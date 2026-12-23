@@ -1632,10 +1632,9 @@ async fn handle_enrollments_list(ctx: &MgmtContext) -> Result<String, String> {
     Ok(out)
 }
 
-async fn handle_enrollment_decision(
+async fn handle_enrollment_approve(
     params: &HashMap<String, String>,
     ctx: &MgmtContext,
-    approve: bool,
 ) -> Result<String, String> {
     let join = join_of(ctx)?;
     let peer: PeerId = params
@@ -1644,40 +1643,54 @@ async fn handle_enrollment_decision(
         .parse()
         .map_err(|e| format!("invalid peer_id: {e}"))?;
     let actor = ctx.caller.to_string();
-    let mut out = String::from("{");
-    if approve {
-        let outcome = tokio::task::spawn_blocking(move || join.approve_enrollment(peer, &actor))
-            .await
-            .map_err(|_| "enrollment task failed".to_owned())?
-            .map_err(|_| "invite store unavailable".to_owned())?;
-        let retired = match outcome {
-            Some(JoinOutcome::Admitted { retired }) => retired,
-            Some(JoinOutcome::Pending) | None => {
-                return Err("no such device is waiting for approval".to_owned());
-            }
-        };
-        if let Some(old) = retired {
-            ctx.sessions.kick_peer(old).await;
-        }
-        // Let the reloader and live sessions see the new device now.
-        ctx.peers_generation.send_modify(|g| *g += 1);
-        push_kv_bool(&mut out, "approved", true, true);
-        push_kv_opt_str(
-            &mut out,
-            "retired",
-            retired.map(|p| p.to_string()).as_deref(),
-            false,
-        );
-    } else {
-        let denied = tokio::task::spawn_blocking(move || join.deny_enrollment(peer, &actor))
-            .await
-            .map_err(|_| "enrollment task failed".to_owned())?
-            .map_err(|_| "invite store unavailable".to_owned())?;
-        if !denied {
+    let outcome = tokio::task::spawn_blocking(move || join.approve_enrollment(peer, &actor))
+        .await
+        .map_err(|_| "enrollment task failed".to_owned())?
+        .map_err(|_| "invite store unavailable".to_owned())?;
+    let retired = match outcome {
+        Some(JoinOutcome::Admitted { retired }) => retired,
+        Some(JoinOutcome::Pending) | None => {
             return Err("no such device is waiting for approval".to_owned());
         }
-        push_kv_bool(&mut out, "denied", true, true);
+    };
+    if let Some(old) = retired {
+        ctx.sessions.kick_peer(old).await;
     }
+    // Let the reloader and live sessions see the new device now.
+    ctx.peers_generation.send_modify(|g| *g += 1);
+    let mut out = String::from("{");
+    push_kv_bool(&mut out, "approved", true, true);
+    push_kv_opt_str(
+        &mut out,
+        "retired",
+        retired.map(|p| p.to_string()).as_deref(),
+        false,
+    );
+    push_kv_str(&mut out, "peer_id", &peer.to_string(), false);
+    out.push('}');
+    Ok(out)
+}
+
+async fn handle_enrollment_deny(
+    params: &HashMap<String, String>,
+    ctx: &MgmtContext,
+) -> Result<String, String> {
+    let join = join_of(ctx)?;
+    let peer: PeerId = params
+        .get("peer_id")
+        .ok_or_else(|| "missing required param: peer_id".to_owned())?
+        .parse()
+        .map_err(|e| format!("invalid peer_id: {e}"))?;
+    let actor = ctx.caller.to_string();
+    let denied = tokio::task::spawn_blocking(move || join.deny_enrollment(peer, &actor))
+        .await
+        .map_err(|_| "enrollment task failed".to_owned())?
+        .map_err(|_| "invite store unavailable".to_owned())?;
+    if !denied {
+        return Err("no such device is waiting for approval".to_owned());
+    }
+    let mut out = String::from("{");
+    push_kv_bool(&mut out, "denied", true, true);
     push_kv_str(&mut out, "peer_id", &peer.to_string(), false);
     out.push('}');
     Ok(out)
