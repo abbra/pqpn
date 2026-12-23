@@ -230,6 +230,27 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             route_group.add(r)
         prefs.add(route_group)
 
+        preview = Adw.PreferencesPage()
+        preview_group = Adw.PreferencesGroup(
+            title="Routing preview",
+            description="Unsaved form values, not active routes. Gateway routes, system routing and authorization are unknown. Proxy exclusions do not apply to NetworkManager.",
+        )
+        self._preview_lans = Adw.EntryRow(title="Local LAN CIDRs (manual, comma-separated)")
+        self._preview_ipv4 = Adw.ActionRow(title="IPv4")
+        self._preview_ipv6 = Adw.ActionRow(title="IPv6")
+        self._preview_overlaps = Adw.ActionRow(title="Overlap warnings")
+        for row in (self._preview_ipv4, self._preview_ipv6, self._preview_overlaps):
+            row.set_subtitle_lines(0)
+        for row in (self._preview_lans, self._preview_ipv4, self._preview_ipv6, self._preview_overlaps):
+            preview_group.add(row)
+        preview.add(preview_group)
+        self._view_stack.add_titled_with_icon(
+            preview, "routing-preview", "Routing Preview", "network-workgroup-symbolic"
+        )
+        for row in (self._routes_row, self._exclude_row, self._preview_lans):
+            row.connect("changed", self._refresh_routing_preview)
+        self._exit_node_row.connect("notify::active", self._refresh_routing_preview)
+
         # Group 3b: FreeIPA & kuipa integration
         kuipa_group = Adw.PreferencesGroup(
             title="FreeIPA &amp; kuipa",
@@ -293,17 +314,24 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._split.set_content(self._content_page)
 
         self._status_name = ""
+        self._detected_lans = ([], "LAN detection pending (NetworkManager).")
+        self._lan_poller = backend.LanPoller(GLib.idle_add, self._apply_local_lans)
+        self._lan_poller.request()
         self._status_poller = backend.NmStatusPoller(GLib.idle_add, self._apply_nm_status)
         self._reload_profiles()
         self._status_timer = GLib.timeout_add_seconds(5, self._poll_nm_status)
 
     def _poll_nm_status(self) -> bool:
+        self._detected_lans = ([], "LAN detection refreshing (NetworkManager).")
+        self._refresh_routing_preview()
+        self._lan_poller.request()
         self._refresh_nm_status()
         return GLib.SOURCE_CONTINUE
 
     def _on_close(self, *_args: object) -> bool:
         GLib.source_remove(self._status_timer)
         self._status_poller.close()
+        self._lan_poller.close()
         self._admin_pane.shutdown()
         return False
 
@@ -381,7 +409,26 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._loading = False
         self._refresh_client_peer_id()
         self._refresh_nm_status()
+        self._refresh_routing_preview()
         self._admin_pane.set_profile(prof)
+
+    def _apply_local_lans(self, result: tuple[list[str], str]) -> None:
+        self._detected_lans = result
+        self._refresh_routing_preview()
+
+    def _refresh_routing_preview(self, *_args: object) -> None:
+        if self._loading:
+            return
+        ipv4, ipv6, overlaps = backend.routing_preview(
+            backend.parse_csv(self._routes_row.get_text()),
+            backend.parse_csv(self._exclude_row.get_text()),
+            self._exit_node_row.get_active(),
+            backend.parse_csv(self._preview_lans.get_text()),
+            self._detected_lans,
+        )
+        self._preview_ipv4.set_subtitle(ipv4)
+        self._preview_ipv6.set_subtitle(ipv6)
+        self._preview_overlaps.set_subtitle(overlaps)
 
     def _read_from_form(self) -> ClientProfile | None:
         if self._current is None:

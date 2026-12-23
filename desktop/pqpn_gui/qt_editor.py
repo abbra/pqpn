@@ -196,6 +196,35 @@ class PqpnQtWindow(QMainWindow):
         route_form.addRow("Local Proxy Listen:", self._proxy)
         configure.addTab(route_tab, "Routing && Mode")
 
+        preview = QWidget()
+        preview_layout = QVBoxLayout(preview)
+        preview_box = QGroupBox("Routing preview")
+        preview_form = QFormLayout(preview_box)
+        preview_notice = QLabel(
+            "Unsaved form values, not active routes. Gateway routes, system routing and "
+            "authorization are unknown. Proxy exclusions do not apply to NetworkManager."
+        )
+        preview_notice.setWordWrap(True)
+        preview_form.addRow(preview_notice)
+        self._preview_lans = QLineEdit()
+        self._preview_lans.setPlaceholderText("Local LAN CIDRs, entered manually")
+        preview_form.addRow("Local LAN CIDRs:", self._preview_lans)
+        self._preview_ipv4 = QLabel()
+        self._preview_ipv6 = QLabel()
+        self._preview_overlaps = QLabel()
+        for title, label in (("IPv4:", self._preview_ipv4), ("IPv6:", self._preview_ipv6),
+                             ("Overlap warnings:", self._preview_overlaps)):
+            label.setWordWrap(True)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
+            preview_form.addRow(title, label)
+        preview_layout.addWidget(preview_box)
+        preview_layout.addStretch(1)
+        tabs.addTab(preview, "Routing Preview")
+        for edit in (self._routes, self._exclude, self._preview_lans):
+            edit.textChanged.connect(self._refresh_routing_preview)
+        self._exit_node.toggled.connect(self._refresh_routing_preview)
+
         # Tab 3: FreeIPA & kuipa
         kuipa_tab = QWidget()
         kuipa_layout = QVBoxLayout(kuipa_tab)
@@ -292,13 +321,17 @@ class PqpnQtWindow(QMainWindow):
         splitter.setStretchFactor(1, 3)
 
         self._status_name = ""
+        self._detected_lans = ([], "LAN detection pending (NetworkManager).")
         self._dispatch_status.connect(lambda callback: callback())
+        self._lan_poller = backend.LanPoller(self._dispatch_status.emit, self._apply_local_lans)
+        self._lan_poller.request()
         self._status_poller = backend.NmStatusPoller(
             self._dispatch_status.emit, self._apply_nm_status
         )
         self._reload_profiles()
         self._status_timer = QTimer(self)
         self._status_timer.timeout.connect(self._refresh_nm_status)
+        self._status_timer.timeout.connect(self._poll_local_lans)
         self._status_timer.start(5000)
 
     def _with_browse(self, edit: QLineEdit, title: str) -> QWidget:
@@ -371,7 +404,31 @@ class PqpnQtWindow(QMainWindow):
         self._loading = False
         self._refresh_client_peer_id()
         self._refresh_nm_status()
+        self._refresh_routing_preview()
         self._admin_pane.set_profile(prof)
+
+    def _poll_local_lans(self) -> None:
+        self._detected_lans = ([], "LAN detection refreshing (NetworkManager).")
+        self._refresh_routing_preview()
+        self._lan_poller.request()
+
+    def _apply_local_lans(self, result: tuple[list[str], str]) -> None:
+        self._detected_lans = result
+        self._refresh_routing_preview()
+
+    def _refresh_routing_preview(self, *_args: object) -> None:
+        if self._loading:
+            return
+        ipv4, ipv6, overlaps = backend.routing_preview(
+            backend.parse_csv(self._routes.text()),
+            backend.parse_csv(self._exclude.text()),
+            self._exit_node.isChecked(),
+            backend.parse_csv(self._preview_lans.text()),
+            self._detected_lans,
+        )
+        self._preview_ipv4.setText(ipv4)
+        self._preview_ipv6.setText(ipv6)
+        self._preview_overlaps.setText(overlaps)
 
     def _read_from_form(self) -> ClientProfile | None:
         if self._current is None:
@@ -604,6 +661,7 @@ class PqpnQtWindow(QMainWindow):
     def closeEvent(self, event: object) -> None:
         self._status_timer.stop()
         self._status_poller.close()
+        self._lan_poller.close()
         self._admin_pane.shutdown()
         super().closeEvent(event)  # type: ignore[arg-type]
 
