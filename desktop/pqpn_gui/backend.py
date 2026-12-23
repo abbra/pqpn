@@ -7,10 +7,12 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 NM_SERVICE_TYPE = "org.freedesktop.NetworkManager.pqpn"
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -255,14 +257,17 @@ def list_profiles(base_dir: Path | None = None) -> list[ClientProfile]:
 
 
 def _run(cmd: Iterable[str]) -> tuple[bool, str]:
+    args = list(cmd)
     try:
         res = subprocess.run(
-            list(cmd),
+            args,
             capture_output=True,
             text=True,
             check=False,
+            env={**os.environ, "LC_ALL": "C"} if args[0] == "nmcli" else None,
+            timeout=2 if args[0] == "nmcli" and "show" in args else None,
         )
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         return False, str(exc)
     output = (res.stdout + ("\n" + res.stderr if res.stderr else "")).strip()
     return res.returncode == 0, output
@@ -316,15 +321,187 @@ def nm_export_keyfile(
 
 
 def nm_connection_status(con_name: str) -> str:
-    """Return `'active'`, `'inactive'`, `'not-registered'`, or `'unavailable'`."""
+    """Return the NetworkManager connection state, including transitional states."""
     if not shutil.which("nmcli"):
         return "unavailable"
     ok, out = _run(["nmcli", "-g", "GENERAL.STATE", "connection", "show", con_name])
     if not ok:
-        if "not running" in out.lower() or "could not create nmclient" in out.lower():
-            return "unavailable"
-        return "not-registered"
-    return "active" if "activated" in out.lower() else "inactive"
+        error = out.lower()
+        return "not-registered" if (
+            "unknown connection" in error or "no such connection" in error
+        ) else "unavailable"
+    state = out.lower().strip()
+    if re.search(r"\bactivating\b|\bdeactivating\b", state):
+        return "transitioning"
+    if re.search(r"\bactivated\b", state):
+        return "active"
+    if not state or state == "--" or re.search(r"\bdeactivated\b", state):
+        return "inactive"
+    return "unavailable"
+
+
+def _nm_active_path(con_name: str) -> str | None:
+    ok, path = _run(
+        ["nmcli", "-g", "GENERAL.DBUS-PATH", "connection", "show", "--active", "id", con_name]
+    )
+    path = path.strip()
+    if ok and re.fullmatch(r"/org/freedesktop/NetworkManager/ActiveConnection/\d+", path):
+        return path
+    return None
+
+
+def nm_routing_scope(con_name: str) -> str:
+    """Describe routes reported for the active VPN, not system route selection."""
+    scopes = []
+    for version in (4, 6):
+        ok, routes = _run(
+            ["nmcli", "--escape", "no", "-g", f"IP{version}.ROUTE",
+             "connection", "show", "--active", "id", con_name]
+        )
+        lines = [line.strip() for line in routes.splitlines() if line.strip() and line.strip() != "--"]
+        value = "; ".join(lines) if ok and lines else "Unavailable from NetworkManager"
+        scopes.append(f"IPv{version} reported routes: {value}")
+    return " | ".join(scopes)
+
+
+def nm_active_since(con_name: str) -> int | None:
+    """Unix time NetworkManager last activated the profile, or None if unknown.
+
+    NetworkManager records this in ``connection.timestamp``; while the
+    connection is active it is when the current activation succeeded.
+    """
+    ok, out = _run(["nmcli", "-g", "connection.timestamp", "connection", "show", "id", con_name])
+    value = out.strip()
+    return int(value) if ok and value.isdigit() and int(value) > 0 else None
+
+
+def nm_tunnel_traffic(con_name: str, sysfs: Path = Path("/sys/class/net")) -> tuple[int, int] | None:
+    """Bytes (received, sent) on the active connection's tunnel interface.
+
+    Counters belong to the interface NetworkManager reports for this
+    connection and restart when it is recreated. None when unknown.
+    """
+    ok, out = _run(["nmcli", "-g", "GENERAL.IP-IFACE", "connection", "show", "--active", "id", con_name])
+    iface = out.strip()
+    if not ok or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", iface):
+        return None
+    try:
+        stats = sysfs / iface / "statistics"
+        return int((stats / "rx_bytes").read_text()), int((stats / "tx_bytes").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def traffic_text(traffic: tuple[int, int] | None) -> str:
+    if traffic is None:
+        return "Unavailable unless connected"
+    from .mgmt_client import format_bytes
+
+    return f"Received {format_bytes(traffic[0])}, sent {format_bytes(traffic[1])} (tunnel interface)"
+
+
+def format_elapsed(seconds: float) -> str:
+    """Render a non-negative duration as ``1d 2h``, ``3h 4m`` or ``5m`` style text."""
+    minutes = max(0, int(seconds)) // 60
+    days, rest = divmod(minutes, 1440)
+    hours, minutes = divmod(rest, 60)
+    if days:
+        return f"{days}d {hours}h"
+    return f"{hours}h {minutes}m" if hours else f"{minutes}m"
+
+
+def elapsed_text(since: int | None, now: float | None = None) -> str:
+    if since is None:
+        return "Unavailable unless connected"
+    return f"Connected for {format_elapsed((time.time() if now is None else now) - since)} (since NetworkManager last activated it)"
+
+
+def nm_dns_text(con_name: str) -> str:
+    """DNS servers NetworkManager reports for the active VPN (not what apps use)."""
+    servers: list[str] = []
+    for field in ("IP4.DNS", "IP6.DNS"):
+        ok, out = _run(["nmcli", "--escape", "no", "-g", field,
+                        "connection", "show", "--active", "id", con_name])
+        if ok:
+            servers += [t for t in re.split(r"[\s|]+", out) if re.fullmatch(r"[0-9a-fA-F:.]+", t)]
+    value = ", ".join(servers) if servers else "none reported"
+    return f"DNS reported by NetworkManager: {value}"
+
+
+class NmStatusPoller:
+    """Coalesce background queries and deliver only the latest result on the UI thread."""
+
+    def __init__(
+        self,
+        dispatch: Callable[[Callable[[], None]], object],
+        update: Callable[[str, str, str, int | None, tuple[int, int] | None], None],
+    ) -> None:
+        self._dispatch = dispatch
+        self._update = update
+        self._lock = threading.RLock()
+        self._generation = 0
+        self._pending: tuple[int, str] | None = None
+        self._requested_name: str | None = None
+        self._running = False
+        self._closed = False
+
+    def request(self, name: str) -> None:
+        with self._lock:
+            if self._closed or (self._running and self._requested_name == name):
+                return
+            self._requested_name = name
+            self._generation += 1
+            self._pending = (self._generation, name)
+            if not self._running:
+                self._running = True
+                threading.Thread(target=self._run, daemon=True).start()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._pending = None
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                if self._closed or self._pending is None:
+                    self._running = False
+                    return
+                generation, name = self._pending
+                self._pending = None
+            status = nm_connection_status(name)
+            scope = "Unavailable unless connected"
+            since = None
+            traffic = None
+            if status == "active":
+                path = _nm_active_path(name)
+                scope = nm_routing_scope(name) if path else "Unavailable from NetworkManager"
+                status = nm_connection_status(name)
+                if status != "active":
+                    scope = "Unavailable unless connected"
+                elif path and _nm_active_path(name) != path:
+                    scope = "Unavailable from NetworkManager"
+                else:
+                    scope += " | " + nm_dns_text(name)
+                    since = nm_active_since(name)
+                    traffic = nm_tunnel_traffic(name)
+
+            def deliver(
+                generation: int = generation, name: str = name,
+                status: str = status, scope: str = scope, since: int | None = since,
+                traffic: tuple[int, int] | None = traffic,
+            ) -> None:
+                with self._lock:
+                    current = not self._closed and generation == self._generation
+                if current:
+                    self._update(name, status, scope, since, traffic)
+
+            with self._lock:
+                if not self._closed:
+                    try:
+                        self._dispatch(deliver)
+                    except RuntimeError:
+                        return
 
 
 def nm_set_active(con_name: str, active: bool) -> tuple[bool, str]:

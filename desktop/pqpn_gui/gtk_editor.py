@@ -9,7 +9,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from . import backend  # noqa: E402
 from .backend import ClientProfile  # noqa: E402
@@ -75,9 +75,31 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         content_toolbar.add_top_bar(content_header)
 
         self._view_stack = Adw.ViewStack()
+        overview = Adw.PreferencesPage()
+        overview_group = Adw.PreferencesGroup(
+            title="Connection",
+            description="Select a profile in the sidebar. Connections use the saved NetworkManager profile.",
+        )
+        self._overview_status = Adw.ActionRow(title="Status", subtitle="Checking…")
+        self._overview_toggle = Gtk.Button(label="Connect", valign=Gtk.Align.CENTER)
+        self._overview_toggle.connect("clicked", self._on_nm_toggle)
+        self._overview_status.add_suffix(self._overview_toggle)
+        overview_group.add(self._overview_status)
+        self._overview_scope = Adw.ActionRow(title="Routing scope", subtitle="Unavailable")
+        overview_group.add(self._overview_scope)
+        self._overview_elapsed = Adw.ActionRow(title="Elapsed time", subtitle="Unavailable unless connected")
+        overview_group.add(self._overview_elapsed)
+        self._overview_traffic = Adw.ActionRow(title="Traffic totals", subtitle="Unavailable unless connected")
+        overview_group.add(self._overview_traffic)
+        for title in ("Latency",):
+            overview_group.add(Adw.ActionRow(title=title, subtitle="Unavailable for NetworkManager connections"))
+        overview.add(overview_group)
+        self._view_stack.add_titled_with_icon(
+            overview, "overview", "Overview", "network-vpn-symbolic"
+        )
         prefs = Adw.PreferencesPage()
         self._view_stack.add_titled_with_icon(
-            prefs, "config", "Configuration", "preferences-system-symbolic"
+            prefs, "config", "Configure", "preferences-system-symbolic"
         )
         self._admin_pane = GtkAdminPane(toast_cb=self._toast)
         self._view_stack.add_titled_with_icon(
@@ -90,7 +112,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         content_header.set_title_widget(view_switcher)
 
         content_toolbar.set_content(self._view_stack)
-        self.connect("close-request", lambda *_: (self._admin_pane.shutdown(), False)[1])
+        self.connect("close-request", self._on_close)
 
         # Group 1: Gateway
         gw_group = Adw.PreferencesGroup(
@@ -270,7 +292,20 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._content_page = Adw.NavigationPage.new(content_toolbar, "Profile")
         self._split.set_content(self._content_page)
 
+        self._status_name = ""
+        self._status_poller = backend.NmStatusPoller(GLib.idle_add, self._apply_nm_status)
         self._reload_profiles()
+        self._status_timer = GLib.timeout_add_seconds(5, self._poll_nm_status)
+
+    def _poll_nm_status(self) -> bool:
+        self._refresh_nm_status()
+        return GLib.SOURCE_CONTINUE
+
+    def _on_close(self, *_args: object) -> bool:
+        GLib.source_remove(self._status_timer)
+        self._status_poller.close()
+        self._admin_pane.shutdown()
+        return False
 
     def _toast(self, message: str) -> None:
         self._toast_overlay.add_toast(Adw.Toast.new(message))
@@ -392,17 +427,37 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         if self._current is None:
             return
         con = self._current.nm_connection_name()
-        status = backend.nm_connection_status(con)
+        if con != self._status_name:
+            self._status_name = con
+            self._nm_active = False
+            self._nm_status_row.set_subtitle(f"{con} — Checking…")
+            self._overview_status.set_subtitle(f"{con} — Checking…")
+            self._overview_scope.set_subtitle("Unavailable unless connected")
+            self._overview_elapsed.set_subtitle("Unavailable unless connected")
+            self._overview_traffic.set_subtitle("Unavailable unless connected")
+            for button in (self._nm_toggle_btn, self._overview_toggle):
+                button.set_sensitive(False)
+        self._status_poller.request(con)
+
+    def _apply_nm_status(self, con: str, status: str, scope: str, since: int | None = None,
+                         traffic: tuple[int, int] | None = None) -> None:
         self._nm_active = status == "active"
         labels = {
             "active": f"{con} — Connected",
             "inactive": f"{con} — Disconnected",
-            "not-registered": f"{con} — Not registered in NetworkManager",
-            "unavailable": "NetworkManager is not running on this system",
+            "not-registered": f"{con} — Not registered in NetworkManager; use Configuration → Sync to NM",
+            "unavailable": "NetworkManager is unavailable",
+            "transitioning": f"{con} — Connecting or disconnecting",
         }
-        self._nm_status_row.set_subtitle(labels.get(status, status))
-        self._nm_toggle_btn.set_label("Disconnect" if self._nm_active else "Connect")
-        self._nm_toggle_btn.set_sensitive(status in ("active", "inactive"))
+        label = labels.get(status, status)
+        self._nm_status_row.set_subtitle(label)
+        self._overview_status.set_subtitle(label)
+        self._overview_scope.set_subtitle(scope)
+        self._overview_elapsed.set_subtitle(backend.elapsed_text(since))
+        self._overview_traffic.set_subtitle(backend.traffic_text(traffic))
+        for button in (self._nm_toggle_btn, self._overview_toggle):
+            button.set_label("Disconnect" if self._nm_active else "Connect")
+            button.set_sensitive(status in ("active", "inactive"))
 
     def _add_browse(self, row: Adw.EntryRow, title: str) -> None:
         btn = Gtk.Button(icon_name="document-open-symbolic", valign=Gtk.Align.CENTER)
@@ -571,10 +626,11 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         if self._current is None:
             return
         con = self._current.nm_connection_name()
-        ok, out = backend.nm_set_active(con, not self._nm_active)
+        active = not self._nm_active
+        ok, out = backend.nm_set_active(con, active)
         self._refresh_nm_status()
         self._toast(
-            f"{'Disconnected' if self._nm_active is False else 'Connected'} {con}"
+            f"{'Connected' if active else 'Disconnected'} {con}"
             if ok
             else f"Failed: {out.splitlines()[0] if out else 'error'}"
         )
