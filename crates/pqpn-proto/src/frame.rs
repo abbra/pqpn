@@ -343,6 +343,9 @@ pub enum FrameKind {
     /// session's virtual IP as a data *shard*; payload is the primary
     /// [`SessionId`] (16 bytes). Only honoured for the same authenticated peer.
     ShardJoin = 0x0C,
+    /// Gateway acknowledgement that the outbound connection for a [`TcpOpen`](Self::TcpOpen)
+    /// stream is established. Peers that predate it drop the unknown frame.
+    TcpOpenOk = 0x0D,
 }
 
 impl FrameKind {
@@ -365,7 +368,40 @@ impl FrameKind {
             0x0A => Ok(Self::RouteConfig),
             0x0B => Ok(Self::IpPacketBatch),
             0x0C => Ok(Self::ShardJoin),
+            0x0D => Ok(Self::TcpOpenOk),
             _ => Err(Error::Malformed("frame kind")),
+        }
+    }
+}
+
+/// Why the gateway closed a [`FrameKind::TcpOpen`] stream before establishing it. Carried as the
+/// single payload byte of the [`FrameKind::TcpClose`]; an empty payload means no reason given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OpenFailure {
+    /// The target name did not resolve on the gateway.
+    ResolveFailed = 1,
+    /// The gateway's egress policy forbids this destination for this peer.
+    Denied = 2,
+    /// The destination refused or could not be reached.
+    ConnectFailed = 3,
+    /// The destination did not answer before the gateway's connect timeout.
+    Timeout = 4,
+    /// The session already has the maximum number of open streams.
+    Busy = 5,
+}
+
+impl OpenFailure {
+    /// Decode a close payload; `None` for an empty or unknown payload.
+    #[must_use]
+    pub fn from_payload(payload: &[u8]) -> Option<Self> {
+        match payload.first()? {
+            1 => Some(Self::ResolveFailed),
+            2 => Some(Self::Denied),
+            3 => Some(Self::ConnectFailed),
+            4 => Some(Self::Timeout),
+            5 => Some(Self::Busy),
+            _ => None,
         }
     }
 }

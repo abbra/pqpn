@@ -205,6 +205,32 @@ impl pqpn_client::IdentitySource for MgmtIdentity<'_> {
     }
 }
 
+/// Open a fresh session from a client profile and ask the gateway to connect to
+/// `target` (`host:port`, resolved by the gateway). Sends no payload to the target.
+pub(crate) async fn probe_through_gateway(
+    profile: Option<String>,
+    config: Option<PathBuf>,
+    target: &str,
+    wait: Duration,
+) -> Result<pqpn_transport::TcpProbe, CliError> {
+    let args = MgmtArgs {
+        profile,
+        config,
+        server: None,
+        sni: None,
+        server_peer_id: None,
+        identity: None,
+        client_cert: None,
+        ca_cert: None,
+        suite: None,
+        timeout: 10,
+        json: false,
+        command: MgmtCommand::Info,
+    };
+    let mux = open_mgmt_mux(&resolve_mgmt_settings(&args)?).await?;
+    Ok(mux.probe_tcp(target, wait).await?)
+}
+
 pub(crate) async fn run_mgmt(args: MgmtArgs) -> Result<(), CliError> {
     let settings = resolve_mgmt_settings(&args)?;
     let timeout = Duration::from_secs(args.timeout);

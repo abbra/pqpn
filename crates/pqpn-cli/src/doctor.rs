@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,22 @@ enum DoctorTarget {
         /// Config file (TOML).
         #[arg(short, long, conflicts_with = "profile")]
         config: Option<PathBuf>,
+        /// Active host TUN interface for optional connectivity checks.
+        #[arg(long)]
+        tunnel_iface: Option<String>,
+        /// Internal DNS server IP and port.
+        #[arg(long, requires = "dns_name")]
+        dns_server: Option<SocketAddr>,
+        /// Internal DNS name to query for an IPv4 address.
+        #[arg(long, requires = "dns_server")]
+        dns_name: Option<String>,
+        /// TCP destination IP and port.
+        #[arg(long)]
+        destination: Option<SocketAddr>,
+        /// `host:port` for the gateway to connect to, using a new session from the profile.
+        /// Works in every mode (proxy, namespace, TUN); the name is resolved by the gateway.
+        #[arg(long)]
+        probe: Option<String>,
     },
 }
 
@@ -97,8 +114,30 @@ pub(crate) async fn run_doctor(args: &DoctorArgs) -> Result<(), CliError> {
         Some(DoctorTarget::Server { config }) => {
             doctor_server(config.as_deref(), &mut checks);
         }
-        Some(DoctorTarget::Client { profile, config }) => {
+        Some(DoctorTarget::Client {
+            profile,
+            config,
+            tunnel_iface,
+            dns_server,
+            dns_name,
+            destination,
+            probe,
+        }) => {
             doctor_client(profile.as_deref(), config.as_deref(), &mut checks).await;
+            if let Some(target) = probe {
+                check_gateway_probe(profile.as_deref(), config.as_deref(), target, &mut checks)
+                    .await;
+            }
+            if dns_server.is_some() || destination.is_some() {
+                check_tunnel(
+                    tunnel_iface.as_deref(),
+                    *dns_server,
+                    dns_name.as_deref(),
+                    *destination,
+                    &mut checks,
+                )
+                .await;
+            }
         }
         None => {
             if let Some(path) = config::first_existing(&config::server_config_candidates()) {
@@ -380,6 +419,392 @@ async fn doctor_client(
     }
 }
 
+async fn check_gateway_probe(
+    profile: Option<&str>,
+    config: Option<&Path>,
+    target: &str,
+    checks: &mut Vec<CheckReport>,
+) {
+    use pqpn_proto::OpenFailure;
+    use pqpn_transport::TcpProbe;
+    if !target
+        .rsplit_once(':')
+        .is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok())
+    {
+        checks.push(CheckReport::fail(
+            "gateway_probe",
+            format!("`{target}` is not host:port"),
+            "pass --probe with a host name or IP and a port, e.g. wiki.internal:443",
+        ));
+        return;
+    }
+    let profile = config
+        .is_none()
+        .then(|| profile.unwrap_or("client").to_owned());
+    let result = tokio::time::timeout(
+        Duration::from_secs(20),
+        crate::mgmt_cli::probe_through_gateway(
+            profile,
+            config.map(Path::to_path_buf),
+            target,
+            Duration::from_secs(10),
+        ),
+    )
+    .await;
+    checks.push(match result {
+        Err(_) => CheckReport::fail(
+            "gateway_probe",
+            "the gateway session did not open within 20s",
+            "run the client checks above: gateway reachability, TLS and identity",
+        ),
+        Ok(Err(e)) => CheckReport::fail(
+            "gateway_probe",
+            format!("could not open a gateway session: {e}"),
+            "check that this device is authorized and the profile is current",
+        ),
+        Ok(Ok(TcpProbe::Connected)) => CheckReport::ok(
+            "gateway_probe",
+            format!("the gateway connected to {target} (a new session; the gateway resolved the name)"),
+        ),
+        Ok(Ok(TcpProbe::Refused(reason))) => {
+            let (stage, action) = match reason {
+                Some(OpenFailure::ResolveFailed) => (
+                    "the name did not resolve on the gateway",
+                    "check the spelling, or that the gateway's resolver can see this internal name",
+                ),
+                Some(OpenFailure::Denied) => (
+                    "the gateway's egress policy blocks this destination for this device",
+                    "ask the gateway administrator to allow it (allow_cidrs / destination ACL)",
+                ),
+                Some(OpenFailure::ConnectFailed) => (
+                    "the destination refused the connection or is unreachable from the gateway",
+                    "check that the service is running and listening on that port",
+                ),
+                Some(OpenFailure::Timeout) => (
+                    "the destination did not answer before the gateway's connect timeout",
+                    "check for a firewall dropping traffic between the gateway and the destination",
+                ),
+                Some(OpenFailure::Busy) => (
+                    "this session has too many open streams",
+                    "close other connections and retry",
+                ),
+                None => (
+                    "the gateway closed the connection without giving a reason",
+                    "the gateway predates failure reasons, or the tunnel ended; upgrade it, or check its logs",
+                ),
+            };
+            CheckReport::fail("gateway_probe", format!("{target}: {stage}"), action)
+        }
+        Ok(Ok(TcpProbe::NoAnswer)) => CheckReport::warn(
+            "gateway_probe",
+            format!("no answer from the gateway for {target} within 10s"),
+            "the connection may be slow or filtered, or the gateway predates connection acknowledgements; upgrade it",
+        ),
+    });
+}
+
+async fn check_tunnel(
+    ifname: Option<&str>,
+    dns_server: Option<SocketAddr>,
+    dns_name: Option<&str>,
+    destination: Option<SocketAddr>,
+    checks: &mut Vec<CheckReport>,
+) {
+    let Some(ifname) = ifname else {
+        checks.push(CheckReport::fail(
+            "tunnel",
+            "no tunnel interface selected",
+            "pass --tunnel-iface with the interface shown by `pqpn status`",
+        ));
+        return;
+    };
+    let active = crate::status::active_clients();
+    if let Err(detail) = select_tunnel(&active, ifname) {
+        checks.push(CheckReport::fail(
+            "tunnel",
+            detail,
+            "start a host TUN connection and select its interface from `pqpn status`; proxy and namespace modes cannot be tested this way",
+        ));
+        return;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dns_server, dns_name, destination);
+        checks.push(CheckReport::fail(
+            "tunnel",
+            "interface-bound probes are only supported on Linux",
+            "run the checks on a Linux host with an active TUN connection",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        checks.push(CheckReport::ok(
+            "tunnel",
+            format!("selected active TUN {ifname}"),
+        ));
+        if let (Some(server), Some(name)) = (dns_server, dns_name) {
+            let result =
+                tokio::time::timeout(Duration::from_secs(5), probe_dns(ifname, server, name)).await;
+            match result {
+                Ok(Ok(())) => checks.push(CheckReport::ok(
+                    "internal_dns",
+                    format!("{name} resolved by {server} through {ifname}"),
+                )),
+                Ok(Err(e)) => checks.push(CheckReport::fail(
+                    "internal_dns",
+                    format!("DNS query to {server} through {ifname} failed: {e}"),
+                    "check the DNS name, server, tunnel route, gateway forwarding and DNS firewall",
+                )),
+                Err(_) => checks.push(CheckReport::fail(
+                    "internal_dns",
+                    format!("DNS query to {server} through {ifname} timed out after 5s"),
+                    "check the tunnel route, DNS server and UDP firewall",
+                )),
+            }
+        }
+        if let Some(address) = destination {
+            let result =
+                tokio::time::timeout(Duration::from_secs(5), probe_tcp(ifname, address)).await;
+            match result {
+                Ok(Ok(())) => checks.push(CheckReport::ok(
+                    "tunnel_destination",
+                    format!("TCP {address} reachable through {ifname}"),
+                )),
+                Ok(Err(e)) => checks.push(CheckReport::fail(
+                    "tunnel_destination",
+                    format!("TCP {address} through {ifname} failed: {e}"),
+                    "check the tunnel route, gateway forwarding, destination service and firewall",
+                )),
+                Err(_) => checks.push(CheckReport::fail(
+                    "tunnel_destination",
+                    format!("TCP {address} through {ifname} timed out after 5s"),
+                    "check gateway forwarding, return routes and the destination firewall",
+                )),
+            }
+        }
+    }
+}
+
+fn select_tunnel(active: &[crate::status::ClientStatus], ifname: &str) -> Result<(), String> {
+    let matches: Vec<_> = active.iter().filter(|s| s.ifname == ifname).collect();
+    match matches.as_slice() {
+        [] => Err(format!("no active connection reports interface {ifname}")),
+        [status] if status.mode == "tun" => Ok(()),
+        [_] => Err(format!("{ifname} is not a host TUN connection")),
+        _ => Err(format!(
+            "multiple active connections report interface {ifname}"
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn bind_device(socket: &impl std::os::fd::AsRawFd, ifname: &str) -> std::io::Result<()> {
+    use std::ffi::CString;
+    let name = CString::new(ifname).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid interface name")
+    })?;
+    // SAFETY: name is NUL terminated and remains alive for the setsockopt call.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            name.as_ptr().cast(),
+            libc::socklen_t::try_from(name.as_bytes_with_nul().len())
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reject_local_address(address: SocketAddr) -> std::io::Result<()> {
+    let ip = address.ip();
+    if ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || matches!(ip, std::net::IpAddr::V4(v4) if v4.is_broadcast())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination is not a remote unicast address",
+        ));
+    }
+    let mut list = std::ptr::null_mut();
+    // SAFETY: list is a valid out-pointer; on success freeifaddrs owns the result.
+    if unsafe { libc::getifaddrs(&raw mut list) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut entry = list;
+    let mut local = false;
+    while !entry.is_null() {
+        // SAFETY: getifaddrs returns a linked list valid until freeifaddrs.
+        unsafe {
+            let addr = (*entry).ifa_addr;
+            if !addr.is_null() {
+                let found = match i32::from((*addr).sa_family) {
+                    libc::AF_INET => {
+                        let v4 = &*(addr.cast::<libc::sockaddr_in>());
+                        Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(
+                            v4.sin_addr.s_addr.to_ne_bytes(),
+                        )))
+                    }
+                    libc::AF_INET6 => {
+                        let v6 = &*(addr.cast::<libc::sockaddr_in6>());
+                        Some(std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+                            v6.sin6_addr.s6_addr,
+                        )))
+                    }
+                    _ => None,
+                };
+                local |= found == Some(ip);
+            }
+            entry = (*entry).ifa_next;
+        }
+    }
+    // SAFETY: list was returned by a successful getifaddrs call and is freed once.
+    unsafe { libc::freeifaddrs(list) };
+    if local {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination is an address on this host",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn probe_tcp(ifname: &str, address: SocketAddr) -> std::io::Result<()> {
+    reject_local_address(address)?;
+    let socket = if address.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    bind_device(&socket, ifname)?;
+    socket.connect(address).await?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn probe_dns(ifname: &str, server: SocketAddr, name: &str) -> Result<(), String> {
+    reject_local_address(server).map_err(|e| e.to_string())?;
+    let id = u16::try_from((u64::from(std::process::id()) ^ crate::status::now_unix()) & 0xffff)
+        .unwrap_or_default();
+    let query = dns_query(name, id)?;
+    let bind = if server.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = tokio::net::UdpSocket::bind(bind)
+        .await
+        .map_err(|e| e.to_string())?;
+    bind_device(&socket, ifname).map_err(|e| e.to_string())?;
+    exchange_dns(&socket, server, &query).await
+}
+
+#[cfg(target_os = "linux")]
+async fn exchange_dns(
+    socket: &tokio::net::UdpSocket,
+    server: SocketAddr,
+    query: &[u8],
+) -> Result<(), String> {
+    socket.connect(server).await.map_err(|e| e.to_string())?;
+    socket.send(query).await.map_err(|e| e.to_string())?;
+    let mut response = [0u8; 4096];
+    let len = socket
+        .recv(&mut response)
+        .await
+        .map_err(|e| e.to_string())?;
+    check_dns_response(query, &response[..len])
+}
+
+#[cfg(target_os = "linux")]
+fn dns_query(name: &str, id: u16) -> Result<Vec<u8>, String> {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    if name.is_empty() || name.len() > 253 {
+        return Err("invalid DNS name".into());
+    }
+    let [id_hi, id_lo] = id.to_be_bytes();
+    let mut query = vec![id_hi, id_lo, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || !label.is_ascii()
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err("invalid DNS label".into());
+        }
+        // The length check above bounds it to 63.
+        query.push(u8::try_from(label.len()).map_err(|_| "invalid DNS label")?);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0, 0, 1, 0, 1]);
+    Ok(query)
+}
+
+#[cfg(target_os = "linux")]
+fn check_dns_response(query: &[u8], response: &[u8]) -> Result<(), String> {
+    if response.len() < query.len()
+        || response[..2] != query[..2]
+        || response[2] & 0x80 == 0
+        || response[2] & 0x02 != 0
+        || response[4..6] != [0, 1]
+        || response[12..query.len()] != query[12..]
+    {
+        return Err("invalid or truncated DNS response".into());
+    }
+    let rcode = response[3] & 0x0f;
+    if rcode != 0 {
+        return Err(format!("DNS server returned response code {rcode}"));
+    }
+    let answers = u16::from_be_bytes([response[6], response[7]]);
+    let mut pos = query.len();
+    for _ in 0..answers {
+        loop {
+            let Some(&len) = response.get(pos) else {
+                return Err("truncated DNS answer".into());
+            };
+            pos += 1;
+            if len == 0 {
+                break;
+            }
+            if len & 0xc0 == 0xc0 {
+                if response.get(pos).is_none() {
+                    return Err("truncated DNS name".into());
+                }
+                pos += 1;
+                break;
+            }
+            if len & 0xc0 != 0 || pos + usize::from(len) > response.len() {
+                return Err("invalid DNS name in answer".into());
+            }
+            pos += usize::from(len);
+        }
+        let Some(header) = response.get(pos..pos + 10) else {
+            return Err("truncated DNS answer".into());
+        };
+        let data_len = usize::from(u16::from_be_bytes([header[8], header[9]]));
+        pos += 10;
+        if pos + data_len > response.len() {
+            return Err("truncated DNS answer data".into());
+        }
+        if header[..4] == [0, 1, 0, 1] && data_len == 4 {
+            return Ok(());
+        }
+        pos += data_len;
+    }
+    Err("DNS response contains no IPv4 answer".into())
+}
+
 /// Open the outer TLS + HTTP/2 connection the tunnel will use, so a proxy in
 /// the path that breaks ALPN, HTTP/2, or the certificate shows up here.
 async fn check_tls_h2(cfg: &ClientFile, server: &str, checks: &mut Vec<CheckReport>) {
@@ -525,5 +950,107 @@ mod tests {
     fn openssl_pq_probe_succeeds() {
         let r = check_openssl_pq();
         assert_eq!(r.status, CheckStatus::Ok, "{r:?}");
+    }
+
+    fn status(mode: &str, ifname: &str) -> crate::status::ClientStatus {
+        serde_json::from_value(serde_json::json!({
+            "pid": 42, "server": "gateway:443", "gateway_peer_id": "id",
+            "gateway_fingerprint": "fingerprint", "session_id": "session",
+            "suite": "suite", "mode": mode, "ifname": ifname,
+            "assigned_ipv4": "10.0.0.2", "assigned_ipv6": null, "mtu": 1380,
+            "shards": 1, "exit_node": false, "started_at_unix": 0, "routes": []
+        }))
+        .expect("valid tunnel status")
+    }
+
+    #[test]
+    fn selects_only_an_unambiguous_host_tun() {
+        assert!(select_tunnel(&[], "pqpn0").is_err());
+        assert!(select_tunnel(&[status("proxy", "pqpn0")], "pqpn0").is_err());
+        assert!(select_tunnel(&[status("netns", "pqpn0")], "pqpn0").is_err());
+        assert!(select_tunnel(&[status("tun", "pqpn0")], "pqpn0").is_ok());
+        assert!(select_tunnel(&[status("tun", "pqpn0"), status("tun", "pqpn0")], "pqpn0").is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_interface_fails_before_network_probes() {
+        let mut checks = Vec::new();
+        check_tunnel(
+            None,
+            Some("192.0.2.1:53".parse().unwrap()),
+            Some("internal.example"),
+            Some("192.0.2.2:443".parse().unwrap()),
+            &mut checks,
+        )
+        .await;
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "tunnel");
+        assert_eq!(checks[0].status, CheckStatus::Fail);
+        assert!(checks[0].hint.is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dns_checks_matching_answer_and_errors() {
+        let query = dns_query("host.internal.", 123).unwrap();
+        let mut response = query.clone();
+        response[2] = 0x81;
+        response[3] = 0x80;
+        response[7] = 1;
+        response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 10, 0, 0, 1]);
+        assert!(check_dns_response(&query, &response).is_ok());
+        response[1] ^= 1;
+        assert!(check_dns_response(&query, &response).is_err());
+        response[1] ^= 1;
+        response.pop();
+        assert!(check_dns_response(&query, &response).is_err());
+        response[3] = 0x83;
+        assert!(
+            check_dns_response(&query, &response)
+                .unwrap_err()
+                .contains("response code 3")
+        );
+        assert!(dns_query("bad..internal", 1).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dns_exchange_queries_the_selected_server() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut packet = [0u8; 512];
+            let (len, peer) = server.recv_from(&mut packet).await.unwrap();
+            let mut reply = packet[..len].to_vec();
+            reply[2] = 0x81;
+            reply[3] = 0x80;
+            reply[7] = 1;
+            reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 10, 0, 0, 1]);
+            server.send_to(&reply, peer).await.unwrap();
+        });
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let query = dns_query("host.internal", 123).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            exchange_dns(&client, address, &query),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        task.await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn probes_reject_local_destinations_without_connecting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        assert!(probe_tcp("lo", address).await.is_err());
+        assert!(probe_dns("lo", address, "host.internal").await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
+        );
     }
 }

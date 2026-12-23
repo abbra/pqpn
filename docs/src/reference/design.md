@@ -181,7 +181,7 @@ one. See `crates/pqpn-proto/src/frame.rs`, `session.rs`, and
 | `IpPacket` | `01` | One IPv4 or IPv6 packet |
 | `TcpOpen` | `02` | UTF-8 `host:port` target |
 | `TcpData` | `03` | Bytes for the identified stream |
-| `TcpClose` | `04` | Stream closure |
+| `TcpClose` | `04` | Stream closure. When the gateway refuses a `TcpOpen`, the payload is one reason byte: `01` name did not resolve, `02` egress policy denied, `03` connect failed, `04` connect timed out, `05` per-session stream limit. Empty otherwise |
 | `UdpDatagram` | `05` | Defined frame kind; gateway dispatcher currently ignores it |
 | `Keepalive` | `06` | Liveness |
 | `RekeyInit` | `07` | Fresh ephemeral KEM public key |
@@ -190,6 +190,7 @@ one. See `crates/pqpn-proto/src/frame.rs`, `session.rs`, and
 | `RouteConfig` | `0a` | Assigned addresses, routes, DNS servers and MTU |
 | `IpPacketBatch` | `0b` | Repeated `u16be(length) || packet`; packets must be nonempty |
 | `ShardJoin` | `0c` | Primary session identifier, 16 bytes |
+| `TcpOpenOk` | `0d` | Empty; the gateway reached the target of the `TcpOpen` on the same stream. Older peers drop it as an unknown frame |
 
 `stream_id = 0` is used for control and L3 traffic; TCP frames use a logical
 stream ID. The presence of a `UdpDatagram` tag does not imply support for
