@@ -53,6 +53,11 @@ export class PqpnWsClient {
     const urlHost = this.host.includes(":") && !this.host.startsWith("[") ? `[${this.host}]` : this.host;
     const url = `wss://${urlHost}:${this.port}/pqpn/v1/ws`;
     const handshake = await startClientHandshake(this.suite, this.identity, this.serverPeerId);
+    // The gateway speaks h2 only, and Chrome reaches RFC 8441 WebSockets only over an
+    // already-open h2 session to the same origin, so open one first.
+    if (globalThis.chrome?.runtime?.id) {
+      await fetch(`https://${urlHost}:${this.port}/pqpn/v1/proxy/status`, { credentials: "include", cache: "no-store" }).catch(() => {});
+    }
 
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(url);
