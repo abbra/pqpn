@@ -1619,19 +1619,22 @@ pub async fn join(args: JoinArgs) -> Result<(), CliError> {
         )
     })
     .await?;
-    if joined.pending {
-        println!(
-            "Joined {}, but an administrator must approve this device ({my_id}) before it can \
-             connect.",
-            invite.server()
-        );
-    } else {
-        println!("Joined {}", invite.server());
+    match &joined {
+        pqpn_client::Joined::Pending { .. } => {
+            println!(
+                "Joined {}, but an administrator must approve this device ({my_id}) before it can \
+                 connect.",
+                invite.server()
+            );
+        }
+        pqpn_client::Joined::Admitted { .. } => {
+            println!("Joined {}", invite.server());
+        }
     }
-    let ca_cert = match joined.ca {
+    let ca_cert = match joined.ca() {
         Some(pem) => {
             let file = PathBuf::from(format!("{}-ca.pem", args.name));
-            write_text(&dir.join(&file), &String::from_utf8_lossy(&pem), args.force)?;
+            write_text(&dir.join(&file), &String::from_utf8_lossy(pem), args.force)?;
             Some(file)
         }
         None => None,
