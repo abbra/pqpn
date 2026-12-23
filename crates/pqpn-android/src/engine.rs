@@ -278,12 +278,15 @@ pub fn join(
         })
         .map_err(|_| VpnError::Connect("timed out".into()))?
         .map_err(|e| VpnError::Connect(e.to_string()))?;
-    // `joined.pending` (approval required) still yields a profile: the tunnel is
-    // refused until an administrator approves this device.
+    // A pending approval still yields a profile: the tunnel is refused until
+    // an administrator approves this device.
+    let ca = match joined {
+        pqpn_client::Joined::Admitted { ca, .. } | pqpn_client::Joined::Pending { ca } => ca,
+    };
     Ok(profile_from_invite(
         &invite,
         identity,
-        joined.ca,
+        ca,
         approved.default_route,
     ))
 }
