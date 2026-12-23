@@ -158,6 +158,8 @@ mod tests {
             local_routes: Some(vec![secret.into()]),
             exclude_routes: Some(vec![secret.into()]),
             dns_servers: Some(vec![secret.into()]),
+            gateway_dns: None,
+            dns_domains: None,
             latency_ms: Some(23),
             tx_bytes: Some(100),
             rx_bytes: Some(200),

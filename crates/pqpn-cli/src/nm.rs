@@ -33,6 +33,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use pqpn_proto::IpNet;
+use pqpn_transport::SocketHook;
 use tokio::sync::{Mutex, oneshot};
 use zbus::fdo;
 use zbus::object_server::SignalEmitter;
@@ -409,7 +410,14 @@ async fn run_tunnel(
     exit_node: Option<bool>,
 ) -> Result<(), CliError> {
     let gateway_ip = resolve_gateway_v4(&settings.server).await?;
-    let Established { mux, route } = open_session(&settings, settings.shards).await?;
+    // NetworkManager pins a host route to the gateway on the default-route
+    // device. On a host whose gateway is reached over another NIC (a separate
+    // management NIC holds the default route) that route is wrong, so keep the
+    // control connection on the interface it uses now, before NM changes routes.
+    let socket_hook = pqpn_tun::route_interface(IpAddr::V4(gateway_ip))
+        .ok()
+        .map(|ifname| SocketHook::new(move |sock| sock.bind_device(Some(ifname.as_bytes()))));
+    let Established { mux, route } = open_session(&settings, settings.shards, socket_hook).await?;
     let address = route
         .assigned_ipv4
         .ok_or("gateway did not assign an IPv4 address")?;
@@ -445,6 +453,12 @@ async fn run_tunnel(
     ip4.insert("never-default", Value::from(!default_route));
     if !dns.is_empty() {
         ip4.insert("dns", Value::from(dns));
+    }
+    if !route.dns_domains.is_empty() {
+        // `~` makes these routing-only domains: just these names use the pushed
+        // resolvers; the rest keep the host's own.
+        let domains: Vec<String> = route.dns_domains.iter().map(|d| format!("~{d}")).collect();
+        ip4.insert("domains", Value::from(domains));
     }
     if !v4_routes.is_empty() {
         ip4.insert("routes", Value::from(v4_routes));

@@ -588,6 +588,8 @@ pub fn setup(args: SetupArgs) -> Result<(), CliError> {
             name: Some("branch-router".into()),
             principal: None,
             routes: vec![cidr],
+            expires: None,
+            no_expiry: false,
             config: Some(dir.join("server.toml")),
             file: None,
         })?;
@@ -989,12 +991,70 @@ pub struct AuthorizeArgs {
     /// host gateway mode; repeatable, e.g. `--route 192.168.50.0/24`).
     #[arg(long = "route")]
     routes: Vec<IpNet>,
+    /// End this device's access after a while (`90m`, `12h`, `7d`, `2w`), e.g. for a contractor.
+    #[arg(long, value_parser = parse_lifetime)]
+    expires: Option<u64>,
+    /// For a device that is already authorized: remove its time limit.
+    #[arg(long, conflicts_with = "expires")]
+    no_expiry: bool,
     /// Server config whose `allow_peers_file` receives the entry.
     #[arg(short, long, conflicts_with = "file")]
     config: Option<PathBuf>,
     /// Authorized-peers file to append to directly.
     #[arg(long)]
     file: Option<PathBuf>,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `text` with `peer`'s `expires=` replaced, added (`Some`) or removed (`None`).
+/// The attribute stays before any `#` comment, where the reader looks for it.
+fn set_expiry(text: &str, peer: PeerId, deadline: Option<u64>) -> String {
+    let id = peer.to_string();
+    let mut out = String::with_capacity(text.len() + 32);
+    for line in text.lines() {
+        let (attrs, comment) = line
+            .split_once('#')
+            .map_or((line, None), |(a, c)| (a, Some(c)));
+        if attrs.split_whitespace().next() == Some(id.as_str()) {
+            let mut kept: Vec<&str> = attrs
+                .split_whitespace()
+                .filter(|t| !t.starts_with("expires="))
+                .collect();
+            let new = deadline.map(|t| format!("expires={t}"));
+            kept.extend(new.as_deref());
+            out.push_str(&kept.join("  "));
+            if let Some(c) = comment {
+                out.push_str("  #");
+                out.push_str(c);
+            }
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Seconds in a lifetime such as `90m`, `12h`, `7d` or `2w`.
+fn parse_lifetime(s: &str) -> Result<u64, String> {
+    let (n, unit) = s.split_at(s.len().saturating_sub(1));
+    let mult = match unit {
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => return Err("use a number and m, h, d or w, e.g. 7d".into()),
+    };
+    n.parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .and_then(|n| n.checked_mul(mult))
+        .ok_or_else(|| "use a positive number and m, h, d or w, e.g. 7d".into())
 }
 
 /// `pqpn authorize`.
@@ -1021,6 +1081,20 @@ pub fn authorize(args: &AuthorizeArgs) -> Result<(), CliError> {
     } else {
         Vec::new()
     };
+    if existing.contains(&args.peer_id) && (args.expires.is_some() || args.no_expiry) {
+        let deadline = args.expires.map(|secs| unix_now() + secs);
+        let text = fs::read_to_string(&file)?;
+        let updated = set_expiry(&text, args.peer_id, deadline);
+        let tmp = file.with_extension("tmp");
+        fs::write(&tmp, updated)?;
+        fs::rename(&tmp, &file)?;
+        match deadline {
+            Some(t) => println!("{} now expires at Unix time {t}", args.peer_id),
+            None => println!("{} no longer expires", args.peer_id),
+        }
+        println!("A running gateway reloads the file and applies it to live tunnels.");
+        return Ok(());
+    }
     if existing.contains(&args.peer_id) {
         println!(
             "{} is already authorized in {}",
@@ -1046,6 +1120,9 @@ pub fn authorize(args: &AuthorizeArgs) -> Result<(), CliError> {
         let joined: Vec<String> = args.routes.iter().map(ToString::to_string).collect();
         let _ = write!(line, "  routes={}", joined.join(","));
     }
+    if let Some(secs) = args.expires {
+        let _ = write!(line, "  expires={}", unix_now() + secs);
+    }
     if let Some(n) = &args.name {
         let _ = write!(line, "  # {}", n.replace('\n', " "));
     }
@@ -1060,6 +1137,29 @@ pub fn authorize(args: &AuthorizeArgs) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_expiry_edits_only_the_named_peer_and_keeps_the_label() {
+        let a = PeerId::from_bytes([1; 32]);
+        let b = PeerId::from_bytes([2; 32]);
+        let text = format!("{a} expires=5  # joined a\n{b}  # b\n");
+        let longer = set_expiry(&text, a, Some(99));
+        assert_eq!(longer, format!("{a}  expires=99  # joined a\n{b}  # b\n"));
+        assert_eq!(
+            set_expiry(&longer, a, None),
+            format!("{a}  # joined a\n{b}  # b\n")
+        );
+        assert!(set_expiry(&text, b, Some(7)).contains(&format!("{b}  expires=7  # b")));
+    }
+
+    #[test]
+    fn lifetimes_parse_and_reject_nonsense() {
+        assert_eq!(parse_lifetime("90m"), Ok(5400));
+        assert_eq!(parse_lifetime("2w"), Ok(1_209_600));
+        for bad in ["", "d", "0d", "7", "7y", "-1d"] {
+            assert!(parse_lifetime(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn scope_id_ignores_order_but_not_content() {
@@ -1156,7 +1256,7 @@ mod tests {
         ));
         let config: config::ServerFile = toml::from_str(&text).unwrap();
         assert_eq!(config.listen.as_deref(), Some("0.0.0.0:443"));
-        assert!(config.allow_cidrs.is_empty());
+        assert_eq!(config.allow_cidrs.len(), 0);
 
         let plan = SetupPlan {
             kind: SetupKind::FreeIpa,
@@ -1292,6 +1392,8 @@ mod tests {
             name: Some("laptop".into()),
             principal: Some("alice@CORP.EXAMPLE".into()),
             routes: vec!["192.168.50.0/24".parse().unwrap()],
+            expires: None,
+            no_expiry: false,
             config: None,
             file: Some(file.clone()),
         };
@@ -1326,7 +1428,7 @@ mod tests {
                 assert_eq!(parsed.tun_ifname.as_deref(), Some("pqpn-gw0"));
             }
             if preset == Some(ServerPreset::CloudExit) {
-                assert!(!parsed.deny_cidrs.is_empty());
+                assert!(!parsed.deny_cidrs.is_empty(), "deny_cidrs kept");
             }
         }
     }
@@ -1443,8 +1545,8 @@ fn approve_scope(
     .is_ok_and(|a| a.eq_ignore_ascii_case("yes"))
 }
 
-/// `pqpn join`: generate keys, redeem the invite, write the profile.
-pub async fn join(args: JoinArgs) -> Result<(), CliError> {
+/// Handle `--preview` / `--scope`; `true` when one of them was served.
+async fn join_inspect(args: &JoinArgs) -> Result<bool, CliError> {
     if args.inspect.preview {
         println!(
             "{}",
@@ -1454,7 +1556,7 @@ pub async fn join(args: JoinArgs) -> Result<(), CliError> {
                 "routing_scope": null,
             })
         );
-        return Ok(());
+        return Ok(true);
     }
     if args.inspect.scope {
         let scope = pqpn_client::fetch_scope(&args.invite, None).await?;
@@ -1467,6 +1569,14 @@ pub async fn join(args: JoinArgs) -> Result<(), CliError> {
                 "scope_id": scope_id(&scope),
             })
         );
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// `pqpn join`: generate keys, redeem the invite, write the profile.
+pub async fn join(args: JoinArgs) -> Result<(), CliError> {
+    if join_inspect(&args).await? {
         return Ok(());
     }
     if args.name.contains('/') || args.name.is_empty() {
@@ -1492,7 +1602,7 @@ pub async fn join(args: JoinArgs) -> Result<(), CliError> {
     let accept_default = args.accept_default_route;
     let approved_default = std::cell::Cell::new(false);
     let expect_scope = args.expect_scope;
-    let resolved_ca = pqpn_client::join_and_resolve_ca(&invite, my_id, None, |scope| {
+    let joined = pqpn_client::join_and_resolve_ca(&invite, my_id, None, |scope| {
         if expect_scope
             .as_deref()
             .is_some_and(|e| e != scope_id(scope))
@@ -1509,8 +1619,16 @@ pub async fn join(args: JoinArgs) -> Result<(), CliError> {
         )
     })
     .await?;
-    println!("Joined {}", invite.server());
-    let ca_cert = match resolved_ca {
+    if joined.pending {
+        println!(
+            "Joined {}, but an administrator must approve this device ({my_id}) before it can \
+             connect.",
+            invite.server()
+        );
+    } else {
+        println!("Joined {}", invite.server());
+    }
+    let ca_cert = match joined.ca {
         Some(pem) => {
             let file = PathBuf::from(format!("{}-ca.pem", args.name));
             write_text(&dir.join(&file), &String::from_utf8_lossy(&pem), args.force)?;

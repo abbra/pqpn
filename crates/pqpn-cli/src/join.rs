@@ -6,6 +6,10 @@
 //!
 //! - `tokens`: pending invites, `<sha256 hex> <expiry unix> <label>` per line.
 //!   Only hashes are stored, so reading the file does not yield a usable token.
+//! - `pending`: with `join_approval`, devices that redeemed an invite and wait
+//!   for an administrator, `<peer> <unix> <label> <replaces|->` per line.
+//! - `history`: append-only record of invite events (minted, redeemed,
+//!   pending, approved, denied, revoked, replaced), capped to the newest lines.
 //! - `peers`: devices that joined, in `authorized_peers` format. The gateway
 //!   merges it with `allow_peers_file`; delete a line and reload to revoke.
 //!
@@ -24,7 +28,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use pqpn_client::Invite;
 use pqpn_crypto::{IdentityKeyPair, PeerId, kdf};
-use pqpn_transport::{CreatedInvite, JoinAuthority, JoinRefusal, PendingInvite};
+use pqpn_transport::{
+    CreatedInvite, JoinAuthority, JoinEvent, JoinOutcome, JoinRefusal, PendingEnrollment,
+    PendingInvite,
+};
 
 use crate::config::{self, CliError};
 
@@ -61,6 +68,10 @@ struct Pending {
     label: String,
     /// Hex peer ID of the management caller who minted it; `-` when unknown.
     minter: String,
+    /// Hex peer ID of the device the redeemer replaces; `-` for none.
+    replaces: String,
+    /// Seconds of access the device gets once admitted; `-` for unlimited.
+    access: String,
 }
 
 fn hash_token(token: &str) -> io::Result<String> {
@@ -84,6 +95,8 @@ fn read_tokens(dir: &Path) -> io::Result<Vec<Pending>> {
                 expiry: f.next()?.parse().ok()?,
                 label: f.next().unwrap_or("-").to_owned(),
                 minter: f.next().unwrap_or("-").to_owned(),
+                replaces: f.next().unwrap_or("-").to_owned(),
+                access: f.next().unwrap_or("-").to_owned(),
             })
         })
         .collect())
@@ -102,10 +115,18 @@ fn write_tokens(dir: &Path, tokens: &[Pending]) -> io::Result<()> {
             .open(&tmp)?
     };
     for t in tokens {
-        writeln!(f, "{} {} {} {}", t.hash, t.expiry, t.label, t.minter)?;
+        writeln!(
+            f,
+            "{} {} {} {} {} {}",
+            t.hash, t.expiry, t.label, t.minter, t.replaces, t.access
+        )?;
     }
     f.sync_all()?;
     fs::rename(tmp, tokens_file(dir))
+}
+
+fn access_field(secs: Option<u64>) -> String {
+    secs.map_or_else(|| "-".to_owned(), |s| s.to_string())
 }
 
 fn clean_label(label: &str) -> String {
@@ -123,12 +144,179 @@ fn clean_label(label: &str) -> String {
     if s.is_empty() { "-".into() } else { s }
 }
 
-/// Mint a token valid for `ttl_secs`, recording only its hash.
-pub fn issue(dir: &Path, ttl_secs: u64, label: &str) -> Result<String, CliError> {
-    issue_kind(dir, ttl_secs, label, "")
+fn history_file(dir: &Path) -> PathBuf {
+    dir.join("history")
 }
 
-fn issue_kind(dir: &Path, ttl_secs: u64, label: &str, prefix: &str) -> Result<String, CliError> {
+fn pending_file(dir: &Path) -> PathBuf {
+    dir.join("pending")
+}
+
+/// Most history lines kept; older ones are dropped when the file doubles it.
+const HISTORY_KEEP: usize = 1000;
+
+struct Event<'a> {
+    name: &'a str,
+    peer: String,
+    invite: String,
+    label: String,
+    actor: String,
+    replaces: String,
+}
+
+impl<'a> Event<'a> {
+    fn new(name: &'a str) -> Self {
+        Self {
+            name,
+            peer: "-".into(),
+            invite: "-".into(),
+            label: "-".into(),
+            actor: "-".into(),
+            replaces: "-".into(),
+        }
+    }
+
+    fn peer(mut self, v: &impl ToString) -> Self {
+        self.peer = v.to_string();
+        self
+    }
+
+    fn invite(mut self, hash: &str) -> Self {
+        self.invite = hash.chars().take(16).collect();
+        self
+    }
+
+    fn label(mut self, v: &str) -> Self {
+        self.label = clean_label(v);
+        self
+    }
+
+    fn actor(mut self, v: &str) -> Self {
+        self.actor = clean_label(v);
+        self
+    }
+
+    fn replaces(mut self, v: &str) -> Self {
+        v.clone_into(&mut self.replaces);
+        self
+    }
+}
+
+/// Append `e` to the history (callers hold the lock).
+fn record(dir: &Path, e: &Event<'_>) -> io::Result<()> {
+    let path = history_file(dir);
+    let line = format!(
+        "{} {} {} {} {} {} {}\n",
+        now(),
+        e.name,
+        e.peer,
+        e.invite,
+        e.label,
+        e.actor,
+        e.replaces
+    );
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?
+        .write_all(line.as_bytes())?;
+    // shortcut: whole-file rewrite on trim, fine at admin-event rates; move to a log
+    // rotation if invites become high-volume.
+    if fs::metadata(&path)?.len() > (HISTORY_KEEP * 2 * 120) as u64 {
+        let text = fs::read_to_string(&path)?;
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.len() > HISTORY_KEEP * 2 {
+            let keep = lines[lines.len() - HISTORY_KEEP..].join("\n");
+            let tmp = dir.join("history.tmp");
+            fs::write(&tmp, format!("{keep}\n"))?;
+            fs::rename(tmp, path)?;
+        }
+    }
+    Ok(())
+}
+
+fn opt(field: &str) -> Option<String> {
+    (field != "-").then(|| field.to_owned())
+}
+
+struct Waiting {
+    peer: String,
+    requested: u64,
+    label: String,
+    replaces: String,
+    access: String,
+}
+
+fn read_waiting(dir: &Path) -> io::Result<Vec<Waiting>> {
+    let text = match fs::read_to_string(pending_file(dir)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(text
+        .lines()
+        .filter_map(|line| {
+            let mut f = line.split_whitespace();
+            Some(Waiting {
+                peer: f.next()?.to_owned(),
+                requested: f.next()?.parse().ok()?,
+                label: f.next().unwrap_or("-").to_owned(),
+                replaces: f.next().unwrap_or("-").to_owned(),
+                access: f.next().unwrap_or("-").to_owned(),
+            })
+        })
+        .collect())
+}
+
+fn write_waiting(dir: &Path, waiting: &[Waiting]) -> io::Result<()> {
+    let tmp = dir.join("pending.tmp");
+    let mut f = File::create(&tmp)?;
+    for w in waiting {
+        writeln!(
+            f,
+            "{} {} {} {} {}",
+            w.peer, w.requested, w.label, w.replaces, w.access
+        )?;
+    }
+    f.sync_all()?;
+    fs::rename(tmp, pending_file(dir))
+}
+
+/// Whether the `peers` file has a device line for `peer`.
+fn has_joined(dir: &Path, peer: &str) -> io::Result<bool> {
+    let text = match fs::read_to_string(peers_file(dir)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    Ok(text
+        .lines()
+        .any(|l| l.split_whitespace().next() == Some(peer)))
+}
+
+/// Mint a token valid for `ttl_secs`, recording only its hash.
+#[cfg(test)]
+pub fn issue(dir: &Path, ttl_secs: u64, label: &str) -> Result<String, CliError> {
+    issue_kind(dir, ttl_secs, label, "", None)
+}
+
+/// Like [`issue`], but the joining device's access ends `access_secs` after it is admitted.
+pub fn issue_access(
+    dir: &Path,
+    ttl_secs: u64,
+    label: &str,
+    access_secs: Option<u64>,
+) -> Result<String, CliError> {
+    issue_kind(dir, ttl_secs, label, "", access_secs)
+}
+
+fn issue_kind(
+    dir: &Path,
+    ttl_secs: u64,
+    label: &str,
+    prefix: &str,
+    access_secs: Option<u64>,
+) -> Result<String, CliError> {
     fs::create_dir_all(dir)?;
     let mut raw = [0u8; TOKEN_BYTES];
     kdf::fill_random(&mut raw)?;
@@ -142,8 +330,11 @@ fn issue_kind(dir: &Path, ttl_secs: u64, label: &str, prefix: &str) -> Result<St
         expiry: now.saturating_add(ttl_secs),
         label: clean_label(label),
         minter: "-".into(),
+        replaces: "-".into(),
+        access: access_field(access_secs),
     });
     write_tokens(dir, &tokens)?;
+    record(dir, &Event::new("minted").label(label))?;
     Ok(token)
 }
 
@@ -153,11 +344,17 @@ pub struct JoinStore {
     dir: PathBuf,
     /// The gateway's live allowlist, so a joined device can connect at once.
     live: Option<Arc<RwLock<HashSet<PeerId>>>>,
+    /// Hold redeemed invites for an administrator's approval.
+    approval: bool,
 }
 
 impl JoinStore {
     /// Prepare `dir` (the `peers` file must exist for the reloader).
-    pub fn open(dir: &Path, live: Option<Arc<RwLock<HashSet<PeerId>>>>) -> Result<Self, CliError> {
+    pub fn open(
+        dir: &Path,
+        live: Option<Arc<RwLock<HashSet<PeerId>>>>,
+        approval: bool,
+    ) -> Result<Self, CliError> {
         fs::create_dir_all(dir)
             .map_err(|e| format!("cannot use join_dir {}: {e}", dir.display()))?;
         OpenOptions::new()
@@ -168,6 +365,7 @@ impl JoinStore {
         Ok(Self {
             dir: dir.to_owned(),
             live,
+            approval,
         })
     }
 
@@ -186,8 +384,8 @@ impl JoinStore {
             .collect()
     }
 
-    fn consume(&self, token: &str) -> io::Result<Option<String>> {
-        let _lock = lock(&self.dir)?;
+    /// Spend `token` (callers hold the lock).
+    fn consume(&self, token: &str) -> io::Result<Option<Pending>> {
         let now = now();
         let mut tokens = read_tokens(&self.dir)?;
         let before = tokens.len();
@@ -196,16 +394,80 @@ impl JoinStore {
         let found = tokens
             .iter()
             .position(|t| t.hash == hash)
-            .map(|i| tokens.remove(i).label);
+            .map(|i| tokens.remove(i));
         if found.is_some() || tokens.len() != before {
             write_tokens(&self.dir, &tokens)?;
         }
         Ok(found)
     }
+
+    /// Authorize `peer`, retiring `replaces` when given (callers hold the lock).
+    /// Returns the retired identity.
+    fn admit(
+        &self,
+        peer: PeerId,
+        label: &str,
+        replaces: &str,
+        access: &str,
+    ) -> io::Result<Option<PeerId>> {
+        let path = peers_file(&self.dir);
+        let old: Option<PeerId> = opt(replaces).and_then(|r| r.parse().ok());
+        let mut retired = None;
+        if let Some(old) = old {
+            let text = fs::read_to_string(&path)?;
+            let old_hex = old.to_string();
+            let mut found = false;
+            let mut out = String::new();
+            for line in text.lines() {
+                if !found && line.split_whitespace().next() == Some(old_hex.as_str()) {
+                    found = true;
+                    // The new device inherits the old entry: label, principal, options.
+                    out.push_str(&line.replacen(&old_hex, &peer.to_string(), 1));
+                } else {
+                    out.push_str(line);
+                }
+                out.push('\n');
+            }
+            if found {
+                let tmp = self.dir.join("peers.tmp");
+                fs::write(&tmp, out)?;
+                fs::rename(tmp, &path)?;
+                retired = Some(old);
+            }
+        }
+        if retired.is_none() {
+            // The file is hand-editable, so its last line may lack a newline.
+            // (The reloader polls, so a join that races its read can be refused
+            // once, for up to a couple of seconds.)
+            let mut f = OpenOptions::new().read(true).append(true).open(&path)?;
+            let len = f.metadata()?.len();
+            let mut last = *b"\n";
+            if len > 0 {
+                f.read_exact_at(&mut last, len - 1)?;
+            }
+            let sep = if last == *b"\n" { "" } else { "\n" };
+            // `expires=` must precede the comment: attributes after `#` are ignored.
+            let expires = opt(access)
+                .and_then(|a| a.parse::<u64>().ok())
+                .map_or_else(String::new, |a| {
+                    format!(" expires={}", now().saturating_add(a))
+                });
+            writeln!(f, "{sep}{peer}{expires}  # joined {label}")?;
+        }
+        if let Some(live) = &self.live
+            && let Ok(mut set) = live.write()
+        {
+            if let Some(old) = retired {
+                set.remove(&old);
+            }
+            set.insert(peer);
+        }
+        Ok(retired)
+    }
 }
 
 impl JoinAuthority for JoinStore {
-    fn redeem(&self, token: &str, peer: PeerId) -> Result<(), JoinRefusal> {
+    fn redeem(&self, token: &str, peer: PeerId) -> Result<JoinOutcome, JoinRefusal> {
         let unavailable = |e: io::Error| {
             tracing::error!(error = %e, dir = %self.dir.display(), "invite redemption failed");
             JoinRefusal::Unavailable
@@ -216,32 +478,43 @@ impl JoinAuthority for JoinStore {
         // The token is spent before the peer is recorded: a failure in
         // between costs the invitee a new invite, never lets a token be
         // used twice.
-        let Some(label) = self.consume(token).map_err(unavailable)? else {
+        let _lock = lock(&self.dir).map_err(unavailable)?;
+        let Some(invite) = self.consume(token).map_err(unavailable)? else {
             tracing::warn!(%peer, "rejected an invalid, expired or used invite token");
             return Err(JoinRefusal::Rejected);
         };
-        // The file is hand-editable, so its last line may lack a newline.
-        // (The reloader polls, so a join that races its read can be refused
-        // once, for up to a couple of seconds.)
-        let mut f = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(peers_file(&self.dir))
+        let event = |name| {
+            Event::new(name)
+                .peer(&peer)
+                .invite(&invite.hash)
+                .label(&invite.label)
+                .replaces(&invite.replaces)
+        };
+        if self.approval {
+            let mut waiting = read_waiting(&self.dir).map_err(unavailable)?;
+            waiting.retain(|w| w.peer != peer.to_string());
+            waiting.push(Waiting {
+                peer: peer.to_string(),
+                requested: now(),
+                label: invite.label.clone(),
+                replaces: invite.replaces.clone(),
+                access: invite.access.clone(),
+            });
+            write_waiting(&self.dir, &waiting).map_err(unavailable)?;
+            record(&self.dir, &event("pending")).map_err(unavailable)?;
+            tracing::info!(%peer, label = %invite.label, "device waits for approval");
+            return Ok(JoinOutcome::Pending);
+        }
+        let retired = self
+            .admit(peer, &invite.label, &invite.replaces, &invite.access)
             .map_err(unavailable)?;
-        let len = f.metadata().map_err(unavailable)?.len();
-        let mut last = *b"\n";
-        if len > 0 {
-            f.read_exact_at(&mut last, len - 1).map_err(unavailable)?;
+        record(&self.dir, &event("redeemed")).map_err(unavailable)?;
+        if let Some(old) = retired {
+            record(&self.dir, &event("replaced").replaces(&old.to_string()))
+                .map_err(unavailable)?;
         }
-        let sep = if last == *b"\n" { "" } else { "\n" };
-        writeln!(f, "{sep}{peer}  # joined {label}").map_err(unavailable)?;
-        if let Some(live) = &self.live
-            && let Ok(mut set) = live.write()
-        {
-            set.insert(peer);
-        }
-        tracing::info!(%peer, %label, "device joined with an invite");
-        Ok(())
+        tracing::info!(%peer, label = %invite.label, "device joined with an invite");
+        Ok(JoinOutcome::Admitted { retired })
     }
 
     fn redeem_browser(&self, token: &str, digest: [u8; 32]) -> Result<(), JoinRefusal> {
@@ -252,10 +525,17 @@ impl JoinAuthority for JoinStore {
             tracing::error!(error = %e, "browser invite redemption failed");
             JoinRefusal::Unavailable
         };
-        if self.consume(token).map_err(unavailable)?.is_none() {
-            return Err(JoinRefusal::Rejected);
-        }
         let _lock = lock(&self.dir).map_err(unavailable)?;
+        let Some(invite) = self.consume(token).map_err(unavailable)? else {
+            return Err(JoinRefusal::Rejected);
+        };
+        record(
+            &self.dir,
+            &Event::new("redeemed")
+                .invite(&invite.hash)
+                .label(&invite.label),
+        )
+        .map_err(unavailable)?;
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
@@ -304,6 +584,8 @@ impl JoinAuthority for JoinStore {
                 expiry_unix: t.expiry,
                 label: t.label,
                 minter: Some(t.minter).filter(|m| m != "-"),
+                replaces: opt(&t.replaces),
+                access_secs: opt(&t.access).and_then(|a| a.parse().ok()),
             })
             .collect())
     }
@@ -313,6 +595,8 @@ impl JoinAuthority for JoinStore {
         ttl_secs: u64,
         label: &str,
         minter: &str,
+        replaces: Option<PeerId>,
+        access_secs: Option<u64>,
     ) -> Result<CreatedInvite, JoinRefusal> {
         let unavailable = |e: io::Error| {
             tracing::error!(error = %e, dir = %self.dir.display(), "invite create failed");
@@ -324,6 +608,15 @@ impl JoinAuthority for JoinStore {
         let hash = hash_token(&token).map_err(unavailable)?;
         let clean = clean_label(label);
         let _lock = lock(&self.dir).map_err(unavailable)?;
+        let replaces = match replaces {
+            Some(old) => {
+                if !has_joined(&self.dir, &old.to_string()).map_err(unavailable)? {
+                    return Err(JoinRefusal::Rejected);
+                }
+                old.to_string()
+            }
+            None => "-".to_owned(),
+        };
         let now = now();
         let expiry_unix = now.saturating_add(ttl_secs);
         let mut tokens = read_tokens(&self.dir).map_err(unavailable)?;
@@ -333,8 +626,19 @@ impl JoinAuthority for JoinStore {
             expiry: expiry_unix,
             label: clean.clone(),
             minter: clean_label(minter),
+            replaces: replaces.clone(),
+            access: access_field(access_secs),
         });
         write_tokens(&self.dir, &tokens).map_err(unavailable)?;
+        record(
+            &self.dir,
+            &Event::new("minted")
+                .invite(&hash)
+                .label(&clean)
+                .actor(minter)
+                .replaces(&replaces),
+        )
+        .map_err(unavailable)?;
         Ok(CreatedInvite {
             token,
             hash,
@@ -354,12 +658,127 @@ impl JoinAuthority for JoinStore {
         let before = tokens.len();
         tokens.retain(|t| t.expiry > now);
         let after_prune = tokens.len();
+        let label = tokens
+            .iter()
+            .find(|t| t.hash == hash)
+            .map(|t| t.label.clone());
         tokens.retain(|t| t.hash != hash);
         let removed = tokens.len() != after_prune;
         if removed || after_prune != before {
             write_tokens(&self.dir, &tokens).map_err(unavailable)?;
         }
+        if let Some(label) = label {
+            record(&self.dir, &Event::new("revoked").invite(hash).label(&label))
+                .map_err(unavailable)?;
+        }
         Ok(removed)
+    }
+
+    fn history(&self, limit: usize) -> Result<Vec<JoinEvent>, JoinRefusal> {
+        let unavailable = |e: io::Error| {
+            tracing::error!(error = %e, dir = %self.dir.display(), "invite history failed");
+            JoinRefusal::Unavailable
+        };
+        let _lock = lock(&self.dir).map_err(unavailable)?;
+        let text = match fs::read_to_string(history_file(&self.dir)) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(unavailable(e)),
+        };
+        let mut events: Vec<JoinEvent> = text
+            .lines()
+            .filter_map(|line| {
+                let mut f = line.split_whitespace();
+                Some(JoinEvent {
+                    unix: f.next()?.parse().ok()?,
+                    event: f.next()?.to_owned(),
+                    peer: opt(f.next()?),
+                    invite: opt(f.next()?),
+                    label: f.next()?.to_owned(),
+                    actor: opt(f.next()?),
+                    replaces: opt(f.next()?),
+                })
+            })
+            .collect();
+        let skip = events.len().saturating_sub(limit);
+        events.drain(..skip);
+        Ok(events)
+    }
+
+    fn pending_enrollments(&self) -> Result<Vec<PendingEnrollment>, JoinRefusal> {
+        let unavailable = |e: io::Error| {
+            tracing::error!(error = %e, dir = %self.dir.display(), "enrollment list failed");
+            JoinRefusal::Unavailable
+        };
+        let _lock = lock(&self.dir).map_err(unavailable)?;
+        Ok(read_waiting(&self.dir)
+            .map_err(unavailable)?
+            .into_iter()
+            .map(|w| PendingEnrollment {
+                peer: w.peer,
+                requested_unix: w.requested,
+                label: w.label,
+                replaces: opt(&w.replaces),
+            })
+            .collect())
+    }
+
+    fn approve_enrollment(
+        &self,
+        peer: PeerId,
+        actor: &str,
+    ) -> Result<Option<JoinOutcome>, JoinRefusal> {
+        let unavailable = |e: io::Error| {
+            tracing::error!(error = %e, dir = %self.dir.display(), "enrollment approval failed");
+            JoinRefusal::Unavailable
+        };
+        let _lock = lock(&self.dir).map_err(unavailable)?;
+        let mut waiting = read_waiting(&self.dir).map_err(unavailable)?;
+        let Some(i) = waiting.iter().position(|w| w.peer == peer.to_string()) else {
+            return Ok(None);
+        };
+        let w = waiting.remove(i);
+        let retired = self
+            .admit(peer, &w.label, &w.replaces, &w.access)
+            .map_err(unavailable)?;
+        write_waiting(&self.dir, &waiting).map_err(unavailable)?;
+        let event = |name| {
+            Event::new(name)
+                .peer(&peer)
+                .label(&w.label)
+                .actor(actor)
+                .replaces(&w.replaces)
+        };
+        record(&self.dir, &event("approved")).map_err(unavailable)?;
+        if let Some(old) = retired {
+            record(&self.dir, &event("replaced").replaces(&old.to_string()))
+                .map_err(unavailable)?;
+        }
+        Ok(Some(JoinOutcome::Admitted { retired }))
+    }
+
+    fn deny_enrollment(&self, peer: PeerId, actor: &str) -> Result<bool, JoinRefusal> {
+        let unavailable = |e: io::Error| {
+            tracing::error!(error = %e, dir = %self.dir.display(), "enrollment denial failed");
+            JoinRefusal::Unavailable
+        };
+        let _lock = lock(&self.dir).map_err(unavailable)?;
+        let mut waiting = read_waiting(&self.dir).map_err(unavailable)?;
+        let Some(i) = waiting.iter().position(|w| w.peer == peer.to_string()) else {
+            return Ok(false);
+        };
+        let w = waiting.remove(i);
+        write_waiting(&self.dir, &waiting).map_err(unavailable)?;
+        record(
+            &self.dir,
+            &Event::new("denied")
+                .peer(&peer)
+                .label(&w.label)
+                .actor(actor)
+                .replaces(&w.replaces),
+        )
+        .map_err(unavailable)?;
+        Ok(true)
     }
 }
 
@@ -393,6 +812,50 @@ pub struct InviteArgs {
     /// Create an invite for the browser extension.
     #[arg(long)]
     browser: bool,
+    /// End the device's access this long after it joins (e.g. `7d`, `12h`): for
+    /// contractors. Not for `--browser`.
+    #[arg(long, value_name = "DURATION", conflicts_with = "browser")]
+    access_for: Option<String>,
+}
+
+/// Mint and print a browser-extension invite.
+fn browser_invite(
+    args: &InviteArgs,
+    dir: &Path,
+    server: &str,
+    peer_id: PeerId,
+) -> Result<(), CliError> {
+    if args.sni.is_some() || args.ca_cert.is_some() || args.ca_pin {
+        return Err(
+            "browser invites require browser-trusted TLS and do not support --sni or --ca-cert"
+                .into(),
+        );
+    }
+    if args.ttl == 0 {
+        return Err("invite TTL must be positive".into());
+    }
+    // Validate the address before minting the one-time credential.
+    Invite::new(server, peer_id, "validation", None, None)?;
+    if server
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        == Some(0)
+    {
+        return Err("gateway port must be nonzero".into());
+    }
+    let token = issue_kind(
+        dir,
+        args.ttl.saturating_mul(60),
+        &args.name,
+        "browser-",
+        None,
+    )?;
+    println!("pqpn-browser://join?server={server}&token={token}");
+    eprintln!(
+        "Valid for {} min, single use. Paste the invite into the browser extension Options page.",
+        args.ttl
+    );
+    Ok(())
 }
 
 /// `pqpn invite`.
@@ -437,33 +900,14 @@ pub fn invite(args: &InviteArgs) -> Result<(), CliError> {
         .map(|p| fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display())))
         .transpose()?;
     if args.browser {
-        if args.sni.is_some() || args.ca_cert.is_some() || args.ca_pin {
-            return Err(
-                "browser invites require browser-trusted TLS and do not support --sni or --ca-cert"
-                    .into(),
-            );
-        }
-        if args.ttl == 0 {
-            return Err("invite TTL must be positive".into());
-        }
-        // Validate the address before minting the one-time credential.
-        Invite::new(&server, peer_id, "validation", None, None)?;
-        if server
-            .rsplit_once(':')
-            .and_then(|(_, port)| port.parse::<u16>().ok())
-            == Some(0)
-        {
-            return Err("gateway port must be nonzero".into());
-        }
-        let token = issue_kind(&dir, args.ttl.saturating_mul(60), &args.name, "browser-")?;
-        println!("pqpn-browser://join?server={server}&token={token}");
-        eprintln!(
-            "Valid for {} min, single use. Paste the invite into the browser extension Options page.",
-            args.ttl
-        );
-        return Ok(());
+        return browser_invite(args, &dir, &server, peer_id);
     }
-    let token = issue(&dir, args.ttl.saturating_mul(60), &args.name)?;
+    let access = args
+        .access_for
+        .as_deref()
+        .map(|a| crate::share::parse_duration(a).map(|d| d.as_secs()))
+        .transpose()?;
+    let token = issue_access(&dir, args.ttl.saturating_mul(60), &args.name, access)?;
     let invite = match ca {
         Some(pem) if args.ca_pin || pem.len() > 1024 => {
             let hash =
@@ -516,7 +960,7 @@ mod tests {
     fn a_token_admits_exactly_one_peer_and_only_before_it_expires() {
         let d = dir("once");
         let live = Arc::new(RwLock::new(HashSet::new()));
-        let store = JoinStore::open(&d, Some(Arc::clone(&live))).unwrap();
+        let store = JoinStore::open(&d, Some(Arc::clone(&live)), false).unwrap();
         let tok = issue(&d, 600, "pixel 8").unwrap();
         assert!(
             !fs::read_to_string(tokens_file(&d)).unwrap().contains(&tok),
@@ -527,7 +971,7 @@ mod tests {
             store.redeem("wrong", peer("ab")),
             Err(JoinRefusal::Rejected)
         );
-        assert!(live.read().unwrap().is_empty());
+        assert_eq!(live.read().unwrap().len(), 0);
         store.redeem(&tok, peer("ab")).unwrap();
         assert!(live.read().unwrap().contains(&peer("ab")));
         assert_eq!(store.redeem(&tok, peer("cd")), Err(JoinRefusal::Rejected));
@@ -554,8 +998,8 @@ mod tests {
     #[test]
     fn browser_invite_is_single_use_under_race_and_isolated_from_devices() {
         let d = dir("browser-race");
-        let store = Arc::new(JoinStore::open(&d, None).unwrap());
-        let token = issue_kind(&d, 600, "browser", "browser-").unwrap();
+        let store = Arc::new(JoinStore::open(&d, None, false).unwrap());
+        let token = issue_kind(&d, 600, "browser", "browser-", None).unwrap();
         assert_eq!(store.redeem(&token, peer("aa")), Err(JoinRefusal::Rejected));
         let device = issue(&d, 600, "device").unwrap();
         assert_eq!(
@@ -578,12 +1022,12 @@ mod tests {
         let outcomes: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
         assert_eq!(outcomes.iter().filter(|r| r.is_ok()).count(), 1);
         assert_eq!(store.browser_digests().unwrap().len(), 1);
-        let reopened = JoinStore::open(&d, None).unwrap();
+        let reopened = JoinStore::open(&d, None, false).unwrap();
         let digest = reopened.browser_digests().unwrap()[0];
         reopened.revoke_browser_digest(digest).unwrap();
-        assert!(reopened.browser_digests().unwrap().is_empty());
+        assert_eq!(reopened.browser_digests().unwrap().len(), 0);
 
-        let expired = issue_kind(&d, 0, "expired", "browser-").unwrap();
+        let expired = issue_kind(&d, 0, "expired", "browser-", None).unwrap();
         assert_eq!(
             store.redeem_browser(&expired, [0; 32]),
             Err(JoinRefusal::Rejected)
@@ -595,7 +1039,7 @@ mod tests {
     #[test]
     fn a_joined_peer_gets_its_own_line_even_after_a_hand_edit() {
         let d = dir("newline");
-        let store = JoinStore::open(&d, None).unwrap();
+        let store = JoinStore::open(&d, None, false).unwrap();
         let first = format!("{}  # added by hand", peer("11"));
         fs::write(peers_file(&d), first).unwrap(); // no trailing newline
         store
@@ -609,7 +1053,7 @@ mod tests {
     #[test]
     fn an_enormous_ttl_does_not_wrap_into_an_expired_token() {
         let d = dir("ttl");
-        let store = JoinStore::open(&d, None).unwrap();
+        let store = JoinStore::open(&d, None, false).unwrap();
         let tok = issue(&d, u64::MAX, "forever").unwrap();
         store.redeem(&tok, peer("33")).unwrap();
         let _ = fs::remove_dir_all(&d);
@@ -618,9 +1062,9 @@ mod tests {
     #[test]
     fn create_list_and_revoke_invites_round_trips() {
         let d = dir("mgmt");
-        let store = JoinStore::open(&d, None).unwrap();
+        let store = JoinStore::open(&d, None, false).unwrap();
         let created = store
-            .create_invite(600, "work laptop", &"ab".repeat(32))
+            .create_invite(600, "work laptop", &"ab".repeat(32), None, None)
             .unwrap();
         assert_eq!(created.label, "work_laptop");
         assert_eq!(created.hash.len(), 64);
@@ -638,6 +1082,159 @@ mod tests {
         assert!(store.revoke_invite(&created.hash).unwrap());
         assert!(!store.revoke_invite(&created.hash).unwrap());
         assert_eq!(store.list_invites().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    fn minted(store: &JoinStore, replaces: Option<PeerId>) -> Result<String, JoinRefusal> {
+        let c = store.create_invite(600, "phone", &"ab".repeat(32), replaces, None)?;
+        Ok(c.token)
+    }
+
+    #[test]
+    fn replacing_a_device_hands_over_its_entry_and_retires_the_old_identity() {
+        let d = dir("replace");
+        let live = Arc::new(RwLock::new(HashSet::new()));
+        let store = JoinStore::open(&d, Some(Arc::clone(&live)), false).unwrap();
+        // A device that did not join through an invite cannot be replaced.
+        assert_eq!(minted(&store, Some(peer("11"))), Err(JoinRefusal::Rejected));
+        let t = minted(&store, None).unwrap();
+        store.redeem(&t, peer("11")).unwrap();
+        fs::write(
+            peers_file(&d),
+            format!(
+                "{}  principal=alice # alice phone\n{}\n",
+                peer("11"),
+                peer("22")
+            ),
+        )
+        .unwrap();
+
+        let t = minted(&store, Some(peer("11"))).unwrap();
+        let outcome = store.redeem(&t, peer("33")).unwrap();
+        assert_eq!(
+            outcome,
+            JoinOutcome::Admitted {
+                retired: Some(peer("11"))
+            }
+        );
+        let peers = fs::read_to_string(peers_file(&d)).unwrap();
+        assert!(!peers.contains(&peer("11").to_string()), "{peers}");
+        assert!(peers.contains(&format!("{}  principal=alice # alice phone", peer("33"))));
+        assert!(peers.contains(&peer("22").to_string()), "others untouched");
+        let live = live.read().unwrap();
+        assert!(live.contains(&peer("33")) && !live.contains(&peer("11")));
+
+        let events: Vec<_> = store
+            .history(50)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.event)
+            .collect();
+        assert_eq!(
+            events,
+            ["minted", "redeemed", "minted", "redeemed", "replaced"]
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_invite_can_limit_how_long_the_joined_device_has_access() {
+        let d = dir("access");
+        let store = JoinStore::open(&d, None, true).unwrap();
+        let d2 = dir("access2");
+        let direct = JoinStore::open(&d2, None, false).unwrap();
+        let before = now();
+        let t = store
+            .create_invite(600, "contractor", &"ab".repeat(32), None, Some(3600))
+            .unwrap()
+            .token;
+        assert_eq!(store.list_invites().unwrap()[0].access_secs, Some(3600));
+        let open = direct
+            .create_invite(600, "forever", &"ab".repeat(32), None, None)
+            .unwrap()
+            .token;
+        // Immediate admission: the deadline is in the gateway's authorized-peers format.
+        direct.redeem(&open, peer("66")).unwrap();
+        let e = config::read_peers_file_entries(&peers_file(&d2)).unwrap();
+        assert_eq!(e[0].policy.expires_at, None);
+        // With approval the lifetime starts when the administrator approves.
+        store.redeem(&t, peer("77")).unwrap();
+        store
+            .approve_enrollment(peer("77"), &"ab".repeat(32))
+            .unwrap();
+        let e = config::read_peers_file_entries(&peers_file(&d)).unwrap();
+        let at = e[0].policy.expires_at.expect("deadline recorded");
+        assert!((before + 3600..=now() + 3600).contains(&at), "{at}");
+    }
+
+    #[test]
+    fn a_replacement_device_keeps_the_old_devices_deadline() {
+        let d = dir("repl-access");
+        let store = JoinStore::open(&d, None, false).unwrap();
+        let t = store
+            .create_invite(600, "contractor", &"ab".repeat(32), None, Some(3600))
+            .unwrap()
+            .token;
+        store.redeem(&t, peer("11")).unwrap();
+        let old = config::read_peers_file_entries(&peers_file(&d)).unwrap()[0]
+            .policy
+            .expires_at;
+        // A longer limit on the replacement invite must not extend the deadline.
+        let r = store
+            .create_invite(
+                600,
+                "new laptop",
+                &"ab".repeat(32),
+                Some(peer("11")),
+                Some(86_400),
+            )
+            .unwrap()
+            .token;
+        store.redeem(&r, peer("22")).unwrap();
+        let e = config::read_peers_file_entries(&peers_file(&d)).unwrap();
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].peer_id, peer("22"));
+        assert_eq!(e[0].policy.expires_at, old);
+    }
+
+    #[test]
+    fn approval_holds_the_device_until_an_administrator_decides() {
+        let d = dir("approve");
+        let live = Arc::new(RwLock::new(HashSet::new()));
+        let store = JoinStore::open(&d, Some(Arc::clone(&live)), true).unwrap();
+        let t = minted(&store, None).unwrap();
+        assert_eq!(store.redeem(&t, peer("44")).unwrap(), JoinOutcome::Pending);
+        assert_eq!(
+            store.redeem(&t, peer("44")),
+            Err(JoinRefusal::Rejected),
+            "the invite is spent"
+        );
+        assert!(!live.read().unwrap().contains(&peer("44")));
+        assert!(
+            !fs::read_to_string(peers_file(&d))
+                .unwrap()
+                .contains(&peer("44").to_string())
+        );
+        assert_eq!(store.pending_enrollments().unwrap().len(), 1);
+
+        let admin = "ab".repeat(32);
+        assert_eq!(store.approve_enrollment(peer("55"), &admin).unwrap(), None);
+        assert_eq!(
+            store.approve_enrollment(peer("44"), &admin).unwrap(),
+            Some(JoinOutcome::Admitted { retired: None })
+        );
+        assert!(live.read().unwrap().contains(&peer("44")));
+        assert_eq!(store.pending_enrollments().unwrap().len(), 0);
+
+        let t = minted(&store, None).unwrap();
+        store.redeem(&t, peer("66")).unwrap();
+        assert!(store.deny_enrollment(peer("66"), &admin).unwrap());
+        assert!(!store.deny_enrollment(peer("66"), &admin).unwrap());
+        assert!(!live.read().unwrap().contains(&peer("66")));
+        let history = store.history(2).unwrap();
+        assert_eq!(history.len(), 2, "limit keeps the newest");
+        assert_eq!(history[1].event, "denied");
+        assert_eq!(history[1].actor.as_deref(), Some(admin.as_str()));
         let _ = fs::remove_dir_all(&d);
     }
 }

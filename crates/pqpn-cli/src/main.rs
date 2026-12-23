@@ -1,15 +1,21 @@
 //! `pqpn` — Unprivileged post-quantum VPN client and HTTPS/2 gateway.
 
+mod access;
 mod config;
 mod doctor;
+mod fleet;
+mod gwconfig;
 mod init;
 mod join;
 mod kuipa_shim;
 mod mgmt_cli;
 #[cfg(target_os = "linux")]
 mod nm;
+mod open;
 mod profiles;
 mod route;
+mod share;
+mod snippets;
 mod status;
 mod support;
 
@@ -60,6 +66,12 @@ enum Command {
     Setup(init::SetupArgs),
     /// Authorize a client peer ID on the gateway.
     Authorize(init::AuthorizeArgs),
+    /// Preview a server config, and back up or restore it with its keys and state.
+    GatewayConfig(gwconfig::GwConfigArgs),
+    /// Print SSH, Git, Podman, devcontainer or CI settings that use a profile's proxy.
+    Snippet(snippets::SnippetArgs),
+    /// Preview which destinations a device or person may reach under the access rules.
+    Access(access::AccessArgs),
     /// Mint a one-time invite link (and QR code) for a device or browser extension.
     Invite(join::InviteArgs),
     /// Join a gateway with an invite link and write a client profile.
@@ -90,6 +102,10 @@ enum Command {
     Connect(Box<ConnectArgs>),
     /// Run a command in a rootless network namespace using a client profile.
     Run(RunArgs),
+    /// Start a desktop application inside a profile's private network; refuses if it is already running outside it.
+    Open(open::OpenArgs),
+    /// Print (or install) an "Open with PQPN" menu entry for an installed application.
+    Launcher(open::LauncherArgs),
     /// Start a shell in a rootless network namespace using a client profile.
     Shell {
         /// Profile name or path to a client config file.
@@ -97,6 +113,12 @@ enum Command {
     },
     /// Query or administer a running gateway over `@pqpn-mgmt`.
     Manage(mgmt_cli::MgmtArgs),
+    /// Show the device identity, owner and role the gateway sees for a profile.
+    Whoami(mgmt_cli::DirectoryArgs),
+    /// Check a named device in the gateway's device directory.
+    Ping(mgmt_cli::PingArgs),
+    /// Publish a local TCP service to chosen devices on the VPN until it expires.
+    Share(share::ShareArgs),
     /// Run diagnostic checks on PQPN crypto, config, and connectivity.
     Doctor(doctor::DoctorArgs),
     /// Create a redacted diagnostic support bundle.
@@ -105,15 +127,20 @@ enum Command {
     Status(status::StatusArgs),
     /// List saved client profiles and local sessions.
     List,
-    /// Connect a saved profile through its `NetworkManager` connection.
+    /// Connect a saved profile through its `NetworkManager` connection, or with
+    /// `--proxy` start a rootless background `pqpn connect --proxy` session.
     #[cfg(target_os = "linux")]
-    Up(profiles::ProfileArg),
-    /// Disconnect a saved profile's `NetworkManager` connection.
+    Up(profiles::UpArg),
+    /// Disconnect a saved profile: its `NetworkManager` connection and any `pqpn connect` session.
     #[cfg(target_os = "linux")]
     Down(profiles::ProfileArg),
     /// Disconnect other active PQPN `NetworkManager` connections, then connect this profile.
+    /// With `--proxy`, stop other profiles' `pqpn connect` sessions and start this one in proxy mode.
     #[cfg(target_os = "linux")]
-    Switch(profiles::ProfileArg),
+    Switch(profiles::UpArg),
+    /// Lift the block left by `pqpn connect --fail-closed` after a dropped tunnel (Linux; root).
+    #[cfg(target_os = "linux")]
+    Unblock,
     /// Explain predicted routing for a host or IP address.
     #[command(subcommand)]
     Route(route::RouteCommand),
@@ -138,6 +165,15 @@ enum InitCommand {
 
 /// Gateway options. Anything not given here is read from the config file
 /// (`--config`, else `~/.config/pqpn/server.toml`, else `/etc/pqpn/server.toml`).
+/// `--dns-stub` switch of `pqpn server`.
+#[derive(Debug, clap::Args)]
+struct DnsStubArg {
+    /// Run the DNS stub: clients get the gateway's tunnel address as their only
+    /// DNS server (see `dns_upstream` and `dns_zones` in the config).
+    #[arg(long)]
+    dns_stub: bool,
+}
+
 #[derive(Debug, clap::Args)]
 struct ServerArgs {
     /// Config file (TOML). Flags override its values; list flags add to them.
@@ -190,6 +226,23 @@ struct ServerArgs {
     /// they never assign the same virtual IP.
     #[arg(long)]
     shared_pool_dir: Option<PathBuf>,
+    /// File that keeps device last-seen times across restarts (device directory).
+    #[arg(long)]
+    directory_file: Option<PathBuf>,
+    /// File that keeps suspended devices across restarts.
+    #[arg(long)]
+    suspended_file: Option<PathBuf>,
+    /// Private DNS suffix under which device names and service aliases resolve
+    /// on the gateway (e.g. `pqpn.internal`).
+    #[arg(long)]
+    dns_suffix: Option<String>,
+    /// Run the DNS stub: clients get the gateway's tunnel address as their only
+    /// DNS server (see `dns_upstream` and `dns_zones` in the config).
+    #[command(flatten)]
+    stub: DnsStubArg,
+    /// Resolver for names no other DNS rule claims (repeat; with the DNS stub).
+    #[arg(long = "dns-upstream")]
+    dns_upstream: Vec<IpAddr>,
     /// Virtual IPv4 CIDR pool assigned to connected peers [default: 10.100.0.0/16].
     #[arg(long)]
     subnet: Option<IpNet>,
@@ -317,6 +370,22 @@ struct ClientCertArgs {
     require_cert_kuipa_match: bool,
 }
 
+/// Failure and conflict policy for `pqpn connect --tun`.
+#[derive(Debug, Default, clap::Args)]
+struct TunPolicyArgs {
+    /// With `--tun --exit-node`: if the tunnel drops unexpectedly, keep refusing
+    /// internet traffic (`unreachable` routes) instead of letting it leave
+    /// through the normal network. An intentional stop (Ctrl-C, SIGTERM, or the
+    /// command exiting) lifts it; so does `pqpn unblock`.
+    #[arg(long)]
+    fail_closed: bool,
+    /// With `--tun`: start even if another running `pqpn connect --tun` session
+    /// routes the same prefixes or is also an exit node. By default such a start is
+    /// refused, because which tunnel carries the traffic would be left to route order.
+    #[arg(long)]
+    allow_conflicts: bool,
+}
+
 /// Client options. Anything not given here is read from the profile
 /// (`pqpn connect [PROFILE]`: `~/.config/pqpn/<PROFILE>.toml`, default `client`).
 #[derive(Debug, Default, clap::Args)]
@@ -416,6 +485,8 @@ struct ConnectArgs {
     /// current default gateway and removes it on disconnect.
     #[arg(long)]
     exit_node: bool,
+    #[command(flatten)]
+    policy: TunPolicyArgs,
     /// TUN interface name (`--netns` / `--tun` mode) [default: pqpn0].
     #[arg(long)]
     ifname: Option<String>,
@@ -503,12 +574,21 @@ struct ServerSettings {
     static_allow_peers: Vec<PeerId>,
     allow_peers_file: Option<PathBuf>,
     join_dir: Option<PathBuf>,
+    join_approval: bool,
     allow_any: bool,
     proxy_protocol: bool,
     proxy_protocol_from: Vec<IpNet>,
     forwarded_from: Vec<IpNet>,
     dead_peer_timeout: std::time::Duration,
     shared_pool_dir: Option<PathBuf>,
+    directory_file: Option<PathBuf>,
+    suspended_file: Option<PathBuf>,
+    events_file: Option<PathBuf>,
+    events_keep: usize,
+    metrics_listen: Option<std::net::SocketAddr>,
+    names: pqpn_transport::NameConfig,
+    dns: pqpn_transport::DnsConfig,
+    peer_owners: HashMap<PeerId, String>,
     subnet: IpNet,
     ipv6_subnet: Option<IpNet>,
     push_routes: Vec<IpNet>,
@@ -520,6 +600,7 @@ struct ServerSettings {
     peer_routes: HashMap<PeerId, Vec<IpNet>>,
     peer_labels: HashMap<PeerId, String>,
     peer_policies: HashMap<PeerId, PeerPolicy>,
+    access: access::AccessFile,
     kuipa_relay: Option<KuipaRelayConfig>,
     client_cert: Option<ClientCertPolicy>,
     browser_proxy: BrowserProxySettings,
@@ -549,6 +630,10 @@ struct ConnectSettings {
     on_demand: Option<std::net::Ipv4Addr>,
     /// Route all IPv4 internet traffic through the gateway.
     exit_node: bool,
+    /// Keep internet traffic blocked if the tunnel drops (`--tun --exit-node`).
+    fail_closed: bool,
+    /// Start despite route conflicts with another `--tun` session.
+    allow_conflicts: bool,
     /// Recorded approval of a gateway-pushed default route (see `SessionParams`).
     allow_default_route: Option<bool>,
     command: Vec<OsString>,
@@ -625,11 +710,16 @@ fn resolve_server_peers(
         .allow_peers_file
         .clone()
         .or_else(|| file.allow_peers_file.clone());
-    if let Some(f) = &peers_file {
-        for entry in config::read_peers_file_entries(f)? {
+    let join_peers = file
+        .join_dir
+        .as_deref()
+        .map(join::peers_file)
+        .filter(|p| p.exists());
+    for path in peers_file.iter().chain(join_peers.iter()) {
+        for entry in config::read_peers_file_entries(path)? {
             allow_peers.push(entry.peer_id);
             if let Some(label) = entry.label {
-                peer_labels.insert(entry.peer_id, label);
+                peer_labels.entry(entry.peer_id).or_insert(label);
             }
             if let Some(principal) = entry.principal {
                 peer_principals.insert(entry.peer_id, principal);
@@ -642,17 +732,8 @@ fn resolve_server_peers(
             }
         }
     }
-    if let Some(dir) = &file.join_dir
-        && let join_peers = join::peers_file(dir)
-        && join_peers.exists()
-    {
-        for entry in config::read_peers_file_entries(&join_peers)? {
-            allow_peers.push(entry.peer_id);
-            if let Some(label) = entry.label {
-                peer_labels.entry(entry.peer_id).or_insert(label);
-            }
-        }
-    }
+    file.access.validate()?;
+    file.access.apply(&peer_principals, &mut peer_policies);
     let allow_peers = config::merge_lists(&allow_peers, &[]);
     let allow_any = args.allow_any || file.allow_any;
     report.line(
@@ -887,6 +968,12 @@ fn resolve_addressing(
 struct Runtime {
     dead_secs: u64,
     shared_pool_dir: Option<PathBuf>,
+    directory_file: Option<PathBuf>,
+    suspended_file: Option<PathBuf>,
+    events_file: Option<PathBuf>,
+    events_keep: usize,
+    metrics_listen: Option<std::net::SocketAddr>,
+    names: pqpn_transport::NameConfig,
     proxy_protocol: bool,
     proxy_protocol_from: Vec<IpNet>,
     forwarded_from: Vec<IpNet>,
@@ -922,6 +1009,27 @@ fn resolve_runtime(
                 "config"
             },
         );
+    }
+    let directory_file = args
+        .directory_file
+        .clone()
+        .or_else(|| file.directory_file.clone());
+    let suspended_file = args
+        .suspended_file
+        .clone()
+        .or_else(|| file.suspended_file.clone());
+    let names = pqpn_transport::NameConfig {
+        suffix: args.dns_suffix.clone().or_else(|| file.dns_suffix.clone()),
+        aliases: file
+            .service_aliases
+            .iter()
+            .map(|(k, v)| (k.to_lowercase(), v.clone()))
+            .collect(),
+    };
+    if let Some(sfx) = &names.suffix {
+        report.line("dns_suffix", sfx, "config+flag");
+    } else if !names.aliases.is_empty() {
+        return Err("service_aliases need dns_suffix".into());
     }
     let proxy_protocol_from =
         config::merge_lists(&file.proxy_protocol_from, &args.proxy_protocol_from);
@@ -965,6 +1073,12 @@ fn resolve_runtime(
     Ok(Runtime {
         dead_secs,
         shared_pool_dir,
+        directory_file,
+        suspended_file,
+        events_file: file.events_file.clone(),
+        events_keep: file.events_keep.unwrap_or(0),
+        metrics_listen: file.metrics_listen,
+        names,
         proxy_protocol,
         proxy_protocol_from,
         forwarded_from,
@@ -972,18 +1086,14 @@ fn resolve_runtime(
     })
 }
 
-fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliError> {
-    let hint = "Run `pqpn init server` to create a configuration.";
-    let cfg_path = match &args.config {
-        Some(p) => Some(p.clone()),
-        None => config::first_existing(&config::server_config_candidates()),
-    };
-    let (file, source): (config::ServerFile, String) = match &cfg_path {
-        Some(p) => (config::load(p)?, p.display().to_string()),
-        None => (config::ServerFile::default(), "no config file".into()),
-    };
-    let mut report = Report::new(&format!("Gateway configuration ({source})"));
+type ServerKeys = (PathBuf, PathBuf, PathBuf, PathBuf);
 
+fn resolve_server_keys(
+    args: &ServerArgs,
+    file: &config::ServerFile,
+    hint: &str,
+    report: &mut Report,
+) -> Result<ServerKeys, CliError> {
     macro_rules! need {
         ($name:ident, $flag:literal) => {{
             let (v, o) = pick(args.$name.clone(), file.$name.clone(), None)
@@ -1004,6 +1114,49 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
     ] {
         require_file(label, p)?;
     }
+    Ok((identity, kem, tls_cert, tls_key))
+}
+
+fn resolve_dns(
+    args: &ServerArgs,
+    file: &config::ServerFile,
+    dns_servers: &[IpAddr],
+    report: &mut Report,
+) -> Result<pqpn_transport::DnsConfig, CliError> {
+    let dns = pqpn_transport::DnsConfig {
+        stub: args.stub.dns_stub || file.dns_stub.unwrap_or(false),
+        upstream: config::merge_lists(&file.dns_upstream, &args.dns_upstream),
+        zones: file.dns_zones.clone(),
+    };
+    if dns.stub && !dns_servers.is_empty() {
+        return Err("dns_stub pushes the gateway as the only DNS server; remove `dns`".into());
+    }
+    if !dns.stub && (!dns.upstream.is_empty() || !dns.zones.is_empty()) {
+        return Err("dns_upstream and dns_zones need dns_stub".into());
+    }
+    if dns.stub {
+        report.line(
+            "dns_stub",
+            format!("upstream {:?}, zones {:?}", dns.upstream, dns.zones.keys()),
+            "config+flag",
+        );
+    }
+    Ok(dns)
+}
+
+fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliError> {
+    let hint = "Run `pqpn init server` to create a configuration.";
+    let cfg_path = match &args.config {
+        Some(p) => Some(p.clone()),
+        None => config::first_existing(&config::server_config_candidates()),
+    };
+    let (file, source): (config::ServerFile, String) = match &cfg_path {
+        Some(p) => (config::load(p)?, p.display().to_string()),
+        None => (config::ServerFile::default(), "no config file".into()),
+    };
+    let mut report = Report::new(&format!("Gateway configuration ({source})"));
+
+    let (identity, kem, tls_cert, tls_key) = resolve_server_keys(args, &file, hint, &mut report)?;
 
     let Addressing {
         listen,
@@ -1025,12 +1178,16 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
     let peers = resolve_server_peers(args, &file, has_dynamic_auth, &mut report)?;
     let push_routes = config::merge_lists(&file.push_routes, &args.push_routes);
     let dns_servers = config::merge_lists(&file.dns, &args.dns_servers);
+    let dns = resolve_dns(args, &file, &dns_servers, &mut report)?;
     let deny_cidrs = config::merge_lists(&file.deny_cidrs, &args.deny_cidrs);
     let allow_cidrs = config::merge_lists(&file.allow_cidrs, &args.allow_cidrs);
     report.line("push_routes", format!("{push_routes:?}"), "config+flag");
     report.line("dns", format!("{dns_servers:?}"), "config+flag");
 
     let rt = resolve_runtime(args, &file, &mut report)?;
+    if dns.stub && dns.upstream.is_empty() && dns.zones.is_empty() && rt.names.suffix.is_none() {
+        return Err("dns_stub needs dns_upstream, dns_zones or dns_suffix".into());
+    }
 
     let browser_proxy = resolve_browser_proxy_tokens(args, &file, &mut report)?;
     let mgmt = resolve_mgmt_config(args, &file, &mut report)?;
@@ -1038,7 +1195,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
     let kuipa_relay = resolve_kuipa_relay(
         &args.kuipa,
         file.kuipa.unwrap_or_default(),
-        peers.peer_principals,
+        peers.peer_principals.clone(),
         &mut report,
     )?;
 
@@ -1053,12 +1210,21 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             static_allow_peers: peers.static_allow_peers,
             allow_peers_file: peers.allow_peers_file,
             join_dir: peers.join_dir,
+            join_approval: file.join_approval.unwrap_or(false),
             allow_any: peers.allow_any,
             proxy_protocol: rt.proxy_protocol,
             proxy_protocol_from: rt.proxy_protocol_from,
             forwarded_from: rt.forwarded_from,
             dead_peer_timeout: std::time::Duration::from_secs(rt.dead_secs),
             shared_pool_dir: rt.shared_pool_dir,
+            directory_file: rt.directory_file,
+            suspended_file: rt.suspended_file,
+            events_file: rt.events_file,
+            events_keep: rt.events_keep,
+            metrics_listen: rt.metrics_listen,
+            names: rt.names,
+            dns,
+            peer_owners: peers.peer_principals,
             subnet,
             ipv6_subnet,
             push_routes,
@@ -1070,6 +1236,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             peer_routes: peers.peer_routes,
             peer_labels: peers.peer_labels,
             peer_policies: peers.peer_policies,
+            access: file.access.clone(),
             kuipa_relay,
             client_cert,
             browser_proxy,
@@ -1565,6 +1732,40 @@ fn resolve_on_demand(
     })
 }
 
+/// `exit_node` and `fail_closed` (and the rule that the latter needs the former).
+fn resolve_exit_policy(
+    (exit_flag, fail_flag): (bool, bool),
+    file: &config::ClientFile,
+    plain_tun: bool,
+    report: &mut Report,
+) -> Result<(bool, bool), CliError> {
+    let exit_node = exit_flag || file.exit_node.unwrap_or(false);
+    if exit_node {
+        report.line(
+            "exit_node",
+            "enabled (0.0.0.0/0)",
+            if exit_flag { "flag" } else { "config" },
+        );
+    }
+
+    let fail_closed = fail_flag || file.fail_closed.unwrap_or(false);
+    if fail_closed {
+        if !(exit_node && plain_tun) {
+            return Err(
+                "fail_closed needs --tun with --exit-node (and not --on-demand): \
+                        it protects the traffic the exit node carries"
+                    .into(),
+            );
+        }
+        report.line(
+            "fail_closed",
+            "enabled",
+            if fail_flag { "flag" } else { "config" },
+        );
+    }
+    Ok((exit_node, fail_closed))
+}
+
 fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliError> {
     let hint = "Run `pqpn init client --server HOST:PORT --server-peer-id ID` to create a profile.";
     let (mut file, source, profile_path) = load_client_profile(&args)?;
@@ -1626,14 +1827,12 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
         &mut report,
     )?;
 
-    let exit_node = args.exit_node || file.exit_node.unwrap_or(false);
-    if exit_node {
-        report.line(
-            "exit_node",
-            "enabled (0.0.0.0/0)",
-            if args.exit_node { "flag" } else { "config" },
-        );
-    }
+    let (exit_node, fail_closed) = resolve_exit_policy(
+        (args.exit_node, args.policy.fail_closed),
+        &file,
+        mode.dataplane == DataplaneMode::Tun && on_demand.is_none(),
+        &mut report,
+    )?;
 
     Ok((
         ConnectSettings {
@@ -1654,6 +1853,8 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
             ifname: mode.ifname,
             on_demand,
             exit_node,
+            fail_closed,
+            allow_conflicts: args.policy.allow_conflicts,
             allow_default_route: file.allow_default_route,
             command,
             kuipa,
@@ -1701,6 +1902,43 @@ fn build_destination_acl(deny_cidrs: Vec<IpNet>, allow_cidrs: Vec<IpNet>) -> Des
     acl
 }
 
+fn open_join(
+    join_dir: Option<&Path>,
+    live_peers: Option<&Arc<std::sync::RwLock<HashSet<PeerId>>>>,
+    approval: bool,
+) -> Result<Option<Arc<dyn pqpn_transport::JoinAuthority>>, CliError> {
+    Ok(match join_dir {
+        Some(dir) if live_peers.is_some() => Some(Arc::new(join::JoinStore::open(
+            dir,
+            live_peers.cloned(),
+            approval,
+        )?)),
+        Some(_) => {
+            eprintln!("warning: join_dir is ignored with --allow-any (everyone is admitted)");
+            None
+        }
+        None => None,
+    })
+}
+
+async fn start_metrics(
+    gateway: &Arc<Gateway>,
+    listen: Option<std::net::SocketAddr>,
+) -> Result<(), CliError> {
+    let Some(addr) = listen else {
+        return Ok(());
+    };
+    if !addr.ip().is_loopback() {
+        return Err(
+            format!("metrics_listen {addr} is not loopback; metrics are plain HTTP").into(),
+        );
+    }
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tokio::spawn(Arc::clone(gateway).serve_metrics(listener));
+    println!("Metrics: http://{addr}/metrics");
+    Ok(())
+}
+
 async fn run_server(args: ServerSettings) -> Result<(), CliError> {
     let id = IdentityKeyPair::from_key_bytes(&read_secret_file(&args.identity)?)?;
     let kem = KemKeyPair::from_seed_json(&read_secret_file(&args.kem)?)?;
@@ -1721,16 +1959,11 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
     let allowlist = live_peers.as_ref().map_or(PeerAllowlist::AllowAny, |set| {
         PeerAllowlist::Dynamic(Arc::clone(set))
     });
-    let join: Option<Arc<dyn pqpn_transport::JoinAuthority>> = match &args.join_dir {
-        Some(dir) if live_peers.is_some() => {
-            Some(Arc::new(join::JoinStore::open(dir, live_peers.clone())?))
-        }
-        Some(_) => {
-            eprintln!("warning: join_dir is ignored with --allow-any (everyone is admitted)");
-            None
-        }
-        None => None,
-    };
+    let join = open_join(
+        args.join_dir.as_deref(),
+        live_peers.as_ref(),
+        args.join_approval,
+    )?;
 
     let acl = build_destination_acl(args.deny_cidrs, args.allow_cidrs);
 
@@ -1763,6 +1996,12 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         forwarded_from: args.forwarded_from,
         dead_peer_timeout: args.dead_peer_timeout,
         shared_pool_dir: args.shared_pool_dir.clone(),
+        directory_file: args.directory_file.clone(),
+        suspended_file: args.suspended_file.clone(),
+        events_file: args.events_file.clone(),
+        events_keep: args.events_keep,
+        names: args.names.clone(),
+        dns: args.dns.clone(),
         browser_proxy,
         mgmt: args.mgmt,
     };
@@ -1771,6 +2010,7 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
     if let Some(ref ifname) = args.tun_ifname {
         attach_gateway_tun(&gateway, ifname, args.subnet, args.mtu, &args.peer_routes).await?;
     }
+    start_metrics(&gateway, args.metrics_listen).await?;
     spawn_server_reloaders(
         &gateway,
         ServerReloadConfig {
@@ -1779,6 +2019,8 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
             join_dir: args.join_dir.as_deref(),
             static_allow_peers: args.static_allow_peers,
             peer_labels: args.peer_labels,
+            peer_owners: args.peer_owners,
+            access: args.access,
             tun_ifname: args.tun_ifname,
             tls_cert: args.tls_cert.clone(),
             tls_key: args.tls_key.clone(),
@@ -1850,6 +2092,8 @@ struct ServerReloadConfig<'a> {
     join_dir: Option<&'a Path>,
     static_allow_peers: Vec<PeerId>,
     peer_labels: HashMap<PeerId, String>,
+    peer_owners: HashMap<PeerId, String>,
+    access: access::AccessFile,
     tun_ifname: Option<String>,
     tls_cert: PathBuf,
     tls_key: PathBuf,
@@ -1859,6 +2103,7 @@ struct ServerReloadConfig<'a> {
 
 fn spawn_server_reloaders(gateway: &Arc<Gateway>, cfg: ServerReloadConfig<'_>) {
     gateway.reload_peer_labels(cfg.peer_labels);
+    gateway.reload_peer_owners(cfg.peer_owners);
     let peers_files: Vec<PathBuf> = cfg
         .allow_peers_file
         .into_iter()
@@ -1869,6 +2114,7 @@ fn spawn_server_reloaders(gateway: &Arc<Gateway>, cfg: ServerReloadConfig<'_>) {
             Arc::clone(gateway),
             peers_files,
             cfg.static_allow_peers,
+            cfg.access,
             cfg.tun_ifname,
         );
     }
@@ -1884,6 +2130,7 @@ fn spawn_peers_reloader(
     gateway: Arc<Gateway>,
     peers_files: Vec<PathBuf>,
     static_peers: Vec<PeerId>,
+    access: access::AccessFile,
     tun_ifname: Option<String>,
 ) {
     tokio::spawn(async move {
@@ -1951,6 +2198,7 @@ fn spawn_peers_reloader(
                             routes.insert(e.peer_id, e.routes);
                         }
                     }
+                    access.apply(&principals, &mut policies);
                     let count = peers.len();
                     let bound = principals.len();
                     let subnet_peers = routes.len();
@@ -2134,7 +2382,11 @@ impl pqpn_client::IdentitySource for CliIdentity<'_> {
 /// Connect, authenticate, receive the gateway's configuration and attach
 /// `shards - 1` extra data connections. Shared by the CLI and the
 /// `NetworkManager` service; the session logic lives in `pqpn-client`.
-async fn open_session(args: &ConnectSettings, shards: u8) -> Result<Established, CliError> {
+async fn open_session(
+    args: &ConnectSettings,
+    shards: u8,
+    socket_hook: Option<pqpn_transport::SocketHook>,
+) -> Result<Established, CliError> {
     let suite: CipherSuite = args.suite.into();
     let params = pqpn_client::SessionParams {
         gateways: std::iter::once((args.server.clone(), args.sni.clone()))
@@ -2152,7 +2404,7 @@ async fn open_session(args: &ConnectSettings, shards: u8) -> Result<Established,
             None => Vec::new(),
         },
         shards,
-        socket_hook: None,
+        socket_hook,
         liveness: pqpn_transport::Liveness::DEFAULT,
         allow_default_route: args.allow_default_route,
     };
@@ -2277,6 +2529,8 @@ fn publish_status(
                 .collect(),
         ),
         dns_servers,
+        gateway_dns: Some(route.dns_servers.iter().map(ToString::to_string).collect()),
+        dns_domains: Some(route.dns_domains.clone()),
         latency_ms,
         tx_bytes: Some(tx_bytes),
         rx_bytes: Some(rx_bytes),
@@ -2307,7 +2561,7 @@ async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
     } else {
         args.shards
     };
-    let est = open_session(&args, shards).await?;
+    let est = open_session(&args, shards, None).await?;
     let mut pushed = est.route.routes.clone();
     pushed.extend(&args.routes);
     if args.exit_node && args.mode != DataplaneMode::Tun {
@@ -2319,11 +2573,8 @@ async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
     let status_guard = if args.mode == DataplaneMode::Netns {
         None
     } else {
-        let dns = if args.mode == DataplaneMode::Tun {
-            read_resolver_nameservers("/etc/resolv.conf")
-        } else {
-            None
-        };
+        // `pqpn connect --tun` applies no DNS settings, so no resolver is "effective" for it.
+        let dns = None;
         publish_status(
             &args,
             &est.mux,
@@ -2494,7 +2745,7 @@ async fn run_on_demand(
             &reconnect,
         );
         let established = tokio::select! {
-            r = open_session(args, args.shards) => r,
+            r = open_session(args, args.shards, None) => r,
             _ = tokio::signal::ctrl_c() => return Ok(()),
             _ = sigterm.recv() => return Ok(()),
         };
@@ -2526,7 +2777,7 @@ async fn run_on_demand(
             &route,
             &pushed,
             &name,
-            read_resolver_nameservers("/etc/resolv.conf"),
+            None,
             reconnect.connected(connected_at),
         );
         println!("Tunnel open (MTU {})", route.mtu);
@@ -2702,10 +2953,31 @@ async fn run_host_tun(
     let addr = route
         .assigned_ipv4
         .ok_or("gateway did not assign an IPv4 address; --tun needs one")?;
+    if !args.allow_conflicts {
+        // This session's own status record is already published, so it is among the active ones.
+        let clashes: Vec<String> =
+            status::conflicts_involving(&status::active_clients(), Some(std::process::id()))
+                .into_iter()
+                .filter(|l| l.starts_with("CONFLICT"))
+                .collect();
+        if !clashes.is_empty() {
+            return Err(format!(
+                "{}\nRefusing to start a second tunnel that competes for the same traffic; \
+                 fix the overlap or pass --allow-conflicts",
+                clashes.join("\n")
+            )
+            .into());
+        }
+    }
     let mut addrs = vec![(IpAddr::V4(addr), 32)];
     addrs.extend(route.assigned_ipv6.map(|a| (IpAddr::V6(a), 128)));
     let mut v4 = tunnel_routes(routes, route.assigned_ipv6.is_some());
-    let _bypass_guards = install_exit_node_bypasses(args).await?;
+    let bypass_guards = install_exit_node_bypasses(args).await?;
+    if args.fail_closed {
+        // Installed before the tunnel's own routes (metric 0), which win while it is up.
+        pqpn_tun::block_routes(&FAIL_CLOSED_ROUTES)
+            .map_err(|e| format!("cannot install fail-closed routes: {e}"))?;
+    }
     if args.exit_node {
         v4.push((IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 1));
         v4.push((IpAddr::V4(std::net::Ipv4Addr::new(128, 0, 0, 0)), 1));
@@ -2724,6 +2996,19 @@ async fn run_host_tun(
         route.mtu
     );
     let bridge = mux.bridge_packet_devices(devices).await?;
+    // An intentional stop lifts the block; a dropped tunnel keeps it (and the
+    // gateway bypass, so the next `pqpn connect` can reach the gateway).
+    let finish = |code: i32, intentional: bool| {
+        if args.fail_closed && !intentional {
+            std::mem::forget(bypass_guards);
+            eprintln!(
+                "fail-closed: internet traffic stays blocked; run `pqpn connect` again or `pqpn unblock`"
+            );
+        } else if args.fail_closed {
+            let _ = pqpn_tun::unblock_routes(&FAIL_CLOSED_ROUTES);
+        }
+        code
+    };
 
     if !args.command.is_empty() {
         let mut child = std::process::Command::new(&args.command[0])
@@ -2735,25 +3020,33 @@ async fn run_host_tun(
         return tokio::select! {
             res = &mut wait => {
                 let status = res??;
-                Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+                Ok(finish(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)), true))
             }
             _ = bridge => {
                 eprintln!("error: tunnel to the gateway closed; terminating command");
-                Ok(1)
+                Ok(finish(1, false))
             }
         };
     }
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => Ok(0),
-        _ = sigterm.recv() => Ok(0),
+        _ = tokio::signal::ctrl_c() => Ok(finish(0, true)),
+        _ = sigterm.recv() => Ok(finish(0, true)),
         _ = bridge => {
             eprintln!("error: tunnel to the gateway closed");
-            Ok(1)
+            Ok(finish(1, false))
         }
     }
 }
+
+/// IPv4 halves that together cover the internet, as `--exit-node` routes them.
+/// Only IPv4 is blocked: the exit node itself does not carry IPv6.
+#[cfg(target_os = "linux")]
+const FAIL_CLOSED_ROUTES: [(IpAddr, u8); 2] = [
+    (IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 1),
+    (IpAddr::V4(std::net::Ipv4Addr::new(128, 0, 0, 0)), 1),
+];
 
 async fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
@@ -2761,6 +3054,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Init(InitCommand::Client(args)) => init::init_client(args)?,
         Command::Setup(args) => init::setup(args)?,
         Command::Authorize(args) => init::authorize(&args)?,
+        Command::Access(args) => access::run(&args)?,
+        Command::Snippet(args) => snippets::run(&args)?,
+        Command::GatewayConfig(args) => gwconfig::run(&args)?,
         Command::Invite(args) => join::invite(&args)?,
         Command::Join(args) => init::join(args).await?,
         Command::Keygen { dir, suite } => {
@@ -2807,21 +3103,42 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             let (settings, _) = resolve_connect(rootless_args(args.profile, args.command))?;
             run_connect(settings).await?;
         }
+        Command::Open(args) => {
+            open::guard(&args)?;
+            let (settings, _) = resolve_connect(rootless_args(args.profile, args.command))?;
+            run_connect(settings).await?;
+        }
+        Command::Launcher(args) => open::launcher(&args)?,
         Command::Shell { profile } => {
             let (settings, _) = resolve_connect(shell_args(profile))?;
             run_connect(settings).await?;
         }
         Command::Manage(args) => mgmt_cli::run_mgmt(args).await?,
+        Command::Whoami(args) => mgmt_cli::run_whoami(args).await?,
+        Command::Ping(args) => mgmt_cli::run_ping(args).await?,
+        Command::Share(args) => share::run_share(args).await?,
         Command::Doctor(args) => doctor::run_doctor(&args).await?,
         Command::Support(args) => support::run_support(&args)?,
         Command::Status(args) => status::run_status(&args)?,
         Command::List => profiles::run_list()?,
         #[cfg(target_os = "linux")]
-        Command::Up(arg) => profiles::run_lifecycle(profiles::Op::Up, &arg.profile)?,
+        Command::Up(arg) if arg.proxy => profiles::start_proxy_session(&arg.profile.profile)?,
+        #[cfg(target_os = "linux")]
+        Command::Up(arg) => profiles::run_lifecycle(profiles::Op::Up, &arg.profile.profile)?,
         #[cfg(target_os = "linux")]
         Command::Down(arg) => profiles::run_lifecycle(profiles::Op::Down, &arg.profile)?,
         #[cfg(target_os = "linux")]
-        Command::Switch(arg) => profiles::run_lifecycle(profiles::Op::Switch, &arg.profile)?,
+        #[cfg(target_os = "linux")]
+        Command::Unblock => {
+            pqpn_tun::unblock_routes(&FAIL_CLOSED_ROUTES)
+                .map_err(|e| format!("cannot remove the fail-closed routes: {e}"))?;
+            println!("Fail-closed routes removed");
+        }
+        Command::Switch(arg) if arg.proxy => profiles::switch_proxy_session(&arg.profile.profile)?,
+        #[cfg(target_os = "linux")]
+        Command::Switch(arg) => {
+            profiles::run_lifecycle(profiles::Op::Switch, &arg.profile.profile)?;
+        }
         Command::Route(command) => route::run(command).await?,
         #[cfg(target_os = "linux")]
         Command::Nm(cmd) => nm::nm_command(cmd).await?,
@@ -2963,6 +3280,43 @@ mod tests {
         );
         assert!(auth.contains(&format!("pqpn authorize {pid}")), "{auth}");
         assert!(auth.contains(&pid.short_fingerprint()), "{auth}");
+    }
+
+    #[test]
+    fn startup_applies_policy_attributes_from_the_join_dir_peers() {
+        use clap::Parser;
+
+        let dir = std::env::temp_dir().join(format!("pqpn-startup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = ("ab".repeat(32), "cd".repeat(32));
+        std::fs::write(
+            dir.join("authorized_peers"),
+            format!("{a} routes=10.9.0.0/16  # admin\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            crate::join::peers_file(&dir),
+            format!("{b} principal=bob expires=4102444800  # joined contractor\n"),
+        )
+        .unwrap();
+        let file: crate::config::ServerFile = toml::from_str(&format!(
+            "allow_peers_file = \"{}\"\njoin_dir = \"{}\"",
+            dir.join("authorized_peers").display(),
+            dir.display()
+        ))
+        .unwrap();
+        let cli = crate::Cli::try_parse_from(["pqpn", "server"]).unwrap();
+        let crate::Command::Server(args) = cli.command else {
+            panic!("expected server");
+        };
+        let mut report = crate::config::Report::new("test");
+        let r = crate::resolve_server_peers(&args, &file, false, &mut report).unwrap();
+        let (a, b): (crate::PeerId, crate::PeerId) = (a.parse().unwrap(), b.parse().unwrap());
+        assert_eq!(r.allow_peers.len(), 2);
+        assert_eq!(r.peer_routes[&a].len(), 1);
+        assert_eq!(r.peer_principals[&b], "bob");
+        assert_eq!(r.peer_policies[&b].expires_at, Some(4_102_444_800));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
