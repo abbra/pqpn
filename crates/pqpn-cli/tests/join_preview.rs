@@ -31,7 +31,7 @@ fn preview_and_decline_leave_no_files_or_connections() {
     assert_eq!(json["server_peer_id"], "ab".repeat(32));
     assert!(json["routing_scope"].is_null());
     assert!(!String::from_utf8_lossy(&preview.stdout).contains(token));
-    assert!(preview.stderr.is_empty());
+    assert_eq!(preview.stderr.len(), 0);
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_pqpn"))
         .args(["join", &invite, "--dir"])

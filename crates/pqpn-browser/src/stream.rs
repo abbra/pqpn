@@ -353,10 +353,12 @@ mod tests {
     /// [`BrowserAdapter`]) shares one recording state across clones.
     #[derive(Clone, Default)]
     struct FakeBackend {
-        opened: std::sync::Arc<std::sync::Mutex<Vec<(String, u16)>>>,
-        sent: std::sync::Arc<std::sync::Mutex<Vec<(u32, Vec<u8>)>>>,
-        closed: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
+        opened: Shared<(String, u16)>,
+        sent: Shared<(u32, Vec<u8>)>,
+        closed: Shared<u32>,
     }
+
+    type Shared<T> = std::sync::Arc<std::sync::Mutex<Vec<T>>>;
 
     impl StreamBackend for FakeBackend {
         async fn open(&self, host: &str, port: u16) -> Result<OpenedStream> {
@@ -366,13 +368,18 @@ mod tests {
             Ok(OpenedStream { stream_id: 7, rx })
         }
 
-        async fn send(&self, stream_id: u32, data: Vec<u8>) -> Result<()> {
+        fn send(
+            &self,
+            stream_id: u32,
+            data: Vec<u8>,
+        ) -> impl std::future::Future<Output = Result<()>> {
             self.sent.lock().unwrap().push((stream_id, data));
-            Ok(())
+            std::future::ready(Ok(()))
         }
 
-        async fn close(&self, stream_id: u32) {
+        fn close(&self, stream_id: u32) -> impl std::future::Future<Output = ()> {
             self.closed.lock().unwrap().push(stream_id);
+            std::future::ready(())
         }
     }
 

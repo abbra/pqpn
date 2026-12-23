@@ -92,7 +92,7 @@ fn bench_rekey(c: &mut Criterion) {
         group.bench_function(BenchmarkId::new("in_band_epoch_rotation", name), |b| {
             b.iter(|| {
                 let c = client.take().expect("client session present");
-                let (mut rekeying, init_enc) = c.initiate_rekey().expect("init");
+                let (rekeying, init_enc) = c.initiate_rekey().expect("init");
                 let init_plain = server.open_frame(&init_enc).expect("open init");
                 let ack_enc = server.respond_rekey(&init_plain.payload).expect("respond");
                 let ack_plain = rekeying.open_frame(&ack_enc).expect("open ack");
@@ -110,7 +110,7 @@ fn bench_rekey(c: &mut Criterion) {
 
 fn bench_data_plane(c: &mut Criterion) {
     let mut group = c.benchmark_group("data_plane_roundtrip");
-    let (mut client, mut server) = establish_pair(CipherSuite::MlKem768MlDsa65Aes256Gcm);
+    let (client, server) = establish_pair(CipherSuite::MlKem768MlDsa65Aes256Gcm);
 
     for size in [64usize, 1400, 16_384, 65_536] {
         let frame = PlainFrame {
