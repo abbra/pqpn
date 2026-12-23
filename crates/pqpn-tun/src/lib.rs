@@ -63,6 +63,58 @@ pub fn add_routes(ifname: &str, routes: &[(IpAddr, u8)]) -> std::io::Result<()> 
     Ok(())
 }
 
+/// Route metric of the fail-closed `unreachable` routes: far above the
+/// tunnel's own routes (metric 0), so those win while the tunnel is up.
+pub const FAIL_CLOSED_METRIC: u32 = 8000;
+
+/// Install `unreachable` routes for each prefix at [`FAIL_CLOSED_METRIC`], so
+/// traffic that the tunnel's routes no longer capture is refused instead of
+/// taking the physical default route. Existing identical routes are kept.
+///
+/// # Errors
+///
+/// Returns an [`std::io::Error`] if netlink fails (for example, lacking
+/// `CAP_NET_ADMIN`).
+pub fn block_routes(routes: &[(IpAddr, u8)]) -> std::io::Result<()> {
+    let mut nl = netlink::Netlink::open()?;
+    for &(net, plen) in routes {
+        if let Err(err) = nl.route_add_unreachable(net, plen, FAIL_CLOSED_METRIC)
+            && err.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Name of the interface the kernel currently routes `dest` through.
+///
+/// # Errors
+///
+/// Returns an [`std::io::Error`] if the netlink route lookup fails.
+pub fn route_interface(dest: IpAddr) -> std::io::Result<String> {
+    let ifindex = netlink::Netlink::open()?.route_oif(dest)?;
+    netlink::if_name(ifindex)
+}
+
+/// Remove routes installed by [`block_routes`]; routes that are absent are ignored.
+///
+/// # Errors
+///
+/// Returns an [`std::io::Error`] if netlink fails.
+pub fn unblock_routes(routes: &[(IpAddr, u8)]) -> std::io::Result<()> {
+    let mut nl = netlink::Netlink::open()?;
+    for &(net, plen) in routes {
+        if let Err(err) = nl.route_del_unreachable(net, plen, FAIL_CLOSED_METRIC)
+            && err.raw_os_error() != Some(libc::ESRCH)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 /// Configure an already-opened TUN interface in the current network namespace:
 /// assign each `(address, prefix)` in `addrs` (IPv4 and/or IPv6), bring the
 /// link up with `mtu`, and install each `(network, prefix_len)` route via the
