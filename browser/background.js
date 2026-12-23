@@ -3,8 +3,12 @@
 // optional HTTPS-only enforcement, and Firefox TLS leaf-cert verification.
 import { activeProfile, get, loadContextSessions, loadIdentity, loadSession, saveContextSessions, saveIdentity, saveSession, seedDefault } from "./lib/store.js";
 import { ENABLED_APPS } from "./lib/features.js";
+// Static imports: Chrome service workers forbid dynamic import().
+import * as pqpnProtoModule from "./lib/pqpn-proto.js";
+import * as pqpnWsModule from "./lib/pqpn-ws.js";
+import * as ldapModule from "./lib/ldap.js";
+import * as mgmtModule from "./lib/mgmt.js";
 
-let pqpnProtoPromise = null;
 function loadPqpnProto() {
   if (typeof globalThis.generateIdentity === "function") {
     return Promise.resolve({
@@ -14,31 +18,28 @@ function loadPqpnProto() {
       toHex: globalThis.toHex,
     });
   }
-  return (pqpnProtoPromise ??= import("./lib/pqpn-proto.js"));
+  return pqpnProtoModule;
 }
 
-let pqpnWsPromise = null;
 function loadPqpnWs() {
   if (typeof globalThis.PqpnWsClient === "function") {
     return Promise.resolve({ PqpnWsClient: globalThis.PqpnWsClient });
   }
-  return (pqpnWsPromise ??= import("./lib/pqpn-ws.js"));
+  return pqpnWsModule;
 }
 
-let ldapPromise = null;
 function loadLdap() {
   if (typeof globalThis.runLdapSearch === "function") {
     return Promise.resolve({ runLdapSearch: globalThis.runLdapSearch });
   }
-  return (ldapPromise ??= import("./lib/ldap.js"));
+  return ldapModule;
 }
 
-let mgmtPromise = null;
 function loadMgmt() {
   if (typeof globalThis.runMgmtRpc === "function") {
     return Promise.resolve({ runMgmtRpc: globalThis.runMgmtRpc });
   }
-  return (mgmtPromise ??= import("./lib/mgmt.js"));
+  return mgmtModule;
 }
 
 const api = globalThis.browser ?? globalThis.chrome;
