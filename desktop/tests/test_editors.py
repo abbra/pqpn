@@ -19,6 +19,23 @@ from pqpn_gui.backend import ClientProfile  # noqa: E402
 from pqpn_gui.mgmt_client import MgmtBridge, MgmtError, StatsHistory  # noqa: E402
 
 
+class InviteQrTests(unittest.TestCase):
+    def test_svg_encodes_invite_with_white_background(self) -> None:
+        from xml.etree import ElementTree
+
+        uri = "pqpn://join?server=vpn.example:443&peer=" + "a" * 64 + "&token=secret"
+        svg = mgmt_client.invite_qr_svg(uri)
+        root = ElementTree.fromstring(svg)
+        self.assertTrue(root.tag.endswith("svg"))
+        self.assertTrue(any(element.tag.endswith("path") for element in root))
+        self.assertTrue(any(element.tag.endswith("rect") for element in root))
+        self.assertNotIn(b"secret", svg)
+
+    def test_oversized_invite_reports_error(self) -> None:
+        with self.assertRaisesRegex(ValueError, "too long"):
+            mgmt_client.invite_qr_svg("pqpn://join?" + "x" * 5000)
+
+
 class AutostartTests(unittest.TestCase):
     def test_autostart_toggles_only_pqpn_owned_entry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
@@ -878,6 +895,14 @@ class BackendTests(unittest.TestCase):
             uri,
             f"pqpn://join?server=127.0.0.1:8444&peer={'a' * 64}&token=deadbeef&sni=localhost&ca=AQID",
         )
+        ca_path.write_text(
+            "-----BEGIN CERTIFICATE-----\n" + "AQID" * 300 + "\n-----END CERTIFICATE-----\n",
+            encoding="utf-8",
+        )
+        import hashlib
+        uri = mgmt_client.build_invite_uri(prof, "deadbeef")
+        self.assertIn("&ca_sha256=" + hashlib.sha256(b"\x01\x02\x03" * 300).hexdigest(), uri)
+        self.assertNotIn("&ca=", uri)
 
     def test_exit_node_round_trip_and_join_invite_validation(self) -> None:
         prof = backend.ClientProfile.new_default("exit", self.cfg_dir)

@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
 import subprocess
 import threading
 import time
 from collections import deque
+from io import BytesIO
 from dataclasses import dataclass
 from typing import Any
+
+import qrcode
+import qrcode.image.svg
 
 from .backend import ClientProfile, find_pqpn_bin
 
@@ -86,8 +91,27 @@ def build_invite_uri(profile: ClientProfile, token: str) -> str:
             der = base64.b64decode("".join(b64_body.split()))
             ca_b64.append(base64.urlsafe_b64encode(der).decode("ascii").rstrip("="))
         if ca_b64:
-            parts.append("ca=" + ",".join(ca_b64))
+            if len(pem.encode("utf-8")) > 1024:
+                der = base64.urlsafe_b64decode(ca_b64[0] + "=" * (-len(ca_b64[0]) % 4))
+                parts.append("ca_sha256=" + hashlib.sha256(der).hexdigest())
+            else:
+                parts.append("ca=" + ",".join(ca_b64))
     return "pqpn://join?" + "&".join(parts)
+
+
+def invite_qr_svg(uri: str) -> bytes:
+    """Encode an invite locally as an SVG with a four-module quiet zone."""
+    try:
+        image = qrcode.make(uri, image_factory=qrcode.image.svg.SvgPathFillImage, border=4)
+    except qrcode.exceptions.DataOverflowError as err:
+        raise ValueError("Invite is too long for a QR code") from err
+    except ValueError as err:
+        if str(err) != "Invalid version (was 41, expected 1 to 40)":
+            raise
+        raise ValueError("Invite is too long for a QR code") from err
+    output = BytesIO()
+    image.save(output)
+    return output.getvalue()
 
 
 @dataclass(frozen=True)

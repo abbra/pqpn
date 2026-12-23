@@ -6,7 +6,7 @@ import threading
 from typing import Any, Callable
 
 from PyQt6.QtCore import QPointF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PyQt6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -37,6 +37,7 @@ from .mgmt_client import (
     format_bytes,
     format_rate,
     format_uptime,
+    invite_qr_svg,
     short_hex,
 )
 
@@ -869,6 +870,22 @@ class QtAdminPane(QWidget):
         box.setText(
             f"Label: {label}\n\nInvite URI:\n{uri}\n\nToken:\n{token}\n\nHash:\nsha256:{inv_hash}"
         )
+        if uri.startswith("pqpn://"):
+            try:
+                from PyQt6.QtSvg import QSvgRenderer
+
+                svg = invite_qr_svg(uri)
+                renderer = QSvgRenderer(svg)
+                if not renderer.isValid():
+                    raise ValueError("Invalid SVG")
+                pixmap = QPixmap(400, 400)
+                pixmap.fill(Qt.GlobalColor.white)
+                painter = QPainter(pixmap)
+                renderer.render(painter)
+                painter.end()
+                box.setIconPixmap(pixmap)
+            except (ImportError, ValueError, OverflowError) as err:
+                box.setText(box.text() + f"\n\nCould not render QR code: {err}")
         copy_btn = box.addButton("Copy Invite URI", QMessageBox.ButtonRole.AcceptRole)
         box.addButton(QMessageBox.StandardButton.Close)
         box.exec()

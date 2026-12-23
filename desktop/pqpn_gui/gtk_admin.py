@@ -9,7 +9,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
 
 from .backend import ClientProfile  # noqa: E402
 from .mgmt_client import (  # noqa: E402
@@ -20,6 +20,7 @@ from .mgmt_client import (  # noqa: E402
     format_bytes,
     format_rate,
     format_uptime,
+    invite_qr_svg,
     short_hex,
 )
 
@@ -944,6 +945,18 @@ class GtkAdminPane(Gtk.Box):
             heading="One-Time Device Invite",
             body=f"Label: {label}\n\nInvite URI:\n{uri}\n\nToken:\n{token}\n\nHash:\nsha256:{inv_hash}",
         )
+        if uri.startswith("pqpn://"):
+            try:
+                loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+                loader.set_size(400, 400)
+                loader.write(invite_qr_svg(uri))
+                loader.close()
+                picture = Gtk.Picture.new_for_pixbuf(loader.get_pixbuf())
+                picture.set_size_request(400, 400)
+                picture.set_can_shrink(True)
+                dlg.set_extra_child(picture)
+            except (ValueError, GLib.Error, OverflowError) as err:
+                dlg.set_body(dlg.get_body() + f"\n\nCould not render QR code: {err}")
         dlg.add_response("copy", "Copy Invite URI")
         dlg.add_response("close", "Close")
         dlg.set_response_appearance("copy", Adw.ResponseAppearance.SUGGESTED)
