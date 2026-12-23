@@ -904,6 +904,52 @@ fn vpn_data_for_profile(profile: &str, inline: bool) -> Result<Vec<(String, Stri
     Ok(pairs)
 }
 
+/// Split `nmcli -t -f NAME,UUID,TYPE,DEVICE connection show` into
+/// `(name, uuid, active)` for VPN connections.
+fn parse_vpn_connections(out: &str) -> Vec<(String, String, bool)> {
+    out.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(4, ':');
+            let (name, uuid, ty, dev) =
+                (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+            (ty == "vpn").then(|| {
+                (
+                    name.to_owned(),
+                    uuid.to_owned(),
+                    !dev.is_empty() && dev != "--",
+                )
+            })
+        })
+        .collect()
+}
+
+/// `NetworkManager` connection name -> active, for connections using the
+/// pqpn plugin. `None` when `nmcli` is missing or fails.
+pub(crate) fn pqpn_connection_states() -> Option<std::collections::HashMap<String, bool>> {
+    let out = std::process::Command::new("nmcli")
+        .args(["-t", "-f", "NAME,UUID,TYPE,DEVICE", "connection", "show"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    Some(
+        parse_vpn_connections(&String::from_utf8_lossy(&out.stdout))
+            .into_iter()
+            .filter(|(_, uuid, _)| {
+                std::process::Command::new("nmcli")
+                    .args(["-g", "vpn.service-type", "connection", "show", "uuid", uuid])
+                    .output()
+                    .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == DEFAULT_BUS_NAME)
+            })
+            .map(|(name, _, active)| (name, active))
+            .collect(),
+    )
+}
+
+/// Connection name `pqpn nm add` gives a saved profile by default.
+pub(crate) fn profile_con_name(profile: &str) -> String {
+    default_con_name(profile)
+}
+
 fn default_con_name(profile: &str) -> String {
     let stem = Path::new(profile)
         .file_stem()
@@ -1120,6 +1166,20 @@ pub async fn nm_command(cmd: NmCommand) -> Result<(), CliError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parses_vpn_connections_and_activity() {
+        let out =
+            "pqpn-a:u1:vpn:eth0\nwired:u2:802-3-ethernet:eth0\npqpn-b:u3:vpn:--\npqpn-c:u4:vpn:\n";
+        assert_eq!(
+            parse_vpn_connections(out),
+            vec![
+                ("pqpn-a".into(), "u1".into(), true),
+                ("pqpn-b".into(), "u3".into(), false),
+                ("pqpn-c".into(), "u4".into(), false),
+            ]
+        );
+    }
+
     use super::*;
 
     fn data(pairs: &[(&str, &str)]) -> HashMap<String, String> {

@@ -8,6 +8,7 @@ mod kuipa_shim;
 mod mgmt_cli;
 #[cfg(target_os = "linux")]
 mod nm;
+mod profiles;
 mod route;
 mod status;
 mod support;
@@ -102,6 +103,17 @@ enum Command {
     Support(support::SupportArgs),
     /// Show currently active local PQPN client connections.
     Status(status::StatusArgs),
+    /// List saved client profiles and local sessions.
+    List,
+    /// Connect a saved profile through its `NetworkManager` connection.
+    #[cfg(target_os = "linux")]
+    Up(profiles::ProfileArg),
+    /// Disconnect a saved profile's `NetworkManager` connection.
+    #[cfg(target_os = "linux")]
+    Down(profiles::ProfileArg),
+    /// Disconnect other active PQPN `NetworkManager` connections, then connect this profile.
+    #[cfg(target_os = "linux")]
+    Switch(profiles::ProfileArg),
     /// Explain predicted routing for a host or IP address.
     #[command(subcommand)]
     Route(route::RouteCommand),
@@ -2803,6 +2815,13 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Doctor(args) => doctor::run_doctor(&args).await?,
         Command::Support(args) => support::run_support(&args)?,
         Command::Status(args) => status::run_status(&args)?,
+        Command::List => profiles::run_list()?,
+        #[cfg(target_os = "linux")]
+        Command::Up(arg) => profiles::run_lifecycle(profiles::Op::Up, &arg.profile)?,
+        #[cfg(target_os = "linux")]
+        Command::Down(arg) => profiles::run_lifecycle(profiles::Op::Down, &arg.profile)?,
+        #[cfg(target_os = "linux")]
+        Command::Switch(arg) => profiles::run_lifecycle(profiles::Op::Switch, &arg.profile)?,
         Command::Route(command) => route::run(command).await?,
         #[cfg(target_os = "linux")]
         Command::Nm(cmd) => nm::nm_command(cmd).await?,
