@@ -46,6 +46,9 @@ function setRolePill(role) {
   if (role === "admin") {
     rolePill.className = "pill pill-ok";
     rolePill.innerHTML = '<span class="pill-dot"></span>Admin';
+  } else if (role === "member") {
+    rolePill.className = "pill pill-warn";
+    rolePill.innerHTML = '<span class="pill-dot"></span>Member (invites only)';
   } else if (role === "observer") {
     rolePill.className = "pill pill-warn";
     rolePill.innerHTML = '<span class="pill-dot"></span>Observer (read-only)';
@@ -81,19 +84,23 @@ async function loadAll() {
       myPeerChip.textContent = `${myPeerId.slice(0, 16)}…${myPeerId.slice(-8)}`;
     }
     const info = await rpc("gateway.info");
-    const [router, sessions, peers, tokens, invites] = await Promise.all([
-      rpc("router.status"),
-      rpc("sessions.list"),
-      rpc("peers.list"),
-      rpc("browser_tokens.list"),
-      rpc("invites.list"),
-    ]);
+    // A member may only create invites; every other method is refused.
+    const member = info.result.role === "member";
+    const [router, sessions, peers, tokens, invites] = member
+      ? [null, null, null, null, { enabled: true, count: 0, invites: [] }]
+      : await Promise.all([
+          rpc("router.status"),
+          rpc("sessions.list"),
+          rpc("peers.list"),
+          rpc("browser_tokens.list"),
+          rpc("invites.list"),
+        ]);
     const gateway = info.gateway;
     if (!gateway || gateway.peerId !== info.gatewayPeerId?.toLowerCase() ||
         gateway.peerId !== info.result.peer_id?.toLowerCase()) {
       throw new Error("Gateway identity is unavailable; refresh before managing invites.");
     }
-    if (!loadedGateway || JSON.stringify(loadedGateway) !== JSON.stringify(gateway) || info.result.role !== "admin") {
+    if (!loadedGateway || JSON.stringify(loadedGateway) !== JSON.stringify(gateway) || !["admin", "member"].includes(info.result.role)) {
       mintedInvite = null;
     }
     gwLabel.textContent = `${gateway.host}:${gateway.port}`;
@@ -105,7 +112,9 @@ async function loadAll() {
     cache.invites = invites;
     loadedGateway = gateway;
     currentRole = info.result.role;
+    if (member) activeTab = "invites";
     for (const btn of tabBtns) {
+      btn.hidden = member && btn.dataset.tab !== "invites";
       btn.classList.toggle("active", btn.dataset.tab === activeTab);
     }
     setRolePill(currentRole);
@@ -371,6 +380,7 @@ function renderInvites() {
     return;
   }
   const admin = currentRole === "admin";
+  const member = currentRole === "member";
   const rows = (state.invites || []).map((invite) => `
     <tr><td>${esc(invite.label)}</td>
       <td>${esc(formatUptime(invite.expires_in_secs))}</td>
@@ -380,9 +390,10 @@ function renderInvites() {
   tabPanel.innerHTML = `
     <div class="card stack">
       <strong>Connect another device (${esc(state.count)} pending)</strong>
-      ${!admin ? '<div class="muted">Only gateway administrators can create device invites.</div>' : ""}
+      ${!admin && !member ? '<div class="muted">Only gateway administrators and invite members can create device invites.</div>' : ""}
+      ${member ? '<div class="muted">Members can create invites valid for at most 24 hours; only administrators can list or revoke them.</div>' : ""}
       ${!state.enabled ? '<div class="muted">Invites are disabled on this gateway.</div>' : ""}
-      ${admin && state.enabled ? `
+      ${(admin || member) && state.enabled ? `
         <form id="invite-form" class="inline-form">
           <label class="field"><span class="field-label">Device label</span><input name="label" value="device" required /></label>
           <label class="field"><span class="field-label">TTL (minutes)</span><input name="ttl" type="number" min="1" max="1440" value="60" required /></label>
@@ -420,7 +431,7 @@ function renderInvites() {
     const submit = form.querySelector('button[type="submit"]');
     submit.disabled = true;
     try {
-      if (!loadedGateway || currentRole !== "admin") {
+      if (!loadedGateway || (currentRole !== "admin" && currentRole !== "member")) {
         throw new Error("Refresh the active gateway profile before creating an invite.");
       }
       const gateway = loadedGateway;
@@ -434,7 +445,7 @@ function renderInvites() {
         label: form.elements.label.value.trim() || "device",
         ttl_secs: String(ttl * 60),
       }, gateway);
-      if (loadedGateway !== gateway || currentRole !== "admin" || activeTab !== "invites") {
+      if (loadedGateway !== gateway || (currentRole !== "admin" && currentRole !== "member") || activeTab !== "invites") {
         throw new Error("Gateway or view changed; create another invite after refreshing.");
       }
       mintedInvite = deviceInviteUri(gateway, result.token, ca);
