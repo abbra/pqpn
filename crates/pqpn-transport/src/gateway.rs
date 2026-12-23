@@ -28,7 +28,8 @@ use crate::framing::{H2FrameReader, H2FrameWriter};
 use crate::join::{self, JOIN_PATH, JoinAuthority};
 use crate::kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelay, KuipaRelayConfig, UnlockedPrincipals};
 use crate::mgmt::{
-    MGMT_TARGET, MgmtConfig, MgmtContext, MgmtRole, MgmtStreamParams, spawn_mgmt_stream,
+    Admin, MGMT_TARGET, Member, MgmtConfig, MgmtContext, MgmtStreamParams, Observer, Peer,
+    spawn_mgmt_stream,
 };
 use crate::proxy_protocol;
 use crate::router::{IpPool, L3Router, PeerPolicy, RegisterError, RouteOutcome};
@@ -2024,55 +2025,97 @@ impl Gateway {
         Ok(())
     }
 
-    async fn handle_tcp_open(&self, stream_id: u32, target: String, ctx: &TunnelSessionCtx) {
-        if target == MGMT_TARGET {
-            let role = self.mgmt.role_for(ctx.peer_id);
-            if ctx.tcp_budget.fetch_add(1, Ordering::AcqRel) >= MAX_TCP_STREAMS_PER_SESSION {
-                ctx.tcp_budget.fetch_sub(1, Ordering::AcqRel);
-                send_tcp_close(&ctx.session, stream_id, &ctx.out_tx, None).await;
-                return;
-            }
-            let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
-            ctx.tcp_streams.lock().await.insert(stream_id, tx);
+    async fn spawn_mgmt_stream(&self, stream_id: u32, ctx: &TunnelSessionCtx) {
+        if ctx.tcp_budget.fetch_add(1, Ordering::AcqRel) >= MAX_TCP_STREAMS_PER_SESSION {
+            ctx.tcp_budget.fetch_sub(1, Ordering::AcqRel);
+            send_tcp_close(&ctx.session, stream_id, &ctx.out_tx, None).await;
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+        ctx.tcp_streams.lock().await.insert(stream_id, tx);
+        let mgmt_ctx = MgmtContext {
+            caller: ctx.peer_id,
+            gateway_peer_id: self.identity.peer_id(),
+            started_at: self.started_at,
+            mtu: self.mtu,
+            pushed_routes: self.pushed_routes.clone(),
+            dns_servers: self.dns_servers.clone(),
+            dead_peer_timeout: self.dead_peer_timeout,
+            proxy_protocol: self.proxy_protocol,
+            proxy_protocol_from: self.proxy_protocol_from.clone(),
+            kuipa_relay_enabled: self.kuipa_relay.is_some(),
+            join: self.join.clone(),
+            allowlist: Arc::clone(&self.allowlist),
+            unverifiable_peers: Arc::clone(&self.unverifiable_peers),
+            suspended: Arc::clone(&self.suspended),
+            shares: Arc::clone(&self.shares),
+            events: Arc::clone(&self.events),
+            tls_not_after: Arc::clone(&self.tls_not_after),
+            client_cert_enabled: self.client_cert.is_some(),
+            peer_routes: Arc::clone(&self.peer_routes),
+            peer_labels: Arc::clone(&self.peer_labels),
+            peer_owners: Arc::clone(&self.peer_owners),
+            directory: Arc::clone(&self.directory),
+            dns: Arc::clone(&self.dns),
+            peers_generation: self.peers_generation.clone(),
+            sessions: Arc::clone(&self.sessions),
+            router: Arc::clone(&self.router),
+            browser_proxy: self.browser_proxy.clone(),
+            counters: Arc::clone(&self.counters),
+        };
+        // One runtime branch on the sealed marker type; each arm is a
+        // distinct monomorphized dispatch, so mutation handlers are
+        // unreachable from non-admin roles at compile time.
+        if self.mgmt.is_admin(ctx.peer_id) {
             spawn_mgmt_stream(MgmtStreamParams {
                 stream_id,
-                role,
+                role: Admin,
                 rx,
                 session: Arc::clone(&ctx.session),
                 out_tx: ctx.out_tx.clone(),
                 tcp_streams: Arc::clone(&ctx.tcp_streams),
                 tcp_budget: Arc::clone(&ctx.tcp_budget),
-                ctx: MgmtContext {
-                    caller: ctx.peer_id,
-                    gateway_peer_id: self.identity.peer_id(),
-                    started_at: self.started_at,
-                    mtu: self.mtu,
-                    pushed_routes: self.pushed_routes.clone(),
-                    dns_servers: self.dns_servers.clone(),
-                    dead_peer_timeout: self.dead_peer_timeout,
-                    proxy_protocol: self.proxy_protocol,
-                    proxy_protocol_from: self.proxy_protocol_from.clone(),
-                    kuipa_relay_enabled: self.kuipa_relay.is_some(),
-                    join: self.join.clone(),
-                    allowlist: Arc::clone(&self.allowlist),
-                    unverifiable_peers: Arc::clone(&self.unverifiable_peers),
-                    suspended: Arc::clone(&self.suspended),
-                    shares: Arc::clone(&self.shares),
-                    events: Arc::clone(&self.events),
-                    tls_not_after: Arc::clone(&self.tls_not_after),
-                    client_cert_enabled: self.client_cert.is_some(),
-                    peer_routes: Arc::clone(&self.peer_routes),
-                    peer_labels: Arc::clone(&self.peer_labels),
-                    peer_owners: Arc::clone(&self.peer_owners),
-                    directory: Arc::clone(&self.directory),
-                    dns: Arc::clone(&self.dns),
-                    peers_generation: self.peers_generation.clone(),
-                    sessions: Arc::clone(&self.sessions),
-                    router: Arc::clone(&self.router),
-                    browser_proxy: self.browser_proxy.clone(),
-                    counters: Arc::clone(&self.counters),
-                },
+                ctx: mgmt_ctx,
             });
+        } else if self.mgmt.is_observer(ctx.peer_id) {
+            spawn_mgmt_stream(MgmtStreamParams {
+                stream_id,
+                role: Observer,
+                rx,
+                session: Arc::clone(&ctx.session),
+                out_tx: ctx.out_tx.clone(),
+                tcp_streams: Arc::clone(&ctx.tcp_streams),
+                tcp_budget: Arc::clone(&ctx.tcp_budget),
+                ctx: mgmt_ctx,
+            });
+        } else if self.mgmt.is_member(ctx.peer_id) {
+            spawn_mgmt_stream(MgmtStreamParams {
+                stream_id,
+                role: Member,
+                rx,
+                session: Arc::clone(&ctx.session),
+                out_tx: ctx.out_tx.clone(),
+                tcp_streams: Arc::clone(&ctx.tcp_streams),
+                tcp_budget: Arc::clone(&ctx.tcp_budget),
+                ctx: mgmt_ctx,
+            });
+        } else {
+            spawn_mgmt_stream(MgmtStreamParams {
+                stream_id,
+                role: Peer,
+                rx,
+                session: Arc::clone(&ctx.session),
+                out_tx: ctx.out_tx.clone(),
+                tcp_streams: Arc::clone(&ctx.tcp_streams),
+                tcp_budget: Arc::clone(&ctx.tcp_budget),
+                ctx: mgmt_ctx,
+            });
+        }
+    }
+
+    async fn handle_tcp_open(&self, stream_id: u32, target: String, ctx: &TunnelSessionCtx) {
+        if target == MGMT_TARGET {
+            self.spawn_mgmt_stream(stream_id, ctx).await;
             return;
         }
         if ctx.tcp_budget.fetch_add(1, Ordering::AcqRel) >= MAX_TCP_STREAMS_PER_SESSION {
@@ -2147,10 +2190,7 @@ impl Gateway {
     }
 
     fn sees_all(&self, peer: PeerId) -> bool {
-        matches!(
-            self.mgmt.role_for(peer),
-            MgmtRole::Observer | MgmtRole::Admin
-        )
+        self.mgmt.sees_all(peer)
     }
 
     /// Answer `packet` in the gateway when it is a DNS query to the stub.

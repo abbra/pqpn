@@ -21,7 +21,7 @@
 //!   `enrollments.approve`, `enrollments.deny`).
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -49,40 +49,66 @@ const MAX_TOKEN_TTL_SECS: u64 = 365 * 24 * 3600;
 /// Longest lifetime of a published share (30 days, as `pqpn share` allows).
 const MAX_SHARE_SECS: u64 = 30 * 86_400;
 
-/// Longest invite lifetime a [`MgmtRole::Member`] may request.
+/// Longest invite lifetime a [`Member`] may request.
 pub const MEMBER_MAX_INVITE_TTL_SECS: u64 = 24 * 3600;
 
-/// Role granted to a peer opening [`MGMT_TARGET`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MgmtRole {
-    /// Any other authenticated peer: `whoami` and `directory.list`, limited
-    /// to the caller's own devices.
-    Peer,
-    /// Read-only observability (`gateway.info`, `gateway.stats`,
-    /// `sessions.list`, `peers.list`, `router.status`,
-    /// `browser_tokens.list`, `invites.list`, and the whole device directory).
-    Observer,
-    /// May only mint short-lived one-time device invites (`invites.create`,
-    /// TTL capped at [`MEMBER_MAX_INVITE_TTL_SECS`]).
-    Member,
-    /// Full observability plus live mutations (`sessions.kick`, `peers.add`,
-    /// `peers.remove`, `browser_tokens.create`, `browser_tokens.revoke`,
-    /// `invites.create`, `invites.revoke`).
-    Admin,
+mod private {
+    pub trait Sealed {}
 }
 
-impl MgmtRole {
+/// Sealed typestate trait for management roles. Each role is a distinct type;
+/// capability traits (`ObserverRole`, `AdminRole`, `InviterRole`) unlock
+/// handlers only in the states where they are valid, so a mutation handler
+/// cannot be called from a `Peer` or `Observer` stream at compile time.
+pub(crate) trait MgmtRole: private::Sealed + fmt::Debug + Send + Sync + Copy {
     /// Static lowercase role identifier (`"observer"` or `"admin"`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Peer => "peer",
-            Self::Observer => "observer",
-            Self::Member => "member",
-            Self::Admin => "admin",
-        }
-    }
+    const NAME: &'static str;
+    /// Whether the role sees the whole device directory.
+    const SEE_ALL: bool;
+    /// Dispatch a request for this role. Each implementation is a distinct
+    /// monomorphized match, so mutation handlers are unreachable from
+    /// non-admin roles at compile time.
+    #[allow(clippy::manual_async_fn)]
+    fn dispatch(req: &RpcRequest, ctx: &MgmtContext) -> impl Future<Output = Result<String, String>> + Send;
 }
+
+/// Capability trait for roles permitted to mint invites.
+pub(crate) trait InviterRole: MgmtRole {}
+
+/// Any other authenticated peer: `whoami` and `directory.list`, limited
+/// to the caller's own devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peer;
+
+impl private::Sealed for Peer {}
+
+/// Read-only observability (`gateway.info`, `gateway.stats`,
+/// `sessions.list`, `peers.list`, `router.status`,
+/// `browser_tokens.list`, `invites.list`, and the whole device directory).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Observer;
+
+impl private::Sealed for Observer {}
+
+
+/// May only mint short-lived one-time device invites (`invites.create`,
+/// TTL capped at [`MEMBER_MAX_INVITE_TTL_SECS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Member;
+
+impl private::Sealed for Member {}
+
+impl InviterRole for Member {}
+
+/// Full observability plus live mutations (`sessions.kick`, `peers.add`,
+/// `peers.remove`, `browser_tokens.create`, `browser_tokens.revoke`,
+/// `invites.create`, `invites.revoke`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Admin;
+
+impl private::Sealed for Admin {}
+
+impl InviterRole for Admin {}
 
 /// Access control configuration for [`MGMT_TARGET`] streams.
 #[derive(Debug, Clone, Default)]
@@ -102,18 +128,28 @@ pub struct MgmtConfig {
 }
 
 impl MgmtConfig {
-    /// Determine the management role for an authenticated `peer_id`.
+    /// Whether `peer_id` is granted admin, observer, or member status.
     #[must_use]
-    pub fn role_for(&self, peer_id: PeerId) -> MgmtRole {
-        if self.allow_any_admin || self.admin_peers.contains(&peer_id) {
-            MgmtRole::Admin
-        } else if self.allow_any_observer || self.observer_peers.contains(&peer_id) {
-            MgmtRole::Observer
-        } else if self.member_peers.contains(&peer_id) {
-            MgmtRole::Member
-        } else {
-            MgmtRole::Peer
-        }
+    pub fn is_admin(&self, peer_id: PeerId) -> bool {
+        self.allow_any_admin || self.admin_peers.contains(&peer_id)
+    }
+
+    /// Whether `peer_id` is granted observer status.
+    #[must_use]
+    pub fn is_observer(&self, peer_id: PeerId) -> bool {
+        self.allow_any_observer || self.observer_peers.contains(&peer_id)
+    }
+
+    /// Whether `peer_id` is granted member status.
+    #[must_use]
+    pub fn is_member(&self, peer_id: PeerId) -> bool {
+        self.member_peers.contains(&peer_id)
+    }
+
+    /// Whether `peer_id` sees the whole device directory.
+    #[must_use]
+    pub fn sees_all(&self, peer_id: PeerId) -> bool {
+        self.is_admin(peer_id) || self.is_observer(peer_id)
     }
 }
 
@@ -149,9 +185,9 @@ pub(crate) struct MgmtContext {
     pub(crate) counters: Arc<GatewayCounters>,
 }
 
-pub(crate) struct MgmtStreamParams {
+pub(crate) struct MgmtStreamParams<R: MgmtRole> {
     pub(crate) stream_id: u32,
-    pub(crate) role: MgmtRole,
+    pub(crate) role: R,
     pub(crate) rx: mpsc::Receiver<Vec<u8>>,
     pub(crate) session: SharedServerSession,
     pub(crate) out_tx: mpsc::Sender<Vec<u8>>,
@@ -175,7 +211,7 @@ impl Drop for BudgetGuard {
     }
 }
 
-pub(crate) fn spawn_mgmt_stream(params: MgmtStreamParams) {
+pub(crate) fn spawn_mgmt_stream<R: MgmtRole + 'static>(params: MgmtStreamParams<R>) {
     tokio::spawn(async move {
         let MgmtStreamParams {
             stream_id,
@@ -267,13 +303,13 @@ async fn send_tcp_close(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct RpcRequest {
+pub(crate) struct RpcRequest {
     id: u64,
     method: String,
     params: HashMap<String, String>,
 }
 
-async fn handle_request_line(line: &[u8], role: MgmtRole, ctx: &MgmtContext) -> String {
+async fn handle_request_line<R: MgmtRole>(line: &[u8], _role: R, ctx: &MgmtContext) -> String {
     let Ok(text) = std::str::from_utf8(line) else {
         return encode_err(0, "request must be valid UTF-8");
     };
@@ -282,7 +318,7 @@ async fn handle_request_line(line: &[u8], role: MgmtRole, ctx: &MgmtContext) -> 
         Err(msg) => return encode_err(0, msg),
     };
     let id = req.id;
-    let result = dispatch_method(&req, role, ctx).await;
+    let result = R::dispatch(&req, ctx).await;
     // Forbidden attempts are not recorded: they changed nothing.
     if is_admin_action(&req.method) && !matches!(&result, Err(e) if e.starts_with("forbidden")) {
         let target = ["peer_id", "session_id", "digest", "hash", "label"]
@@ -322,52 +358,75 @@ fn is_admin_action(method: &str) -> bool {
     )
 }
 
-async fn dispatch_method(
-    req: &RpcRequest,
-    role: MgmtRole,
-    ctx: &MgmtContext,
-) -> Result<String, String> {
-    let allowed = match role {
-        MgmtRole::Peer => matches!(
-            req.method.as_str(),
-            "whoami"
-                | "directory.list"
-                | "dns.resolve"
-                | "perf.payload"
-                | "shares.publish"
-                | "shares.withdraw"
-                | "shares.list"
-        ),
-        MgmtRole::Member => matches!(
-            req.method.as_str(),
-            "gateway.info"
-                | "invites.create"
-                | "whoami"
-                | "directory.list"
-                | "dns.resolve"
-                | "perf.payload"
-                | "shares.publish"
-                | "shares.withdraw"
-                | "shares.list"
-        ),
-        MgmtRole::Observer | MgmtRole::Admin => true,
-    };
-    if !allowed {
-        return Err(format!(
-            "forbidden: {} role may not call {}",
-            role.as_str(),
-            req.method
-        ));
+impl MgmtRole for Peer {
+    const NAME: &'static str = "peer";
+    const SEE_ALL: bool = false;
+
+    #[allow(clippy::manual_async_fn)]
+    fn dispatch(req: &RpcRequest, ctx: &MgmtContext) -> impl Future<Output = Result<String, String>> + Send {
+        async move { dispatch_peer(req, ctx).await }
     }
+}
+
+impl MgmtRole for Observer {
+    const NAME: &'static str = "observer";
+    const SEE_ALL: bool = true;
+
+    #[allow(clippy::manual_async_fn)]
+    fn dispatch(req: &RpcRequest, ctx: &MgmtContext) -> impl Future<Output = Result<String, String>> + Send {
+        async move { dispatch_observer(req, ctx).await }
+    }
+}
+
+impl MgmtRole for Member {
+    const NAME: &'static str = "member";
+    const SEE_ALL: bool = false;
+
+    #[allow(clippy::manual_async_fn)]
+    fn dispatch(req: &RpcRequest, ctx: &MgmtContext) -> impl Future<Output = Result<String, String>> + Send {
+        async move { dispatch_member(req, ctx).await }
+    }
+}
+
+impl MgmtRole for Admin {
+    const NAME: &'static str = "admin";
+    const SEE_ALL: bool = true;
+
+    #[allow(clippy::manual_async_fn)]
+    fn dispatch(req: &RpcRequest, ctx: &MgmtContext) -> impl Future<Output = Result<String, String>> + Send {
+        async move { dispatch_admin(req, ctx).await }
+    }
+}
+
+async fn dispatch_peer(req: &RpcRequest, ctx: &MgmtContext) -> Result<String, String> {
     match req.method.as_str() {
-        "whoami" => Ok(handle_whoami(role, ctx).await),
+        "whoami" => Ok(handle_whoami(Peer, ctx).await),
         "perf.payload" => handle_perf_payload(&req.params),
-        "directory.list" => Ok(handle_directory_list(role, ctx).await),
-        "shares.publish" => handle_shares_publish(role, &req.params, ctx).await,
+        "directory.list" => Ok(handle_directory_list(Peer, ctx).await),
+        "shares.publish" => handle_shares_publish(Peer, &req.params, ctx).await,
         "shares.withdraw" => handle_shares_withdraw(&req.params, ctx),
-        "shares.list" => Ok(handle_shares_list(role, ctx).await),
-        "dns.resolve" => handle_dns_resolve(role, &req.params, ctx).await,
-        "gateway.info" => Ok(handle_gateway_info(role, ctx).await),
+        "shares.list" => Ok(handle_shares_list(Peer, ctx).await),
+        "dns.resolve" => handle_dns_resolve(Peer, &req.params, ctx).await,
+        _ => Err(format!(
+            "forbidden: {} role may not call {}",
+            Peer::NAME,
+            req.method
+        )),
+    }
+}
+
+/// Dispatch for a role that observes but cannot mutate. Includes `invites.create`
+/// only for `Member`, which is handled by `dispatch_member`.
+async fn dispatch_observer(req: &RpcRequest, ctx: &MgmtContext) -> Result<String, String> {
+    match req.method.as_str() {
+        "whoami" => Ok(handle_whoami(Observer, ctx).await),
+        "perf.payload" => handle_perf_payload(&req.params),
+        "directory.list" => Ok(handle_directory_list(Observer, ctx).await),
+        "shares.publish" => handle_shares_publish(Observer, &req.params, ctx).await,
+        "shares.withdraw" => handle_shares_withdraw(&req.params, ctx),
+        "shares.list" => Ok(handle_shares_list(Observer, ctx).await),
+        "dns.resolve" => handle_dns_resolve(Observer, &req.params, ctx).await,
+        "gateway.info" => Ok(handle_gateway_info(Observer, ctx).await),
         "gateway.stats" => Ok(handle_gateway_stats(ctx).await),
         "sessions.list" => Ok(handle_sessions_list(ctx).await),
         "peers.list" => Ok(handle_peers_list(ctx)),
@@ -379,63 +438,69 @@ async fn dispatch_method(
         "invites.list" => handle_invites_list(ctx).await,
         "invites.history" => handle_invites_history(&req.params, ctx).await,
         "enrollments.list" => handle_enrollments_list(ctx).await,
-        "enrollments.approve" => {
-            require_admin(role)?;
-            handle_enrollment_decision(&req.params, ctx, true).await
-        }
-        "enrollments.deny" => {
-            require_admin(role)?;
-            handle_enrollment_decision(&req.params, ctx, false).await
-        }
-        "sessions.kick" => {
-            require_admin(role)?;
-            handle_sessions_kick(&req.params, ctx).await
-        }
-        "peers.add" => {
-            require_admin(role)?;
-            handle_peers_add(&req.params, ctx)
-        }
-        "peers.remove" => {
-            require_admin(role)?;
-            handle_peers_remove(&req.params, ctx).await
-        }
+        _ => Err(format!(
+            "forbidden: {} role may not call {}",
+            Observer::NAME,
+            req.method
+        )),
+    }
+}
+
+/// Dispatch for `Member`: peer methods plus `gateway.info` and `invites.create`.
+async fn dispatch_member(req: &RpcRequest, ctx: &MgmtContext) -> Result<String, String> {
+    match req.method.as_str() {
+        "whoami" => Ok(handle_whoami(Member, ctx).await),
+        "perf.payload" => handle_perf_payload(&req.params),
+        "directory.list" => Ok(handle_directory_list(Member, ctx).await),
+        "shares.publish" => handle_shares_publish(Member, &req.params, ctx).await,
+        "shares.withdraw" => handle_shares_withdraw(&req.params, ctx),
+        "shares.list" => Ok(handle_shares_list(Member, ctx).await),
+        "dns.resolve" => handle_dns_resolve(Member, &req.params, ctx).await,
+        "gateway.info" => Ok(handle_gateway_info(Member, ctx).await),
+        "invites.create" => handle_invites_create::<Member>(&req.params, ctx).await,
+        _ => Err(format!(
+            "forbidden: {} role may not call {}",
+            Member::NAME,
+            req.method
+        )),
+    }
+}
+
+/// Dispatch for `Admin`: all methods, including mutations.
+async fn dispatch_admin(req: &RpcRequest, ctx: &MgmtContext) -> Result<String, String> {
+    match req.method.as_str() {
+        "whoami" => Ok(handle_whoami(Admin, ctx).await),
+        "perf.payload" => handle_perf_payload(&req.params),
+        "directory.list" => Ok(handle_directory_list(Admin, ctx).await),
+        "shares.publish" => handle_shares_publish(Admin, &req.params, ctx).await,
+        "shares.withdraw" => handle_shares_withdraw(&req.params, ctx),
+        "shares.list" => Ok(handle_shares_list(Admin, ctx).await),
+        "dns.resolve" => handle_dns_resolve(Admin, &req.params, ctx).await,
+        "gateway.info" => Ok(handle_gateway_info(Admin, ctx).await),
+        "gateway.stats" => Ok(handle_gateway_stats(ctx).await),
+        "sessions.list" => Ok(handle_sessions_list(ctx).await),
+        "peers.list" => Ok(handle_peers_list(ctx)),
+        "router.status" => Ok(handle_router_status(ctx)),
+        "routes.list" => Ok(handle_routes_list(ctx).await),
+        "usage.list" => Ok(handle_usage_list(ctx).await),
+        "events.list" => handle_events_list(&req.params, ctx),
+        "browser_tokens.list" => Ok(handle_browser_tokens_list(ctx)),
+        "invites.list" => handle_invites_list(ctx).await,
+        "invites.history" => handle_invites_history(&req.params, ctx).await,
+        "enrollments.list" => handle_enrollments_list(ctx).await,
+        "enrollments.approve" => handle_enrollment_approve(&req.params, ctx).await,
+        "enrollments.deny" => handle_enrollment_deny(&req.params, ctx).await,
+        "sessions.kick" => handle_sessions_kick(&req.params, ctx).await,
+        "peers.add" => handle_peers_add(&req.params, ctx),
+        "peers.remove" => handle_peers_remove(&req.params, ctx).await,
         "peers.suspend" | "peers.resume" => {
-            require_admin(role)?;
             handle_peers_suspend(&req.params, ctx, req.method == "peers.suspend").await
         }
-        "browser_tokens.create" => {
-            require_admin(role)?;
-            handle_browser_tokens_create(&req.params, ctx)
-        }
-        "browser_tokens.revoke" => {
-            require_admin(role)?;
-            handle_browser_tokens_revoke(&req.params, ctx)
-        }
-        "invites.create" => {
-            require_inviter(role)?;
-            handle_invites_create(&req.params, role, ctx).await
-        }
-        "invites.revoke" => {
-            require_admin(role)?;
-            handle_invites_revoke(&req.params, ctx).await
-        }
+        "browser_tokens.create" => handle_browser_tokens_create(&req.params, ctx),
+        "browser_tokens.revoke" => handle_browser_tokens_revoke(&req.params, ctx),
+        "invites.create" => handle_invites_create::<Admin>(&req.params, ctx).await,
+        "invites.revoke" => handle_invites_revoke(&req.params, ctx).await,
         _ => Err(format!("unknown method: {}", req.method)),
-    }
-}
-
-fn require_admin(role: MgmtRole) -> Result<(), String> {
-    match role {
-        MgmtRole::Admin => Ok(()),
-        MgmtRole::Peer | MgmtRole::Observer | MgmtRole::Member => {
-            Err("forbidden: admin role required".to_owned())
-        }
-    }
-}
-
-fn require_inviter(role: MgmtRole) -> Result<(), String> {
-    match role {
-        MgmtRole::Admin | MgmtRole::Member => Ok(()),
-        MgmtRole::Peer | MgmtRole::Observer => Err("forbidden: admin role required".to_owned()),
     }
 }
 
@@ -487,7 +552,7 @@ fn unix_now() -> u64 {
 
 /// Devices `caller_role` may see: everything for observers and admins, else
 /// the caller's own devices (same owner principal, or the caller itself).
-async fn visible_devices(role: MgmtRole, ctx: &MgmtContext) -> Vec<DeviceEntry> {
+async fn visible_devices<R: MgmtRole>(_role: R, ctx: &MgmtContext) -> Vec<DeviceEntry> {
     let mut ids: HashSet<PeerId> = ctx.directory.known().into_iter().collect();
     match ctx.allowlist.as_ref() {
         PeerAllowlist::AllowAny => {}
@@ -512,7 +577,7 @@ async fn visible_devices(role: MgmtRole, ctx: &MgmtContext) -> Vec<DeviceEntry> 
     let owners = ctx.peer_owners.read().ok();
     let owner_of = |id: &PeerId| owners.as_ref().and_then(|m| m.get(id)).cloned();
     let caller_owner = owner_of(&ctx.caller);
-    let see_all = matches!(role, MgmtRole::Observer | MgmtRole::Admin);
+    let see_all = R::SEE_ALL;
     let now = unix_now();
     let mut out: Vec<DeviceEntry> = ids
         .into_iter()
@@ -546,7 +611,7 @@ async fn visible_devices(role: MgmtRole, ctx: &MgmtContext) -> Vec<DeviceEntry> 
     out
 }
 
-async fn handle_directory_list(role: MgmtRole, ctx: &MgmtContext) -> String {
+async fn handle_directory_list<R: MgmtRole>(role: R, ctx: &MgmtContext) -> String {
     let mut out = String::from("[");
     for (idx, dev) in visible_devices(role, ctx).await.iter().enumerate() {
         if idx > 0 {
@@ -558,8 +623,8 @@ async fn handle_directory_list(role: MgmtRole, ctx: &MgmtContext) -> String {
     out
 }
 
-async fn handle_dns_resolve(
-    role: MgmtRole,
+async fn handle_dns_resolve<R: MgmtRole>(
+    _role: R,
     params: &HashMap<String, String>,
     ctx: &MgmtContext,
 ) -> Result<String, String> {
@@ -569,7 +634,7 @@ async fn handle_dns_resolve(
         .map(|n| n.trim().trim_end_matches('.').to_lowercase())
         .filter(|n| !n.is_empty() && n.len() <= 253)
         .ok_or_else(|| "missing or invalid param: name".to_owned())?;
-    let see_all = matches!(role, MgmtRole::Observer | MgmtRole::Admin);
+    let see_all = R::SEE_ALL;
     let mut out = String::from("{");
     push_kv_str(&mut out, "name", &name, true);
     match ctx.dns.decide(ctx.caller, see_all, &name).await {
@@ -603,8 +668,8 @@ async fn handle_dns_resolve(
 /// `shares.publish`: advertise a forwarder on the caller's VPN `address`.
 /// `to` is a comma-separated list of device names or peer-ID prefixes the
 /// caller can see; each must match exactly one device.
-async fn handle_shares_publish(
-    role: MgmtRole,
+async fn handle_shares_publish<R: MgmtRole>(
+    role: R,
     params: &HashMap<String, String>,
     ctx: &MgmtContext,
 ) -> Result<String, String> {
@@ -704,8 +769,8 @@ fn handle_shares_withdraw(
 
 /// `shares.list`: shares the caller may use, with the owner's current
 /// address. A share whose owner is offline is left out.
-async fn handle_shares_list(role: MgmtRole, ctx: &MgmtContext) -> String {
-    let see_all = matches!(role, MgmtRole::Observer | MgmtRole::Admin);
+async fn handle_shares_list<R: MgmtRole>(_role: R, ctx: &MgmtContext) -> String {
+    let see_all = R::SEE_ALL;
     let now = unix_now();
     let live: HashSet<(PeerId, std::net::Ipv4Addr)> = ctx
         .sessions
@@ -763,13 +828,13 @@ fn handle_perf_payload(params: &HashMap<String, String>) -> Result<String, Strin
     Ok(format!("{{\"bytes\":{n},\"data\":\"{}\"}}", "x".repeat(n)))
 }
 
-async fn handle_whoami(role: MgmtRole, ctx: &MgmtContext) -> String {
-    let me = visible_devices(role, ctx)
+async fn handle_whoami<R: MgmtRole>(role: R, ctx: &MgmtContext) -> String {
+    let me = visible_devices::<R>(role, ctx)
         .await
         .into_iter()
         .find(|d| d.peer_id == ctx.caller);
     let mut out = String::from("{");
-    push_kv_str(&mut out, "role", role.as_str(), true);
+    push_kv_str(&mut out, "role", R::NAME, true);
     push_kv_str(
         &mut out,
         "gateway_peer_id",
@@ -785,7 +850,7 @@ async fn handle_whoami(role: MgmtRole, ctx: &MgmtContext) -> String {
     out
 }
 
-async fn handle_gateway_info(role: MgmtRole, ctx: &MgmtContext) -> String {
+async fn handle_gateway_info<R: MgmtRole>(_role: R, ctx: &MgmtContext) -> String {
     let active_sessions = ctx.sessions.len().await;
     let uptime_secs = ctx.started_at.elapsed().as_secs();
     let subnet = ctx.router.subnet().to_string();
@@ -794,7 +859,7 @@ async fn handle_gateway_info(role: MgmtRole, ctx: &MgmtContext) -> String {
     let dns: Vec<String> = ctx.dns_servers.iter().map(ToString::to_string).collect();
     let mut out = String::from("{");
     push_kv_str(&mut out, "peer_id", &ctx.gateway_peer_id.to_string(), true);
-    push_kv_str(&mut out, "role", role.as_str(), false);
+    push_kv_str(&mut out, "role", R::NAME, false);
     push_kv_str(&mut out, "version", env!("CARGO_PKG_VERSION"), false);
     push_kv_u64(&mut out, "uptime_secs", uptime_secs, false);
     push_kv_u64(&mut out, "mtu", u64::from(ctx.mtu), false);
@@ -1621,13 +1686,12 @@ async fn handle_enrollment_decision(
 /// Longest access lifetime an invite can grant (a year).
 const MAX_ACCESS_SECS: u64 = 365 * 86_400;
 
-async fn handle_invites_create(
+async fn handle_invites_create<R: InviterRole>(
     params: &HashMap<String, String>,
-    role: MgmtRole,
     ctx: &MgmtContext,
 ) -> Result<String, String> {
     const DEFAULT_TTL_SECS: u64 = 3600;
-    let max_ttl_secs: u64 = if role == MgmtRole::Member {
+    let max_ttl_secs: u64 = if R::NAME == "member" {
         MEMBER_MAX_INVITE_TTL_SECS
     } else {
         30 * 86_400
@@ -1668,12 +1732,12 @@ async fn handle_invites_create(
     let minter = ctx.caller.to_string();
     let replaces: Option<PeerId> = match params.get("replaces") {
         Some(raw) => {
-            if role != MgmtRole::Admin {
+            if R::NAME != "admin" {
                 return Err("forbidden: admin role required to replace a device".to_owned());
             }
             Some(
                 raw.parse()
-                    .map_err(|e| format!("invalid replaces peer id: {e}"))?,
+                .map_err(|e| format!("invalid replaces peer id: {e}"))?,
             )
         }
         None => None,
@@ -2023,10 +2087,11 @@ mod tests {
             allow_any_admin: false,
             allow_any_observer: false,
         };
-        assert_eq!(cfg.role_for(member), MgmtRole::Member);
-        assert_eq!(cfg.role_for(admin), MgmtRole::Admin);
-        assert_eq!(cfg.role_for(observer), MgmtRole::Observer);
-        assert_eq!(cfg.role_for(other), MgmtRole::Peer);
+        assert!(cfg.is_member(member));
+        assert!(cfg.is_admin(admin));
+        assert!(cfg.is_observer(observer));
+        assert!(!cfg.is_admin(other) && !cfg.is_observer(other) && !cfg.is_member(other));
+        assert!(cfg.sees_all(admin) && cfg.sees_all(observer) && !cfg.sees_all(member));
     }
 
     #[test]
@@ -2224,70 +2289,56 @@ mod tests {
     async fn invites_rpc_handles_observer_and_admin() {
         let ctx = invite_ctx(true);
 
-        let obs_create = dispatch_method(
+        let obs_create = dispatch_observer(
             &RpcRequest {
                 id: 1,
                 method: "invites.create".to_owned(),
                 params: HashMap::new(),
             },
-            MgmtRole::Observer,
             &ctx,
         )
         .await;
-        assert_eq!(obs_create.unwrap_err(), "forbidden: admin role required");
-        let obs_revoke = dispatch_method(
+        assert_eq!(obs_create.unwrap_err(), "forbidden: observer role may not call invites.create");
+        let obs_revoke = dispatch_observer(
             &RpcRequest {
                 id: 8,
                 method: "invites.revoke".to_owned(),
                 params: HashMap::from([("hash".to_owned(), "ab".repeat(32))]),
             },
-            MgmtRole::Observer,
             &ctx,
         )
         .await;
-        assert_eq!(obs_revoke.unwrap_err(), "forbidden: admin role required");
+        assert_eq!(obs_revoke.unwrap_err(), "forbidden: observer role may not call invites.revoke");
 
         for ttl in ["0", "2592001", "invalid"] {
-            let result = dispatch_method(
-                &RpcRequest {
+            let result = dispatch_admin(&RpcRequest {
                     id: 9,
                     method: "invites.create".to_owned(),
                     params: HashMap::from([("ttl_secs".to_owned(), ttl.to_owned())]),
-                },
-                MgmtRole::Admin,
-                &ctx,
-            )
+                }, &ctx)
             .await;
             assert!(result.is_err(), "accepted invalid TTL {ttl}");
         }
 
-        let created = dispatch_method(
-            &RpcRequest {
+        let created = dispatch_admin(&RpcRequest {
                 id: 2,
                 method: "invites.create".to_owned(),
                 params: HashMap::from([
                     ("label".to_owned(), "laptop".to_owned()),
                     ("ttl_secs".to_owned(), "600".to_owned()),
                 ]),
-            },
-            MgmtRole::Admin,
-            &ctx,
-        )
+            }, &ctx)
         .await
         .expect("create");
         assert!(created.contains(r#""label":"laptop""#), "{created}");
         let secret = "deadbeef".repeat(4);
         assert!(created.contains(&secret), "{created}");
 
-        let listed = dispatch_method(
-            &RpcRequest {
+        let listed = dispatch_observer(&RpcRequest {
                 id: 3,
                 method: "invites.list".to_owned(),
                 params: HashMap::new(),
-            },
-            MgmtRole::Observer,
-            &ctx,
-        )
+            }, &ctx)
         .await
         .expect("list");
         assert!(listed.contains(r#""enabled":true"#), "{listed}");
@@ -2298,13 +2349,12 @@ mod tests {
             "observer received the invite token"
         );
 
-        let revoked = dispatch_method(
+        let revoked = dispatch_admin(
             &RpcRequest {
                 id: 4,
                 method: "invites.revoke".to_owned(),
                 params: HashMap::from([("hash".to_owned(), format!("sha256:{}", "AB".repeat(32)))]),
             },
-            MgmtRole::Admin,
             &ctx,
         )
         .await
@@ -2331,15 +2381,11 @@ mod tests {
         let ctx = invite_ctx(true);
         // Members mint short-lived invites and nothing else.
         let member = async |method: &str, params: HashMap<String, String>| {
-            dispatch_method(
-                &RpcRequest {
+            dispatch_member(&RpcRequest {
                     id: 10,
                     method: method.to_owned(),
                     params,
-                },
-                MgmtRole::Member,
-                &ctx,
-            )
+                }, &ctx)
             .await
         };
         let ttl = |secs: u64| HashMap::from([("ttl_secs".to_owned(), secs.to_string())]);
@@ -2367,41 +2413,29 @@ mod tests {
         }
 
         let disabled_ctx = MgmtContext { join: None, ..ctx };
-        let dis_list = dispatch_method(
-            &RpcRequest {
+        let dis_list = dispatch_observer(&RpcRequest {
                 id: 5,
                 method: "invites.list".to_owned(),
                 params: HashMap::new(),
-            },
-            MgmtRole::Observer,
-            &disabled_ctx,
-        )
+            }, &disabled_ctx)
         .await
         .expect("disabled list");
         assert!(dis_list.contains(r#""enabled":false"#), "{dis_list}");
         assert!(
-            dispatch_method(
-                &RpcRequest {
+            dispatch_admin(&RpcRequest {
                     id: 6,
                     method: "invites.create".to_owned(),
                     params: HashMap::new(),
-                },
-                MgmtRole::Admin,
-                &disabled_ctx,
-            )
+                }, &disabled_ctx)
             .await
             .is_err()
         );
         assert!(
-            dispatch_method(
-                &RpcRequest {
+            dispatch_admin(&RpcRequest {
                     id: 7,
                     method: "invites.revoke".to_owned(),
                     params: HashMap::from([("hash".to_owned(), "ab".repeat(32))]),
-                },
-                MgmtRole::Admin,
-                &disabled_ctx,
-            )
+                }, &disabled_ctx)
             .await
             .is_err()
         );
