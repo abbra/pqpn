@@ -47,17 +47,31 @@ the home screen opens the same screen later.
   setting. Android may block IPv6 when the VPN has no IPv6 address, route, or
   DNS server; otherwise IPv6 outside advertised routes can use the underlying
   network.
-- **Manage → Parallel connections** sets how many data connections (shards:
-  1, 2, 4 or 8) a connection uses; the default is 1. More can raise throughput
-  on a fast link at some battery cost. Changing it reconnects a running tunnel.
+- **Manage → Performance** picks a preset by the number of data connections
+  (shards) a connection uses: Battery saver (1, the default), Balanced (2),
+  Fast (4) or Maximum (8). More can raise throughput on a fast link at some
+  battery cost. Changing it reconnects a running tunnel.
 - The home screen shows throughput, totals and uptime while the app is open.
 - A Quick Settings tile connects the last-used connection.
 - The tunnel follows the active network: it reconnects after Wi-Fi/mobile
   changes, with backoff when the gateway is lost.
 
-| Manage menu | Parallel connections |
+| Manage menu | Performance picker |
 |---|---|
-| ![Manage menu](images/android-manage.png) | ![Parallel connections picker](images/android-shards.png) |
+| ![Manage menu](images/android-manage.png) | ![Performance picker](images/android-shards.png) |
+
+## Always-on VPN and lockdown
+
+![Always-on VPN and lockdown dialog](images/android-always-on.png)
+
+The home screen's **Always-on VPN and lockdown** button explains the options and opens Android's VPN settings. There, tap the gear next to PQPN:
+
+- **Always-on VPN**: Android starts PQPN at boot and after a drop, using the connection you used last. Connect once from the app first, so the VPN permission is granted.
+- **Block connections without VPN** (lockdown): all traffic is stopped whenever PQPN is not connected, including while it reconnects. This is Android's kill switch; the app's IPv4 exit-node setting is not.
+
+With lockdown on and the gateway unreachable you have no internet until the gateway returns or you turn lockdown off. Menu names vary by Android version and vendor.
+
+Not done: trusted-network automation (connect or pause depending on the Wi-Fi), and detecting whether always-on or lockdown is currently enabled.
 
 ## Building
 
