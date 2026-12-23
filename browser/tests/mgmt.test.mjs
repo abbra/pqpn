@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { runMgmtRpc, formatUptime } from '../lib/mgmt.js';
+import { runMgmtRpc, formatUptime, tokenRows, tokenMintParams } from '../lib/mgmt.js';
 import { encodeMatrix, toSvg } from '../lib/qrcode.js';
 
 test('invite QR SVG renders each encoded module with a four-module quiet zone', () => {
@@ -101,4 +101,31 @@ test('formatUptime formats seconds, minutes, hours, and days', () => {
   assert.equal(formatUptime(65), '1m 5s');
   assert.equal(formatUptime(3661), '1h 1m 1s');
   assert.equal(formatUptime(90061), '1d 1h 1m');
+});
+
+test('token rows show label, expiry and last use, and tolerate gateways without metadata', () => {
+  const a = 'aa'.repeat(32);
+  const b = 'bb'.repeat(32);
+  const c = 'cc'.repeat(32);
+  const rows = tokenRows(
+    {
+      digests: [a, b, c],
+      tokens: [
+        { digest: a, label: 'CI', expires_at: 1000 + 3600, expired: false, last_used: 1000 - 90 },
+        { digest: b, expired: true, expires_at: 10 },
+      ],
+    },
+    1000,
+  );
+  assert.deepEqual(rows.map((r) => [r.label, r.expiry, r.lastUsed]), [
+    ['CI', 'in 1h 0m 0s', '1m 30s ago'],
+    ['', 'expired', 'never'],
+    ['', 'never', 'never'],
+  ]);
+  assert.deepEqual(tokenRows({ digests: [c] }, 0).map((r) => r.digest), [c]);
+});
+
+test('token mint params omit empty labels and zero lifetimes', () => {
+  assert.deepEqual(tokenMintParams('  ', 0), {});
+  assert.deepEqual(tokenMintParams(' CI runner ', 90), { label: 'CI runner', ttl_secs: '5400' });
 });

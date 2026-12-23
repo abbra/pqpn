@@ -1,6 +1,7 @@
 // Popup UI: connected / connecting / disconnected / failed surface with direct Options link.
 
 import { list } from "../lib/store.js";
+import { failureAdvice } from "../lib/notice.js";
 import { applyAppVisibility, hasAnyNativeApp } from "../lib/features.js";
 
 const api = globalThis.browser ?? globalThis.chrome;
@@ -23,6 +24,7 @@ let localError = null;
 let lastView = "";
 let activeCookieStoreId = null;
 let containerInfo = null;
+let tabRoute = null;
 
 function esc(s) {
   return String(s).replace(
@@ -86,7 +88,7 @@ if (openMgmtBtn) {
 }
 
 function render({ state, profile, gatewayPeerId, message, activeConnections }) {
-  const view = JSON.stringify([state, profile, gatewayPeerId, message, profiles, containerInfo, activeConnections]);
+  const view = JSON.stringify([state, profile, gatewayPeerId, message, profiles, containerInfo, activeConnections, tabRoute]);
   if (view === lastView) return;
   lastView = view;
   const currentCtx = activeCookieStoreId || "firefox-default";
@@ -95,6 +97,9 @@ function render({ state, profile, gatewayPeerId, message, activeConnections }) {
     : 0;
   const otherNote = otherCount > 0
     ? `<div class="muted" style="font-size:11px">Other active containers: ${otherCount}</div>`
+    : "";
+  const routeNote = tabRoute
+    ? `<div class="meta-row"><span class="muted">This tab</span><span class="pill ${tabRoute.via === "gateway" ? "pill-ok" : "pill-muted"}">${tabRoute.via === "gateway" ? "Via gateway" : "Direct"}</span></div><div class="muted" style="font-size:11px">${esc(tabRoute.host)}: ${esc(tabRoute.reason)} (predicted)</div>`
     : "";
   const containerBanner = containerInfo
     ? `<div class="meta-row"><span class="muted">Container</span><span class="pill pill-muted">${esc(containerInfo.name)}</span></div>`
@@ -115,6 +120,7 @@ function render({ state, profile, gatewayPeerId, message, activeConnections }) {
           <span class="muted"${peerTitle}>${peerLabel}</span>
           <span class="pill pill-muted">${modeLabel}</span>
         </div>
+        ${routeNote}
         <button id="disconnect" class="btn btn-danger btn-full" type="button">Disconnect</button>
         ${otherNote}
       </div>`;
@@ -135,6 +141,7 @@ function render({ state, profile, gatewayPeerId, message, activeConnections }) {
     return;
   }
   if (state === "failed") {
+    const advice = failureAdvice(message);
     ui.innerHTML = `
       <div class="card stack">
         <div class="meta-row">
@@ -143,11 +150,15 @@ function render({ state, profile, gatewayPeerId, message, activeConnections }) {
         </div>
         ${containerBanner}
         <div class="alert alert-err">${esc(message ?? "Connection failed")}</div>
+        ${advice ? `<div class="muted" style="font-size:12px">${esc(advice.advice)}</div>` : ""}
+        ${advice?.action === "profile" ? `<button id="edit-profile" class="btn btn-full" type="button">Open profile settings</button>` : ""}
         <div class="row">
           <button id="retry" class="btn btn-primary" style="flex:1" type="button">Retry</button>
           <button id="disconnect" class="btn" style="flex:1" type="button">Disconnect</button>
         </div>
       </div>`;
+    const edit = ui.querySelector("#edit-profile");
+    if (edit) edit.onclick = openOptions;
     ui.querySelector("#retry").onclick = () => connect(profile?.id ?? profiles.find((p) => p.active)?.id);
     ui.querySelector("#disconnect").onclick = disconnect;
     return;
@@ -220,9 +231,31 @@ async function refresh() {
     profiles = await list();
     const res = await send({ type: "status", cookieStoreId: activeCookieStoreId });
     if (!res?.ok) throw new Error(res?.error ?? "Status unavailable");
+    await refreshTabRoute(res.state);
     if (!busy) render(localError ?? res);
   } catch (err) {
     if (!busy) render({ state: "failed", message: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+async function refreshTabRoute(state) {
+  tabRoute = null;
+  if (state !== "connected") return;
+  try {
+    const tabs = await api.tabs?.query?.({ active: true, currentWindow: true });
+    const url = tabs?.[0]?.url;
+    if (!url) return;
+    const r = await send({ type: "route", url, cookieStoreId: activeCookieStoreId });
+    if (!r?.ok) return;
+    let host = "";
+    try {
+      host = new URL(url).host;
+    } catch {
+      // Not a parseable address; the reason alone is shown.
+    }
+    tabRoute = { via: r.via, reason: r.reason, host: host || "this page" };
+  } catch {
+    // The popup still works without the routing line.
   }
 }
 

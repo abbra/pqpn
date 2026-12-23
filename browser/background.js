@@ -8,6 +8,7 @@ import * as pqpnProtoModule from "./lib/pqpn-proto.js";
 import * as pqpnWsModule from "./lib/pqpn-ws.js";
 import * as ldapModule from "./lib/ldap.js";
 import * as mgmtModule from "./lib/mgmt.js";
+import { routeDecision } from "./lib/route.js";
 
 function loadPqpnProto() {
   if (typeof globalThis.generateIdentity === "function") {
@@ -857,6 +858,18 @@ async function handleMessage(msg, sender = null) {
       if (!p) throw new Error("No such gateway profile; add one in Options");
       await start(conn, p);
       return { ok: true, state: conn.state };
+    }
+    case "route": {
+      // Chrome has one global proxy, so any wanted connection applies; Firefox is per container.
+      const c = isFirefox ? conn : [...connections.values()].find((x) => x.wanted && x.profile);
+      const applies = c?.wanted && c.profile && c.state === "connected";
+      return {
+        ok: true,
+        ...routeDecision(
+          String(msg.url ?? ""),
+          applies ? { profile: c.profile, gatewayPrefix: c.cachedGatewayOriginPrefix } : null,
+        ),
+      };
     }
     case "disconnect": {
       stopPolling(conn);

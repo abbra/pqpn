@@ -126,6 +126,10 @@ devices.
 - **Fail closed.** If the gateway is unreachable or rejects the token, the
   extension keeps the proxy setting active so requests do not silently bypass
   the gateway.
+- **Routing of the active tab.** While connected, the popup shows whether the
+  current tab is predicted to go via the gateway or direct, and why (loopback
+  addresses, the gateway itself and browser pages are direct). This is derived
+  from the extension's own rules, not from a real request.
 - **Per-container profiles (Firefox).** Each Firefox container tab
   (`cookieStoreId`) maintains its own independent gateway connection, proxy
   routing, and ML-DSA identity, so different containers can connect to different
