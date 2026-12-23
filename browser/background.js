@@ -676,6 +676,13 @@ async function mgmtRpcViaWs(msg, ctxId = DEFAULT_CONTEXT) {
   if (!/^[0-9a-f]{64}$/.test(serverPeerId)) {
     throw new Error("Configure Gateway PeerId (64 hex chars) in Options to manage the gateway");
   }
+  const gateway = { id: p.id, host: bareHost(p.host), port: p.port, peerId: serverPeerId };
+  if (msg.expectedGateway && (
+    msg.expectedGateway.id !== gateway.id || msg.expectedGateway.host !== gateway.host ||
+    msg.expectedGateway.port !== gateway.port || msg.expectedGateway.peerId !== gateway.peerId
+  )) {
+    throw new Error("Gateway profile changed; refresh before creating an invite");
+  }
   const method = String(msg.method ?? "").trim();
   if (!method) throw new Error("Missing management RPC method");
   const identity = await ensureIdentity(p);
@@ -691,7 +698,7 @@ async function mgmtRpcViaWs(msg, ctxId = DEFAULT_CONTEXT) {
     await wsClient.connect();
     stream = await wsClient.openTcpStream("@pqpn-mgmt", 0);
     const result = await runMgmtRpc(stream, method, msg.params ?? {});
-    return { ok: true, gatewayPeerId: wsClient.gatewayPeerId, result };
+    return { ok: true, gatewayPeerId: wsClient.gatewayPeerId, gateway, result };
   } finally {
     if (stream) await stream.close().catch(() => {});
     wsClient.close();

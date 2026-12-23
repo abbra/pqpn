@@ -1,3 +1,25 @@
+// Device invites contain a one-time token, never the existing profile credentials.
+export function deviceInviteUri(gateway, token, ca = "") {
+  const { host, port, peerId } = gateway;
+  if (!/^[a-zA-Z0-9._:-]+$/.test(host) ||
+      !Number.isInteger(port) || port < 1 || port > 65535 ||
+      !/^[0-9a-f]{64}$/i.test(peerId) ||
+      typeof token !== "string" || !/^[a-zA-Z0-9]{1,128}$/.test(token) ||
+      (ca && !/^[0-9a-f]{64}$/i.test(ca))) {
+    throw new Error("The gateway address, PeerId, token, or CA digest cannot be used in an invite.");
+  }
+  try {
+    const address = new URL(`https://${host.includes(":") ? `[${host}]` : host}:${port}`);
+    if (address.username || address.password || address.pathname !== "/" || address.search || address.hash) {
+      throw new Error();
+    }
+  } catch {
+    throw new Error("The gateway address cannot be used in an invite.");
+  }
+  const server = `${host.includes(":") ? `[${host}]` : host}:${port}`;
+  return `pqpn://join?server=${server}&peer=${peerId}&token=${token}${ca ? `&ca_sha256=${ca}` : ""}`;
+}
+
 // The reusable proxy token is generated locally and is never part of the invite URL.
 export function parseBrowserInvite(text) {
   let url;

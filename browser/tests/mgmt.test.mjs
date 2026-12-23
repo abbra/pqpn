@@ -2,6 +2,28 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { runMgmtRpc, formatUptime } from '../lib/mgmt.js';
+import { encodeMatrix, toSvg } from '../lib/qrcode.js';
+
+test('invite QR SVG renders each encoded module with a four-module quiet zone', () => {
+  const invite = `pqpn://join?server=vpn.example:443&peer=${'a'.repeat(64)}&token=secret`;
+  const matrix = encodeMatrix(invite);
+  const svg = toSvg(invite);
+  assert.match(svg, new RegExp(`viewBox="0 0 ${matrix.size + 8} ${matrix.size + 8}"`));
+  assert.match(svg, /fill="#fff"/);
+  assert.doesNotMatch(svg, /secret/);
+  const modules = [...svg.matchAll(/M(\d+),(\d+)h1v1h-1z/g)];
+  const black = new Set(modules.map(([, x, y]) => `${Number(y) - 4},${Number(x) - 4}`));
+  for (let row = 0; row < matrix.size; row++) {
+    for (let col = 0; col < matrix.size; col++) {
+      assert.equal(black.has(`${row},${col}`), Boolean(matrix.modules[row][col]));
+    }
+  }
+  assert.equal(black.size, modules.length);
+});
+
+test('oversized invite QR is rejected rather than truncated', () => {
+  assert.throws(() => toSvg('x'.repeat(5000)), /too long/i);
+});
 
 function makeMockStream(chunks, { closeAfterMs = null } = {}) {
   const sent = [];

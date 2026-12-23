@@ -1,8 +1,9 @@
 // Extension-native Gateway Management & Observability console over @pqpn-mgmt.
 
 import { formatUptime } from "../lib/mgmt.js";
-import { activeProfile } from "../lib/store.js";
+import { deviceInviteUri } from "../lib/invite.js";
 import { applyAppVisibility } from "../lib/features.js";
+import { toSvg } from "../lib/qrcode.js";
 
 applyAppVisibility();
 
@@ -24,7 +25,9 @@ let activeTab = "overview";
 let currentRole = null;
 let myPeerId = "";
 let mintedToken = null;
-const cache = { info: null, router: null, sessions: null, peers: null, tokens: null };
+let mintedInvite = null;
+let loadedGateway = null;
+const cache = { info: null, router: null, sessions: null, peers: null, tokens: null, invites: null };
 
 function esc(s) {
   return String(s ?? "").replace(
@@ -52,10 +55,10 @@ function setRolePill(role) {
   }
 }
 
-async function rpc(method, params = {}) {
-  const res = await api.runtime.sendMessage({ type: "mgmtRpc", method, params });
+async function rpc(method, params = {}, expectedGateway = null) {
+  const res = await api.runtime.sendMessage({ type: "mgmtRpc", method, params, expectedGateway });
   if (!res?.ok) throw new Error(res?.error || `RPC '${method}' failed`);
-  return res.result;
+  return method === "gateway.info" ? res : res.result;
 }
 
 myPeerChip.onclick = () => {
@@ -72,29 +75,45 @@ async function loadAll() {
   setError("");
   refreshBtn.disabled = true;
   try {
-    const prof = await activeProfile();
-    gwLabel.textContent = prof ? `${prof.host}:${prof.port}` : "No active profile";
     const idRes = await api.runtime.sendMessage({ type: "getIdentity" });
     if (idRes?.ok && idRes.peerId) {
       myPeerId = idRes.peerId;
       myPeerChip.textContent = `${myPeerId.slice(0, 16)}…${myPeerId.slice(-8)}`;
     }
-    const [info, router, sessions, peers, tokens] = await Promise.all([
-      rpc("gateway.info"),
+    const info = await rpc("gateway.info");
+    const [router, sessions, peers, tokens, invites] = await Promise.all([
       rpc("router.status"),
       rpc("sessions.list"),
       rpc("peers.list"),
       rpc("browser_tokens.list"),
+      rpc("invites.list"),
     ]);
-    cache.info = info;
+    const gateway = info.gateway;
+    if (!gateway || gateway.peerId !== info.gatewayPeerId?.toLowerCase() ||
+        gateway.peerId !== info.result.peer_id?.toLowerCase()) {
+      throw new Error("Gateway identity is unavailable; refresh before managing invites.");
+    }
+    if (!loadedGateway || JSON.stringify(loadedGateway) !== JSON.stringify(gateway) || info.result.role !== "admin") {
+      mintedInvite = null;
+    }
+    gwLabel.textContent = `${gateway.host}:${gateway.port}`;
+    cache.info = info.result;
     cache.router = router;
     cache.sessions = sessions;
     cache.peers = peers;
     cache.tokens = tokens;
-    currentRole = info.role;
+    cache.invites = invites;
+    loadedGateway = gateway;
+    currentRole = info.result.role;
+    for (const btn of tabBtns) {
+      btn.classList.toggle("active", btn.dataset.tab === activeTab);
+    }
     setRolePill(currentRole);
     renderTab();
   } catch (err) {
+    currentRole = null;
+    loadedGateway = null;
+    mintedInvite = null;
     setRolePill(null);
     setError(err instanceof Error ? err.message : String(err));
     renderTab();
@@ -345,15 +364,112 @@ function renderTokens() {
   }
 }
 
+function renderInvites() {
+  const state = cache.invites;
+  if (!state) {
+    tabPanel.innerHTML = '<div class="card muted">No invite data loaded.</div>';
+    return;
+  }
+  const admin = currentRole === "admin";
+  const rows = (state.invites || []).map((invite) => `
+    <tr><td>${esc(invite.label)}</td>
+      <td>${esc(formatUptime(invite.expires_in_secs))}</td>
+      <td class="mono">${esc(invite.hash)}</td>
+      ${admin ? `<td><button class="btn btn-danger revoke-invite-btn" data-hash="${esc(invite.hash)}" type="button">Revoke</button></td>` : ""}
+    </tr>`).join("");
+  tabPanel.innerHTML = `
+    <div class="card stack">
+      <strong>Connect another device (${esc(state.count)} pending)</strong>
+      ${!admin ? '<div class="muted">Only gateway administrators can create device invites.</div>' : ""}
+      ${!state.enabled ? '<div class="muted">Invites are disabled on this gateway.</div>' : ""}
+      ${admin && state.enabled ? `
+        <form id="invite-form" class="inline-form">
+          <label class="field"><span class="field-label">Device label</span><input name="label" value="device" required /></label>
+          <label class="field"><span class="field-label">TTL (minutes)</span><input name="ttl" type="number" min="1" max="1440" value="60" required /></label>
+          <label class="field"><span class="field-label">CA SHA-256 (optional)</span><input name="ca" class="mono" pattern="[0-9a-fA-F]{64}" placeholder="64 hex characters" /></label>
+          <button class="btn btn-primary" type="submit">Create one-time invite</button>
+        </form>
+        <div class="muted">For a private CA, enter the SHA-256 digest of the gateway CA certificate; the browser TLS certificate pin may not be the CA digest.</div>` : ""}
+      ${mintedInvite ? `<div class="alert alert-ok stack">
+        <strong>One-time invite (copy or scan before leaving this page)</strong>
+        <div>Share privately; anyone holding this invite can join until it is used or expires.</div>
+        <div id="invite-qr" style="width: min(400px, 100%)"></div>
+        <code class="mono" style="word-break:break-all">${esc(mintedInvite)}</code>
+        <button id="copy-invite-btn" class="btn" type="button">Copy Invite URI</button>
+      </div>` : ""}
+      ${rows ? `<table class="data-table"><thead><tr><th>Label</th><th>Expires in</th><th>SHA-256</th>${admin ? "<th>Action</th>" : ""}</tr></thead><tbody>${rows}</tbody></table>` : '<div class="muted">No pending device invites.</div>'}
+    </div>`;
+
+  if (mintedInvite) {
+    try {
+      const qr = document.getElementById("invite-qr");
+      qr.innerHTML = toSvg(mintedInvite);
+      qr.firstElementChild.style.width = "100%";
+      qr.firstElementChild.style.height = "auto";
+    } catch (err) {
+      document.getElementById("invite-qr").textContent = `Could not render QR code: ${err.message}`;
+    }
+    document.getElementById("copy-invite-btn").onclick = () => {
+      void navigator.clipboard?.writeText(mintedInvite);
+    };
+  }
+  const form = document.getElementById("invite-form");
+  if (form) form.onsubmit = async (event) => {
+    event.preventDefault();
+    setError("");
+    const submit = form.querySelector('button[type="submit"]');
+    submit.disabled = true;
+    try {
+      if (!loadedGateway || currentRole !== "admin") {
+        throw new Error("Refresh the active gateway profile before creating an invite.");
+      }
+      const gateway = loadedGateway;
+      const ca = form.elements.ca.value.trim();
+      const ttl = Number(form.elements.ttl.value);
+      if (!Number.isInteger(ttl) || ttl < 1 || ttl > 1440) {
+        throw new Error("Invite lifetime must be between 1 and 1440 minutes.");
+      }
+      deviceInviteUri(gateway, "validation", ca);
+      const result = await rpc("invites.create", {
+        label: form.elements.label.value.trim() || "device",
+        ttl_secs: String(ttl * 60),
+      }, gateway);
+      if (loadedGateway !== gateway || currentRole !== "admin" || activeTab !== "invites") {
+        throw new Error("Gateway or view changed; create another invite after refreshing.");
+      }
+      mintedInvite = deviceInviteUri(gateway, result.token, ca);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      submit.disabled = false;
+    }
+  };
+  for (const btn of tabPanel.querySelectorAll(".revoke-invite-btn")) {
+    btn.onclick = async () => {
+      setError("");
+      try {
+        await rpc("invites.revoke", { hash: btn.dataset.hash }, loadedGateway);
+        mintedInvite = null;
+        await loadAll();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    };
+  }
+}
+
 function renderTab() {
   if (activeTab === "overview") renderOverview();
   else if (activeTab === "sessions") renderSessions();
   else if (activeTab === "peers") renderPeers();
   else if (activeTab === "tokens") renderTokens();
+  else if (activeTab === "invites") renderInvites();
 }
 
 for (const btn of tabBtns) {
   btn.onclick = () => {
+    if (btn.dataset.tab !== activeTab) mintedInvite = null;
     activeTab = btn.dataset.tab;
     for (const b of tabBtns) b.classList.toggle("active", b === btn);
     renderTab();

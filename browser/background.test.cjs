@@ -158,6 +158,19 @@ function setup({
   };
 }
 
+test('invite creation rejects a changed container gateway before connecting', async () => {
+  const b = setup({ firefox: true, extraProfiles: [
+    { ...second, serverPeerId: 'cd'.repeat(32) },
+  ] });
+  await b.send({ type: 'connect', profileId: 'two', cookieStoreId: 'firefox-container-1' });
+  const result = await b.send({
+    type: 'mgmtRpc', method: 'invites.create', cookieStoreId: 'firefox-container-1',
+    expectedGateway: { id: 'one', host: first.host, port: first.port, peerId: 'cd'.repeat(32) },
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Gateway profile changed/);
+});
+
 test('Chrome connect configures HTTPS fixed_servers, bypassList, HTTPS-only DNR rule, and auth listener', async () => {
   const b = setup();
   assert.equal((await b.send({ type: 'status' })).state, 'disconnected');
