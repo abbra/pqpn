@@ -17,17 +17,19 @@ The Android app is an unprivileged `VpnService` client built on the same
    and stores the key wrapped by an Android Keystore key.
 3. Tap **Connect** and accept the system VPN prompt once.
 
-On first launch the app shows the invite on a welcome screen; **Join** stores
-the connection, ready to connect. **Add connection** on the home screen
-opens the same dialog later.
+Opening an invite shows the **Add connection** screen with the link filled in.
+**Review invitation** shows the unauthenticated gateway identity; **Verify
+gateway** makes the gateway prove it and state its routes, and **Join**
+stores the connection only after you accept that scope. **Add connection** on
+the home screen opens the same screen later.
 
-| Invite link opened | Joined |
-|---|---|
-| ![Welcome screen with the invite pre-filled](images/android-welcome.png) | ![Joined, not yet connected](images/android-joined.png) |
-
-| Join | Connected | Split profile |
+| Add connection | Review invitation | Confirm routing scope |
 |---|---|---|
-| ![Add connection](images/android-join.png) | ![Connected](images/android-connected.png) | ![Split profiles](images/android-split.png) |
+| ![Add connection with the invite pre-filled](images/android-join.png) | ![Review invitation](images/android-welcome.png) | ![Confirm routing scope](images/android-scope.png) |
+
+| Joined | Connected | Split profile |
+|---|---|---|
+| ![Joined, not yet connected](images/android-joined.png) | ![Connected](images/android-connected.png) | ![Split profiles](images/android-split.png) |
 
 ## Using it
 
@@ -35,6 +37,16 @@ opens the same dialog later.
   switching reconnects in place without a new prompt.
 - Each connection has named split profiles: all apps, only selected apps, or
   all except selected apps. "Only" with nothing selected tunnels only this app.
+- **Manage → IPv4 exit node** follows gateway routes, sends the IPv4 default
+  route through the gateway, or suppresses the gateway's IPv4 default route.
+  Existing connections follow the gateway by default. More-specific routes and
+  app split selections still apply. The gateway must permit and forward internet
+  traffic; this setting is not a kill switch. Changing it reconnects a running
+  tunnel.
+- IPv6 is separate: gateway-advertised IPv6 routes are unchanged by this
+  setting. Android may block IPv6 when the VPN has no IPv6 address, route, or
+  DNS server; otherwise IPv6 outside advertised routes can use the underlying
+  network.
 - **Manage → Parallel connections** sets how many data connections (shards:
   1, 2, 4 or 8) a connection uses; the default is 1. More can raise throughput
   on a fast link at some battery cost. Changing it reconnects a running tunnel.
