@@ -927,9 +927,11 @@ class GtkAdminPane(Gtk.Box):
             inv_hash = str(inv.get("hash", ""))
             label = str(inv.get("label", "-"))
             exp_in = format_uptime(int(inv.get("expires_in_secs", 0) or 0))
+            by = inv.get("created_by")
+            made = f"by {short_hex(str(by), 12, 4)}" if by else "on the gateway"
             row = Adw.ActionRow(
                 title=label,
-                subtitle=f"Expires in {exp_in} · sha256:{short_hex(inv_hash, 14, 8)}",
+                subtitle=f"Expires in {exp_in} · created {made} · sha256:{short_hex(inv_hash, 14, 8)}",
             )
             row.set_subtitle_selectable(True)
             if self._role == "admin":

@@ -389,14 +389,15 @@ class QtAdminPane(QWidget):
         create_row.addWidget(self._create_invite_btn)
         layout.addLayout(create_row)
 
-        self._invites_table = QTableWidget(0, 4)
-        self._invites_table.setHorizontalHeaderLabels(["Label", "Expires In", "SHA-256 Hash", "Action"])
+        self._invites_table = QTableWidget(0, 5)
+        self._invites_table.setHorizontalHeaderLabels(["Label", "Expires In", "SHA-256 Hash", "Created By", "Action"])
         hdr = self._invites_table.horizontalHeader()
         if hdr is not None:
             hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
             hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
             hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
             hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+            hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self._invites_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         layout.addWidget(self._invites_table, 1)
         return w
@@ -853,7 +854,7 @@ class QtAdminPane(QWidget):
         self._create_invite_btn.setEnabled((is_admin or is_member) and enabled)
 
         items = inv_state.get("invites") or []
-        self._invites_table.setColumnHidden(3, not is_admin)
+        self._invites_table.setColumnHidden(4, not is_admin)
         self._invites_table.setRowCount(len(items))
         for row_idx, inv in enumerate(items):
             inv_hash = str(inv.get("hash", ""))
@@ -862,10 +863,14 @@ class QtAdminPane(QWidget):
             self._invites_table.setItem(row_idx, 0, QTableWidgetItem(label))
             self._invites_table.setItem(row_idx, 1, QTableWidgetItem(exp_in))
             self._invites_table.setItem(row_idx, 2, QTableWidgetItem(f"sha256:{inv_hash}"))
+            by = inv.get("created_by")
+            self._invites_table.setItem(
+                row_idx, 3, QTableWidgetItem(short_hex(str(by), 12, 4) if by else "this gateway")
+            )
             if is_admin:
                 rev_btn = QPushButton("Revoke")
                 rev_btn.clicked.connect(lambda _c=False, h=inv_hash: self._on_revoke_invite(h))
-                self._invites_table.setCellWidget(row_idx, 3, rev_btn)
+                self._invites_table.setCellWidget(row_idx, 4, rev_btn)
 
     def _on_create_invite(self) -> None:
         label = self._invite_label_edit.text().strip() or "device"
