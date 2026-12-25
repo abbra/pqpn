@@ -159,6 +159,49 @@ jobs:
       - name: Run workspace unit and integration tests
         run: cargo test --workspace --lib --bins
 
+  desktop-test:
+    name: Desktop Tests
+    needs: [build]
+    runs-on: ubuntu-latest
+    container: quay.io/fedora/fedora:45
+    steps:
+      - name: Install native and desktop dependencies
+        run: >-
+          dnf install -y $DNF_PACKAGES
+          NetworkManager gtk4 libadwaita python3-cairo python3-gobject
+          python3-pyqt6 python3-qrcode
+      - uses: actions/checkout@v7
+      - name: Restore cargo registry cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/registry
+          key: cargo-registry-v1-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-registry-v1-
+      - name: Restore debug build artifacts
+        uses: actions/cache@v6
+        with:
+          path: |
+            target/debug/.fingerprint
+            target/debug/deps
+            target/debug/build
+          key: cargo-target-debug-v1-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-target-debug-v1-
+      - name: Build the command-line tool the tests call
+        run: cargo build -p pqpn-cli
+      - name: Run the GTK and Qt editor tests
+        run: python3 -m unittest discover -s desktop/tests -v
+
+  browser-test:
+    name: Browser Extension Tests
+    runs-on: ubuntu-latest
+    container: quay.io/fedora/fedora:45
+    steps:
+      - name: Install Node.js
+        run: dnf install -y tar gzip nodejs /usr/bin/npm /usr/bin/node
+      - uses: actions/checkout@v7
+      - name: Run the browser extension tests
+        run: node --test browser/tests/*.test.mjs browser/background.test.cjs
+
   nm-plugin:
     name: NetworkManager Editor Plugin
     runs-on: ubuntu-latest

@@ -34,7 +34,8 @@ admission, and that the same key without a certificate is refused.
 ## Browser, Android, and formal verification suites
 
 - **Browser extension tests** (`browser/tests/`, `browser/background.test.cjs`):
-  run via `node --test` (plus `./browser/demo.sh` for interactive local demos).
+  run by the `browser-test` CI job, or with
+  `node --test browser/tests/*.test.mjs browser/background.test.cjs` (plus `./browser/demo.sh` for interactive local demos).
 - **Android APK & emulator E2E**: `./contrib/ci/android-build.sh apk|release`
   and `./contrib/ci/android-emulator-test.sh` (plus `android-iperf.sh`).
 - **Tamarin symbolic proofs**: `./contrib/tamarin/prove.sh` (54 lemmas across
