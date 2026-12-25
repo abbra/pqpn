@@ -817,6 +817,10 @@ pub struct NmAddArgs {
     /// instead of referencing `config=<path>` (handy for editing via `nmcli`).
     #[arg(long)]
     inline: bool,
+    /// Make the connection available to the current user only. Adding, changing
+    /// and removing it then needs no administrator, but it ends with the user's session.
+    #[arg(long)]
+    only_me: bool,
 }
 
 /// Arguments of `pqpn nm keyfile`.
@@ -1108,6 +1112,7 @@ pub(crate) fn add_profile(profile: &str) -> Result<(), CliError> {
         profile: profile.to_owned(),
         name: None,
         inline: false,
+        only_me: false,
     })
 }
 
@@ -1122,6 +1127,14 @@ fn nm_add(args: &NmAddArgs) -> Result<(), CliError> {
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let permissions = if args.only_me {
+        let uid = pqpn_tun::effective_uid();
+        let (user, ..) = crate::kuipa_shim::lookup_user(uid)
+            .ok_or_else(|| format!("no passwd entry for uid {uid}"))?;
+        format!("user:{user}")
+    } else {
+        String::new()
+    };
     let status = std::process::Command::new("nmcli")
         .args([
             "connection",
@@ -1134,6 +1147,8 @@ fn nm_add(args: &NmAddArgs) -> Result<(), CliError> {
             "pqpn",
             "connection.autoconnect",
             "no",
+            "connection.permissions",
+            &permissions,
             "vpn.data",
             &vpn_data,
         ])
