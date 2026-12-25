@@ -1232,6 +1232,13 @@ class NmOutageTracker:
         return None
 
 
+# NetworkManager's VpnStateChanged: NMVpnConnectionState, and the reasons
+# (NMActiveConnectionStateReason) for an end the user asked for: they disconnected,
+# or deleted the connection.
+VPN_ACTIVATED, VPN_FAILED, VPN_DISCONNECTED = 5, 6, 7
+VPN_ENDED_BY_USER = (2, 11)
+
+
 class NmStatusPoller:
     """Coalesce background queries and deliver only the latest result on the UI thread."""
 
@@ -1496,8 +1503,8 @@ def autostart_enabled() -> bool:
         return False
 
 
-def set_autostart(enabled: bool) -> tuple[bool, str]:
-    """Start the Qt editor in the tray at login; never replace a foreign entry."""
+def set_autostart(enabled: bool, toolkit: str = "qt") -> tuple[bool, str]:
+    """Start the editor hidden at login; never replace a foreign entry."""
     path = autostart_path()
     if path.exists() and _AUTOSTART_MARKER not in path.read_text(encoding="utf-8", errors="replace"):
         return False, f"{path} exists and was not created by PQPN; leaving it unchanged."
@@ -1506,7 +1513,7 @@ def set_autostart(enabled: bool) -> tuple[bool, str]:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(
                 "[Desktop Entry]\nType=Application\nName=PQPN VPN Editor\n"
-                "Exec=pqpn-editor --qt --background\nIcon=org.pqpn.Editor\n"
+                f"Exec=pqpn-editor --{toolkit} --background\nIcon=org.pqpn.Editor\n"
                 f"Terminal=false\n{_AUTOSTART_MARKER}\n",
                 encoding="utf-8",
             )

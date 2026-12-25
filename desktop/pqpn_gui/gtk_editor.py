@@ -18,6 +18,7 @@ from . import backend  # noqa: E402
 from .backend import ClientProfile  # noqa: E402
 from .gtk_admin import GtkAdminPane  # noqa: E402
 from .gtk_join import JoinDialog  # noqa: E402
+from .gtk_outage import OutageWatch  # noqa: E402
 from .gtk_overview import OverviewPage  # noqa: E402
 from .gtk_protect import ProtectDialog  # noqa: E402
 from .gtk_util import copy_text, install_css, pill_button  # noqa: E402
@@ -71,6 +72,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._profiles: list[ClientProfile] = []
         self._current: ClientProfile | None = None
         self._clean: ClientProfile | None = None  # form values as loaded; None: nothing to lose
+        self._quitting = False
         self._loading = False
         self._nm_active = False
         self._cli_active = False
@@ -107,6 +109,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             Gtk.MenuButton(icon_name="list-add-symbolic", tooltip_text="Add a connection", menu_model=add_menu)
         )
         main_menu = Gio.Menu()
+        main_menu.append("Notify When Closed", "win.background")
         main_menu.append("Keyboard Shortcuts", "win.show-help-overlay")
         main_menu.append("About PQPN", "win.about")
         sidebar_header.pack_end(
@@ -374,6 +377,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._active_poller = backend.LanPoller(
             GLib.idle_add, self._apply_active_names, backend.nm_active_connections
         )
+        self._outage_watch = OutageWatch(self._profile_of_connection, self._notify_outage)
         self._tasks = backend.TaskRunner(GLib.idle_add, self._on_busy_changed)
         self._on_page_changed()
         self._reload_profiles()
@@ -400,10 +404,53 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             action.connect("activate", lambda _a, _v, run=run: run())
             self.add_action(action)
 
+        background = Gio.SimpleAction.new_stateful(
+            "background", None, GLib.Variant.new_boolean(backend.autostart_enabled())
+        )
+        background.connect("activate", self._on_toggle_background)
+        self.add_action(background)
+
+    def _on_toggle_background(self, action: Gio.SimpleAction, _value: object) -> None:
+        """Keep running without a window, also after login, to tell about lost connections."""
+        wanted = not action.get_state().get_boolean()
+        ok, message = backend.set_autostart(wanted, "gtk")
+        if ok:
+            action.set_state(GLib.Variant.new_boolean(wanted))
+            self._toast("PQPN will keep running when you close it, and start when you log in."
+                        if wanted else "PQPN will stop when you close it.")
+        else:
+            self._show_message("Could Not Change This Setting", message)
+
     def _on_toggle_key(self) -> None:
         button = self._overview.button
         if self._view_stack.get_visible_child_name() == "overview" and button.is_sensitive():
             self._on_overview_action(self._overview.action)
+
+    def _profile_of_connection(self, name: str) -> str | None:
+        # Read again: `pqpn join` may have added one while the window was closed.
+        return next((p.name for p in backend.list_profiles() if p.nm_connection_name() == name), None)
+
+    def _notify_outage(self, name: str, text: str, offer_reconnect: bool) -> None:
+        note = Gio.Notification.new(name)
+        note.set_body(text)
+        target = GLib.Variant.new_string(name)
+        if offer_reconnect:
+            note.add_button_with_target("Reconnect", "app.reconnect", target)
+        # The same ID: "connected again" replaces the report of the loss.
+        self.get_application().send_notification(f"outage-{name}", note)
+
+    def reconnect(self, name: str) -> None:
+        """Connect ``name``, asked for in a notification."""
+        def connect() -> None:
+            self._select_profile(name)
+            if self._current is None or self._current.name != name:
+                return  # deleted meanwhile
+            self._show_page("overview")
+            self._split.set_show_content(True)
+            if not (self._nm_active or self._cli_active):
+                self._connect()
+
+        self._resolve_unsaved(connect)
 
     @staticmethod
     def _connection_menu() -> Gio.Menu:
@@ -511,6 +558,8 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             Gtk.FileLauncher.new(Gio.File.new_for_path(str(self._current.path))).launch(self, None, None)
 
     def _poll_nm_status(self) -> bool:
+        if not self.get_visible():
+            return GLib.SOURCE_CONTINUE  # in the background, only the outage watch runs
         self._detected_lans = ([], "LAN detection refreshing (NetworkManager).")
         self._refresh_routing_preview()
         self._lan_poller.request()
@@ -518,7 +567,25 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._active_poller.request()
         return GLib.SOURCE_CONTINUE
 
+    def quit(self) -> None:
+        self._quitting = True
+        self.close()
+
+    def _hide(self) -> None:
+        self._show_page("overview")  # the gateway page would keep querying
+        self.set_visible(False)
+
+    def show_again(self) -> None:
+        if not self.get_visible():
+            self._status_name = ""  # not queried while hidden: forget the old state
+            self._reload_profiles(self._current.name if self._current else None)
+        self.present()
+
     def _on_close(self, *_args: object) -> bool:
+        quitting, self._quitting = self._quitting, False
+        if not quitting and self.lookup_action("background").get_state().get_boolean():
+            self._resolve_unsaved(self._hide)
+            return True
         if self._is_dirty():
             # close() is ignored while the prompt is still on screen, so destroy instead.
             self._resolve_unsaved(lambda: (self._shutdown(), self.destroy()))
@@ -532,6 +599,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._tasks.close()
         self._lan_poller.close()
         self._active_poller.close()
+        self._outage_watch.close()
         self._admin_pane.shutdown()
 
     def _toast(self, message: str) -> None:
@@ -1040,32 +1108,44 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
 
 
 class PqpnGtkApp(Adw.Application):
-    def __init__(self, join_uri: str = "") -> None:
+    def __init__(self, join_uri: str = "", background: bool = False) -> None:
         super().__init__(application_id="org.pqpn.Editor")
         Gtk.Window.set_default_icon_name("org.pqpn.Editor")
         self._join_uri = join_uri
+        self._background = background
         # A pqpn:// link clicked while the editor is already open starts a second
         # process that hands the URI to this one through this action.
         action = Gio.SimpleAction.new("join-invite", GLib.VariantType.new("s"))
         action.connect("activate", lambda _a, v: self._join_in_window(v.get_string()))
         self.add_action(action)
+        action = Gio.SimpleAction.new("reconnect", GLib.VariantType.new("s"))
+        action.connect("activate", lambda _a, v: self._reconnect_in_window(v.get_string()))
+        self.add_action(action)
         action = Gio.SimpleAction.new("quit", None)
-        action.connect("activate", lambda *_: self.props.active_window and self.props.active_window.close())
+        action.connect("activate", lambda *_: self.props.active_window and self.props.active_window.quit())
         self.add_action(action)
         for _heading, shortcuts in _SHORTCUTS:
             for _title, keys, name in shortcuts:
                 self.set_accels_for_action(name, [keys])
 
+    def _reconnect_in_window(self, name: str) -> None:
+        win = self.props.active_window or PqpnGtkWindow(self)
+        win.show_again()
+        win.reconnect(name)
+
     def _join_in_window(self, uri: str) -> None:
         win = self.props.active_window or PqpnGtkWindow(self)
-        win.present()
+        win.show_again()
         win._on_join_invite(uri)
 
     def do_activate(self) -> None:
         win = self.props.active_window
         if not win:
             win = PqpnGtkWindow(self)
-        win.present()
+            if self._background:
+                self._background = False
+                return  # started at login: stay hidden until asked for
+        win.show_again()
         if self._join_uri:
             uri = self._join_uri
             self._join_uri = ""
@@ -1075,16 +1155,24 @@ class PqpnGtkApp(Adw.Application):
 def main(argv: list[str] | None = None) -> int:
     raw = list(argv if argv is not None else sys.argv)
     join_uri = ""
+    background = False
     cleaned: list[str] = [raw[0]] if raw else ["pqpn-editor"]
     i = 1
     while i < len(raw):
         if raw[i] == "--join-uri" and i + 1 < len(raw):
             join_uri = raw[i + 1]
             i += 2
+        elif raw[i] == "--background":
+            background = True
+            i += 1
         else:
             cleaned.append(raw[i])
             i += 1
-    app = PqpnGtkApp(join_uri=join_uri)
+    app = PqpnGtkApp(join_uri=join_uri, background=background)
+    if background:
+        app.register(None)
+        if app.get_is_remote():
+            return 0  # already running
     if join_uri:
         app.register(None)
         if app.get_is_remote():
