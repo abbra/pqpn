@@ -10,6 +10,35 @@ use std::io;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
+/// Permanently become `uid`:`gid` with the supplementary `groups`, in every
+/// thread. All capabilities go with root, and the kernel marks the process
+/// non-dumpable, so that user cannot trace it. Does nothing for `uid` 0.
+///
+/// # Errors
+///
+/// Fails without `CAP_SETUID`/`CAP_SETGID`. The credentials may then have
+/// changed in part: do not go on serving requests.
+pub fn become_user(uid: u32, gid: u32, groups: &[u32]) -> io::Result<()> {
+    if uid == 0 {
+        return Ok(());
+    }
+    // SAFETY: `groups` is valid for `groups.len()` IDs; the other calls take no
+    // pointers. The libc wrappers (unlike the raw system calls) apply to all threads.
+    let done = unsafe {
+        libc::setgroups(groups.len(), groups.as_ptr()) == 0
+            && libc::setresgid(gid, gid, gid) == 0
+            && libc::setresuid(uid, uid, uid) == 0
+    };
+    if !done {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `setuid` takes no pointers. It must fail now: there is no way back.
+    if unsafe { libc::setuid(0) } == 0 {
+        return Err(io::Error::other("still able to become root"));
+    }
+    Ok(())
+}
+
 /// The effective user ID of this process.
 #[must_use]
 pub fn effective_uid() -> u32 {

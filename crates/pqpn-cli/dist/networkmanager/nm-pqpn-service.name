@@ -3,6 +3,7 @@ name=pqpn
 service=org.freedesktop.NetworkManager.pqpn
 program=/usr/libexec/nm-pqpn-service
 supports-multiple-connections=true
+supports-safe-private-file-access=true
 
 [libnm]
 plugin=libnm-vpn-plugin-pqpn.so
