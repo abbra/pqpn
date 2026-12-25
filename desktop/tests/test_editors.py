@@ -967,6 +967,14 @@ class BackendTests(unittest.TestCase):
             poller = poller_class.return_value
             self.assertEqual(win._tabs.tabText(win._tabs.currentIndex()), "Overview")
             self.assertFalse(win._overview_toggle.isEnabled())
+            self.assertTrue(win._save_btn.isHidden())  # nothing to save on Overview
+            win._tabs.setCurrentWidget(win._configure_tab)
+            self.assertFalse(win._save_btn.isHidden() or win._check_btn.isHidden())
+            win._server.setText("changed.example:8444")
+            win._tabs.setCurrentIndex(0)
+            self.assertFalse(win._save_btn.isHidden())  # unsaved edits
+            win._revert_form()
+            self.assertTrue(win._save_btn.isHidden())
             win._apply_nm_status("pqpn-work", "inactive", "Unavailable unless connected")
             self.assertEqual(win._overview_toggle.text(), "Connect")
             win._list.setCurrentRow(1)

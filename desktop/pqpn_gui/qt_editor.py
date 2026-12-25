@@ -336,13 +336,15 @@ class PqpnQtWindow(QMainWindow):
         # Bottom action bar
         bottom = QHBoxLayout()
         bottom.addStretch(1)
-        check_btn = QPushButton("Check Config")
-        check_btn.clicked.connect(self._on_check)
-        save_btn = QPushButton("Save Profile")
-        save_btn.setDefault(True)
-        save_btn.clicked.connect(self._on_save)
-        bottom.addWidget(check_btn)
-        bottom.addWidget(save_btn)
+        self._check_btn = QPushButton("Check Config")
+        self._check_btn.clicked.connect(self._on_check)
+        self._save_btn = QPushButton("Save Profile")
+        self._save_btn.setDefault(True)
+        self._save_btn.clicked.connect(self._on_save)
+        bottom.addWidget(self._check_btn)
+        bottom.addWidget(self._save_btn)
+        self._configure_tab = configure
+        tabs.currentChanged.connect(lambda _i: self._update_edit_buttons())
         right_layout.addLayout(bottom)
 
         splitter.addWidget(right)
@@ -463,6 +465,12 @@ class PqpnQtWindow(QMainWindow):
             return False
         return self._read_from_form(replace(self._current)) != self._clean
 
+    def _update_edit_buttons(self) -> None:
+        """Offer Save and Check while editing: on Configure, or with edits left unsaved."""
+        editing = self._tabs.currentWidget() is self._configure_tab or self._is_dirty()
+        self._save_btn.setVisible(editing)
+        self._check_btn.setVisible(editing)
+
     def _resolve_unsaved(self) -> bool:
         """Offer to save edits before they are lost; False if the user cancels."""
         if not self._is_dirty():
@@ -569,6 +577,7 @@ class PqpnQtWindow(QMainWindow):
         self._kuipa_voucher.setText(prof.kuipa_voucher_file)
         self._loading = False
         self._clean = self._read_from_form(replace(prof))
+        self._update_edit_buttons()
         self._refresh_client_peer_id()
         self._refresh_nm_status()
         self._refresh_routing_preview()

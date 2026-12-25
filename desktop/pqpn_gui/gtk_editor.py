@@ -72,9 +72,11 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._save_btn.connect("clicked", self._on_save)
         content_header.pack_end(self._save_btn)
 
-        check_btn = Gtk.Button(label="Check", tooltip_text="Validate with `pqpn connect --check`")
-        check_btn.connect("clicked", self._on_check)
-        content_header.pack_end(check_btn)
+        self._check_btn = Gtk.Button(
+            label="Check", tooltip_text="Save, then validate with `pqpn connect --check`"
+        )
+        self._check_btn.connect("clicked", self._on_check)
+        content_header.pack_end(self._check_btn)
 
         content_toolbar.add_top_bar(content_header)
 
@@ -114,6 +116,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         content_header.set_title_widget(view_switcher)
 
         content_toolbar.set_content(self._view_stack)
+        self._view_stack.connect("notify::visible-child-name", lambda *_: self._update_edit_buttons())
         self.connect("close-request", self._on_close)
 
         # Group 1: Gateway
@@ -359,6 +362,12 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             return False
         return self._read_from_form(replace(self._current)) != self._clean
 
+    def _update_edit_buttons(self) -> None:
+        """Offer Save and Check while editing: on Configure, or with edits left unsaved."""
+        editing = self._view_stack.get_visible_child_name() == "config" or self._is_dirty()
+        self._save_btn.set_visible(editing)
+        self._check_btn.set_visible(editing)
+
     def _resolve_unsaved(self, then: Callable[[], object]) -> None:
         """Run ``then`` once unsaved edits are saved or discarded; never if cancelled."""
         if not self._is_dirty():
@@ -492,6 +501,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._kuipa_voucher_row.set_text(prof.kuipa_voucher_file)
         self._loading = False
         self._clean = self._read_from_form(replace(prof))
+        self._update_edit_buttons()
         self._refresh_client_peer_id()
         self._refresh_nm_status()
         self._refresh_routing_preview()
