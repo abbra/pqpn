@@ -641,9 +641,9 @@ class BackendTests(unittest.TestCase):
              patch.object(QMessageBox, "critical") as critical:
             win = PqpnQtWindow()
             win._on_join_invite(uri)
-            self.assertFalse(win._tabs.isEnabled())
+            self.assertFalse(win.centralWidget().isEnabled())
             pump_qt(app, lambda: not win._tasks.busy)
-            self.assertTrue(win._tabs.isEnabled())
+            self.assertTrue(win.centralWidget().isEnabled())
             join.assert_not_called()
             win._on_join_invite(uri)
             pump_qt(app, lambda: critical.called)
@@ -732,20 +732,20 @@ class BackendTests(unittest.TestCase):
         app, win = self._qt_window("a")
         release = threading.Event()
 
-        def slow(_con, _active):
+        def slow(_prof):
             release.wait(5)
             return True, ""
 
-        with patch.object(backend, "nm_set_active", side_effect=slow) as act:
+        with patch.object(backend, "nm_connect", side_effect=slow) as act:
             win._on_nm_toggle()  # returns while nmcli is still running
-            self.assertIn("Connecting", win._overview_status.text())
-            self.assertFalse(win._overview_toggle.isEnabled())
-            win._apply_nm_status("pqpn-a", "inactive", "")
-            self.assertIn("Connecting", win._overview_status.text())
+            self.assertIn("Connecting", win._overview.title_label.text())
+            self.assertTrue(win._overview.button.isHidden())
+            win._apply_nm_status("pqpn-a", "inactive", backend.NOT_CONNECTED)
+            self.assertIn("Connecting", win._overview.title_label.text())
             win._on_nm_toggle()  # a second click does not start another
             release.set()
             pump_qt(app, lambda: not win._tasks.busy)
-            act.assert_called_once_with("pqpn-a", True)
+            act.assert_called_once_with(win._current)
         win.close()
 
     def test_qt_admin_actions_need_confirmation(self) -> None:
@@ -1423,7 +1423,7 @@ class BackendTests(unittest.TestCase):
 
     def test_qt_overview_tracks_selected_connection(self) -> None:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
-        from PyQt6.QtWidgets import QApplication
+        from PyQt6.QtWidgets import QApplication, QMessageBox
         from pqpn_gui.qt_editor import PqpnQtWindow
 
         app = QApplication.instance() or QApplication([])
@@ -1436,55 +1436,89 @@ class BackendTests(unittest.TestCase):
              patch.object(backend, "nm_set_active", return_value=(True, "")) as toggle:
             win = PqpnQtWindow()
             poller = poller_class.return_value
-            self.assertEqual(win._tabs.tabText(win._tabs.currentIndex()), "Overview")
-            self.assertFalse(win._overview_toggle.isEnabled())
-            self.assertTrue(win._save_btn.isHidden())  # nothing to save on Overview
-            win._tabs.setCurrentWidget(win._configure_tab)
-            self.assertFalse(win._save_btn.isHidden() or win._check_btn.isHidden())
+            main = win._overview
+            self.assertIs(win._pages.currentWidget(), main)
+            self.assertTrue(main.button.isHidden())  # nothing to press while checking
+            win._apply_nm_status("pqpn-work", "inactive", backend.NOT_CONNECTED)
+            self.assertEqual((main.title_label.text(), main.button.text()), ("Not Set Up", "Edit Connection"))
+            main.button.click()
+            self.assertIs(win._pages.currentWidget(), win._edit_page)
             win._server.setText("changed.example:8444")
-            win._tabs.setCurrentIndex(0)
-            self.assertFalse(win._save_btn.isHidden())  # unsaved edits
-            win._revert_form()
-            self.assertTrue(win._save_btn.isHidden())
-            win._apply_nm_status("pqpn-work", "inactive", "Unavailable unless connected")
-            self.assertEqual(win._overview_toggle.text(), "Connect")
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Cancel):
+                win._go_back()
+            self.assertIs(win._pages.currentWidget(), win._edit_page)
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Discard):
+                win._go_back()
+            self.assertIs(win._pages.currentWidget(), main)
+            self.assertEqual(win._server.text(), "")
+
+            profiles[1].server, profiles[1].server_peer_id = "home.example:443", "a" * 64
             win._list.setCurrentRow(1)
             poller.request.assert_called_with("pqpn-home")
-            self.assertFalse(win._overview_toggle.isEnabled())
-            win._apply_nm_status("pqpn-home", "active", "IPv4 routes: 10.0.0.0/8")
-            self.assertIn("Connected", win._overview_status.text())
-            self.assertIn("10.0.0.0/8", win._overview_scope.text())
-            self.assertTrue(win._overview_form.isRowVisible(win._overview_scope))
-            self.assertFalse(win._overview_form.isRowVisible(win._overview_elapsed))  # unknown
-            self.assertEqual(win._overview_toggle.text(), "Disconnect")
-            win._overview_toggle.click()
+            self.assertEqual(main.title_label.text(), "Checking…")
+            with patch.object(backend, "nm_connect", return_value=(False, "Connection refused")):
+                win._apply_nm_status("pqpn-home", "not-registered", backend.NOT_CONNECTED)
+                main.button.click()
+                pump_qt(app, lambda: not win._tasks.busy)
+            win._apply_nm_status("pqpn-home", "inactive", backend.NOT_CONNECTED)
+            self.assertEqual((main.title_label.text(), main.button.text()), ("Could Not Connect", "Try Again"))
+            self.assertIn("refused", main.cards["error"].rows[0].detail)
+
+            scope = backend.Scope(routes4=["10.0.0.0/8"], conflicts=["<b>LAN</b>"], address="10.0.0.2")
+            win._apply_nm_status("pqpn-home", "active", scope)
+            self.assertEqual((main.title_label.text(), main.button.text()), ("Connected", "Disconnect"))
+            self.assertEqual(
+                [(r.title, r.detail) for r in main.cards["reach"].rows],
+                [("Private network", "10.0.0.0/8"),
+                 ("Everything else", "Uses your normal internet connection"),
+                 ("Address Conflict", "<b>LAN</b>")],
+            )
+            self.assertTrue(main.cards["error"].isHidden() and main.details.isHidden())
+            main.details_button.click()
+            order, widget = [], main.button
+            while (widget := widget.nextInFocusChain()) is not main.button:
+                order.append(widget)
+            self.assertLess(order.index(main.more.buttons[("Manage Gateway", "Manage\u2026")]),
+                            order.index(main.details_button))
+            self.assertIn(("Address", "10.0.0.2"), [(r.title, r.detail) for r in main.details.rows])
+            self.assertIn("\nConnected", win._list.item(1).text())
+            self.assertIn("Not connected", win._list.item(0).text())
+            main.button.click()
             pump_qt(app, lambda: not win._tasks.busy)
             toggle.assert_called_once_with("pqpn-home", False)
-            win._apply_nm_status("pqpn-home", "transitioning", "Unavailable unless connected")
-            self.assertFalse(win._overview_toggle.isEnabled())
-            self.assertFalse(win._overview_form.isRowVisible(win._overview_scope))
+            win._apply_nm_status("pqpn-home", "transitioning", backend.NOT_CONNECTED)
+            self.assertTrue(main.button.isHidden() and main.cards["reach"].isHidden())
             win.close()
             poller.close.assert_called_once()
             app.processEvents()
 
-    def test_qt6_window_offscreen(self) -> None:
-        os.environ["QT_QPA_PLATFORM"] = "offscreen"
-        from PyQt6.QtWidgets import QApplication
-        from pqpn_gui.qt_editor import PqpnQtWindow
+    def test_qt_welcomes_without_connections_and_leaves_it_after_a_join(self) -> None:
+        app, win = self._qt_window()
+        self.assertEqual(win._root.currentIndex(), 0)
+        win._refresh_nm_status()  # nothing selected: must not fail
+        win._go_back()
+        prof = ClientProfile.new_default("office", self.cfg_dir)
+        prof.save()
+        win._reload_profiles(select_name="office")
+        self.assertEqual((win._root.currentIndex(), win._current.name), (1, "office"))
+        prof.path.unlink()
+        win._reload_profiles()
+        self.assertEqual((win._root.currentIndex(), win._current), (0, None))
+        win.close()
+        app.processEvents()
 
-        app = QApplication.instance() or QApplication([])
-        win = PqpnQtWindow()
-        self.assertEqual(win._tabs.tabText(0), "Overview")
-        self.assertEqual(win._tabs.tabText(1), "Configure")
-        self.assertEqual(win._tabs.tabText(2), "Routing Preview")
+    def test_qt6_window_offscreen(self) -> None:
+        app, win = self._qt_window("client")
+        self.assertEqual(
+            [win._configure.tabText(i) for i in range(5)],
+            ["Connection", "Routing && Mode", "FreeIPA && kuipa", "NetworkManager", "Routing Preview"],
+        )
         win._routes.setText("10.0.0.0/8, fd00::/8")
         win._exclude.setText("10.1.0.0/16")
         win._preview_lans.setText("10.2.0.0/16")
         self.assertIn("10.1.0.0/16", win._preview_ipv4.text())
         self.assertIn("fd00::/8", win._preview_ipv6.text())
         self.assertIn("10.2.0.0/16", win._preview_overlaps.text())
-        win._tabs.setCurrentIndex(1)
-        self.assertEqual(win._tabs.currentWidget().tabText(0), "Connection")
         win._server.setText("127.0.0.1:8444")
         win._peer_id.setText("a" * 64)
         win._identity.setText("client/identity.json.sealed")
@@ -1655,12 +1689,7 @@ class BackendTests(unittest.TestCase):
         self.assertTrue(snap["invites"]["enabled"])
 
     def test_qt6_member_sees_only_the_invite_tab(self) -> None:
-        os.environ["QT_QPA_PLATFORM"] = "offscreen"
-        from PyQt6.QtWidgets import QApplication
-        from pqpn_gui.qt_editor import PqpnQtWindow
-
-        app = QApplication.instance() or QApplication([])
-        win = PqpnQtWindow()
+        app, win = self._qt_window("client")
         pane = win._admin_pane
         pane.apply_snapshot(
             {
@@ -1679,13 +1708,8 @@ class BackendTests(unittest.TestCase):
         app.processEvents()
 
     def test_qt6_admin_pane_offscreen(self) -> None:
-        os.environ["QT_QPA_PLATFORM"] = "offscreen"
-        from PyQt6.QtWidgets import QApplication
-        from pqpn_gui.qt_editor import PqpnQtWindow
-
-        app = QApplication.instance() or QApplication([])
-        win = PqpnQtWindow()
-        win._tabs.setCurrentWidget(win._admin_pane)
+        app, win = self._qt_window("client")
+        win._show_page(win._admin_pane)
         snap1 = {
             "info": {
                 "peer_id": "b" * 64,
@@ -1748,21 +1772,40 @@ class BackendTests(unittest.TestCase):
         win._admin_pane.apply_snapshot(snap2)
 
         self.assertEqual(win._admin_pane._role_pill.text(), "Admin")
-        self.assertEqual(win._admin_pane._sessions_table.rowCount(), 1)
-        self.assertEqual(win._admin_pane._peers_table.rowCount(), 1)
-        self.assertEqual(win._admin_pane._tokens_table.rowCount(), 1)
-        self.assertEqual(win._admin_pane._tokens_table.item(0, 0).text(), "CI")
-        self.assertEqual(win._admin_pane._tokens_table.item(0, 1).text(), "no expiry")
-        self.assertEqual(win._admin_pane._tokens_table.rowCount(), 1)
-        self.assertEqual(win._admin_pane._invites_table.rowCount(), 1)
-        self.assertIn("abab", win._admin_pane._invites_table.item(0, 3).text())
         pane = win._admin_pane
+        self.assertIn("10.42.0.2 / fd42::a2a:2", pane._sessions_card.rows[0].detail)
+        self.assertEqual([b[0] for b in pane._sessions_card.rows[0].buttons], ["Suspend", "Kick"])
+        self.assertEqual([b[0] for b in pane._peers_card.rows[0].buttons], ["Suspend", "Revoke"])
+        self.assertEqual(pane._tokens_card.rows[0].title, "CI")
+        self.assertIn("no expiry", pane._tokens_card.rows[0].detail)
+        self.assertIn("abab", pane._invites_card.rows[0].detail)
         self.assertEqual(pane._tabs.tabText(4), "Invites (1 waiting)")
-        self.assertEqual(pane._pending_table.item(0, 0).text(), "phone")
-        self.assertEqual(pane._history_table.item(0, 1).text(), "Device asked to join: phone")
-        pane.apply_snapshot(dict(snap2, enrollments={}, history={}))
-        self.assertTrue(pane._pending_table.isHidden() and pane._history_table.isHidden())
+        self.assertEqual(pane._pending_card.rows[0].title, "phone")
+        self.assertEqual(pane._history_card.rows[0].title, "Device asked to join: phone")
+        kick = pane._sessions_card.buttons[("11" * 16, "Kick")]
+        with patch.object(pane, "_confirm", return_value=True), patch.object(pane, "_run_admin_rpc") as rpc:
+            kick.click()
+        self.assertEqual(rpc.call_args.args[:2], ("sessions.kick", {"session_id": "11" * 16}))
+        older = dict(snap2["sessions"][0], connected_secs=180)
+        pane.apply_snapshot(dict(snap2, sessions=[older], enrollments={}, history={}))
+        self.assertIs(pane._sessions_card.buttons[("11" * 16, "Kick")], kick)  # keeps the focus
+        self.assertIn("Age 3m", pane._sessions_card._labels[0][1].text())
+        self.assertTrue(pane._pending_card.isHidden() and pane._history_card.isHidden())
         self.assertEqual(pane._tabs.tabText(4), "Invites")
+        # The buttons are inside the window, also when it is narrow.
+        win.resize(760, 560)
+        win.show()
+        for name, card in (("Sessions", pane._sessions_card), ("Peers", pane._peers_card)):
+            pane._tabs.setCurrentIndex(1 if name == "Sessions" else 2)
+            app.processEvents()
+            for row, (_title, detail, _note) in zip(card.rows, card._labels):
+                if name == "Peers":  # whole IDs, also with the wider fonts of other styles
+                    self.assertTrue(row.detail.replace("\n", "").startswith(row.key))
+                    widest = max(detail.fontMetrics().horizontalAdvance(t) for t in row.detail.split("\n"))
+                    self.assertLess(widest, detail.width())
+            for button in card.buttons.values():
+                right = button.mapTo(win, button.rect().topRight()).x()
+                self.assertTrue(button.isVisible() and right < win.width(), (name, right, win.width()))
         pixmap = win._admin_pane._chart.grab()
         self.assertFalse(pixmap.isNull())
         win.close()
