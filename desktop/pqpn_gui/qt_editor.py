@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import shlex
 import sys
 from dataclasses import replace
 from pathlib import Path
+from typing import Callable
 
-from PyQt6.QtCore import QTimer, Qt, pyqtSignal
-from PyQt6.QtGui import QIcon
+from PyQt6.QtCore import QSize, QTimer, QUrl, Qt, pyqtSignal
+from PyQt6.QtGui import QDesktopServices, QIcon, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -28,8 +30,10 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QSystemTrayIcon,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -38,6 +42,8 @@ from . import backend
 from .backend import ClientProfile
 from .qt_admin import QtAdminPane
 from .qt_nm import VpnEnds
+from .qt_overview import OverviewPage
+from .qt_util import copy_text, dot_icon, text_label
 
 
 def app_icon() -> QIcon:
@@ -55,7 +61,8 @@ class PqpnQtWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("PQPN VPN Editor")
+        self.setWindowTitle("PQPN")
+        self._dots = {on: dot_icon(on) for on in (False, True)}
         self.resize(920, 660)
 
         self._profiles: list[ClientProfile] = []
@@ -64,6 +71,11 @@ class PqpnQtWindow(QMainWindow):
         self._loading = False
         self._nm_active = False
         self._cli_active = False
+        self._state: tuple = ("checking", backend.NOT_CONNECTED, None, None)
+        self._failures: dict[str, str] = {}  # connection name: output of its failed connect
+        self._connecting = ""  # name of the connection a running task connects or disconnects
+        self._active_names: set[str] = set()
+        self._device_id = ""
         self._outage = backend.NmOutageTracker()
         self._status_name = ""
         self._vpn_ends = VpnEnds(self)
@@ -74,70 +86,64 @@ class PqpnQtWindow(QMainWindow):
         self._tray = None
         self._quitting = False
 
+        self._root = QStackedWidget()
+        self.setCentralWidget(self._root)
+        self._root.addWidget(self._build_welcome())
         splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.setCentralWidget(splitter)
+        splitter.setChildrenCollapsible(False)
+        self._root.addWidget(splitter)
 
-        # ── Left sidebar: profiles ───────────────────────────────────────
+        # ── Left sidebar: connections ────────────────────────────────────
         left = QWidget()
         left_layout = QVBoxLayout(left)
-        left_layout.addWidget(QLabel("<b>Client Profiles</b>"))
         self._list = QListWidget()
+        self._list.setIconSize(QSize(11, 11))
         self._list.currentRowChanged.connect(self._on_row_changed)
         left_layout.addWidget(self._list)
-
         list_btns = QHBoxLayout()
-        new_btn = QPushButton("New…")
-        new_btn.clicked.connect(self._on_new_profile)
         join_btn = QPushButton("Join…")
+        join_btn.setToolTip("Join a gateway with an invite")
         join_btn.clicked.connect(lambda *_: self._on_join_invite())
-        del_btn = QPushButton("Delete")
-        del_btn.clicked.connect(self._on_delete_profile)
-        list_btns.addWidget(new_btn)
+        new_btn = QPushButton("New…")
+        new_btn.setToolTip("Set up a connection by hand")
+        new_btn.clicked.connect(self._on_new_profile)
         list_btns.addWidget(join_btn)
-        list_btns.addWidget(del_btn)
+        list_btns.addWidget(new_btn)
         left_layout.addLayout(list_btns)
         splitter.addWidget(left)
 
-        # ── Right panel: tabbed settings + action bar ────────────────────
+        # ── Right panel: one page at a time under a header ───────────────
         right = QWidget()
         right_layout = QVBoxLayout(right)
-
-        tabs = QTabWidget()
-        right_layout.addWidget(tabs)
-
-        overview = QWidget()
-        overview_layout = QVBoxLayout(overview)
-        overview_box = QGroupBox("Connection")
-        self._overview_form = overview_form = QFormLayout(overview_box)
-        overview_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        overview_form.addRow(QLabel("Uses the saved profile; unsaved changes do not apply."))
-        self._overview_status = QLabel("Checking…")
-        self._overview_status.setWordWrap(True)
-        self._overview_toggle = QPushButton("Connect")
-        self._overview_toggle.clicked.connect(self._on_nm_toggle)
-        overview_form.addRow("Status:", self._overview_status)
-        overview_form.addRow("", self._overview_toggle)
-        self._overview_scope = QLabel("Unavailable")
-        self._overview_scope.setWordWrap(True)
-        overview_form.addRow("Routes and DNS:", self._overview_scope)
-        self._overview_elapsed = QLabel("Unavailable unless connected")
-        self._overview_elapsed.setWordWrap(True)
-        overview_form.addRow("Connected for:", self._overview_elapsed)
-        self._overview_traffic = QLabel("Unavailable unless connected")
-        self._overview_traffic.setWordWrap(True)
-        overview_form.addRow("Traffic:", self._overview_traffic)
-        for row in (self._overview_scope, self._overview_elapsed, self._overview_traffic):
-            overview_form.setRowVisible(row, False)
-        # Wrapped labels in a QFormLayout otherwise get a one-line height and clip.
-        for label in overview_box.findChildren(QLabel):
-            label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
-            # Expanding labels would otherwise centre their text in the taller row.
-            label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        overview_layout.addWidget(overview_box)
-        overview_layout.addStretch(1)
-        tabs.addTab(overview, "Overview")
-        configure = QTabWidget()
-        tabs.addTab(configure, "Configure")
+        header = QHBoxLayout()
+        self._back_btn = QToolButton()
+        self._back_btn.setText("Back")
+        self._back_btn.setArrowType(Qt.ArrowType.LeftArrow)
+        self._back_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._back_btn.setAutoRaise(True)
+        self._back_btn.clicked.connect(lambda *_: self._go_back())
+        self._page_title = text_label(bold=True, scale=1.15)
+        self._menu_btn = QToolButton()
+        self._menu_btn.setText("More")
+        self._menu_btn.setToolTip("More for this connection")
+        self._menu_btn.setAutoRaise(True)
+        self._menu_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        header.addWidget(self._back_btn)
+        header.addWidget(self._page_title, 1)
+        header.addWidget(self._menu_btn)
+        right_layout.addLayout(header)
+        self._pages = QStackedWidget()
+        right_layout.addWidget(self._pages, 1)
+        self._overview = OverviewPage(
+            self._on_overview_action, lambda: self._show_page(self._admin_pane), self._on_protect, self._status
+        )
+        self._pages.addWidget(self._overview)
+        self._edit_page = QWidget()
+        edit_layout = QVBoxLayout(self._edit_page)
+        edit_layout.setContentsMargins(0, 0, 0, 0)
+        self._configure = configure = QTabWidget()
+        edit_layout.addWidget(configure)
+        self._pages.addWidget(self._edit_page)
 
         # Tab 1: Gateway & Identity
         conn_tab = QWidget()
@@ -257,7 +263,6 @@ class PqpnQtWindow(QMainWindow):
             preview_form.addRow(title, label)
         preview_layout.addWidget(preview_box)
         preview_layout.addStretch(1)
-        tabs.addTab(preview, "Routing Preview")
         for edit in (self._routes, self._exclude, self._preview_lans):
             edit.textChanged.connect(self._refresh_routing_preview)
         self._exit_node.toggled.connect(self._refresh_routing_preview)
@@ -326,12 +331,9 @@ class PqpnQtWindow(QMainWindow):
         nm_btns = QHBoxLayout()
         self._nm_sync_btn = QPushButton("Sync to NetworkManager")
         self._nm_sync_btn.clicked.connect(self._on_nm_sync)
-        self._nm_toggle_btn = QPushButton("Connect")
-        self._nm_toggle_btn.clicked.connect(self._on_nm_toggle)
         nm_export_btn = QPushButton("Export .nmconnection…")
         nm_export_btn.clicked.connect(self._on_nm_export)
         nm_btns.addWidget(self._nm_sync_btn)
-        nm_btns.addWidget(self._nm_toggle_btn)
         nm_btns.addWidget(nm_export_btn)
         nm_form.addRow(nm_btns)
 
@@ -339,28 +341,28 @@ class PqpnQtWindow(QMainWindow):
         nm_layout.addStretch(1)
         configure.addTab(nm_tab, "NetworkManager")
 
-        # Tab 5: Gateway Admin & Live Statistics
-        self._tabs = tabs
-        self._admin_pane = QtAdminPane(status_cb=self._status)
-        tabs.addTab(self._admin_pane, "Gateway Admin")
+        configure.addTab(preview, "Routing Preview")
 
-        # Bottom action bar
         bottom = QHBoxLayout()
         bottom.addStretch(1)
-        self._check_btn = QPushButton("Check Config")
-        self._check_btn.clicked.connect(self._on_check)
-        self._save_btn = QPushButton("Save Profile")
-        self._save_btn.setDefault(True)
-        self._save_btn.clicked.connect(self._on_save)
-        bottom.addWidget(self._check_btn)
-        bottom.addWidget(self._save_btn)
-        self._configure_tab = configure
-        tabs.currentChanged.connect(lambda _i: self._update_edit_buttons())
-        right_layout.addLayout(bottom)
+        check_btn = QPushButton("Check Config")
+        check_btn.clicked.connect(self._on_check)
+        save_btn = QPushButton("Save")
+        save_btn.setDefault(True)
+        save_btn.clicked.connect(self._on_save)
+        bottom.addWidget(check_btn)
+        bottom.addWidget(save_btn)
+        edit_layout.addLayout(bottom)
+
+        self._admin_pane = QtAdminPane(status_cb=self._status)
+        self._pages.addWidget(self._admin_pane)
+        self._pages.currentChanged.connect(lambda _i: self._on_page_changed())
+        self._add_actions()
 
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 3)
+        splitter.setSizes([210, 710])
 
         self._detected_lans = ([], "LAN detection pending (NetworkManager).")
         self._dispatch_status.connect(lambda callback: callback())
@@ -369,26 +371,158 @@ class PqpnQtWindow(QMainWindow):
         self._status_poller = backend.NmStatusPoller(
             self._dispatch_status.emit, self._apply_nm_status
         )
+        self._active_poller = backend.LanPoller(
+            self._dispatch_status.emit, self._apply_active_names, backend.nm_active_connections
+        )
         self._tasks = backend.TaskRunner(self._dispatch_status.emit, self._on_busy_changed)
+        self._on_page_changed()
         self._reload_profiles()
         self._status_timer = QTimer(self)
         self._status_timer.timeout.connect(self._refresh_nm_status)
-        self._status_timer.timeout.connect(self._poll_local_lans)
+        self._status_timer.timeout.connect(self._poll_visible)
         self._status_timer.start(5000)
         if QSystemTrayIcon.isSystemTrayAvailable():
             icon = app_icon()
             if icon.isNull():
                 icon = self.style().standardIcon(self.style().StandardPixmap.SP_ComputerIcon)
             self._tray = QSystemTrayIcon(icon, self)
-            self._tray.setToolTip("PQPN VPN Editor")
+            self._tray.setToolTip("PQPN")
             self._tray_menu = QMenu(self)
             self._tray_menu.aboutToShow.connect(self._build_tray_menu)
             self._tray.setContextMenu(self._tray_menu)
             self._tray.activated.connect(self._on_tray_activated)
             self._tray.show()
 
+    # ── Pages and menus ──────────────────────────────────────────────────
+
+    def _build_welcome(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        centre = Qt.AlignmentFlag.AlignHCenter
+        icon = QLabel()
+        icon.setPixmap(app_icon().pixmap(96, 96))
+        title = text_label("Connect to a Private Network", scale=1.9, bold=True)
+        text = text_label("Ask your administrator for an invite link or QR code.", dim=True)
+        join = QPushButton("Join with an Invite")
+        join.setDefault(True)
+        join.clicked.connect(lambda *_: self._on_join_invite())
+        by_hand = QPushButton("Set Up by Hand")
+        by_hand.clicked.connect(self._on_new_profile)
+        layout.addStretch(1)
+        layout.addWidget(icon, 0, centre)
+        for label in (title, text):
+            label.setAlignment(centre)
+            layout.addWidget(label)
+        layout.addSpacing(8)
+        layout.addWidget(join, 0, centre)
+        layout.addWidget(by_hand, 0, centre)
+        layout.addStretch(1)
+        return page
+
+    def _add_actions(self) -> None:
+        """The menu of a connection, and the keyboard shortcuts (the same as in GTK)."""
+        menu = QMenu(self)
+        for text, keys, run in (
+            ("Edit Connection\u2026", "Ctrl+E", lambda: self._show_page(self._edit_page)),
+            ("Manage Gateway\u2026", "Ctrl+G", lambda: self._show_page(self._admin_pane)),
+            ("", "", None),
+            ("Copy pqpn Command", "", self._on_copy_command),
+            ("Open Profile File", "", self._on_open_file),
+            ("Export Keyfile\u2026", "", self._on_nm_export),
+            ("", "", None),
+            ("Delete Connection\u2026", "", self._on_delete_profile),
+        ):
+            if run is None:
+                menu.addSeparator()
+                continue
+            action = menu.addAction(text)
+            action.setShortcut(QKeySequence(keys))
+            action.triggered.connect(lambda _checked=False, run=run: self._root.isEnabled() and self._current and run())
+            self.addAction(action)
+        self._menu_btn.setMenu(menu)
+        for keys, run in (
+            ("Ctrl+N", self._on_join_invite),
+            ("Ctrl+Shift+N", self._on_new_profile),
+            ("Ctrl+Return", lambda: self._overview.button.isEnabled()
+             and self._on_overview_action(self._overview.action)),
+            ("Ctrl+S", lambda: self._pages.currentWidget() is self._edit_page and self._on_save()),
+            ("Alt+Left", self._go_back),
+            ("Ctrl+W", self.close),
+            ("Ctrl+Q", self._quit),
+        ):
+            shortcut = QShortcut(QKeySequence(keys), self)
+            shortcut.activated.connect(lambda run=run: self._root.isEnabled() and run())
+
+    def _show_page(self, page: QWidget) -> None:
+        self._pages.setCurrentWidget(page)
+
+    def _go_back(self) -> None:
+        if self._pages.currentWidget() is not self._overview and self._resolve_unsaved():
+            self._show_page(self._overview)
+
+    def _on_page_changed(self) -> None:
+        page = self._pages.currentWidget()
+        main = page is self._overview
+        name = self._current.name if self._current else ""
+        prefix = "" if main else "Edit Connection: " if page is self._edit_page else "Manage Gateway: "
+        self._page_title.setText(prefix + name)
+        self._back_btn.setVisible(not main)
+        self._menu_btn.setVisible(main)
+
+    def _on_overview_action(self, action: str) -> None:
+        if action == "edit":
+            self._show_page(self._edit_page)
+        elif action:
+            self._on_nm_toggle()
+
+    def _on_copy_command(self) -> None:
+        assert self._current is not None
+        copy_text(f"pqpn connect {shlex.quote(self._current.name)}")
+        self._status("Copied the `pqpn connect` command")
+
+    def _on_open_file(self) -> None:
+        assert self._current is not None
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._current.path)))
+
+    def _apply_active_names(self, names: set[str]) -> None:
+        self._active_names = names
+        self._refresh_marks()
+
+    def _refresh_marks(self) -> None:
+        """Show in the list which connections are up."""
+        for row, prof in enumerate(self._profiles):
+            if prof is self._current and self._state[0] != "checking":
+                on = self._nm_active or self._cli_active
+            else:
+                on = prof.nm_connection_name() in self._active_names
+            item = self._list.item(row)
+            if item is not None:
+                item.setIcon(self._dots[on])
+                item.setText(f"{prof.name}\n{'Connected' if on else 'Not connected'}")
+
+    def _refresh_overview(self) -> None:
+        prof = self._current
+        if prof is None:
+            return
+        status, scope, since, traffic = self._state
+        failure = self._failures.get(prof.name)
+        view = backend.overview(
+            prof, status, since=since, traffic=traffic, failure=failure,
+            busy=self._tasks.label if self._connecting == prof.name else "",
+        )
+        self._overview.show_state(view, enabled=not self._tasks.busy)
+        self._overview.show_details(
+            prof, self._device_id, scope if view.kind == "on" else None,
+            failure if failure and view.kind == "error" else "",
+        )
+
+    # ── Tray ─────────────────────────────────────────────────────────────
+
     def _build_tray_menu(self) -> None:
         self._tray_menu.clear()
+        can_toggle = self._current is not None and self._overview.button.isEnabled() and (
+            self._overview.action in ("connect", "disconnect")
+        )
         self._tray_menu.addAction("Open PQPN", self._show_window)
         profiles = self._tray_menu.addMenu("Select profile (does not connect)")
         for index, profile in enumerate(self._profiles):
@@ -397,15 +531,15 @@ class PqpnQtWindow(QMainWindow):
             action.setChecked(profile is self._current)
             action.triggered.connect(lambda _checked, row=index: self._list.setCurrentRow(row))
         self._tray_menu.addAction(
-            "Disconnect" if self._nm_active else "Connect", self._on_nm_toggle
-        ).setEnabled(self._overview_toggle.isEnabled())
+            "Disconnect" if self._nm_active or self._cli_active else "Connect", self._on_nm_toggle
+        ).setEnabled(can_toggle)
         switch = self._tray_menu.addMenu("Switch to (disconnects the current profile)")
         for index, profile in enumerate(self._profiles):
             if profile is not self._current:
                 switch.addAction(profile.name).triggered.connect(
                     lambda _checked, row=index: self._on_tray_switch(row)
                 )
-        switch.setEnabled(self._current is not None and self._overview_toggle.isEnabled())
+        switch.setEnabled(can_toggle)
         startup = self._tray_menu.addAction("Start at login", self._on_toggle_autostart)
         startup.setCheckable(True)
         startup.setChecked(backend.autostart_enabled())
@@ -428,7 +562,9 @@ class PqpnQtWindow(QMainWindow):
             else:
                 QMessageBox.warning(self, "Could Not Switch", backend.failure_text(out))
 
-        self._tasks.run(f"Switching to {new}…", lambda: backend.nm_switch(old, new), done)
+        self._run_for(
+            self._current.name, f"Switching to {new}…", lambda: backend.nm_switch(old, new), done
+        )
 
     def _on_toggle_autostart(self) -> None:
         ok, message = backend.set_autostart(not backend.autostart_enabled())
@@ -475,12 +611,6 @@ class PqpnQtWindow(QMainWindow):
             return False
         return self._read_from_form(replace(self._current)) != self._clean
 
-    def _update_edit_buttons(self) -> None:
-        """Offer Save and Check while editing: on Configure, or with edits left unsaved."""
-        editing = self._tabs.currentWidget() is self._configure_tab or self._is_dirty()
-        self._save_btn.setVisible(editing)
-        self._check_btn.setVisible(editing)
-
     def _resolve_unsaved(self) -> bool:
         """Offer to save edits before they are lost; False if the user cancels."""
         if not self._is_dirty():
@@ -505,18 +635,17 @@ class PqpnQtWindow(QMainWindow):
         self._load_into_form(self._current)
 
     def _on_busy_changed(self) -> None:
-        if self._tasks.busy:
-            for button in (self._nm_toggle_btn, self._overview_toggle):
-                button.setEnabled(False)
-            for label in (self._nm_status, self._overview_status):
-                label.setText(self._tasks.label)
-        else:
+        if not self._tasks.busy:
+            if self._connecting:
+                self._connecting = ""
+                self._state = ("checking", backend.NOT_CONNECTED, None, None)
             self._refresh_nm_status()
+            self._active_poller.request()
+        self._refresh_overview()
 
     def _set_editable(self, editable: bool) -> None:
-        """Lock the form and profile list; the window itself stays responsive."""
-        self._tabs.setEnabled(editable)
-        self._list.setEnabled(editable)
+        """Lock the pages and the list; the window itself stays responsive."""
+        self._root.setEnabled(editable)
 
     def _select_row(self, name: str) -> None:
         for idx, prof in enumerate(self._profiles):
@@ -526,19 +655,23 @@ class PqpnQtWindow(QMainWindow):
     def _reload_profiles(self, select_name: str | None = None) -> None:
         self._clean = self._current = None
         self._profiles = backend.list_profiles()
+        self._root.setCurrentIndex(1 if self._profiles else 0)
         if not self._profiles:
-            self._profiles = [ClientProfile.new_default("client")]
+            self._show_page(self._overview)
+            self._admin_pane.set_profile(None)
+            self.setWindowTitle("PQPN")
         self._list.blockSignals(True)
         self._list.clear()
         target = 0
         for idx, prof in enumerate(self._profiles):
-            label = f"{prof.name}  ({prof.server or 'unconfigured'})"
-            self._list.addItem(QListWidgetItem(label))
+            self._list.addItem(QListWidgetItem(prof.name))
             if select_name is not None and prof.name == select_name:
                 target = idx
         self._list.blockSignals(False)
         self._list.setCurrentRow(target)
         self._on_row_changed(target)
+        self._refresh_marks()
+        self._active_poller.request()
 
     def _on_row_changed(self, row: int) -> None:
         if not 0 <= row < len(self._profiles):
@@ -561,7 +694,7 @@ class PqpnQtWindow(QMainWindow):
     def _load_into_form(self, prof: ClientProfile) -> None:
         self._loading = True
         self._current = prof
-        self.setWindowTitle(f"PQPN VPN Editor — {prof.name}")
+        self.setWindowTitle(f"{prof.name} — PQPN")
         self._protect_btn.setVisible(backend.can_offer_protection(prof))
         self._server.setText(prof.server)
         self._peer_id.setText(prof.server_peer_id)
@@ -588,13 +721,17 @@ class PqpnQtWindow(QMainWindow):
         self._kuipa_voucher.setText(prof.kuipa_voucher_file)
         self._loading = False
         self._clean = self._read_from_form(replace(prof))
-        self._update_edit_buttons()
+        self._on_page_changed()
         self._refresh_client_peer_id()
+        self._overview.show_protection(prof)
         self._refresh_nm_status()
         self._refresh_routing_preview()
         self._admin_pane.set_profile(prof)
 
-    def _poll_local_lans(self) -> None:
+    def _poll_visible(self) -> None:
+        if not self.isVisible():
+            return  # in the tray, only the state of the selected connection is watched
+        self._active_poller.request()
         self._detected_lans = ([], "LAN detection refreshing (NetworkManager).")
         self._refresh_routing_preview()
         self._lan_poller.request()
@@ -654,10 +791,12 @@ class PqpnQtWindow(QMainWindow):
         self._current.identity = self._identity.text().strip()
         resolved = self._current.resolved_identity()
         if resolved is None:
+            self._device_id = ""
             self._client_peer.setText("")
             self._client_peer.setPlaceholderText("No identity key configured")
             return
         ok, out = backend.read_peer_id(resolved)
+        self._device_id = out.strip() if ok else ""
         self._client_peer.setText(out if ok else f"Unavailable: {out}")
 
     def _refresh_nm_status(self) -> None:
@@ -667,17 +806,16 @@ class PqpnQtWindow(QMainWindow):
         if con != self._status_name:
             self._status_name = con
             self._outage.reset()
-            self._nm_active = False
+            self._nm_active = self._cli_active = False
+            self._state = ("checking", backend.NOT_CONNECTED, None, None)
             self._nm_status.setText(f"{con}: Checking…")
-            self._overview_status.setText("Checking…")
-            for row in (self._overview_scope, self._overview_elapsed, self._overview_traffic):
-                self._overview_form.setRowVisible(row, False)
-            for button in (self._nm_toggle_btn, self._overview_toggle):
-                button.setEnabled(False)
+        self._refresh_overview()
         self._status_poller.request(con)
 
     def _apply_nm_status(self, con: str, status: str, scope: backend.Scope, since: int | None = None,
                          traffic: tuple[int, int] | None = None) -> None:
+        if self._current is None or con != self._current.nm_connection_name():
+            return
         event = self._outage.observe(status)
         if event and self._tray is not None and QSystemTrayIcon.supportsMessages():
             message = (
@@ -685,23 +823,19 @@ class PqpnQtWindow(QMainWindow):
                 if event == "outage" else f"{con} is connected again."
             )
             self._tray.showMessage("PQPN", message)
-        if self._tasks.busy:
-            return  # the running task owns the status line and refreshes it when done
+        if self._connecting == self._current.name:
+            return  # the running task owns the state and refreshes it when done
+        self._state = (status, scope, since, traffic)
         self._nm_active = status == "active"
         self._cli_active = status.startswith("cli:")
-        label = backend.status_text(status)
-        self._nm_status.setText(f"{con}: {label}")
-        self._overview_status.setText(label)
-        self._overview_scope.setText(str(scope))
-        self._overview_elapsed.setText(backend.elapsed_text(since))
-        self._overview_traffic.setText(backend.traffic_text(traffic))
-        connected = self._nm_active or self._cli_active
-        self._overview_form.setRowVisible(self._overview_scope, connected)
-        self._overview_form.setRowVisible(self._overview_elapsed, connected and since is not None)
-        self._overview_form.setRowVisible(self._overview_traffic, connected and traffic is not None)
-        for button in (self._nm_toggle_btn, self._overview_toggle):
-            button.setText("Disconnect" if self._nm_active or self._cli_active else "Connect")
-            button.setEnabled(status in ("active", "inactive") or self._cli_active)
+        if self._nm_active or self._cli_active:
+            self._failures.pop(self._current.name, None)
+        label = "Not added yet. Sync it below, or press Connect on the main page."
+        self._nm_status.setText(
+            f"{con}: {label if status == 'not-registered' else backend.status_text(status)}"
+        )
+        self._refresh_overview()
+        self._refresh_marks()
 
     def _on_join_invite(self, prefill_uri: str = "") -> None:
         from PyQt6.QtWidgets import QDialog, QDialogButtonBox
@@ -877,6 +1011,7 @@ class PqpnQtWindow(QMainWindow):
         if not prof.path.exists():
             prof.save()
         self._reload_profiles(select_name=name)
+        self._show_page(self._edit_page)
         self._status(f"Created profile `{name}`")
 
     def _on_delete_profile(self) -> None:
@@ -891,6 +1026,7 @@ class PqpnQtWindow(QMainWindow):
         if prof.path.exists():
             prof.path.unlink()
             self._status(f"Deleted {prof.path.name}")
+        self._failures.pop(prof.name, None)
         self._reload_profiles()
 
     def _on_save(self) -> bool:
@@ -906,6 +1042,7 @@ class PqpnQtWindow(QMainWindow):
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Not Saved", str(exc))
             return False
+        self._failures.pop(prof.name, None)
         self._admin_pane.set_profile(prof)
         self._reload_profiles(select_name=prof.name)
         self._status(f"Saved {prof.path}")
@@ -947,9 +1084,7 @@ class PqpnQtWindow(QMainWindow):
         if not ok:
             self._status(pid)
             return
-        cb = QApplication.clipboard()
-        if cb is not None:
-            cb.setText(f"pqpn authorize {pid.strip()} --name {self._current.name}")
+        copy_text(f"pqpn authorize {pid.strip()} --name {self._current.name}")
         self._status("Copied `pqpn authorize` command to clipboard")
 
     def _on_nm_sync(self) -> None:
@@ -963,37 +1098,48 @@ class PqpnQtWindow(QMainWindow):
         else:
             QMessageBox.warning(self, "NetworkManager Sync Failed", out)
 
-    def _on_nm_toggle(self) -> None:
-        if self._current is None:
-            return
-        con = self._current.nm_connection_name()
-        if self._cli_active:
-            name = self._current.name
-
-            def stopped(ok: bool, out: str) -> None:
-                if ok:
-                    self._status(f"Stopped the `pqpn connect` session of {name}")
-                else:
-                    QMessageBox.warning(self, "Could Not Disconnect", backend.failure_text(out))
-
-            self._tasks.run("Disconnecting…", lambda: backend.cli_down(name), stopped)
-            return
-        active = not self._nm_active
+    def _connect(self) -> None:
+        prof = self._current
+        assert prof is not None
 
         def done(ok: bool, out: str) -> None:
             if ok:
-                if not active:
-                    self._outage.reset()
-                self._status("Connected" if active else "Disconnected")
+                self._failures.pop(prof.name, None)
             else:
-                title = "Could Not Connect" if active else "Could Not Disconnect"
-                QMessageBox.warning(self, title, backend.failure_text(out))
+                self._failures[prof.name] = out
+                if not self.isVisible():  # asked for in the tray; the main page says what is wrong
+                    self._show_window()
+            self._refresh_overview()
 
-        self._tasks.run(
-            "Connecting…" if active else "Disconnecting…",
-            lambda: backend.nm_set_active(con, active),
-            done,
+        self._run_for(prof.name, "Connecting…", lambda: backend.nm_connect(prof), done)
+
+    def _on_nm_toggle(self) -> None:
+        prof = self._current
+        if prof is None:
+            return
+        if not (self._nm_active or self._cli_active):
+            self._connect()
+            return
+        con, cli = prof.nm_connection_name(), self._cli_active
+
+        def done(ok: bool, out: str) -> None:
+            if ok:
+                self._outage.reset()
+            else:
+                QMessageBox.warning(self, "Could Not Disconnect", backend.failure_text(out))
+
+        self._run_for(
+            prof.name, "Disconnecting…",
+            lambda: backend.cli_down(prof.name) if cli else backend.nm_set_active(con, False), done,
         )
+
+    def _run_for(self, name: str, label: str, work: Callable[[], tuple], done: Callable[..., None]) -> None:
+        """Run a task that changes the state of connection ``name``."""
+        if self._tasks.busy:
+            self._status("Another operation is still running")
+            return
+        self._connecting = name
+        self._tasks.run(label, work, done)
 
     def _on_nm_export(self) -> None:
         if not self._on_save():
@@ -1028,6 +1174,7 @@ class PqpnQtWindow(QMainWindow):
         self._status_poller.close()
         self._tasks.close()
         self._lan_poller.close()
+        self._active_poller.close()
         self._admin_pane.shutdown()
         super().closeEvent(event)  # type: ignore[arg-type]
 
@@ -1049,7 +1196,7 @@ def main(argv: list[str] | None = None) -> int:
             cleaned.append(raw[i])
             i += 1
     app = QApplication(cleaned)
-    app.setApplicationName("PQPN VPN Editor")
+    app.setApplicationName("PQPN")
     app.setDesktopFileName("org.pqpn.Editor")
     app.setWindowIcon(app_icon())
     win = PqpnQtWindow()

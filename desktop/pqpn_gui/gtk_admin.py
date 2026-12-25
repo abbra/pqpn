@@ -1051,7 +1051,9 @@ class GtkAdminPane(Gtk.Box):
         enabled = bool(inv_state.get("enabled", False))
         count = int(inv_state.get("count", 0) or 0)
         self._invites_status_lbl.set_text(
-            "Invites: create a one-time invite for another of your devices (valid up to 24 hours)"
+            "Connect to see and create invites"
+            if not self._snapshot
+            else "Invites: create a one-time invite for another of your devices (valid up to 24 hours)"
             if self._role == "member"
             else f"Invites: enabled ({count} pending)"
             if enabled

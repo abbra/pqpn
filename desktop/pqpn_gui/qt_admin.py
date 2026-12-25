@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import threading
+from functools import partial
 from typing import Any, Callable
 
 from PyQt6.QtCore import QPointF, Qt, QTimer, pyqtSignal
@@ -16,7 +17,6 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -24,8 +24,6 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
-    QTableWidget,
-    QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -49,14 +47,17 @@ from .mgmt_client import (
     format_rate,
     format_uptime,
     history_rows,
+    invite_detail,
     invite_qr_svg,
     token_mint_params,
     peer_rows,
     token_rows,
     short_hex,
     revoke_result,
+    session_rows,
     suspend_result,
 )
+from .qt_util import Card, Row, id_lines, scrolled, text_label
 
 _POLL_INTERVALS: list[tuple[str, int | None]] = [
     ("1s", 1000),
@@ -312,6 +313,17 @@ class QtAdminPane(QWidget):
         scroll.setWidget(inner)
         return scroll
 
+    @staticmethod
+    def _top(*widgets: QWidget) -> QWidget:
+        """The widgets under each other, with the space left over below them."""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        for widget in widgets:
+            layout.addWidget(widget)
+        layout.addStretch(1)
+        return page
+
     def _build_sessions_tab(self) -> QWidget:
         w = QWidget()
         layout = QVBoxLayout(w)
@@ -320,16 +332,8 @@ class QtAdminPane(QWidget):
         self._session_filter.textChanged.connect(self._render_sessions)
         layout.addWidget(self._session_filter)
 
-        self._sessions_table = QTableWidget(0, 8)
-        self._sessions_table.setHorizontalHeaderLabels(
-            ["Session", "PeerId", "Virtual IP", "Epoch", "Age", "RX / TX Rate", "RX / TX Total", "Action"]
-        )
-        hdr = self._sessions_table.horizontalHeader()
-        if hdr is not None:
-            hdr.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-            hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self._sessions_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        layout.addWidget(self._sessions_table, 1)
+        self._sessions_card = Card()
+        layout.addWidget(scrolled(self._top(self._sessions_card)), 1)
         return w
 
     def _build_peers_tab(self) -> QWidget:
@@ -352,15 +356,8 @@ class QtAdminPane(QWidget):
         add_row.addWidget(self._add_peer_btn)
         layout.addLayout(add_row)
 
-        self._peers_table = QTableWidget(0, 4)
-        self._peers_table.setHorizontalHeaderLabels(["PeerId", "Name", "Details / Routes", "Action"])
-        hdr = self._peers_table.horizontalHeader()
-        if hdr is not None:
-            hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-            for col in (1, 2, 3):
-                hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
-        self._peers_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        layout.addWidget(self._peers_table, 1)
+        self._peers_card = Card()
+        layout.addWidget(scrolled(self._top(self._peers_card)), 1)
         return w
 
     def _build_tokens_tab(self) -> QWidget:
@@ -388,17 +385,8 @@ class QtAdminPane(QWidget):
         mint_row.addWidget(self._token_ttl_spin)
         layout.addLayout(mint_row)
 
-        self._tokens_table = QTableWidget(0, 5)
-        self._tokens_table.setHorizontalHeaderLabels(
-            ["Label", "Expiry", "Last Used", "SHA-256 Digest", "Action"]
-        )
-        hdr = self._tokens_table.horizontalHeader()
-        if hdr is not None:
-            for col in (0, 1, 2, 4):
-                hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
-            hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self._tokens_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        layout.addWidget(self._tokens_table, 1)
+        self._tokens_card = Card()
+        layout.addWidget(scrolled(self._top(self._tokens_card)), 1)
         return w
 
     def _build_invites_tab(self) -> QWidget:
@@ -424,40 +412,15 @@ class QtAdminPane(QWidget):
         create_row.addWidget(self._create_invite_btn)
         layout.addLayout(create_row)
 
-        self._pending_lbl = QLabel("Waiting for approval")
-        self._pending_table = QTableWidget(0, 4)
-        self._pending_table.setHorizontalHeaderLabels(["Label", "PeerId", "Details", "Action"])
-        self._pending_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        hdr = self._pending_table.horizontalHeader()
-        if hdr is not None:
-            hdr.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-            hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        layout.addWidget(self._pending_lbl)
-        layout.addWidget(self._pending_table, 1)
-
-        layout.addWidget(QLabel("Pending invites"))
-        self._invites_table = QTableWidget(0, 5)
-        self._invites_table.setHorizontalHeaderLabels(["Label", "Expires In", "SHA-256 Hash", "Created By", "Action"])
-        hdr = self._invites_table.horizontalHeader()
-        if hdr is not None:
-            hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-            hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-            hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-            hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-            hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        self._invites_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        layout.addWidget(self._invites_table, 1)
-
-        self._history_lbl = QLabel("History")
-        self._history_table = QTableWidget(0, 3)
-        self._history_table.setHorizontalHeaderLabels(["When", "Event", "Details"])
-        self._history_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        hdr = self._history_table.horizontalHeader()
-        if hdr is not None:
-            hdr.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-            hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        layout.addWidget(self._history_lbl)
-        layout.addWidget(self._history_table, 1)
+        self._pending_lbl, self._pending_card = text_label("Waiting for Approval", bold=True), Card()
+        self._invites_card = Card()
+        self._history_lbl, self._history_card = text_label("History", bold=True), Card()
+        lists = self._top(
+            self._pending_lbl, self._pending_card,
+            text_label("Pending Invites", bold=True), self._invites_card,
+            self._history_lbl, self._history_card,
+        )
+        layout.addWidget(scrolled(lists), 1)
         return w
 
     def set_profile(self, profile: ClientProfile | None) -> None:
@@ -720,105 +683,62 @@ class QtAdminPane(QWidget):
         self._render_invites()
 
     def _render_sessions(self) -> None:
-        sessions = self._snapshot.get("sessions") or []
-        needle = self._session_filter.text().strip().lower()
-        is_admin = self._role == "admin"
-
-        filtered = [
-            s
-            for s in sessions
-            if not needle
-            or needle in str(s.get("session_id", "")).lower()
-            or needle in str(s.get("peer_id", "")).lower()
-            or needle in str(s.get("label") or "").lower()
-            or needle in str(s.get("assigned_ipv4", "")).lower()
-            or needle in str(s.get("assigned_ipv6") or "").lower()
-        ]
-        self._sessions_table.setColumnHidden(7, not is_admin)
-        self._sessions_table.setRowCount(len(filtered))
-        for row_idx, s in enumerate(filtered):
-            sid = str(s.get("session_id", ""))
-            pid = str(s.get("peer_id", ""))
-            label = str(s.get("label") or "")
-            ip4 = str(s.get("assigned_ipv4", ""))
-            ip6 = s.get("assigned_ipv6")
-            ip_str = f"{ip4}\n{ip6}" if ip6 else ip4
-            rx_bps, tx_bps = self._session_rates.get(sid, (0.0, 0.0))
-
-            self._sessions_table.setItem(row_idx, 0, QTableWidgetItem(short_hex(sid, 10, 4)))
-            peer_text = f"{label} ({short_hex(pid, 10, 4)})" if label else short_hex(pid, 12, 6)
-            p_item = QTableWidgetItem(peer_text)
-            p_item.setToolTip(pid)
-            self._sessions_table.setItem(row_idx, 1, p_item)
-            self._sessions_table.setItem(row_idx, 2, QTableWidgetItem(ip_str))
-            self._sessions_table.setItem(row_idx, 3, QTableWidgetItem(str(s.get("epoch", 0))))
-            self._sessions_table.setItem(
-                row_idx, 4, QTableWidgetItem(format_uptime(int(s.get("connected_secs", 0) or 0)))
-            )
-            self._sessions_table.setItem(
-                row_idx, 5, QTableWidgetItem(f"↓ {format_rate(rx_bps)} / ↑ {format_rate(tx_bps)}")
-            )
-            self._sessions_table.setItem(
-                row_idx,
-                6,
-                QTableWidgetItem(
-                    f"↓ {format_bytes(int(s.get('rx_bytes', 0) or 0))} / "
-                    f"↑ {format_bytes(int(s.get('tx_bytes', 0) or 0))}"
-                ),
-            )
-            if is_admin:
-                kick_btn = QPushButton("Kick")
-                kick_btn.clicked.connect(lambda _c=False, session_id=sid: self._on_kick(session_id))
-                self._sessions_table.setCellWidget(
-                    row_idx, 7, self._buttons(self._suspend_button(pid, suspended=False), kick_btn)
+        rows = session_rows(
+            self._snapshot.get("sessions") or [], self._session_filter.text(), self._session_rates
+        )
+        self._sessions_card.set_rows(
+            [
+                Row(
+                    item["title"], item["detail"], key=item["session_id"], tooltip=item["peer_id"],
+                    buttons=self._for_admin(
+                        ("Suspend", partial(self._on_suspend, item["peer_id"], True)),
+                        ("Kick", partial(self._on_kick, item["session_id"])),
+                    ),
                 )
+                for item in rows
+            ],
+            "No matching active sessions",
+        )
+
+    def _for_admin(self, *buttons: tuple[str, Callable[[], object]]) -> tuple:
+        return buttons if self._role == "admin" else ()
 
     def _render_peers(self) -> None:
         p = self._snapshot.get("peers") or {}
         mode = str(p.get("mode", "—"))
         self._peers_mode_lbl.setText(f"Allowlist mode: {mode}")
-        is_admin = self._role == "admin"
-        self._add_peer_btn.setEnabled(is_admin and mode == "dynamic")
-
-        peers = peer_rows(p)
-
-        self._peers_table.setColumnHidden(3, not is_admin)
-        self._peers_table.setRowCount(len(peers))
-        for row_idx, peer in enumerate(peers):
-            peer_id = peer["peer_id"]
-            for col, text in enumerate((peer_id, peer["title"] or "-", peer["detail"])):
-                self._peers_table.setItem(row_idx, col, QTableWidgetItem(text))
-            if is_admin:
-                buttons = []
-                if not peer["revoked"]:
-                    rm_btn = QPushButton("Revoke")
-                    rm_btn.clicked.connect(lambda _c=False, pid=peer_id: self._on_revoke_peer(pid))
-                    buttons = [self._suspend_button(peer_id, peer["suspended"]), rm_btn]
-                self._peers_table.setCellWidget(row_idx, 3, self._buttons(*buttons))
+        self._add_peer_btn.setEnabled(self._role == "admin" and mode == "dynamic")
+        rows = []
+        for peer in peer_rows(p):
+            peer_id, suspended = peer["peer_id"], peer["suspended"]
+            buttons = () if peer["revoked"] else self._for_admin(
+                ("Resume" if suspended else "Suspend", partial(self._on_suspend, peer_id, not suspended)),
+                ("Revoke", partial(self._on_revoke_peer, peer_id)),
+            )
+            rows.append(Row(
+                peer["title"] or "Unnamed device", f"{id_lines(peer_id)}\n{peer['detail']}", buttons,
+                key=peer_id, tooltip=peer_id,
+            ))
+        self._peers_card.set_rows(rows, "No peers in allowlist")
 
     def _render_tokens(self) -> None:
         t = self._snapshot.get("tokens") or {}
         enabled = bool(t.get("enabled", False))
         count = int(t.get("count", 0) or 0)
-        is_admin = self._role == "admin"
         self._tokens_status_lbl.setText(
             f"Browser proxy: {'enabled' if enabled else 'disabled'} ({count} token(s))"
         )
-        self._mint_token_btn.setEnabled(is_admin and enabled)
-
-        rows = token_rows(t)
-        self._tokens_table.setColumnHidden(4, not is_admin)
-        self._tokens_table.setRowCount(len(rows))
-        for row_idx, tok in enumerate(rows):
-            digest = tok["digest"]
-            expiry, last_used, _ = tok["detail"].split(" · ", 2)
-            label = tok["title"] if not tok["title"].startswith("sha256:") else "-"
-            for col, text in enumerate((label, expiry, last_used, f"sha256:{digest}")):
-                self._tokens_table.setItem(row_idx, col, QTableWidgetItem(text))
-            if is_admin:
-                rev_btn = QPushButton("Revoke")
-                rev_btn.clicked.connect(lambda _c=False, d=digest: self._on_revoke_token(d))
-                self._tokens_table.setCellWidget(row_idx, 4, rev_btn)
+        self._mint_token_btn.setEnabled(self._role == "admin" and enabled)
+        self._tokens_card.set_rows(
+            [
+                Row(
+                    tok["title"], tok["detail"], key=tok["digest"], tooltip=f"sha256:{tok['digest']}",
+                    buttons=self._for_admin(("Revoke", partial(self._on_revoke_token, tok["digest"]))),
+                )
+                for tok in token_rows(t)
+            ],
+            "No browser-proxy tokens registered",
+        )
 
     def _run_admin_rpc(
         self,
@@ -907,21 +827,6 @@ class QtAdminPane(QWidget):
             lambda res: self._status_cb(revoke_result(res)),
         )
 
-    @staticmethod
-    def _buttons(*buttons: QPushButton) -> QWidget:
-        """One table cell holding several buttons."""
-        cell = QWidget()
-        row = QHBoxLayout(cell)
-        row.setContentsMargins(2, 0, 2, 0)
-        for button in buttons:
-            row.addWidget(button)
-        return cell
-
-    def _suspend_button(self, peer_id: str, suspended: bool) -> QPushButton:
-        button = QPushButton("Resume" if suspended else "Suspend")
-        button.clicked.connect(lambda _c=False: self._on_suspend(peer_id, not suspended))
-        return button
-
     def _on_suspend(self, peer_id: str, suspend: bool) -> None:
         if suspend and not self._confirm(CONFIRM_SUSPEND):
             return
@@ -964,26 +869,20 @@ class QtAdminPane(QWidget):
         pending = enrollment_rows(self._snapshot.get("enrollments") or {})
         self._tabs.setTabText(4, f"Invites ({len(pending)} waiting)" if pending else "Invites")
         self._pending_lbl.setVisible(bool(pending))
-        self._pending_table.setVisible(bool(pending))
-        self._pending_table.setColumnHidden(3, self._role != "admin")
-        self._pending_table.setRowCount(len(pending))
-        for row_idx, item in enumerate(pending):
-            for col, text in enumerate((item["title"], item["peer_id"], item["detail"])):
-                self._pending_table.setItem(row_idx, col, QTableWidgetItem(text))
-            if self._role == "admin":
-                approve = QPushButton("Approve")
-                approve.clicked.connect(lambda _c=False, i=item: self._on_enrollment(i, True))
-                deny = QPushButton("Deny")
-                deny.clicked.connect(lambda _c=False, i=item: self._on_enrollment(i, False))
-                self._pending_table.setCellWidget(row_idx, 3, self._buttons(approve, deny))
-
+        self._pending_card.set_rows([
+            Row(
+                item["title"], f"{id_lines(item['peer_id'])}\n{item['detail']}",
+                key=str(item | {"detail": ""}), tooltip=item["peer_id"],
+                buttons=self._for_admin(
+                    ("Deny", partial(self._on_enrollment, item, False)),
+                    ("Approve", partial(self._on_enrollment, item, True)),
+                ),
+            )
+            for item in pending
+        ])
         history = history_rows(self._snapshot.get("history") or {})
         self._history_lbl.setVisible(bool(history))
-        self._history_table.setVisible(bool(history))
-        self._history_table.setRowCount(len(history))
-        for row_idx, item in enumerate(history):
-            for col, key in enumerate(("when", "title", "detail")):
-                self._history_table.setItem(row_idx, col, QTableWidgetItem(item[key]))
+        self._history_card.set_rows([Row(i["title"], i["detail"], note=i["when"]) for i in history])
 
     def _on_enrollment(self, item: dict[str, str], approve: bool) -> None:
         if approve:
@@ -1006,7 +905,9 @@ class QtAdminPane(QWidget):
         is_admin = self._role == "admin"
         is_member = self._role == "member"
         self._invites_status_lbl.setText(
-            "Invites: create a one-time invite for another of your devices (valid up to 24 hours)"
+            "Connect to see and create invites"
+            if not self._snapshot
+            else "Invites: create a one-time invite for another of your devices (valid up to 24 hours)"
             if is_member
             else f"Invites: enabled ({count} pending)"
             if enabled
@@ -1014,32 +915,19 @@ class QtAdminPane(QWidget):
         )
         self._create_invite_btn.setEnabled((is_admin or is_member) and enabled)
 
-        items = inv_state.get("invites") or []
-        self._invites_table.setColumnHidden(4, not is_admin)
-        self._invites_table.setRowCount(len(items))
-        for row_idx, inv in enumerate(items):
-            inv_hash = str(inv.get("hash", ""))
-            label = str(inv.get("label", "-"))
-            exp_in = format_uptime(int(inv.get("expires_in_secs", 0) or 0))
-            self._invites_table.setItem(row_idx, 0, QTableWidgetItem(label))
-            self._invites_table.setItem(row_idx, 1, QTableWidgetItem(exp_in))
-            if inv.get("access_secs"):
-                self._invites_table.setItem(
-                    row_idx,
-                    0,
-                    QTableWidgetItem(
-                        f"{label} (access {format_uptime(int(inv['access_secs']))} after joining)"
+        self._invites_card.set_rows(
+            [
+                Row(
+                    str(inv.get("label", "-")), invite_detail(inv), key=str(inv.get("hash", "")),
+                    tooltip=f"sha256:{inv.get('hash', '')}",
+                    buttons=self._for_admin(
+                        ("Revoke", partial(self._on_revoke_invite, str(inv.get("hash", ""))))
                     ),
                 )
-            self._invites_table.setItem(row_idx, 2, QTableWidgetItem(f"sha256:{inv_hash}"))
-            by = inv.get("created_by")
-            self._invites_table.setItem(
-                row_idx, 3, QTableWidgetItem(short_hex(str(by), 12, 4) if by else "this gateway")
-            )
-            if is_admin:
-                rev_btn = QPushButton("Revoke")
-                rev_btn.clicked.connect(lambda _c=False, h=inv_hash: self._on_revoke_invite(h))
-                self._invites_table.setCellWidget(row_idx, 4, rev_btn)
+                for inv in inv_state.get("invites") or []
+            ],
+            "" if is_member else "No pending device invites",
+        )
 
     def _on_create_invite(self) -> None:
         label = self._invite_label_edit.text().strip() or "device"
