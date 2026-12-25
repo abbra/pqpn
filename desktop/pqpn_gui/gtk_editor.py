@@ -28,6 +28,38 @@ _PAGE_TITLES = {
     "admin": "Manage Gateway",
 }
 
+# (heading, ((title, keys, action), …)), for the actions and the Keyboard Shortcuts window.
+_SHORTCUTS = (
+    ("Connections", (
+        ("Join with an invite", "<Control>n", "win.join"),
+        ("New blank connection", "<Control><Shift>n", "win.new"),
+        ("Connect or disconnect", "<Control>Return", "win.toggle"),
+        ("Edit connection", "<Control>e", "win.edit"),
+        ("Manage gateway", "<Control>g", "win.manage"),
+    )),
+    ("Editing", (
+        ("Save", "<Control>s", "win.save"),
+        ("Back to the connection", "<Alt>Left", "win.back"),
+    )),
+    ("General", (
+        ("Keyboard shortcuts", "<Control>question", "win.show-help-overlay"),
+        ("Close the window", "<Control>w", "window.close"),
+        ("Quit", "<Control>q", "app.quit"),
+    )),
+)
+
+
+def _shortcuts_window() -> Gtk.ShortcutsWindow:
+    section = Gtk.ShortcutsSection(section_name="shortcuts", visible=True)
+    for heading, shortcuts in _SHORTCUTS:
+        group = Gtk.ShortcutsGroup(title=heading)
+        for title, keys, _action in shortcuts:
+            group.add_shortcut(Gtk.ShortcutsShortcut(title=title, accelerator=keys))
+        section.add_group(group)
+    window = Gtk.ShortcutsWindow(modal=True)
+    window.add_section(section)
+    return window
+
 
 class PqpnGtkWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application) -> None:
@@ -51,6 +83,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._device_id = ""
         self._join_dialog: JoinDialog | None = None
         self._add_actions()
+        self.set_help_overlay(_shortcuts_window())
 
         self._toast_overlay = Adw.ToastOverlay()
         self.set_content(self._toast_overlay)
@@ -74,6 +107,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             Gtk.MenuButton(icon_name="list-add-symbolic", tooltip_text="Add a connection", menu_model=add_menu)
         )
         main_menu = Gio.Menu()
+        main_menu.append("Keyboard Shortcuts", "win.show-help-overlay")
         main_menu.append("About PQPN", "win.about")
         sidebar_header.pack_end(
             Gtk.MenuButton(icon_name="open-menu-symbolic", tooltip_text="Main menu", menu_model=main_menu)
@@ -358,10 +392,18 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             ("open-file", self._on_open_file),
             ("export", self._on_nm_export),
             ("delete", self._on_delete_profile),
+            ("toggle", self._on_toggle_key),
+            ("save", lambda: self._save_btn.get_visible() and self._on_save(None)),
+            ("back", lambda: self._back_btn.get_visible() and self._go_back()),
         ):
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", lambda _a, _v, run=run: run())
             self.add_action(action)
+
+    def _on_toggle_key(self) -> None:
+        button = self._overview.button
+        if self._view_stack.get_visible_child_name() == "overview" and button.is_sensitive():
+            self._on_overview_action(self._overview.action)
 
     @staticmethod
     def _connection_menu() -> Gio.Menu:
@@ -1007,6 +1049,12 @@ class PqpnGtkApp(Adw.Application):
         action = Gio.SimpleAction.new("join-invite", GLib.VariantType.new("s"))
         action.connect("activate", lambda _a, v: self._join_in_window(v.get_string()))
         self.add_action(action)
+        action = Gio.SimpleAction.new("quit", None)
+        action.connect("activate", lambda *_: self.props.active_window and self.props.active_window.close())
+        self.add_action(action)
+        for _heading, shortcuts in _SHORTCUTS:
+            for _title, keys, name in shortcuts:
+                self.set_accels_for_action(name, [keys])
 
     def _join_in_window(self, uri: str) -> None:
         win = self.props.active_window or PqpnGtkWindow(self)

@@ -121,6 +121,11 @@ Administrators can also:
 
 See [Managing a gateway](../gateway/managing.md) for the roles.
 
+## Shortcuts (GTK)
+
+**Ctrl+Enter** connects or disconnects, **Ctrl+N** joins a gateway. Press **Ctrl+?** for
+the other shortcuts.
+
 ## Tray icon (Qt)
 
 ![Tray menu: Open PQPN, Select profile, Disconnect, Switch to, Start at login](images/qt-tray-menu.png)
