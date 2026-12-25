@@ -189,6 +189,35 @@ def revoke_result(res: dict[str, Any]) -> str:
     return text
 
 
+def session_rows(
+    sessions: list[dict[str, Any]], needle: str, rates: dict[str, tuple[float, float]]
+) -> list[dict[str, str]]:
+    """Rows `{session_id, peer_id, title, detail}` for the sessions that match ``needle``."""
+    needle, rows = needle.strip().lower(), []
+    for s in sessions:
+        sid, pid, label, ip4, ip6 = (
+            str(s.get(key) or "")
+            for key in ("session_id", "peer_id", "label", "assigned_ipv4", "assigned_ipv6")
+        )
+        if not any(needle in text.lower() for text in (sid, pid, label, ip4, ip6)):
+            continue
+        rx_bps, tx_bps = rates.get(sid, (0.0, 0.0))
+        rows.append(
+            {
+                "session_id": sid,
+                "peer_id": pid,
+                "title": f"{label} ({short_hex(pid, 12, 6)})" if label else short_hex(pid, 16, 8),
+                "detail": (
+                    f"Session {short_hex(sid, 10, 6)} · {f'{ip4} / {ip6}' if ip6 else ip4} · "
+                    f"Epoch {s.get('epoch', 0)} · Age {format_uptime(int(s.get('connected_secs', 0) or 0))} · "
+                    f"↓ {format_rate(rx_bps)} ({format_bytes(int(s.get('rx_bytes', 0) or 0))}) · "
+                    f"↑ {format_rate(tx_bps)} ({format_bytes(int(s.get('tx_bytes', 0) or 0))})"
+                ),
+            }
+        )
+    return rows
+
+
 def enrollment_rows(state: dict[str, Any], now: float | None = None) -> list[dict[str, str]]:
     """Rows `{peer_id, title, detail, replaces}` for devices waiting for approval."""
     now = time.time() if now is None else now

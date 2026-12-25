@@ -38,6 +38,7 @@ from .mgmt_client import (  # noqa: E402
     token_rows,
     short_hex,
     revoke_result,
+    session_rows,
     suspend_result,
 )
 
@@ -771,48 +772,24 @@ class GtkAdminPane(Gtk.Box):
 
     def _render_sessions(self) -> None:
         self._clear_list_box(self._sessions_list)
-        sessions = self._snapshot.get("sessions") or []
-        needle = self._session_filter.get_text().strip().lower()
-        is_admin = self._role == "admin"
-
-        filtered = [
-            s
-            for s in sessions
-            if not needle
-            or needle in str(s.get("session_id", "")).lower()
-            or needle in str(s.get("peer_id", "")).lower()
-            or needle in str(s.get("label") or "").lower()
-            or needle in str(s.get("assigned_ipv4", "")).lower()
-            or needle in str(s.get("assigned_ipv6") or "").lower()
-        ]
-        if not filtered:
-            self._sessions_list.append(
-                Adw.ActionRow(title="No matching active sessions")
-            )
+        rows = session_rows(
+            self._snapshot.get("sessions") or [], self._session_filter.get_text(), self._session_rates
+        )
+        if not rows:
+            self._sessions_list.append(Adw.ActionRow(title="No matching active sessions"))
             return
 
-        for s in filtered:
-            sid = str(s.get("session_id", ""))
-            pid = str(s.get("peer_id", ""))
-            label = str(s.get("label") or "")
-            ip4 = str(s.get("assigned_ipv4", ""))
-            ip6 = s.get("assigned_ipv6")
-            ip_str = f"{ip4} / {ip6}" if ip6 else ip4
-            rx_bps, tx_bps = self._session_rates.get(sid, (0.0, 0.0))
-            sub = (
-                f"Session {short_hex(sid, 10, 6)} · {ip_str} · "
-                f"Epoch {s.get('epoch', 0)} · Age {format_uptime(int(s.get('connected_secs', 0) or 0))} · "
-                f"↓ {format_rate(rx_bps)} ({format_bytes(int(s.get('rx_bytes', 0) or 0))}) · "
-                f"↑ {format_rate(tx_bps)} ({format_bytes(int(s.get('tx_bytes', 0) or 0))})"
+        for item in rows:
+            row = Adw.ActionRow(
+                title=GLib.markup_escape_text(item["title"]),
+                subtitle=GLib.markup_escape_text(item["detail"]),
             )
-            title = f"{label} ({short_hex(pid, 12, 6)})" if label else short_hex(pid, 16, 8)
-            row = Adw.ActionRow(title=GLib.markup_escape_text(title), subtitle=GLib.markup_escape_text(sub))
             row.set_subtitle_selectable(True)
-            if is_admin:
-                row.add_suffix(self._suspend_button(pid, suspended=False))
+            if self._role == "admin":
+                row.add_suffix(self._suspend_button(item["peer_id"], suspended=False))
                 kick_btn = Gtk.Button(label="Kick", valign=Gtk.Align.CENTER)
                 kick_btn.add_css_class("destructive-action")
-                kick_btn.connect("clicked", lambda _b, session_id=sid: self._on_kick(session_id))
+                kick_btn.connect("clicked", lambda _b, sid=item["session_id"]: self._on_kick(sid))
                 row.add_suffix(kick_btn)
             self._sessions_list.append(row)
 
