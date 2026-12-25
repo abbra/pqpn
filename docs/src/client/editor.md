@@ -27,6 +27,9 @@ for all users stays that way.
 The Qt editor asks the same in two steps: it shows the gateway address and full peer ID,
 then the routes. Untick **Register in NetworkManager** there to skip that part.
 
+If the gateway requires approval, the editor says so and shows this device's ID, which the
+administrator can compare before letting it in.
+
 In the GTK4 editor, opening a `pqpn://` link while it is running fills the Join dialog in that window.
 
 ## Connect

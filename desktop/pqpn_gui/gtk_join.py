@@ -10,7 +10,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from . import backend  # noqa: E402
 from .backend import InviteCheck, TaskRunner  # noqa: E402
@@ -223,7 +223,7 @@ class JoinDialog(Adw.Dialog):
                 return
             self._check_page.set_can_pop(True)
             if ok:
-                self._show_done(name, backend.join_warning(output))
+                self._show_done(name, backend.join_warning(output), backend.pending_approval(output))
                 return
             self.join_btn.set_sensitive(True)
             set_message(group, label, backend.failure_text(output))
@@ -237,18 +237,28 @@ class JoinDialog(Adw.Dialog):
 
     # ── Step 3: done ─────────────────────────────────────────────────────
 
-    def _show_done(self, name: str, warning: str | None) -> None:
+    def _show_done(self, name: str, warning: str | None, waiting_id: str | None) -> None:
         text = "Turn it on here, or any time from Quick Settings in the top bar."
         if warning:
             text = "This device has joined, but NetworkManager does not have the connection yet. Connecting adds it."
         elif not backend.nm_plugin_installed():
             text = "The PQPN plugin for NetworkManager is not installed. Install it to connect from here."
-        status = Adw.StatusPage(
-            icon_name="object-select-symbolic", title=f"{GLib.markup_escape_text(name)} Is Ready", description=text
-        )
+        title, icon = f"{GLib.markup_escape_text(name)} Is Ready", "object-select-symbolic"
+        if waiting_id:
+            title, icon = "Waiting for Approval", "document-open-recent-symbolic"
+            text = (
+                "An administrator of the gateway must approve this device before it can connect. "
+                "They may ask for its ID:"
+            )
+        status = Adw.StatusPage(icon_name=icon, title=title, description=text)
         status.add_css_class("compact")
         buttons = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER)
-        if backend.nm_plugin_installed():
+        if waiting_id:
+            buttons.append(
+                Gtk.Label(label=waiting_id, selectable=True, wrap=True, css_classes=["monospace"],
+                          wrap_mode=Pango.WrapMode.CHAR, justify=Gtk.Justification.CENTER)
+            )
+        elif backend.nm_plugin_installed():
             buttons.append(pill_button("Connect Now", lambda: self._finish(name), "suggested-action"))
         if self._can_protect(name):
             buttons.append(pill_button("Protect Its Key…", lambda: (self.close(), self._protect(name))))
