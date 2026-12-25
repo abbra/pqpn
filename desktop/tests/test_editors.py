@@ -1082,7 +1082,7 @@ class BackendTests(unittest.TestCase):
 
     def test_pushed_shares_spare_the_gateway_a_question(self) -> None:
         row = {"name": "demo", "address": "10.0.0.3", "port": 80, "owner": "pub", "expires_in_secs": 60}
-        for pushed, asked in ([row], 0), ([], 0), (None, 1):
+        for pushed, asked in ([row], 0), ([], 0), (None, 1), ("reconnecting", 0):
             updates: list[tuple] = []
             poller = backend.NmStatusPoller(lambda cb: cb(), lambda *a, u=updates: u.append(a))
             with patch.object(backend, "nm_connection_status", return_value="active"), \
@@ -1091,7 +1091,8 @@ class BackendTests(unittest.TestCase):
                  patch.object(backend, "tunnel_conflicts", return_value=["overlap"]), \
                  patch.object(backend, "nm_pushed_shares", return_value=pushed), \
                  patch.object(backend, "shared_services", return_value=[row]) as gateway:
-                for seen in (2, 4):  # an older gateway is not asked again at each poll
+                lost = pushed == "reconnecting"  # then there is nobody to ask
+                for seen in (1, 2) if lost else (2, 4):  # an older gateway is not asked again at each poll
                     poller.request("pqpn-work")
                     deadline = time.monotonic() + 2
                     while (len(updates) < seen or poller._running or poller._extras_running) \
@@ -1099,6 +1100,10 @@ class BackendTests(unittest.TestCase):
                         time.sleep(0.005)
                 poller.close()
             self.assertEqual(gateway.call_count, asked, pushed)
+            self.assertEqual(updates[-1][2].reconnecting, lost)
+            if lost:
+                self.assertIsNone(updates[-1][2].shares)
+                continue
             self.assertEqual(updates[0][2].shares, pushed)
             self.assertEqual(updates[-1][2].shares, [row] if pushed is None else pushed)
             self.assertEqual(updates[-1][2].conflicts, ["overlap"])
@@ -1330,6 +1335,8 @@ class BackendTests(unittest.TestCase):
         # A connection made elsewhere after a failure counts; so does a running task.
         self.assertEqual(backend.overview(prof, "active", failure="x").kind, "on")
         self.assertEqual(backend.overview(prof, "active", busy="Disconnecting…").title, "Disconnecting…")
+        view = backend.overview(prof, "active", reconnecting=True)
+        self.assertEqual((view.kind, view.title, view.action), ("busy", "Reconnecting…", "disconnect"))
 
     def test_peer_fingerprint_matches_the_cli(self) -> None:
         for peer, short in (
@@ -1552,6 +1559,9 @@ class BackendTests(unittest.TestCase):
             main.button.click()
             pump_qt(app, lambda: not win._tasks.busy)
             toggle.assert_called_once_with("pqpn-home", False)
+            win._apply_nm_status("pqpn-home", "active", backend.Scope(routes4=["10.0.0.0/8"], reconnecting=True))
+            self.assertEqual((main.title_label.text(), main.button.text()), ("Reconnecting…", "Disconnect"))
+            self.assertTrue(main.cards["reach"].isHidden())
             win._apply_nm_status("pqpn-home", "transitioning", backend.NOT_CONNECTED)
             self.assertTrue(main.button.isHidden() and main.cards["reach"].isHidden())
             win.close()
