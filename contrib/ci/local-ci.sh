@@ -221,14 +221,15 @@ skip_job() {
 }
 
 # Mirrors .github/workflows/ci.yml plus .github/workflows/docs.yml.
-ALL_JOBS=(build fmt lint-workflows deps clippy test nm-plugin docs)
-# Opt-in jobs: not part of 'all' (need extra toolchains or local GUI/userns).
-EXTRA_JOBS=(msrv bench desktop-test cli-e2e fronting-e2e android)
+ALL_JOBS=(build fmt lint-workflows deps clippy test desktop-test browser-test nm-plugin docs)
+# Opt-in jobs: not part of 'all' (need extra toolchains or userns).
+EXTRA_JOBS=(msrv bench cli-e2e fronting-e2e android)
 
 # Job dependencies — mirrors the 'needs:' fields in .github/workflows/ci.yml.
 declare -A JOB_DEPS=(
     [clippy]="build"
     [test]="build"
+    [desktop-test]="build"
     [bench]="build"
     [cli-e2e]="build"
     [fronting-e2e]="build"
@@ -446,6 +447,16 @@ job_desktop_test() {
     python3 -m unittest discover -s desktop/tests -v
 }
 
+job_browser_test() {
+    if ! command -v node >/dev/null 2>&1; then
+        skip_job "node is required for browser-test"
+        return $SKIP_RC
+    fi
+
+    echo "Running browser extension tests…"
+    node --test browser/tests/*.test.mjs browser/background.test.cjs
+}
+
 job_cli_e2e() {
     require_cargo || return 1
     local bin="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/pqpn"
@@ -496,6 +507,7 @@ dispatch_job() {
         msrv)           run_job msrv           job_msrv ;;
         bench)          run_job bench          job_bench ;;
         desktop-test)   run_job desktop-test   job_desktop_test ;;
+        browser-test)   run_job browser-test   job_browser_test ;;
         cli-e2e)        run_job cli-e2e        job_cli_e2e ;;
         fronting-e2e)   run_job fronting-e2e   job_fronting_e2e ;;
         android)        run_job android        job_android ;;
@@ -568,7 +580,6 @@ Opt-in jobs (not run by 'all'):
   msrv         Build the workspace with the minimum supported Rust
                (${MSRV:-see Cargo.toml}); needs that toolchain via rustup
   bench        Compile criterion benchmark targets
-  desktop-test Run Python tests for the desktop GUI backend and editors
   cli-e2e      Run crates/pqpn-cli/tests/setup_flow.sh against the debug binary
   fronting-e2e Run the fronting-proxy examples in podman (needs podman and a release build)
   android      Build the Android release APK (both ABIs) in a podman
