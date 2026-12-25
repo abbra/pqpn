@@ -58,8 +58,7 @@ pqpn authorize <CLIENT_PEER_ID> --name laptop --principal alice@IPA.TEST
 ### In the editor or with one command
 
 On a computer enrolled with `kuipa`, open the connection in the PQPN editor and
-choose **Protect the Key…**. (In the Qt editor, it is the **Protect…** button next
-to the identity key.) Then choose what opens the key:
+choose **Protect the Key…**. Then choose what opens the key:
 
 | Choice | When you connect | Protects against |
 |---|---|---|
