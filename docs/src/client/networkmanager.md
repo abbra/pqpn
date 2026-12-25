@@ -36,6 +36,8 @@ pqpn init client --server vpn.example.com:8444 --server-peer-id <GW_ID> --name w
 pqpn nm add work                  # references ~/.config/pqpn/work.toml
 # or copy all settings inline into NetworkManager's vpn.data:
 pqpn nm add work --inline
+# for you only: no administrator password needed, ends when you log out
+pqpn nm add work --only-me
 
 nmcli connection up pqpn-work
 nmcli connection down pqpn-work
@@ -197,6 +199,18 @@ the same profile list, invite joining, NetworkManager sync and Gateway Admin.
 | `exit-node` | `yes` forces the IPv4 default route; `no` suppresses it; omitted follows gateway and profile routes. |
 | `kuipa-bin`, `kuipa-passphrase-file`, `kuipa-passkey-pin-file`, `kuipa-request`, `kuipa-host-keytab` | `kuipa seal open` options. |
 | `kuipa-ask-passphrase`, `kuipa-ask-passkey-pin` | Set `yes` to pre-request `kuipa-passphrase` / `kuipa-passkey-pin` via `NetworkManager` `NeedSecrets`. |
+
+## Connections for one user
+
+`pqpn nm add --only-me` limits a connection to you, through
+`connection.permissions`. The plugin starts as root, creates the TUN device, then
+permanently becomes that user before it opens the profile, keys and certificates or
+runs `kuipa`. So such a connection reaches only files you can read yourself, and
+`kuipa_host_keytab` does not work with it. NetworkManager 1.56 and later start these
+connections only with a plugin that declares this; after updating from an older
+`NetworkManager-pqpn`, restart NetworkManager or the computer.
+
+A connection for all users, which an administrator has to add, runs as root.
 
 ## Interactive `kuipa` prompts on the desktop
 
