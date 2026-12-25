@@ -13,6 +13,10 @@ from gi.repository import Adw, Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
 
 from .backend import ClientProfile  # noqa: E402
 from .mgmt_client import (  # noqa: E402
+    CONFIRM_KICK,
+    CONFIRM_REMOVE_PEER,
+    CONFIRM_REVOKE_INVITE,
+    CONFIRM_REVOKE_TOKEN,
     MgmtBridge,
     MgmtError,
     StatsHistory,
@@ -854,12 +858,23 @@ class GtkAdminPane(Gtk.Box):
             on_result(res)
         return False
 
+    def _confirm(self, text: tuple[str, str, str], action: Callable[[], object]) -> None:
+        heading, body, label = text
+        dlg = Adw.AlertDialog(heading=heading, body=body)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("go", label)
+        dlg.set_response_appearance("go", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+        dlg.set_close_response("cancel")
+        dlg.connect("response", lambda _d, resp: action() if resp == "go" else None)
+        dlg.present(self)
+
     def _on_kick(self, session_id: str) -> None:
-        self._run_admin_rpc(
+        self._confirm(CONFIRM_KICK, lambda: self._run_admin_rpc(
             "sessions.kick",
             {"session_id": session_id},
             lambda res: self._toast_cb(f"Kicked {res.get('kicked', 0)} session(s)"),
-        )
+        ))
 
     def _on_add_peer(self, _btn: Gtk.Button) -> None:
         peer_id = self._add_peer_entry.get_text().strip()
@@ -875,11 +890,11 @@ class GtkAdminPane(Gtk.Box):
         )
 
     def _on_remove_peer(self, peer_id: str) -> None:
-        self._run_admin_rpc(
+        self._confirm(CONFIRM_REMOVE_PEER, lambda: self._run_admin_rpc(
             "peers.remove",
             {"peer_id": peer_id},
             lambda _res: self._toast_cb(f"Removed peer {short_hex(peer_id)}"),
-        )
+        ))
 
     def _on_mint_token(self, _btn: Gtk.Button) -> None:
         params = token_mint_params(
@@ -911,11 +926,11 @@ class GtkAdminPane(Gtk.Box):
             dlg.present(root)
 
     def _on_revoke_token(self, digest: str) -> None:
-        self._run_admin_rpc(
+        self._confirm(CONFIRM_REVOKE_TOKEN, lambda: self._run_admin_rpc(
             "browser_tokens.revoke",
             {"digest": digest},
             lambda _res: self._toast_cb(f"Revoked token sha256:{short_hex(digest)}"),
-        )
+        ))
 
     def _render_invites(self) -> None:
         self._clear_list_box(self._invites_list)
@@ -998,8 +1013,8 @@ class GtkAdminPane(Gtk.Box):
             dlg.present(root)
 
     def _on_revoke_invite(self, inv_hash: str) -> None:
-        self._run_admin_rpc(
+        self._confirm(CONFIRM_REVOKE_INVITE, lambda: self._run_admin_rpc(
             "invites.revoke",
             {"hash": inv_hash},
             lambda _res: self._toast_cb(f"Revoked invite sha256:{short_hex(inv_hash)}"),
-        )
+        ))

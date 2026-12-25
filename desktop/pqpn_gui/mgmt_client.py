@@ -56,6 +56,30 @@ def format_uptime(secs: int) -> str:
     return f"{s}s"
 
 
+# (heading, body, button) for actions that cut someone off.
+CONFIRM_KICK = (
+    "Kick this session?",
+    "The device is disconnected now. It can reconnect while its peer is authorized.",
+    "Kick",
+)
+CONFIRM_REMOVE_PEER = (
+    "Remove this peer?",
+    "The device loses access now. This is not permanent: the gateway adds it back when it "
+    "reloads its authorized peers or join store, if the device is still listed there.",
+    "Remove",
+)
+CONFIRM_REVOKE_TOKEN = (
+    "Revoke this browser token?",
+    "Browsers using it lose access and need a new token.",
+    "Revoke",
+)
+CONFIRM_REVOKE_INVITE = (
+    "Revoke this invite?",
+    "It can no longer be used to join. Devices that already joined are not affected.",
+    "Revoke",
+)
+
+
 def short_hex(value: str, head: int = 12, tail: int = 6) -> str:
     """Shorten a long hex identifier for compact table display."""
     s = str(value or "")

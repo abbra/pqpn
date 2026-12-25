@@ -31,6 +31,10 @@ from PyQt6.QtWidgets import (
 
 from .backend import ClientProfile
 from .mgmt_client import (
+    CONFIRM_KICK,
+    CONFIRM_REMOVE_PEER,
+    CONFIRM_REVOKE_INVITE,
+    CONFIRM_REVOKE_TOKEN,
     MgmtBridge,
     StatsHistory,
     build_invite_uri,
@@ -803,7 +807,18 @@ class QtAdminPane(QWidget):
         if on_result is not None:
             on_result(res)
 
+    def _confirm(self, text: tuple[str, str, str]) -> bool:
+        heading, body, label = text
+        box = QMessageBox(QMessageBox.Icon.Warning, heading, body, parent=self)
+        go = box.addButton(label, QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(cancel)
+        box.exec()
+        return box.clickedButton() == go
+
     def _on_kick(self, session_id: str) -> None:
+        if not self._confirm(CONFIRM_KICK):
+            return
         self._run_admin_rpc(
             "sessions.kick",
             {"session_id": session_id},
@@ -824,6 +839,8 @@ class QtAdminPane(QWidget):
         )
 
     def _on_remove_peer(self, peer_id: str) -> None:
+        if not self._confirm(CONFIRM_REMOVE_PEER):
+            return
         self._run_admin_rpc(
             "peers.remove",
             {"peer_id": peer_id},
@@ -850,6 +867,8 @@ class QtAdminPane(QWidget):
             self._status_cb("Copied browser-proxy token to clipboard")
 
     def _on_revoke_token(self, digest: str) -> None:
+        if not self._confirm(CONFIRM_REVOKE_TOKEN):
+            return
         self._run_admin_rpc(
             "browser_tokens.revoke",
             {"digest": digest},
@@ -947,6 +966,8 @@ class QtAdminPane(QWidget):
             self._status_cb("Copied invite URI to clipboard")
 
     def _on_revoke_invite(self, inv_hash: str) -> None:
+        if not self._confirm(CONFIRM_REVOKE_INVITE):
+            return
         self._run_admin_rpc(
             "invites.revoke",
             {"hash": inv_hash},

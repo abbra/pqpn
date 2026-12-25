@@ -627,6 +627,19 @@ class BackendTests(unittest.TestCase):
             act.assert_called_once_with("pqpn-a", True)
         win.close()
 
+    def test_qt_admin_actions_need_confirmation(self) -> None:
+        app, win = self._qt_window()
+        pane = win._admin_pane
+        with patch.object(pane, "_run_admin_rpc") as rpc:
+            for confirmed in (False, True):
+                with patch.object(pane, "_confirm", return_value=confirmed):
+                    pane._on_kick("s")
+                    pane._on_remove_peer("ab" * 32)
+                    pane._on_revoke_token("cd" * 32)
+                    pane._on_revoke_invite("ef" * 32)
+                self.assertEqual(rpc.call_count, 4 if confirmed else 0)
+        win.close()
+
     def test_timeout_error_does_not_quote_the_invite(self) -> None:
         exc = backend.subprocess.TimeoutExpired(["pqpn", "join", "pqpn://join?token=secret"], 30)
         with patch.object(backend.subprocess, "run", side_effect=exc):
