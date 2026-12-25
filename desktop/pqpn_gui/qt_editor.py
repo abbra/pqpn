@@ -889,7 +889,11 @@ class PqpnQtWindow(QMainWindow):
         if errs:
             QMessageBox.warning(self, "Invalid Profile", "\n".join(errs))
             return False
-        prof.save()
+        try:
+            prof.save()
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Not Saved", str(exc))
+            return False
         self._admin_pane.set_profile(prof)
         self._reload_profiles(select_name=prof.name)
         self._status(f"Saved {prof.path}")

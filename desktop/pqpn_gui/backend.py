@@ -58,6 +58,42 @@ def _resolve_path(raw: str, base: Path) -> Path:
     return p if p.is_absolute() else (base / p)
 
 
+def _edit_toml(text: str, changes: dict[str, str | None]) -> str:
+    """Set (or with None remove) top-level keys, keeping comments and all other settings."""
+    want = tomllib.loads(text)
+    has_tables = any(isinstance(value, dict) for value in want.values())
+    lines = text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    for key, value in changes.items():
+        new = [f"{key} = {value}\n"] if value is not None else []
+        start = next((i for i, line in enumerate(lines) if re.match(rf"\s*{key}\s*=", line)), None)
+        if start is not None:
+            end = start + 1
+            while end < len(lines) and not _is_toml("".join(lines[start:end])):
+                end += 1  # a list over several lines
+            lines[start:end] = new
+        elif has_tables:
+            lines[:0] = new  # after a table it would belong to that
+        else:
+            lines += new
+        want.pop(key, None)
+        if value is not None:
+            want.update(tomllib.loads(f"{key} = {value}"))
+    out = "".join(lines)
+    if not _is_toml(out) or tomllib.loads(out) != want:
+        raise ValueError("This profile is written in a way the editor cannot change. Edit the file by hand.")
+    return out
+
+
+def _is_toml(text: str) -> bool:
+    try:
+        tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return False
+    return True
+
+
 @dataclass
 class ClientProfile:
     """In-memory representation of a `~/.config/pqpn/<name>.toml` client profile."""
@@ -88,6 +124,8 @@ class ClientProfile:
     kuipa_enroll_server: str = ""
     kuipa_enroll_hostname: str = ""
     kuipa_voucher_file: str = ""
+    # The settings as last read from or written to the file.
+    loaded: dict[str, str | None] | None = field(default=None, compare=False, repr=False)
 
     @classmethod
     def new_default(cls, name: str, base_dir: Path | None = None) -> "ClientProfile":
@@ -103,7 +141,7 @@ class ClientProfile:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
         suite_raw = data.get("suite", "768")
         suite = str(suite_raw) if suite_raw in ("768", "1024", 768, 1024) else "768"
-        return cls(
+        prof = cls(
             name=path.stem,
             path=path,
             server=str(data.get("server", "")),
@@ -131,6 +169,8 @@ class ClientProfile:
             kuipa_enroll_hostname=str(data.get("kuipa_enroll_hostname", "")),
             kuipa_voucher_file=str(data.get("kuipa_voucher_file", "")),
         )
+        prof.loaded = prof._settings()
+        return prof
 
     def resolved_identity(self) -> Path | None:
         if not self.identity.strip():
@@ -174,63 +214,68 @@ class ClientProfile:
                     errors.append(f"Invalid {label} CIDR: `{cidr}`.")
         return errors
 
+    def _settings(self) -> dict[str, str | None]:
+        """Each setting the editors know as a TOML value; None: the default, not written."""
+
+        def text(value: str, default: str = "") -> str | None:
+            value = value.strip()
+            return _toml_quote(value) if value and value != default else None
+
+        def items(values: list[str]) -> str | None:
+            return f"[{', '.join(_toml_quote(v) for v in values)}]" if values else None
+
+        return {
+            "server": _toml_quote(self.server.strip()),
+            "server_peer_id": _toml_quote(self.server_peer_id.strip()),
+            "identity": text(self.identity),
+            "client_cert": text(self.client_cert),
+            "sni": text(self.sni),
+            "ca_cert": text(self.ca_cert),
+            "suite": self.suite if self.suite != "768" else None,
+            "proxy_listen": text(self.proxy_listen, "127.0.0.1:1080"),
+            "netns": "true" if self.netns else "false",
+            "tun": "true" if self.tun else None,
+            "exit_node": "true" if self.exit_node else None,
+            "shards": str(self.shards) if self.shards != 1 else None,
+            "ifname": text(self.ifname, "pqpn0"),
+            "command": items(self.command),
+            "routes": items(self.routes),
+            "exclude_routes": items(self.exclude_routes),
+            "kuipa_bin": text(self.kuipa_bin),
+            "kuipa_passphrase_file": text(self.kuipa_passphrase_file),
+            "kuipa_passkey_pin_file": text(self.kuipa_passkey_pin_file),
+            "kuipa_request": text(self.kuipa_request),
+            "kuipa_enrollment_file": text(self.kuipa_enrollment_file),
+            "kuipa_enroll_server": text(self.kuipa_enroll_server),
+            "kuipa_enroll_hostname": text(self.kuipa_enroll_hostname),
+            "kuipa_voucher_file": text(self.kuipa_voucher_file),
+        }
+
     def to_toml(self) -> str:
-        lines = [
+        """A new profile file."""
+        return "\n".join([
             f"# pqpn client profile; run with `pqpn connect{'' if self.name == 'client' else ' ' + self.name}`.",
-            "# Managed by pqpn-editor (safe to edit by hand).",
+            "# Written by pqpn-editor (safe to edit by hand).",
             "",
-            f"server = {_toml_quote(self.server.strip())}",
-            f"server_peer_id = {_toml_quote(self.server_peer_id.strip())}",
-        ]
-        if self.identity.strip():
-            lines.append(f"identity = {_toml_quote(self.identity.strip())}")
-        if self.client_cert.strip():
-            lines.append(f"client_cert = {_toml_quote(self.client_cert.strip())}")
-        if self.sni.strip():
-            lines.append(f"sni = {_toml_quote(self.sni.strip())}")
-        if self.ca_cert.strip():
-            lines.append(f"ca_cert = {_toml_quote(self.ca_cert.strip())}")
-        if self.suite != "768":
-            lines.append(f"suite = {self.suite}")
-        lines.append("")
-        if self.proxy_listen.strip() and self.proxy_listen.strip() != "127.0.0.1:1080":
-            lines.append(f"proxy_listen = {_toml_quote(self.proxy_listen.strip())}")
-        lines.append(f"netns = {'true' if self.netns else 'false'}")
-        if self.tun:
-            lines.append("tun = true")
-        if self.exit_node:
-            lines.append("exit_node = true")
-        if self.shards != 1:
-            lines.append(f"shards = {self.shards}")
-        if self.ifname.strip() and self.ifname.strip() != "pqpn0":
-            lines.append(f"ifname = {_toml_quote(self.ifname.strip())}")
-        if self.command:
-            items = ", ".join(_toml_quote(c) for c in self.command)
-            lines.append(f"command = [{items}]")
-        if self.routes:
-            items = ", ".join(_toml_quote(r) for r in self.routes)
-            lines.append(f"routes = [{items}]")
-        if self.exclude_routes:
-            items = ", ".join(_toml_quote(r) for r in self.exclude_routes)
-            lines.append(f"exclude_routes = [{items}]")
-        for key, val in (
-            ("kuipa_bin", self.kuipa_bin),
-            ("kuipa_passphrase_file", self.kuipa_passphrase_file),
-            ("kuipa_passkey_pin_file", self.kuipa_passkey_pin_file),
-            ("kuipa_request", self.kuipa_request),
-            ("kuipa_enrollment_file", self.kuipa_enrollment_file),
-            ("kuipa_enroll_server", self.kuipa_enroll_server),
-            ("kuipa_enroll_hostname", self.kuipa_enroll_hostname),
-            ("kuipa_voucher_file", self.kuipa_voucher_file),
-        ):
-            if val.strip():
-                lines.append(f"{key} = {_toml_quote(val.strip())}")
-        lines.append("")
-        return "\n".join(lines)
+            *(f"{key} = {value}" for key, value in self._settings().items() if value is not None),
+            "",
+        ])
 
     def save(self) -> None:
+        """Write what changed since ``load``, leaving the rest of an existing file as it is.
+
+        Raises ValueError, changing nothing, if the file cannot be edited that way.
+        """
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(self.to_toml(), encoding="utf-8")
+        if self.path.exists():
+            before = self.loaded or ClientProfile.load(self.path)._settings()
+            changes = {k: v for k, v in self._settings().items() if v != before[k]}
+            if changes:
+                text = _edit_toml(self.path.read_text(encoding="utf-8"), changes)
+                self.path.write_text(text, encoding="utf-8")
+        else:
+            self.path.write_text(self.to_toml(), encoding="utf-8")
+        self.loaded = self._settings()
 
     def nm_connection_name(self) -> str:
         return f"pqpn-{self.name}"
