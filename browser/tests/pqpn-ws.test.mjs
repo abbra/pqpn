@@ -123,7 +123,7 @@ test('PqpnWsClient does not echo incoming Keepalive frames and sends periodic ke
   const sentFrames = [];
   let wsInstance = null;
   let step = 'hello';
-  let serverSession = null;
+  let serverSession = null; // a promise: the server may finish its handshake after the client
 
   class MockWebSocket {
     static OPEN = 1;
@@ -144,9 +144,7 @@ test('PqpnWsClient does not echo incoming Keepalive frames and sends periodic ke
         });
       } else if (step === 'finish') {
         step = 'established';
-        server.onClientFinish(bytes).then((sess) => {
-          serverSession = sess;
-        });
+        serverSession = server.onClientFinish(bytes);
       } else {
         sentFrames.push(bytes);
       }
@@ -170,11 +168,10 @@ test('PqpnWsClient does not echo incoming Keepalive frames and sends periodic ke
     });
     const res = await client.connect(5000);
     assert.equal(res.gatewayPeerId, serverId.peerId);
-    // Allow microtask for onClientFinish to finish creating serverSession.
-    await new Promise((r) => setTimeout(r, 10));
+    const session = await serverSession;
 
     for (let i = 0; i < 5; i++) {
-      const probe = await serverSession.sealFrame(FRAME_KIND.Keepalive, 0, new Uint8Array(0));
+      const probe = await session.sealFrame(FRAME_KIND.Keepalive, 0, new Uint8Array(0));
       await wsInstance.onmessage({ data: probe.buffer });
     }
     await new Promise((r) => setTimeout(r, 20));
@@ -194,9 +191,7 @@ test('PqpnWsClient does not echo incoming Keepalive frames and sends periodic ke
           server2.onClientHello(bytes).then((sh) => this.onmessage?.({ data: sh.buffer }));
         } else if (step === 'finish') {
           step = 'established';
-          server2.onClientFinish(bytes).then((sess) => {
-            serverSession = sess;
-          });
+          serverSession = server2.onClientFinish(bytes);
         } else {
           sentFrames.push(bytes);
         }
@@ -211,12 +206,15 @@ test('PqpnWsClient does not echo incoming Keepalive frames and sends periodic ke
       keepaliveIntervalMs: 25,
     });
     await client2.connect(5000);
-    await new Promise((r) => setTimeout(r, 95));
+    const session2 = await serverSession;
+    for (const start = Date.now(); sentFrames.length < 2 && Date.now() - start < 5000;) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
     const countBeforeClose = sentFrames.length;
     assert.ok(countBeforeClose >= 2, `expected >= 2 periodic keepalives, got ${countBeforeClose}`);
 
     for (const wire of sentFrames) {
-      const opened = await serverSession.openFrame(wire);
+      const opened = await session2.openFrame(wire);
       assert.equal(opened.kind, FRAME_KIND.Keepalive);
     }
 
