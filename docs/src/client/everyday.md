@@ -20,12 +20,12 @@ the NetworkManager plugin to a gateway on a second machine.
 
 ## Overview
 
-![Qt editor Overview, connected](images/qt-overview.png)
+![GTK4 editor, connected](images/editor-gtk-overview.png)
 
 The Overview shows the connection state, the routes and DNS server the gateway
 pushed, how long the connection has been up, traffic through the tunnel
-interface and, when other devices published services to you,
-`Shared with you: NAME at ADDR:PORT from OWNER (N m left)`.
+interface and, under **Shared with You**, services other devices published to you,
+with their owner and the time left. The Qt editor shows the same in its **Overview** tab.
 Latency is shown only for a `pqpn connect` session.
 
 The gateway keeps the connected device informed about these services: a change
@@ -35,9 +35,10 @@ asking the gateway. With a gateway too old for this, the editor asks once a minu
 
 ## Routing preview
 
-![Qt editor Routing Preview with live gateway routes](images/qt-routing.png)
+![Routing Preview with live gateway routes](images/editor-gtk-routing.png)
 
-While connected, the tab lists the routes the gateway pushed. The tab also lists the LANs
+In the GTK4 editor, open it from **⋮ → Edit Connection…**; in the Qt editor it is a tab.
+While connected, it lists the routes the gateway pushed. It also lists the LANs
 found on this machine's physical interfaces, so an overlap with a pushed
 route is visible before it breaks local access.
 
