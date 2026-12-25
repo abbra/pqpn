@@ -5,6 +5,7 @@ import {
   formatUptime,
   historyRows,
   peerRows,
+  revokeNotice,
   suspendNotice,
   tokenMintParams,
   tokenRows,
@@ -193,6 +194,9 @@ function renderOverview() {
 const SUSPEND_QUESTION =
   "Suspend this device? It is disconnected now and refused until you resume it, however it is authorized.";
 
+const REVOKE_QUESTION =
+  "Revoke this device? It is disconnected now and refused for good, however it is authorized. Invites it created stop working. This cannot be undone here: to come back, the device needs a new profile and a new invite. To block it for a while, suspend it instead.";
+
 const suspendButton = (peerId, suspended) =>
   `<button class="btn suspend-btn" data-peer="${esc(peerId)}" data-suspended="${suspended}" type="button">${suspended ? "Resume" : "Suspend"}</button>`;
 
@@ -284,7 +288,7 @@ function renderPeers() {
         <tr>
           <td>${r.label ? `<strong>${esc(r.label)}</strong><br/>` : ""}<span class="mono">${esc(r.peerId)}</span></td>
           <td>${esc(r.detail)}</td>
-          ${isAdmin ? `<td>${suspendButton(r.peerId, r.suspended)}${isDynamic && r.listed ? ` <button class="btn btn-danger revoke-peer-btn" data-peer="${esc(r.peerId)}" type="button">Remove</button>` : ""}</td>` : ""}
+          ${isAdmin ? `<td>${r.revoked ? "" : `${suspendButton(r.peerId, r.suspended)} <button class="btn btn-danger revoke-peer-btn" data-peer="${esc(r.peerId)}" type="button">Revoke</button>`}</td>` : ""}
         </tr>`,
     )
     .join("");
@@ -331,15 +335,8 @@ function renderPeers() {
   }
   wireSuspendButtons();
   for (const btn of tabPanel.querySelectorAll(".revoke-peer-btn")) {
-    btn.onclick = async () => {
-      if (!confirm("Remove this peer? The device loses access now. This is not permanent: the gateway adds it back when it reloads its authorized peers or join store, if the device is still listed there. To keep it out, suspend it instead.")) return;
-      setError("");
-      try {
-        await rpc("peers.remove", { peer_id: btn.dataset.peer });
-        await loadAll();
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-      }
+    btn.onclick = () => {
+      if (confirm(REVOKE_QUESTION)) void act("peers.revoke", { peer_id: btn.dataset.peer }, revokeNotice);
     };
   }
 }

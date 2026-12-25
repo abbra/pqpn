@@ -74,14 +74,17 @@ export function tokenRows(state, nowSecs = Date.now() / 1000) {
 export const shortId = (id) => (id && id.length > 19 ? `${id.slice(0, 12)}…${id.slice(-6)}` : id || "");
 
 /**
- * Rows `{peerId, label, detail, listed, suspended}` for `peers.list`. A suspended device outside
+ * Rows `{peerId, label, detail, listed, suspended, revoked}` for `peers.list`. A suspended device outside
  * the allowlist (it uses a certificate, or was removed) is listed too, so that it can be resumed.
+ * Revoked devices come last.
  */
 export function peerRows(state, nowSecs = Date.now() / 1000) {
-  const listed = state.peers || [];
-  const suspended = state.suspended_peers || [];
+  const revoked = state.revoked_peers || [];
+  const active = (p) => !revoked.some((r) => r.peer_id === p);
+  const listed = (state.peers || []).filter(active);
+  const suspended = (state.suspended_peers || []).filter(active);
   const others = suspended.filter((p) => !listed.includes(p)).sort();
-  return [...listed, ...others].map((peerId) => {
+  const rows = [...listed, ...others].map((peerId) => {
     const notes = [];
     if (suspended.includes(peerId)) notes.push("suspended");
     if (state.unverifiable_peers?.includes(peerId)) notes.push("unverifiable");
@@ -98,8 +101,24 @@ export function peerRows(state, nowSecs = Date.now() / 1000) {
       detail: notes.join(" · ") || "authorized",
       listed: listed.includes(peerId),
       suspended: suspended.includes(peerId),
+      revoked: false,
     };
   });
+  return rows.concat(revoked.map((r) => ({
+    peerId: r.peer_id,
+    label: r.label || "",
+    detail: r.revoked_unix ? `revoked ${formatUptime(nowSecs - r.revoked_unix)} ago` : "revoked",
+    listed: false,
+    suspended: false,
+    revoked: true,
+  })));
+}
+
+/** What to tell the user after `peers.revoke`; empty when there is nothing left to do. */
+export function revokeNotice(res) {
+  return res.admission?.other_sources
+    ? "Device revoked. Its user may still enroll another device through kuipa or a certificate."
+    : "";
 }
 
 /** What to tell the user after `peers.suspend`; empty when the suspension outlives a restart. */
@@ -123,6 +142,7 @@ const HISTORY_EVENTS = {
   denied: "Device denied",
   revoked: "Invite revoked",
   replaced: "Device replaced",
+  "device-revoked": "Device revoked",
 };
 
 /** Rows `{unix, event, label, detail}` for `invites.history`, newest first. */
