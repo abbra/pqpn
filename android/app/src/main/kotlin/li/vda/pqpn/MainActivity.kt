@@ -1,5 +1,7 @@
 package li.vda.pqpn
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.net.VpnService
 import android.os.Bundle
@@ -28,6 +30,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.core.graphics.drawable.toBitmap
 import androidx.compose.foundation.horizontalScroll
@@ -151,7 +154,9 @@ class MainActivity : ComponentActivity() {
         joinError = null
         thread(name = "pqpn-join") {
             val result = runCatching {
-                store.add(Vpn(offlineHost).join(approvedInvite, newIdentity().identity, approvedScope))
+                val id = newIdentity()
+                val joined = Vpn(offlineHost).join(approvedInvite, id.identity, approvedScope)
+                store.add(joined.profile, id.peerId.takeIf { joined.pending })
             }
             runOnUiThread {
                 joining = false
@@ -203,6 +208,8 @@ class MainActivity : ComponentActivity() {
     private fun Screen() {
         val ui by PqpnVpnService.state.collectAsState()
         val activeId by PqpnVpnService.activeConnection.collectAsState()
+        // The service clears the mark of a device that has been approved.
+        LaunchedEffect(ui) { if (ui is VpnUi.Connected) reload() }
         BackHandler(enabled = route != Route.Home && conns.isNotEmpty()) { route = Route.Home }
         Box(Modifier.fillMaxSize().safeDrawingPadding()) {
             when (val r = route) {
@@ -253,21 +260,22 @@ class MainActivity : ComponentActivity() {
                                 VpnUi.Connecting -> "Connecting..."
                                 is VpnUi.Connected -> "Connected (${ui.ip})"
                                 is VpnUi.Failed -> "Could not connect"
+                                VpnUi.Unapproved -> "Not approved yet"
                             },
                             style = MaterialTheme.typography.headlineSmall,
                             color = if (ui is VpnUi.Failed) cs.error else cs.onBackground,
                             textAlign = TextAlign.Center,
                         )
-                        if (ui is VpnUi.Failed) {
+                        if (ui is VpnUi.Failed || ui == VpnUi.Unapproved) {
                             Text(
-                                failureText(ui.message),
+                                if (ui is VpnUi.Failed) failureText(ui.message) else "The gateway does not let this device in yet. Connect again when the administrator has approved it.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = cs.onSurfaceVariant,
                                 textAlign = TextAlign.Center,
                                 modifier = Modifier.padding(vertical = 8.dp),
                             )
                         }
-                        if (ui !is VpnUi.Failed) {
+                        if (ui !is VpnUi.Failed && ui != VpnUi.Unapproved) {
                             Text(
                                 activeConn?.let { "${it.name}  \u00b7  ${it.split.name}" } ?: "Post-quantum VPN",
                                 style = MaterialTheme.typography.bodyMedium,
@@ -322,6 +330,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun copy(label: String, text: String) {
+        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(label, text))
+        // Newer versions of Android show what was copied themselves.
+        if (android.os.Build.VERSION.SDK_INT < 33) toast("Copied")
+    }
+
+    private fun toast(text: String) = android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_SHORT).show()
+
     @Composable
     private fun ConnectionCard(c: Connection, activeId: String?, ui: VpnUi) {
         val cs = MaterialTheme.colorScheme
@@ -373,6 +389,20 @@ class MainActivity : ComponentActivity() {
                             colors = chipColors(),
                             border = chipBorder(s.id == c.activeSplit),
                         )
+                    }
+                }
+                c.unapprovedId?.let { id ->
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Waiting for approval", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, color = cs.onSurface)
+                            TextButton(onClick = { copy("Device ID", id) }) { Text("Copy ID") }
+                        }
+                        Text(
+                            "The gateway administrator must approve this device before it can connect. They can compare its ID:",
+                            style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant,
+                        )
+                        // Two equal lines are easier to compare than an arbitrary break.
+                        Text(id.chunked(32).joinToString("\n"), Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = cs.onSurface)
                     }
                 }
                 val action = { if (mine) PqpnVpnService.disconnect(this@MainActivity) else connect(c.id) }

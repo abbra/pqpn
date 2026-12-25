@@ -41,6 +41,7 @@ class PqpnTileService : TileService() {
             VpnUi.Connecting -> "Connecting..."
             is VpnUi.Connected -> ui.ip
             is VpnUi.Failed -> "Could not connect"
+            VpnUi.Unapproved -> "Waiting for approval"
             VpnUi.Disconnected -> null
         }
         tile.updateTile()

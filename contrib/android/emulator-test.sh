@@ -35,19 +35,18 @@ adb shell input keyevent 82  # dismiss the keyguard
 shot 1-booted
 log "booted"
 
-# Dump the UI and print the centre of the first node whose text matches the
-# anchored regex $1; exit 1 if none does.
+# Dump the UI and print the centre of the first node (the last with PICK=-1)
+# whose text matches the anchored regex $1; exit 1 if none does.
 find_node() {
     adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || return 1
     adb exec-out cat /sdcard/ui.xml | python3 -c '
 import re, sys, xml.etree.ElementTree as ET
 pat = re.compile(sys.argv[1])
-for n in ET.parse(sys.stdin).iter("node"):
-    if pat.fullmatch(n.get("text", "")):
-        x1, y1, x2, y2 = map(int, re.findall(r"\d+", n.get("bounds")))
-        print((x1 + x2) // 2, (y1 + y2) // 2)
-        sys.exit(0)
-sys.exit(1)' "$1" 2>/dev/null
+found = [n for n in ET.parse(sys.stdin).iter("node") if pat.fullmatch(n.get("text", ""))]
+if not found:
+    sys.exit(1)
+x1, y1, x2, y2 = map(int, re.findall(r"\d+", found[int(sys.argv[2])].get("bounds")))
+print((x1 + x2) // 2, (y1 + y2) // 2)' "$1" "${PICK:-0}" 2>/dev/null
 }
 
 # Wait for a node matching $1 (default 60 s); fail early on an error banner.
@@ -191,14 +190,30 @@ adb shell am start -a android.intent.action.VIEW -d "'$INVITE2'" "$PKG" >/dev/nu
 join
 wait_for 'Connected \(.*\)' 30 >/dev/null; sleep 2  # home screen is back
 adb shell input swipe 540 1800 540 600  # the second card is below the fold
+wait_for 'Waiting for approval' 15 >/dev/null
+shot 10-waiting
 tap 'Switch here'
-sleep 8
-wait_for 'Connected \(.*\)' 60 >/dev/null
-shot 10-second-connection
-log "switched to the second connection"
-tap 'Disconnect'
-wait_for 'Not connected' 15 >/dev/null
 adb shell input swipe 540 600 540 1800
+wait_for 'Not approved yet' 60 >/dev/null
+shot 10a-not-approved
+log "a device that is not approved yet is told so"
+
+# The caller approves this device.
+touch "$OUT/approve"
+for _ in $(seq 60); do [[ -s "$OUT/approved" ]] && break; sleep 1; done
+[[ -s "$OUT/approved" ]] || fail "the device was not approved"
+adb shell input swipe 540 1800 540 600
+PICK=-1 tap 'Connect'
+adb shell input swipe 540 600 540 1800
+wait_for 'Connected \(.*\)' 60 >/dev/null
+shot 10b-second-connection
+adb shell input swipe 540 1800 540 600
+sleep 2
+find_node 'Waiting for approval' >/dev/null && fail "still marked as waiting after the approval"
+log "switched to the second connection once approved"
+tap 'Disconnect'
+adb shell input swipe 540 600 540 1800
+wait_for 'Not connected' 15 >/dev/null
 adb shell cmd uimode night yes; sleep 3; shot 11-dark
 tap 'Always-on VPN and lockdown'
 wait_for 'Open VPN settings' 15 >/dev/null

@@ -30,6 +30,9 @@ sealed interface VpnUi {
     data object Connecting : VpnUi
     data class Connected(val ip: String) : VpnUi
     data class Failed(val message: String) : VpnUi
+
+    /** Refused, because an administrator still has to approve this device. */
+    data object Unapproved : VpnUi
 }
 
 /** Bytes through the tunnel and time up since the connection was started (across reconnects), and the last second's rates. */
@@ -235,9 +238,10 @@ class PqpnVpnService : VpnService() {
         stopEngine()
         ui.value = VpnUi.Connecting
         val engine = newEngine()
+        val store = ConnectionStore(this)
+        val conn = connId?.let(store::get)
         try {
-            val store = ConnectionStore(this)
-            val conn = connId?.let(store::get) ?: error("connection was removed")
+            if (conn == null) error("connection was removed")
             val route = engine.connect(store.profile(conn))
             val fd = buildInterface(route, conn.split, conn.ipv4Exit).establish() ?: error("VPN permission was revoked")
             vpn = engine
@@ -245,6 +249,7 @@ class PqpnVpnService : VpnService() {
             // Ownership of the fd moves to the engine; it closes it on stop.
             engine.run(fd.detachFd())
             tun = null
+            if (conn.unapprovedId != null) store.update(conn.copy(unapprovedId = null))
             setUnderlyingNetworks(network?.let { arrayOf(it) })
             everConnected = true
             attempt = 0
@@ -265,7 +270,8 @@ class PqpnVpnService : VpnService() {
             if (everConnected && wanted) {
                 lost()
             } else if (wanted) {
-                ui.value = VpnUi.Failed(e.message ?: e.toString())
+                val message = e.message ?: e.toString()
+                ui.value = if (conn?.unapprovedId != null && isRefusal(message)) VpnUi.Unapproved else VpnUi.Failed(message)
                 teardown()
             }
         }

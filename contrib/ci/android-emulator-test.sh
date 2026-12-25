@@ -18,7 +18,7 @@ IMAGE=pqpn-android-emulator
 
 VARIANT="${VARIANT:-debug}"
 tmp=$(mktemp -d)
-trap 'kill "${gw:-}" "${gw2:-}" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+trap 'kill "${gw:-}" "${gw2:-}" "${admin:-}" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 
 if [[ "$VARIANT" == release ]]; then
     "$PODMAN" run --rm --security-opt label=disable -v "$tmp:/k" pqpn-android-build \
@@ -41,16 +41,40 @@ sleep 1
 invite=$("$pqpn" invite --config "$tmp/srv/server.toml" --server "10.0.2.2:$PORT" \
     --ca-cert "$tmp/srv/cert.pem" --name emulator 2>/dev/null | head -1)
 
-# A second gateway for the multi-connection part of the test.
+# A second gateway for the multi-connection part of the test. A laptop, its
+# administrator, joins it before it asks for approval of new devices.
 "$pqpn" init server --hostname 10.0.2.2 --dir "$tmp/srv2" --listen "127.0.0.1:$((PORT + 1))" >/dev/null
 echo 'join_dir = "join"' >>"$tmp/srv2/server.toml"
 "$pqpn" server --config "$tmp/srv2/server.toml" >"$tmp/gateway2.log" 2>&1 &
+gw2=$!
+sleep 1
+mkdir -m 700 "$tmp/run"
+host() { XDG_CONFIG_HOME="$tmp/xdg" XDG_RUNTIME_DIR="$tmp/run" "$pqpn" "$@"; }
+laptop_invite=$("$pqpn" invite --config "$tmp/srv2/server.toml" --server "127.0.0.1:$((PORT + 1))" --sni 10.0.2.2 \
+    --ca-cert "$tmp/srv2/cert.pem" --name laptop 2>/dev/null | head -1)
+printf '%s\nyes\n' "$laptop_invite" | host join --name laptop --dir "$tmp/laptop" >/dev/null
+laptop_id=$(grep laptop "$tmp/srv2/join/peers" | grep -oE '^[0-9a-f]{64}')
+kill "$gw2"; wait "$gw2" 2>/dev/null || true
+sed -i "1i join_approval = true\nadmin_peers = [\"$laptop_id\"]" "$tmp/srv2/server.toml"
+"$pqpn" server --config "$tmp/srv2/server.toml" >>"$tmp/gateway2.log" 2>&1 &
 gw2=$!
 sleep 1
 invite2=$("$pqpn" invite --config "$tmp/srv2/server.toml" --server "10.0.2.2:$((PORT + 1))" \
     --ca-cert "$tmp/srv2/cert.pem" --name emulator 2>/dev/null | head -1)
 
 rm -rf target/emulator-artifacts
+mkdir -p target/emulator-artifacts
+
+# Once the app has shown that it waits, approve it.
+manage() { host manage --profile "$tmp/laptop/laptop.toml" "$@"; }
+(
+    until [[ -e target/emulator-artifacts/approve ]]; do sleep 1; done
+    phone=$(manage --json enrollments list | grep -oE '[0-9a-f]{64}' | head -1)
+    manage enrollments approve "$phone"
+    echo yes >target/emulator-artifacts/approved
+) >"$tmp/admin.log" 2>&1 &
+admin=$!
+
 rc=0
 "$PODMAN" run --rm --network host --device /dev/kvm --security-opt label=disable \
     -v "$PWD:/src" -e "INVITE=$invite" -e "INVITE2=$invite2" -e "APK=/src/android/app/build/outputs/apk/$VARIANT/app-$VARIANT.apk" -e ANDROID_ADB_SERVER_PORT=$((20000 + RANDOM % 20000)) "$IMAGE" /src/contrib/android/emulator-test.sh || rc=$?
@@ -59,6 +83,7 @@ echo "--- gateway log"
 cat "$tmp/gateway.log"
 cp "$tmp/gateway.log" target/emulator-artifacts/gateway.log
 cp "$tmp/gateway2.log" target/emulator-artifacts/gateway2.log
+cat "$tmp/admin.log"
 echo "artifacts: target/emulator-artifacts"
 grep -q "device joined with an invite" "$tmp/gateway.log" || { echo "gateway never saw the join"; rc=1; }
 grep -q "client disconnected" "$tmp/gateway.log" || { echo "gateway never saw the disconnect"; rc=1; }

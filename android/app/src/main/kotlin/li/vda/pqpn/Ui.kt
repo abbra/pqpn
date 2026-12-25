@@ -122,7 +122,7 @@ fun Orb(state: VpnUi, modifier: Modifier = Modifier) {
     val cs = MaterialTheme.colorScheme
     val target = when (state) {
         is VpnUi.Connected -> cs.primary
-        VpnUi.Connecting -> Amber
+        VpnUi.Connecting, VpnUi.Unapproved -> Amber
         is VpnUi.Failed -> cs.error
         VpnUi.Disconnected -> cs.onSurfaceVariant
     }

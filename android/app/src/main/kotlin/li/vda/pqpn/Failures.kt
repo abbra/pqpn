@@ -27,6 +27,9 @@ private val FAILURES = listOf(
         "Android no longer allows PQPN to run a VPN. Tap Connect and accept the request.",
 ).map { (pattern, text) -> Regex(pattern, RegexOption.IGNORE_CASE) to text }
 
+/** Whether the gateway dropped this device as it does one it does not admit. */
+fun isRefusal(message: String): Boolean = "stream no longer needed" in message
+
 /** What went wrong and what to do next, or null for an error without advice. */
 fun failureAdvice(message: String): String? = FAILURES.firstOrNull { it.first.containsMatchIn(message) }?.second
 
