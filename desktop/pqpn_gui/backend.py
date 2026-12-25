@@ -1665,7 +1665,8 @@ def join_invite(
         except (OSError, ValueError) as exc:
             added, error = False, str(exc)
         if not added:
-            return True, f"{_NOT_REGISTERED}\n\nDetails: {error}"
+            waiting = f"\n\n{output.strip()}" if pending_approval(output) else ""
+            return True, f"{_NOT_REGISTERED}\n\nDetails: {error}{waiting}"
     return ok, output
 
 
@@ -1678,6 +1679,12 @@ _NOT_REGISTERED = (
 def join_warning(output: str) -> str | None:
     """What a successful ``join_invite`` left undone, if anything."""
     return output if output.startswith(_NOT_REGISTERED) else None
+
+
+def pending_approval(output: str) -> str | None:
+    """The ID of this device if ``join_invite`` left it waiting for an administrator."""
+    found = re.search(r"must approve this device \(([0-9a-f]{64})\)", output)
+    return found.group(1) if found else None
 
 
 def nm_plugin_installed() -> bool:

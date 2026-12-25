@@ -779,6 +779,12 @@ class PqpnQtWindow(QMainWindow):
             warning = backend.join_warning(out)
             if warning:
                 QMessageBox.warning(self, "Joined, Not Yet Set Up", warning)
+            elif waiting_id := backend.pending_approval(out):
+                QMessageBox.information(
+                    self, "Waiting for Approval",
+                    "An administrator of the gateway must approve this device before it can "
+                    f"connect. They may ask for its ID:\n\n{waiting_id}",
+                )
             else:
                 QMessageBox.information(self, "Joined", f"Joined profile '{name}'.")
         else:

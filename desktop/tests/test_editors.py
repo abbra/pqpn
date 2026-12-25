@@ -602,6 +602,20 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(ClientProfile.load(self.cfg_dir / "a.toml").server, "new.example:443")
             self.assertTrue(win.close())
 
+    def test_joining_says_when_an_administrator_must_approve(self) -> None:
+        app, win = self._qt_window()
+        from PyQt6.QtWidgets import QMessageBox
+
+        out = f"Joined vpn:1, but an administrator must approve this device ({'ab' * 32}) before it can connect."
+        self.assertEqual(backend.pending_approval(out), "ab" * 32)
+        self.assertIsNone(backend.pending_approval("Joined vpn:1"))
+        with patch.object(QMessageBox, "information") as shown:
+            win._on_joined("x", True, out)
+            win._on_joined("x", True, "Joined vpn:1")
+        self.assertIn("ab" * 32, shown.call_args_list[0].args[2])
+        self.assertEqual(shown.call_args_list[1].args[1], "Joined")
+        win.close()
+
     def test_qt_delete_needs_confirmation(self) -> None:
         app, win = self._qt_window("a", "b")
         from PyQt6.QtWidgets import QMessageBox
