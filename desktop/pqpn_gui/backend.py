@@ -834,6 +834,7 @@ class Scope:
     looked_up: bool = False  # shares and conflicts were asked for
     conflicts: list[str] = field(default_factory=list)
     note: str = ""  # shown instead of the rest
+    reconnecting: bool = False  # NetworkManager has the connection up, but its gateway is gone
 
     def __str__(self) -> str:
         if self.note:
@@ -1052,9 +1053,10 @@ def share_rows(rows: object) -> list[dict]:
     return found
 
 
-def nm_pushed_shares(con_name: str) -> list[dict] | None:
+def nm_pushed_shares(con_name: str) -> list[dict] | str | None:
     """Services shared with this device, as the gateway keeps the running connection informed.
 
+    "reconnecting" while the plugin has no tunnel to the gateway and tries to get it back.
     None if the gateway or the running plugin does not support that.
     """
     try:
@@ -1065,7 +1067,7 @@ def nm_pushed_shares(con_name: str) -> list[dict] | None:
         rows = json.loads(res.stdout) if res.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
-    return rows if isinstance(rows, list) else None
+    return rows if isinstance(rows, list) or rows == "reconnecting" else None
 
 
 def shared_services(profile: str) -> list[dict] | None:
@@ -1314,8 +1316,10 @@ class NmStatusPoller:
                 elif path and _nm_active_path(name) != path:
                     scope = _NM_SCOPE_UNKNOWN
                 else:
+                    pushed = nm_pushed_shares(name)
+                    lost = pushed == "reconnecting"
                     scope = replace(scope, dns=nm_dns_servers(name), address=nm_address(name),
-                                    shares=nm_pushed_shares(name))
+                                    shares=None if lost else pushed, reconnecting=lost)
                     since = nm_active_since(name)
                     traffic = nm_tunnel_traffic(name)
 
@@ -1332,7 +1336,7 @@ class NmStatusPoller:
                 if not self._deliver(generation, name, status, scope, since, traffic):
                     return
                 # The gateway may take long to answer: never hold up the status for it.
-                if connected and not self._closed and not self._extras_running:
+                if connected and not scope.reconnecting and not self._closed and not self._extras_running:
                     self._extras_running = True
                     threading.Thread(target=self._run_extras, args=(name,), daemon=True).start()
 
@@ -1415,10 +1419,14 @@ class Overview:
 def overview(
     prof: ClientProfile, status: str, *, since: int | None = None,
     traffic: tuple[int, int] | None = None, failure: str | None = None, busy: str = "",
+    reconnecting: bool = False,
 ) -> Overview:
     """Headline for a ``NmStatusPoller`` status, the last connect error or a running task."""
     if busy:
         return Overview("busy", busy, "")
+    if status == "active" and reconnecting:
+        return Overview("busy", "Reconnecting…", "The gateway does not answer. Traffic for it waits meanwhile.",
+                        "Disconnect", "disconnect")
     if status == "active" or status.startswith("cli:"):
         parts = [] if since is None else ["Just now" if time.time() - since < 60 else elapsed_text(since)]
         parts += [] if traffic is None else traffic_text(traffic).split(", ")

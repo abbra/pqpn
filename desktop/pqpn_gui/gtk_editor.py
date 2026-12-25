@@ -516,6 +516,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         view = backend.overview(
             prof, status, since=since, traffic=traffic, failure=failure,
             busy=self._tasks.label if self._connecting == prof.name else "",
+            reconnecting=scope.reconnecting,
         )
         self._overview.show_state(view)
         self._overview.button.set_sensitive(not self._tasks.busy)
