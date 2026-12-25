@@ -41,6 +41,9 @@ if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v gdbus >/dev/null; then
         grep -E "interface org.freedesktop.NetworkManager.VPN.Plugin|Connect\(|NeedSecrets\(|Disconnect\(|StateChanged\(|Ip4Config\(|readonly u State"
     gdbus call --session --dest "$BUS" --object-path /org/freedesktop/NetworkManager/VPN/Plugin \
         --method org.freedesktop.NetworkManager.VPN.Plugin.NeedSecrets "{}"
+    echo "== only the user of a connection learns what is shared"
+    gdbus call --session --dest "$BUS" --object-path /org/freedesktop/NetworkManager/VPN/Plugin \
+        --method org.pqpn.Client1.Shares 2>&1 | grep "another user"
     kill -TERM "$SVC"; wait "$SVC" || true; SVC=
 fi
 

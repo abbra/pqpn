@@ -19,6 +19,9 @@ the same snapshots as a JSON array. Routing is identified as application proxy,
 isolated command namespace, or device-wide TUN routes. Device-wide routes do
 not necessarily include all destinations unless an exit node is enabled.
 
+`shares` in the JSON lists the services other devices share with you, as the
+gateway last reported them, or is `null` if the gateway does not report them.
+
 Sent and received totals count tunnel TCP data or IP packet payload bytes across
 all shards, excluding protocol overhead; they are not operating-system interface
 or wire totals. Latency is the latest round-trip time of a tunnel keepalive,

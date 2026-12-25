@@ -63,6 +63,10 @@ pub(crate) struct ClientStatus {
     pub(crate) rx_bytes: Option<u64>,
     #[serde(default)]
     pub(crate) last_reconnect: Option<ReconnectInfo>,
+    /// Services shared with this device (`shares.list` rows), as pushed by the
+    /// gateway; `None` if it does not push them.
+    #[serde(default)]
+    pub(crate) shares: Option<Vec<serde_json::Value>>,
     /// Canonical path of the saved profile this session was started from.
     #[serde(default)]
     pub(crate) profile: Option<String>,
@@ -275,6 +279,7 @@ impl StatusFileGuard {
                 status.tx_bytes = Some(tx);
                 status.rx_bytes = Some(rx);
                 status.latency_ms = latency;
+                status.shares = current_shares(&mux.shares());
                 let active = lock.lock().expect("status lock poisoned");
                 if !*active {
                     return;
@@ -283,6 +288,29 @@ impl StatusFileGuard {
             }
         }));
     }
+}
+
+/// The pushed share list with the time left as of now, without expired rows.
+pub(crate) fn current_shares(
+    pushed: &pqpn_transport::PushedShares,
+) -> Option<Vec<serde_json::Value>> {
+    let (json, age) = pushed.latest()?;
+    Some(unexpired(serde_json::from_str(&json).ok()?, age.as_secs()))
+}
+
+fn unexpired(mut rows: Vec<serde_json::Value>, age: u64) -> Vec<serde_json::Value> {
+    const LEFT: &str = "expires_in_secs";
+    rows.retain_mut(|row| {
+        let left = row.get(LEFT).and_then(serde_json::Value::as_u64);
+        match left.and_then(|left| left.checked_sub(age)) {
+            Some(left) if left > 0 => {
+                row[LEFT] = left.into();
+                true
+            }
+            _ => false,
+        }
+    });
+    rows
 }
 
 fn write_snapshot(path: &Path, status: &impl Serialize) -> Option<()> {
@@ -824,8 +852,22 @@ mod tests {
             tx_bytes: None,
             rx_bytes: None,
             last_reconnect: None,
+            shares: None,
             profile: Some(format!("/cfg/{profile}.toml")),
         }
+    }
+
+    #[test]
+    fn pushed_shares_age_and_expire() {
+        let rows = vec![
+            serde_json::json!({"name": "a", "expires_in_secs": 60}),
+            serde_json::json!({"name": "b", "expires_in_secs": 20}),
+            serde_json::json!({"name": "malformed"}),
+        ];
+        assert_eq!(
+            unexpired(rows, 20),
+            vec![serde_json::json!({"name": "a", "expires_in_secs": 40})]
+        );
     }
 
     #[test]
@@ -921,6 +963,7 @@ mod tests {
                 reconnected_at_unix: 30,
                 last_attempt_failed_at_unix: Some(20),
             }),
+            shares: None,
             profile: Some("/cfg/work.toml".into()),
         };
         let guard = StatusFileGuard::write_in(&dir, &st).expect("write status");

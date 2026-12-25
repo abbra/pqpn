@@ -31,7 +31,7 @@ pqpn [-v|-vv|-q] <COMMAND> [OPTIONS]
 | `pqpn up PROFILE --proxy` | Linux, no root, no `NetworkManager`: start `pqpn connect --config PROFILE --proxy` in the background (own process group; log in the runtime status directory as `up-PROFILE.log`) and wait up to 15 s for it to connect. Refused if the profile already has a CLI session or an active `NetworkManager` connection. Stop it with `pqpn down PROFILE`. `pqpn switch PROFILE --proxy` first stops the `pqpn connect` sessions of every other profile, then does the same (`NetworkManager` connections are left alone). |
 | `pqpn list` | List readable saved client profiles in the user config directory with their NetworkManager state (Linux). |
 | `pqpn browser-token` | Generate a bearer token and `sha256:` digest for the PQPN browser extension. |
-| `pqpn nm install\|add\|keyfile\|list\|remove` | Manage Linux `NetworkManager` VPN plugin installation and connections. |
+| `pqpn nm install\|add\|keyfile\|list\|shares\|remove` | Manage Linux `NetworkManager` VPN plugin installation and connections. |
 | `pqpn completions <bash\|zsh\|fish\|...>` | Print shell completion script. |
 
 ## `pqpn support`
