@@ -271,7 +271,7 @@ pqpn manage [OPTIONS] <SUBCOMMAND>
 | `router` | observer | Show L3 router subnet, active leases, and pushed routes. |
 | `tokens list` | observer | List browser-proxy tokens with label, expiry, last use and SHA-256 digest (`browser-tokens` alias). |
 | `dns NAME` | peer | Show which resolver handles NAME on the DNS stub (device, alias, zone, upstream, private-name miss or refused) and the addresses for local answers. Visibility follows the directory rules. |
-| `tokens create [--label TEXT] [--ttl MINUTES]` | admin | Mint a new browser-proxy bearer token on the running gateway, optionally labelled and expiring. |
+| `tokens create [--label TEXT] [--ttl MINUTES] [--group NAME]...` | admin | Mint a new browser-proxy bearer token on the running gateway, optionally labelled, expiring, and in access groups that decide what it may reach. |
 | `tokens revoke <DIGEST>` | admin | Revoke a browser-proxy token by SHA-256 digest (optional `sha256:` prefix). |
 | `stats` | observer | Show live traffic, handshake, rekey and address-pool counters. |
 | `sessions kick --peer-id ID` / `--session-id SID` | admin | Disconnect only. Nothing changes in admission, and the reply says whether the device may reconnect and through which source (allowlist, or certificate/kuipa). |

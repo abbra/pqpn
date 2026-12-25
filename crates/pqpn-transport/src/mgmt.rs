@@ -1350,6 +1350,12 @@ fn handle_browser_tokens_list(ctx: &MgmtContext) -> String {
         out.push('{');
         push_kv_str(&mut out, "digest", &hex[idx], true);
         push_kv_opt_str(&mut out, "label", meta.label.as_deref(), false);
+        let groups = ctx
+            .browser_proxy
+            .as_ref()
+            .map(|bp| bp.groups_of(digest))
+            .unwrap_or_default();
+        push_kv_str_array(&mut out, "groups", &groups, false);
         if let Some(t) = meta.expires_at {
             push_kv_u64(&mut out, "expires_at", t, false);
         }
@@ -1662,6 +1668,18 @@ fn handle_browser_tokens_create(
         }
         None => None,
     };
+    let groups: Vec<String> = params
+        .get("groups")
+        .into_iter()
+        .flat_map(|list| list.split(','))
+        .filter(|g| !g.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let known = &ctx.router.access_rules().groups;
+    if let Some(unknown) = groups.iter().find(|g| !known.contains_key(*g)) {
+        return Err(format!("unknown group: {unknown}"));
+    }
+    bp.set_groups(digest, groups);
     bp.add_digest(digest);
     bp.set_meta(digest, label.clone(), expires_at);
     let mut out = String::from("{");

@@ -37,8 +37,8 @@ When `browser_proxy_tokens` or `browser_proxy_tokens_file` is configured:
   Missing or invalid credentials return `401 Unauthorized` with
   `WWW-Authenticate: Bearer realm="PQPN"`.
 - **`CONNECT <host>:<port>`**: Requires `Proxy-Authorization: Basic` or
-  `Bearer`. The gateway enforces its global egress ACLs before dialing,
-  caps concurrent streams (default `256`), and returns `407` on auth failure,
+  `Bearer`. The gateway enforces its global egress ACLs and the access
+  rules of the token's groups before dialing (`403` if refused), caps concurrent streams (default `256`), and returns `407` on auth failure,
   `400` on missing/invalid authority port, or `503` when the stream cap is
   reached.
 - **Token hashing**: Tokens are hashed with domain-separated SHA-256
@@ -116,7 +116,7 @@ Available to both `observer` and `admin` roles:
 | `routes.list` | none | Array of `{prefix, owner ("gateway" or a peer ID), label, online}` (`label`, `online` only for device owners): the VPN subnet, pushed routes, and subnets behind devices. Observer or admin. |
 | `usage.list` | none | Array of `{peer_id, label, online, rx_bytes, tx_bytes, last_seen}` per device, busiest first. Bytes cover the time since the gateway started (ended plus live sessions). Observer or admin. |
 | `events.list` | `limit` (1-500, default 50) | Array of `{ts, actor, action, ok, target, detail}`, newest first: every successful or failed admin action (kick, peers add/remove/suspend/resume/revoke, tokens, invites, enrollments). Parameters other than the target are not recorded. Observer or admin. |
-| `browser_tokens.list` | none | `{enabled, count, digests, tokens}`: `digests` are 64-hex SHA-256 digests; `tokens` has `{digest, label, expires_at, expired, last_used}` per token (`label`, `expires_at`, `last_used` omitted/null when unset; Unix seconds). Metadata is kept in memory and resets on gateway restart. |
+| `browser_tokens.list` | none | `{enabled, count, digests, tokens}`: `digests` are 64-hex SHA-256 digests; `tokens` has `{digest, label, groups, expires_at, expired, last_used}` per token (`label`, `expires_at`, `last_used` omitted/null when unset; Unix seconds). Metadata is kept in memory and resets on gateway restart. |
 | `gateway.stats` | none | `{uptime_secs, active_sessions, active_tcp_streams, active_leases, pool_capacity, rx_bytes, tx_bytes, rx_packets, tx_packets, dropped_packets, handshakes_ok, handshakes_failed, rekeys}` |
 | `invites.list` | none | `{enabled, count, invites}`; each invite is `{hash, expiry_unix, expires_in_secs, label, created_by, access_secs}`; `access_secs` (when limited) is how long the device keeps access after joining; `created_by` is the minting caller's peer ID, or `null` for invites made locally with `pqpn invite` (`enabled` is `false` without `join_dir`) |
 
@@ -130,7 +130,7 @@ Require the `admin` role; calling them with an `observer` role returns
 | `sessions.kick` | `session_id` (32-hex) or `peer_id` (64-hex) | Disconnects matching active session(s); returns `{kicked}` |
 | `peers.add` | `peer_id` (64-hex) | Adds peer to the dynamic allowlist (`allow_peers_file` mode); returns `{added, peer_id}` |
 | `peers.remove` | `peer_id` (64-hex) | Removes peer from the dynamic allowlist; returns `{removed, peer_id}` |
-| `browser_tokens.create` | `label` (optional, up to 64 bytes), `ttl_secs` (optional, `1`–`31536000`) | Requires browser proxy enabled; generates a 32-byte random token and returns `{token, digest, label, expires_at}` (raw token is shown only once). The gateway refuses the token after `expires_at`. |
+| `browser_tokens.create` | `label` (optional, up to 64 bytes), `ttl_secs` (optional, `1`–`31536000`), `groups` (optional, comma-separated names from `[access.groups]`) | Requires browser proxy enabled; generates a 32-byte random token and returns `{token, digest, label, expires_at}` (raw token is shown only once). The gateway refuses the token after `expires_at`. |
 | `browser_tokens.revoke` | `digest` (64-hex SHA-256) | Requires browser proxy enabled; revokes the token by digest and returns `{revoked, digest}` |
 | `invites.create` | `label` (optional, default `device`), `replaces` (optional peer ID, admin only; must be a device that joined with an invite), `ttl_secs` (optional, `1`–`2592000`, default `3600`), `access_secs` (optional, `1`–`31536000`: the device's access ends this long after it is admitted) | Requires `join_dir`; mints a one-time invite and returns `{token, hash, expiry_unix, label}` (raw token is shown only once) |
 | `peers.revoke` | `peer_id` | Admin only; requires `revoked_file` or `join_dir`. Refuses the device at every admission source for good, closes its sessions, and deletes its join entry and the invites it created or that were to replace it; returns `{revoked, peer_id, sessions_closed, invites_revoked, admission}`, with `revoked: false` if it already was. Afterwards `peers.add`, `peers.suspend`, `peers.resume` and `enrollments.approve` fail for this ID. |
