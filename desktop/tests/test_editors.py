@@ -798,6 +798,18 @@ class BackendTests(unittest.TestCase):
             self.assertFalse(backend.join_invite(uri, "x", nm=True, approved=True)[0])
         self.assertIsNone(backend.join_warning("Client profile written to ~/x.toml"))
 
+    def test_sync_never_leaves_two_connections_of_one_name(self) -> None:
+        prof = ClientProfile.new_default("x", self.cfg_dir)
+        for results, verbs in (
+            ([(False, "no such connection"), (True, "")], ["show", "add"]),
+            ([(True, "pqpn-x"), (True, ""), (True, "")], ["show", "delete", "add"]),
+            ([(True, "pqpn-x"), (False, "denied")], ["show", "delete"]),
+        ):
+            with patch.object(backend, "_run", side_effect=results) as run:
+                self.assertEqual(backend.nm_sync_profile(prof), results[-1])
+            cmds = [call.args[0] for call in run.call_args_list]
+            self.assertEqual([next(v for v in ("show", "delete", "add") if v in c) for c in cmds], verbs)
+
     def test_nm_switch_never_connects_after_failed_disconnect(self) -> None:
         with patch.object(backend, "nm_set_active", side_effect=[(False, "busy")]) as act:
             ok, msg = backend.nm_switch("old", "new")

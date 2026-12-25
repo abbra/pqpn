@@ -587,9 +587,13 @@ def check_profile(profile: ClientProfile) -> tuple[bool, str]:
 def nm_sync_profile(profile: ClientProfile, *, inline: bool = False) -> tuple[bool, str]:
     """Create or replace the NetworkManager VPN connection for `profile`."""
     con_name = profile.nm_connection_name()
-    # Replace cleanly if an older connection with the same name exists.
-    _run(["nmcli", "connection", "delete", con_name])
+    # Not for one user only: NetworkManager starts those only for plugins that read files
+    # with that user's permissions, which the PQPN plugin does not do.
     cmd = [find_pqpn_bin(), "nm", "add", str(profile.path), "--name", con_name]
+    if _run(["nmcli", "-g", "connection.id", "connection", "show", "id", con_name])[0]:
+        ok, out = _run(["nmcli", "connection", "delete", con_name])
+        if not ok:  # adding now would leave two connections with this name
+            return ok, out
     if inline:
         cmd.append("--inline")
     return _run(cmd)
