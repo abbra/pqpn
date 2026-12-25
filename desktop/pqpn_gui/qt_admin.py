@@ -33,22 +33,28 @@ from PyQt6.QtWidgets import (
 
 from .backend import ClientProfile, failure_advice
 from .mgmt_client import (
+    CONFIRM_DENY,
     CONFIRM_KICK,
     CONFIRM_REMOVE_PEER,
     CONFIRM_REVOKE_INVITE,
     CONFIRM_REVOKE_TOKEN,
+    CONFIRM_SUSPEND,
     MgmtBridge,
     MgmtCancelled,
     StatsHistory,
     build_invite_uri,
+    confirm_approve,
+    enrollment_rows,
     format_bytes,
     format_rate,
     format_uptime,
+    history_rows,
     invite_qr_svg,
     token_mint_params,
-    peer_tags,
+    peer_rows,
     token_rows,
     short_hex,
+    suspend_result,
 )
 
 _POLL_INTERVALS: list[tuple[str, int | None]] = [
@@ -345,13 +351,13 @@ class QtAdminPane(QWidget):
         add_row.addWidget(self._add_peer_btn)
         layout.addLayout(add_row)
 
-        self._peers_table = QTableWidget(0, 3)
-        self._peers_table.setHorizontalHeaderLabels(["PeerId", "Details / Routes", "Action"])
+        self._peers_table = QTableWidget(0, 4)
+        self._peers_table.setHorizontalHeaderLabels(["PeerId", "Name", "Details / Routes", "Action"])
         hdr = self._peers_table.horizontalHeader()
         if hdr is not None:
             hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-            hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-            hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            for col in (1, 2, 3):
+                hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         self._peers_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         layout.addWidget(self._peers_table, 1)
         return w
@@ -417,6 +423,18 @@ class QtAdminPane(QWidget):
         create_row.addWidget(self._create_invite_btn)
         layout.addLayout(create_row)
 
+        self._pending_lbl = QLabel("Waiting for approval")
+        self._pending_table = QTableWidget(0, 4)
+        self._pending_table.setHorizontalHeaderLabels(["Label", "PeerId", "Details", "Action"])
+        self._pending_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        hdr = self._pending_table.horizontalHeader()
+        if hdr is not None:
+            hdr.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+            hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self._pending_lbl)
+        layout.addWidget(self._pending_table, 1)
+
+        layout.addWidget(QLabel("Pending invites"))
         self._invites_table = QTableWidget(0, 5)
         self._invites_table.setHorizontalHeaderLabels(["Label", "Expires In", "SHA-256 Hash", "Created By", "Action"])
         hdr = self._invites_table.horizontalHeader()
@@ -428,6 +446,17 @@ class QtAdminPane(QWidget):
             hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self._invites_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         layout.addWidget(self._invites_table, 1)
+
+        self._history_lbl = QLabel("History")
+        self._history_table = QTableWidget(0, 3)
+        self._history_table.setHorizontalHeaderLabels(["When", "Event", "Details"])
+        self._history_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        hdr = self._history_table.horizontalHeader()
+        if hdr is not None:
+            hdr.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+            hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self._history_lbl)
+        layout.addWidget(self._history_table, 1)
         return w
 
     def set_profile(self, profile: ClientProfile | None) -> None:
@@ -739,7 +768,9 @@ class QtAdminPane(QWidget):
             if is_admin:
                 kick_btn = QPushButton("Kick")
                 kick_btn.clicked.connect(lambda _c=False, session_id=sid: self._on_kick(session_id))
-                self._sessions_table.setCellWidget(row_idx, 7, kick_btn)
+                self._sessions_table.setCellWidget(
+                    row_idx, 7, self._buttons(self._suspend_button(pid, suspended=False), kick_btn)
+                )
 
     def _render_peers(self) -> None:
         p = self._snapshot.get("peers") or {}
@@ -748,20 +779,21 @@ class QtAdminPane(QWidget):
         is_admin = self._role == "admin"
         self._add_peer_btn.setEnabled(is_admin and mode == "dynamic")
 
-        peers = p.get("peers") or []
+        peers = peer_rows(p)
 
-        self._peers_table.setColumnHidden(2, not (is_admin and mode == "dynamic"))
+        self._peers_table.setColumnHidden(3, not is_admin)
         self._peers_table.setRowCount(len(peers))
-        for row_idx, peer_id in enumerate(peers):
-            tags = peer_tags(p, peer_id)
-            self._peers_table.setItem(row_idx, 0, QTableWidgetItem(peer_id))
-            self._peers_table.setItem(
-                row_idx, 1, QTableWidgetItem(" · ".join(tags) if tags else "Authorized")
-            )
-            if is_admin and mode == "dynamic":
-                rm_btn = QPushButton("Remove")
-                rm_btn.clicked.connect(lambda _c=False, pid=peer_id: self._on_remove_peer(pid))
-                self._peers_table.setCellWidget(row_idx, 2, rm_btn)
+        for row_idx, peer in enumerate(peers):
+            peer_id = peer["peer_id"]
+            for col, text in enumerate((peer_id, peer["title"] or "-", peer["detail"])):
+                self._peers_table.setItem(row_idx, col, QTableWidgetItem(text))
+            if is_admin:
+                buttons = [self._suspend_button(peer_id, peer["suspended"])]
+                if mode == "dynamic" and peer["listed"]:
+                    rm_btn = QPushButton("Remove")
+                    rm_btn.clicked.connect(lambda _c=False, pid=peer_id: self._on_remove_peer(pid))
+                    buttons.append(rm_btn)
+                self._peers_table.setCellWidget(row_idx, 3, self._buttons(*buttons))
 
     def _render_tokens(self) -> None:
         t = self._snapshot.get("tokens") or {}
@@ -827,10 +859,17 @@ class QtAdminPane(QWidget):
         if on_result is not None:
             on_result(res)
 
-    def _confirm(self, text: tuple[str, str, str]) -> bool:
+    def _confirm(
+        self,
+        text: tuple[str, str, str],
+        icon: QMessageBox.Icon = QMessageBox.Icon.Warning,
+    ) -> bool:
         heading, body, label = text
-        box = QMessageBox(QMessageBox.Icon.Warning, heading, body, parent=self)
-        go = box.addButton(label, QMessageBox.ButtonRole.DestructiveRole)
+        box = QMessageBox(icon, heading, body, parent=self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        warn = icon == QMessageBox.Icon.Warning
+        role = QMessageBox.ButtonRole
+        go = box.addButton(label, role.DestructiveRole if warn else role.AcceptRole)
         cancel = box.addButton(QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(cancel)
         box.exec()
@@ -867,6 +906,30 @@ class QtAdminPane(QWidget):
             lambda _res: self._status_cb(f"Removed peer {short_hex(peer_id)}"),
         )
 
+    @staticmethod
+    def _buttons(*buttons: QPushButton) -> QWidget:
+        """One table cell holding several buttons."""
+        cell = QWidget()
+        row = QHBoxLayout(cell)
+        row.setContentsMargins(2, 0, 2, 0)
+        for button in buttons:
+            row.addWidget(button)
+        return cell
+
+    def _suspend_button(self, peer_id: str, suspended: bool) -> QPushButton:
+        button = QPushButton("Resume" if suspended else "Suspend")
+        button.clicked.connect(lambda _c=False: self._on_suspend(peer_id, not suspended))
+        return button
+
+    def _on_suspend(self, peer_id: str, suspend: bool) -> None:
+        if suspend and not self._confirm(CONFIRM_SUSPEND):
+            return
+        self._run_admin_rpc(
+            "peers.suspend" if suspend else "peers.resume",
+            {"peer_id": peer_id},
+            lambda res: self._status_cb(suspend_result(res)),
+        )
+
     def _on_mint_token(self) -> None:
         params = token_mint_params(self._token_label_edit.text(), self._token_ttl_spin.value())
         self._run_admin_rpc("browser_tokens.create", params, self._show_minted_token)
@@ -895,7 +958,47 @@ class QtAdminPane(QWidget):
             lambda _res: self._status_cb(f"Revoked token sha256:{short_hex(digest)}"),
         )
 
+    def _render_joining(self) -> None:
+        """Devices waiting for approval, and what happened to invites."""
+        pending = enrollment_rows(self._snapshot.get("enrollments") or {})
+        self._tabs.setTabText(4, f"Invites ({len(pending)} waiting)" if pending else "Invites")
+        self._pending_lbl.setVisible(bool(pending))
+        self._pending_table.setVisible(bool(pending))
+        self._pending_table.setColumnHidden(3, self._role != "admin")
+        self._pending_table.setRowCount(len(pending))
+        for row_idx, item in enumerate(pending):
+            for col, text in enumerate((item["title"], item["peer_id"], item["detail"])):
+                self._pending_table.setItem(row_idx, col, QTableWidgetItem(text))
+            if self._role == "admin":
+                approve = QPushButton("Approve")
+                approve.clicked.connect(lambda _c=False, i=item: self._on_enrollment(i, True))
+                deny = QPushButton("Deny")
+                deny.clicked.connect(lambda _c=False, i=item: self._on_enrollment(i, False))
+                self._pending_table.setCellWidget(row_idx, 3, self._buttons(approve, deny))
+
+        history = history_rows(self._snapshot.get("history") or {})
+        self._history_lbl.setVisible(bool(history))
+        self._history_table.setVisible(bool(history))
+        self._history_table.setRowCount(len(history))
+        for row_idx, item in enumerate(history):
+            for col, key in enumerate(("when", "title", "detail")):
+                self._history_table.setItem(row_idx, col, QTableWidgetItem(item[key]))
+
+    def _on_enrollment(self, item: dict[str, str], approve: bool) -> None:
+        if approve:
+            confirmed = self._confirm(confirm_approve(item), QMessageBox.Icon.Question)
+        else:
+            confirmed = self._confirm(CONFIRM_DENY)
+        if not confirmed:
+            return
+        self._run_admin_rpc(
+            "enrollments.approve" if approve else "enrollments.deny",
+            {"peer_id": item["peer_id"]},
+            lambda _res: self._status_cb(f"{'Approved' if approve else 'Denied'} {item['title']}"),
+        )
+
     def _render_invites(self) -> None:
+        self._render_joining()
         inv_state = self._snapshot.get("invites") or {}
         enabled = bool(inv_state.get("enabled", False))
         count = int(inv_state.get("count", 0) or 0)

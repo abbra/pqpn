@@ -110,6 +110,15 @@ one-time invites.
 | ![Overview & Stats](images/admin-overview.png) | ![Sessions](images/admin-sessions.png) |
 | ![Peers & Routes](images/admin-peers.png) | ![Invites](images/admin-invites.png) |
 
+Administrators can also:
+
+- **Suspend** a device, under **Sessions** or **Peers & Routes**. It is disconnected and
+  refused until you press **Resume**, also after the gateway restarts if `suspended_file`
+  is set. **Remove** lasts only until the gateway next reads its list of devices.
+- **Approve** or **Deny** devices that wait for approval, under **Invites**, if the gateway
+  sets `join_approval`. Compare the ID with the one the new device shows. The
+  same page lists what happened to earlier invites.
+
 See [Managing a gateway](../gateway/managing.md) for the roles.
 
 ## Tray icon (Qt)
