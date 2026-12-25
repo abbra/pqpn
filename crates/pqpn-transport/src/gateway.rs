@@ -12,8 +12,8 @@ use http::{Method, Response, StatusCode};
 use pqpn_crypto::{ClientCertVerifier, IdentityKeyPair, KemKeyPair, PeerId};
 use pqpn_proto::{
     ClientFinish, ClientHello, DEFAULT_MTU, DestinationAcl, FRAME_HEADER_LEN, FrameHeader,
-    FrameKind, IpNet, OpenFailure, PeerAuthorizer, PlainFrame, RouteConfig, Session, SessionId,
-    pack_ip_batch, unpack_ip_batch,
+    FrameKind, IpNet, MAX_FRAME_PAYLOAD, OpenFailure, PeerAuthorizer, PlainFrame, RouteConfig,
+    Session, SessionId, pack_ip_batch, unpack_ip_batch,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
@@ -173,6 +173,60 @@ fn spawn_keepalive_probes(
     })
 }
 
+/// What a session needs to tell its peer about the services shared with it.
+struct SharesPush {
+    peer_id: PeerId,
+    see_all: bool,
+    shares: Arc<crate::shares::ShareRegistry>,
+    sessions: Arc<SessionTable>,
+    peer_labels: Arc<std::sync::RwLock<HashMap<PeerId, String>>>,
+    session: SharedServerSession,
+    out_tx: mpsc::Sender<Vec<u8>>,
+    /// Notified by the connection's writer after each write.
+    wrote: Arc<tokio::sync::Notify>,
+}
+
+impl SharesPush {
+    /// Send the list now, then again after it changed. A new list waits for the next
+    /// frame sent to the peer anyway and follows it, so an idle device is not woken up;
+    /// keepalives bound the wait.
+    async fn run(self) {
+        let mut changes = self.shares.subscribe();
+        let mut sent = None;
+        loop {
+            let rows = crate::mgmt::visible_shares(
+                self.peer_id,
+                self.see_all,
+                &self.shares,
+                &self.sessions,
+                &self.peer_labels,
+            )
+            .await;
+            if sent.as_ref() != Some(&rows) {
+                let wire = {
+                    let guard = self.session.read().await;
+                    guard.seal_frame_wire(&PlainFrame {
+                        kind: FrameKind::Shares,
+                        stream_id: 0,
+                        payload: crate::mgmt::shares_json(&rows, MAX_FRAME_PAYLOAD).into_bytes(),
+                    })
+                };
+                let Ok(wire) = wire else { return };
+                if self.out_tx.send(wire).await.is_err() {
+                    return;
+                }
+                sent = Some(rows);
+            }
+            if changes.changed().await.is_err() {
+                return;
+            }
+            self.wrote.notified().await;
+            // The list is read after the wait, so changes up to here are in it.
+            changes.mark_unchanged();
+        }
+    }
+}
+
 struct TunnelSessionInit {
     session_id: SessionId,
     peer_id: PeerId,
@@ -201,6 +255,8 @@ struct TunnelSessionCtx {
     out_tx: mpsc::Sender<Vec<u8>>,
     tcp_streams: StreamMap,
     tcp_budget: Arc<AtomicUsize>,
+    /// Pushes the share list; none on a data shard.
+    shares_push: Option<AbortOnDrop>,
 }
 
 /// Peer authorization policy for the gateway.
@@ -920,6 +976,7 @@ impl Gateway {
         if let Ok(mut guard) = self.peer_labels.write() {
             *guard = labels;
         }
+        self.shares.labels_changed();
     }
 
     /// Replace the device owners (the `principal=` of each peer) shown by the
@@ -1789,9 +1846,21 @@ impl Gateway {
     ) -> Result<()> {
         let session: SharedServerSession = Arc::new(RwLock::new(established));
         let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(1024);
-        let write_task = spawn_frame_writer(writer, out_rx);
+        let wrote = Arc::new(tokio::sync::Notify::new());
+        let write_task = spawn_frame_writer(writer, out_rx, Arc::clone(&wrote));
         self.push_route_config(init.assigned_ip, &session, &out_tx)
             .await?;
+        self.shares.owner_moved(init.peer_id);
+        let shares_push = SharesPush {
+            peer_id: init.peer_id,
+            see_all: self.sees_all(init.peer_id),
+            shares: Arc::clone(&self.shares),
+            sessions: Arc::clone(&self.sessions),
+            peer_labels: Arc::clone(&self.peer_labels),
+            session: Arc::clone(&session),
+            out_tx: out_tx.clone(),
+            wrote,
+        };
         let l3_task = spawn_l3_sender(
             Arc::clone(&session),
             out_tx.clone(),
@@ -1814,6 +1883,7 @@ impl Gateway {
             out_tx,
             tcp_streams: Arc::new(Mutex::new(HashMap::new())),
             tcp_budget: init.tcp_budget,
+            shares_push: Some(AbortOnDrop(tokio::spawn(shares_push.run()))),
         };
         let loop_result = tokio::select! {
             r = self.run_session_loop(&mut reader, &mut ctx) => r,
@@ -1842,6 +1912,7 @@ impl Gateway {
 
         l3_task.abort();
         ctx.tcp_streams.lock().await.clear();
+        drop(ctx.shares_push); // holds a sender too
         drop(ctx.out_tx);
         let _ = write_task.await;
         if ctx.shard_of.is_some() {
@@ -1850,6 +1921,7 @@ impl Gateway {
             self.router.unregister_peer(ctx.assigned_ip).await;
         }
         self.sessions.remove(ctx.session_id).await;
+        self.shares.owner_moved(ctx.peer_id);
         self.directory.add_usage(
             ctx.peer_id,
             ctx.counters.rx_bytes.load(Ordering::Relaxed),
@@ -1916,6 +1988,7 @@ impl Gateway {
         self.router.unregister_peer(ctx.assigned_ip).await;
         ctx.assigned_ip = ip;
         ctx.shard_of = Some(ip);
+        ctx.shares_push = None; // the primary connection carries it
         tracing::info!(session_id = %ctx.session_id, %primary, %ip, "connection joined as data shard");
         Ok(())
     }
@@ -2335,6 +2408,7 @@ impl Gateway {
             | FrameKind::RekeyAck
             | FrameKind::RouteConfig
             | FrameKind::TcpOpenOk
+            | FrameKind::Shares
             | FrameKind::ShardJoin => {}
         }
         Ok(false)
@@ -2344,6 +2418,7 @@ impl Gateway {
 fn spawn_frame_writer(
     mut writer: H2FrameWriter,
     mut out_rx: mpsc::Receiver<Vec<u8>>,
+    wrote: Arc<tokio::sync::Notify>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut batch: Vec<Vec<u8>> = Vec::with_capacity(WRITE_BATCH);
@@ -2361,6 +2436,7 @@ fn spawn_frame_writer(
             if res.is_err() {
                 break;
             }
+            wrote.notify_waiters();
         }
         let _ = writer.finish();
     })

@@ -346,6 +346,10 @@ pub enum FrameKind {
     /// Gateway acknowledgement that the outbound connection for a [`TcpOpen`](Self::TcpOpen)
     /// stream is established. Peers that predate it drop the unknown frame.
     TcpOpenOk = 0x0D,
+    /// Gateway-pushed list of the services shared with this peer (JSON, as `shares.list`
+    /// returns it). Sent at the start of a session and after the list changed. Peers that
+    /// predate it drop the unknown frame.
+    Shares = 0x0E,
 }
 
 impl FrameKind {
@@ -369,6 +373,7 @@ impl FrameKind {
             0x0B => Ok(Self::IpPacketBatch),
             0x0C => Ok(Self::ShardJoin),
             0x0D => Ok(Self::TcpOpenOk),
+            0x0E => Ok(Self::Shares),
             _ => Err(Error::Malformed("frame kind")),
         }
     }

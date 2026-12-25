@@ -754,9 +754,41 @@ struct TunnelTelemetry {
     /// Waiters for the gateway's `TcpOpenOk`, keyed by stream id (shared here
     /// because every reader and the mux already hold this `Arc`).
     open_waiters: std::sync::Mutex<HashMap<u32, OpenWaiter>>,
+    /// The last [`FrameKind::Shares`] list and when it arrived.
+    shares: std::sync::Mutex<Option<(String, Instant)>>,
+}
+
+/// The services shared with this peer, as the gateway last pushed them.
+///
+/// Keeps no connection open.
+#[derive(Clone)]
+pub struct PushedShares(Arc<TunnelTelemetry>);
+
+impl PushedShares {
+    /// The list (a JSON array of `shares.list` rows) and its age, by which the
+    /// `expires_in_secs` of each row has shrunk. `None` if the gateway sent none,
+    /// which one that predates this never does.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the lock is poisoned.
+    #[must_use]
+    pub fn latest(&self) -> Option<(String, Duration)> {
+        let guard = self.0.shares.lock().expect("shares lock poisoned");
+        guard
+            .as_ref()
+            .map(|(json, received)| (json.clone(), received.elapsed()))
+    }
 }
 
 impl TunnelTelemetry {
+    fn record_shares(&self, payload: &[u8]) {
+        if let Ok(json) = std::str::from_utf8(payload) {
+            *self.shares.lock().expect("shares lock poisoned") =
+                Some((json.to_owned(), Instant::now()));
+        }
+    }
+
     /// Wake the `probe_tcp` waiter for `stream_id`, if any.
     fn resolve_open(&self, stream_id: u32, outcome: std::result::Result<(), Option<OpenFailure>>) {
         let waiter = self
@@ -1090,6 +1122,7 @@ fn spawn_mux_reader(
                     let _ = streams.lock().await.remove(&hdr.stream_id);
                     telemetry.resolve_open(hdr.stream_id, Err(OpenFailure::from_payload(payload)));
                 }
+                FrameKind::Shares => telemetry.record_shares(payload),
                 FrameKind::TcpOpenOk => {
                     telemetry.resolve_open(hdr.stream_id, Ok(()));
                 }
@@ -1188,6 +1221,12 @@ impl TunnelMux {
             self.telemetry.rx_bytes.load(Ordering::Relaxed),
             latency,
         )
+    }
+
+    /// The services shared with this peer, kept up to date by the gateway.
+    #[must_use]
+    pub fn shares(&self) -> PushedShares {
+        PushedShares(Arc::clone(&self.telemetry))
     }
 
     /// Negotiated [`SessionId`].

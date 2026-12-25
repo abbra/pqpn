@@ -44,8 +44,8 @@ pub use options::{Liveness, SocketHook};
 pub use router::{IpPool, L3Router, PeerPolicy, PeerRouteHandle, RegisterError, RouteOutcome};
 pub use tls::TlsCertPolicy;
 pub use tunnel::{
-    Active, ActiveTunnelState, Closed, Disconnected, H2Connection, H2Ready, TUNNEL_PATH, TcpProbe,
-    Tunnel, TunnelMux, TunnelState,
+    Active, ActiveTunnelState, Closed, Disconnected, H2Connection, H2Ready, PushedShares,
+    TUNNEL_PATH, TcpProbe, Tunnel, TunnelMux, TunnelState,
 };
 pub use ws::WS_TUNNEL_PATH;
 
@@ -191,12 +191,19 @@ mod tests {
             })
             .await
             .expect("send keepalive");
-        let pong = active
-            .recv_frame()
-            .await
-            .expect("recv pong")
-            .expect("frame");
-        assert_eq!(pong.kind, FrameKind::Keepalive);
+        // The list of shared services comes right after the start of the session.
+        let mut kinds = Vec::new();
+        for _ in 0..2 {
+            let frame = active.recv_frame().await.expect("recv").expect("frame");
+            if frame.kind == FrameKind::Shares {
+                assert_eq!(frame.payload, b"[]");
+            }
+            kinds.push(frame.kind);
+        }
+        assert!(
+            kinds.contains(&FrameKind::Keepalive) && kinds.contains(&FrameKind::Shares),
+            "{kinds:?}"
+        );
 
         let active = active.rekey().await.expect("rekey");
         assert_eq!(active.epoch(), 1);
@@ -2045,6 +2052,80 @@ mod tests {
         assert!(mine.contains("\"withdrawn\":true"), "{mine}");
         let gone = mgmt_rpc_call(&friend_mux, &list).await.expect("list");
         assert!(gone.contains("\"result\":[]"), "{gone}");
+    }
+
+    /// Wait for a pushed share list for which `want` holds.
+    async fn pushed_shares(mux: &TunnelMux, want: impl Fn(&str) -> bool) -> String {
+        let shares = mux.shares();
+        for _ in 0..200 {
+            if let Some((json, _)) = shares.latest()
+                && want(&json)
+            {
+                return json;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("no such list; last: {:?}", shares.latest());
+    }
+
+    #[tokio::test]
+    async fn share_changes_follow_the_next_frame_to_the_audience() {
+        let owner = IdentityKeyPair::generate(SUITE.sig()).expect("owner");
+        let friend = IdentityKeyPair::generate(SUITE.sig()).expect("friend");
+        let other = IdentityKeyPair::generate(SUITE.sig()).expect("other");
+        let (owner_peer, friend_peer) = (owner.peer_id(), friend.peer_id());
+        let mgmt = MgmtConfig {
+            admin_peers: [owner_peer].into(),
+            ..MgmtConfig::default()
+        };
+        let (gateway, gw_peer, _) =
+            mgmt_gateway(&[owner_peer, friend_peer, other.peer_id()], mgmt, None);
+        let (mut owner_mux, owner_srv) = connect_mux(&gateway, gw_peer, &owner).await;
+        let (friend_mux, _f) = connect_mux(&gateway, gw_peer, &friend).await;
+        let (other_mux, _x) = connect_mux(&gateway, gw_peer, &other).await;
+        // The first list needs no traffic.
+        pushed_shares(&friend_mux, |l| l == "[]").await;
+        pushed_shares(&other_mux, |l| l == "[]").await;
+
+        let ip = owner_mux.wait_route_config().await.expect("route");
+        let ip = ip.assigned_ipv4.expect("address");
+        let publish = mgmt_rpc_call(
+            &owner_mux,
+            &format!(
+                "{{\"id\":1,\"method\":\"shares.publish\",\"params\":{{\"name\":\"demo\",\"address\":\"{ip}\",\"port\":\"8080\",\"to\":\"{friend_peer}\",\"expires_secs\":\"600\"}}}}\n"
+            ),
+        )
+        .await
+        .expect("publish");
+        assert!(publish.contains("\"published\":true"), "{publish}");
+
+        // Nothing is sent to an idle peer; the list follows the next frame to it.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let idle = friend_mux.shares().latest().expect("first list").0;
+        assert_eq!(idle, "[]");
+        let ask = "{\"id\":2,\"method\":\"whoami\"}\n";
+        mgmt_rpc_call(&friend_mux, ask).await.expect("traffic");
+        let list = pushed_shares(&friend_mux, |l| l.contains("demo")).await;
+        assert!(list.contains(&format!("\"address\":\"{ip}\"")), "{list}");
+
+        // Others learn nothing.
+        mgmt_rpc_call(&other_mux, ask).await.expect("traffic");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(other_mux.shares().latest().expect("list").0, "[]");
+
+        // The share goes away with its owner's session.
+        let kick = format!(
+            "{{\"id\":3,\"method\":\"sessions.kick\",\"params\":{{\"peer_id\":\"{owner_peer}\"}}}}\n"
+        );
+        let _ = mgmt_rpc_call(&owner_mux, &kick).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), owner_srv)
+            .await
+            .expect("owner session ends")
+            .expect("join")
+            .ok();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        mgmt_rpc_call(&friend_mux, ask).await.expect("traffic");
+        pushed_shares(&friend_mux, |l| l == "[]").await;
     }
 
     #[tokio::test]

@@ -791,46 +791,68 @@ fn handle_shares_withdraw(
     ))
 }
 
-/// `shares.list`: shares the caller may use, with the owner's current
-/// address. A share whose owner is offline is left out.
+/// `shares.list`: shares the caller may use.
 async fn handle_shares_list<R: MgmtRole>(_role: R, ctx: &MgmtContext) -> String {
-    let see_all = R::SEE_ALL;
-    let now = unix_now();
-    let live: HashSet<(PeerId, std::net::Ipv4Addr)> = ctx
-        .sessions
+    let rows = visible_shares(
+        ctx.caller,
+        R::SEE_ALL,
+        &ctx.shares,
+        &ctx.sessions,
+        &ctx.peer_labels,
+    )
+    .await;
+    shares_json(&rows, usize::MAX)
+}
+
+/// Shares `viewer` may use, each with its owner's name. A share whose owner no
+/// longer holds the advertised address (it is offline) is left out.
+pub(crate) async fn visible_shares(
+    viewer: PeerId,
+    see_all: bool,
+    shares: &crate::shares::ShareRegistry,
+    sessions: &SessionTable,
+    peer_labels: &std::sync::RwLock<HashMap<PeerId, String>>,
+) -> Vec<(crate::shares::Share, Option<String>)> {
+    let visible = shares.visible(viewer, see_all, unix_now());
+    if visible.is_empty() {
+        return Vec::new(); // the usual case; spares the copy of the session table
+    }
+    let live: HashSet<(PeerId, std::net::Ipv4Addr)> = sessions
         .snapshot()
         .await
         .into_iter()
         .map(|(_, info)| (info.peer_id, info.assigned_ipv4))
         .collect();
-    let labels = ctx.peer_labels.read().ok();
+    let labels = peer_labels.read().ok();
+    visible
+        .into_iter()
+        .filter(|share| live.contains(&(share.owner, share.address)))
+        .map(|share| {
+            let label = labels.as_ref().and_then(|m| m.get(&share.owner)).cloned();
+            (share, label)
+        })
+        .collect()
+}
+
+/// JSON array of `rows`, without those that would make it longer than `max` bytes.
+pub(crate) fn shares_json(rows: &[(crate::shares::Share, Option<String>)], max: usize) -> String {
+    let now = unix_now();
     let mut out = String::from("[");
-    let mut first = true;
-    for share in ctx.shares.visible(ctx.caller, see_all, now) {
-        // The owner's session holding that address must still be up.
-        if !live.contains(&(share.owner, share.address)) {
-            continue;
+    for (share, owner) in rows {
+        let mut row = String::from(if out.len() == 1 { "{" } else { ",{" });
+        push_kv_str(&mut row, "name", &share.name, true);
+        push_kv_str(&mut row, "owner_peer_id", &share.owner.to_string(), false);
+        push_kv_opt_str(&mut row, "owner", owner.as_deref(), false);
+        push_kv_str(&mut row, "address", &share.address.to_string(), false);
+        push_kv_u64(&mut row, "port", u64::from(share.port), false);
+        let left = share.expires_unix.saturating_sub(now);
+        push_kv_u64(&mut row, "expires_in_secs", left, false);
+        row.push('}');
+        if out.len() + row.len() >= max {
+            tracing::debug!(rows = rows.len(), "share list cut to fit one frame");
+            break;
         }
-        if !first {
-            out.push(',');
-        }
-        out.push('{');
-        push_kv_str(&mut out, "name", &share.name, true);
-        push_kv_str(&mut out, "owner_peer_id", &share.owner.to_string(), false);
-        push_kv_opt_str(
-            &mut out,
-            "owner",
-            labels
-                .as_ref()
-                .and_then(|m| m.get(&share.owner))
-                .map(String::as_str),
-            false,
-        );
-        push_kv_str(&mut out, "address", &share.address.to_string(), false);
-        push_kv_u64(&mut out, "port", u64::from(share.port), false);
-        push_kv_u64(&mut out, "expires_in_secs", share.expires_unix - now, false);
-        out.push('}');
-        first = false;
+        out.push_str(&row);
     }
     out.push(']');
     out
