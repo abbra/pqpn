@@ -34,6 +34,9 @@ Opening a `pqpn://` link while the GTK editor is running fills the Join dialog i
 Select a connection on the left, then press **Connect**. This adds the connection to
 NetworkManager if it is missing.
 
+If the gateway goes away, the page says **Reconnecting…** until it is back or the plugin
+[gives up](networkmanager.md#if-the-gateway-goes-away).
+
 If connecting or joining fails, the editor says what to do next and keeps the
 original error under **Details** or **Error Details**.
 

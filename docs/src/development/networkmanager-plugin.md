@@ -41,6 +41,17 @@ a no-echo POSIX PTY and bridges prompts directly to the desktop secret agent:
   user's terminal whenever a TTY is present so secondary prompts always reach
   the terminal.
 
+## Reconnecting
+
+When a tunnel ends, the service keeps the TUN device and opens a new session for it
+(`reconnect` in `nm.rs`), so it needs no root. NetworkManager is not told: it sees the
+state `STARTED` throughout. It gets a new `Config` and `Ip4Config` only if the gateway
+assigns another address or pushes other routes. Attempts go to the address the gateway
+had, and to its name every other time, because its DNS server may be behind the lost
+tunnel. `kuipa` prompts are refused, since nobody is waiting for them.
+
+`org.pqpn.Client1.Shares` answers `"reconnecting"` meanwhile, which the editors show.
+
 ## Shared services
 
 The gateway pushes the list of services shared with a device over the running
