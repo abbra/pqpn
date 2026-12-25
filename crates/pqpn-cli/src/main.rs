@@ -618,6 +618,7 @@ struct ServerSettings {
 }
 
 /// Fully resolved client settings.
+#[derive(Clone)]
 struct ConnectSettings {
     /// Canonical path of the profile file, if one was loaded.
     profile: Option<String>,
@@ -2393,6 +2394,64 @@ impl pqpn_client::IdentitySource for CliIdentity<'_> {
     }
 }
 
+/// Why [`open_session`] failed, for a caller that may try again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectFailure {
+    /// The gateway cannot be reached now.
+    Unreachable,
+    /// The gateway does not admit this client.
+    Refused,
+    /// Trying again cannot help, or needs the user.
+    Final,
+}
+
+/// An error of [`open_session`], with hints for the user.
+#[derive(Debug)]
+struct ConnectError {
+    message: String,
+    failure: ConnectFailure,
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ConnectError {}
+
+const WRONG_GATEWAY: &str = "gateway identity does not match";
+
+/// Whether the (lowercase) message of a failed connection says that the
+/// gateway does not admit this client.
+fn says_refused(lower: &str) -> bool {
+    [
+        "403",
+        "forbidden",
+        "unauthorized",
+        "not authorized",
+        "rejected",
+        // How the gateway drops a client it does not admit: a bare HTTP/2 stream cancel.
+        "stream no longer needed",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+}
+
+fn connect_failure(err: &pqpn_client::Error) -> ConnectFailure {
+    let pqpn_client::Error::Transport(err) = err else {
+        return ConnectFailure::Final;
+    };
+    let lower = err.to_string().to_ascii_lowercase();
+    if lower.contains(WRONG_GATEWAY) {
+        ConnectFailure::Final
+    } else if says_refused(&lower) {
+        ConnectFailure::Refused
+    } else {
+        ConnectFailure::Unreachable
+    }
+}
+
 /// Connect, authenticate, receive the gateway's configuration and attach
 /// `shards - 1` extra data connections. Shared by the CLI and the
 /// `NetworkManager` service; the session logic lives in `pqpn-client`.
@@ -2424,7 +2483,10 @@ async fn open_session(
     };
     let est = pqpn_client::open_session(&params, &CliIdentity { args, suite })
         .await
-        .map_err(|e| annotate_connect_error(&e, args))?
+        .map_err(|e| ConnectError {
+            message: annotate_connect_error(&e, args).to_string(),
+            failure: connect_failure(&e),
+        })?
         .into_state();
     println!(
         "Connected to PQPN gateway {} (session {}, suite {suite})",
@@ -2481,21 +2543,14 @@ fn annotate_connect_error_msg(
              pass `--ca-cert <gateway-cert.pem>` or join via a `pqpn://` invite"
         );
     }
-    if lower.contains("gateway identity does not match") {
+    if lower.contains(WRONG_GATEWAY) {
         return format!(
             "{msg}\nhint: this may not be your gateway; do not continue until its administrator \
              confirms the new peer ID. Then join again with a new invite, or update \
              `server_peer_id` in the profile"
         );
     }
-    if lower.contains("403")
-        || lower.contains("forbidden")
-        || lower.contains("unauthorized")
-        || lower.contains("not authorized")
-        || lower.contains("rejected")
-        // How the gateway drops a client it does not admit: a bare HTTP/2 stream cancel.
-        || lower.contains("stream no longer needed")
-    {
+    if says_refused(&lower) {
         if let Some(pid) = client_peer_id {
             return format!(
                 "{msg}\nhint: authorize this client on the gateway (fingerprint {}):\n  \
