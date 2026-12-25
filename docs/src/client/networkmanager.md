@@ -155,7 +155,9 @@ the identity named in the invite. The dialog then shows its short ID, which matc
 `pqpn` prints, together with the routes and DNS it will set. The invite is
 sent only when you press **Join**. A gateway that routes all your traffic is
 marked with a warning. The connection is also added to NetworkManager if the plugin is installed.
-NetworkManager asks for an administrator password for that.
+The editor
+adds it for you only, so no administrator password is needed. A connection that already
+exists for all users stays that way.
 
 The Qt editor asks the same in two steps: it shows the gateway address and full peer ID,
 then the routes. Untick **Register in NetworkManager** there to skip that part.
@@ -202,7 +204,7 @@ the same profile list, invite joining, NetworkManager sync and Gateway Admin.
 
 ## Connections for one user
 
-`pqpn nm add --only-me` limits a connection to you, through
+`pqpn nm add --only-me` (and the desktop editor) limit a connection to you, through
 `connection.permissions`. The plugin starts as root, creates the TUN device, then
 permanently becomes that user before it opens the profile, keys and certificates or
 runs `kuipa`. So such a connection reaches only files you can read yourself, and
