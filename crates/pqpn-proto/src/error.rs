@@ -17,7 +17,9 @@ pub enum Error {
     Malformed(&'static str),
     /// Protocol version is not supported.
     UnsupportedVersion(u8),
-    /// Remote peer's identity does not match the pinned or allowlisted [`PeerId`].
+    /// Client side: the gateway's identity is not the pinned [`PeerId`]; holds the one it sent.
+    WrongGateway(PeerId),
+    /// Gateway side: the client's [`PeerId`] is not allowlisted.
     UnauthorizedPeer(PeerId),
     /// Frame belongs to a different session.
     SessionMismatch,
@@ -35,6 +37,10 @@ impl fmt::Display for Error {
             Self::Crypto(err) => write!(f, "crypto error: {err}"),
             Self::Malformed(what) => write!(f, "malformed {what}"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported protocol version: {v}"),
+            Self::WrongGateway(id) => write!(
+                f,
+                "gateway identity does not match the pinned peer ID: the gateway is {id}"
+            ),
             Self::UnauthorizedPeer(id) => write!(f, "unauthorized peer: {id}"),
             Self::SessionMismatch => f.write_str("frame session id mismatch"),
             Self::UnknownEpoch(e) => write!(f, "unknown traffic epoch: {e}"),

@@ -118,7 +118,7 @@ to see active local tunnels.
 | Symptom | Cause & fix |
 |---|---|
 | `unauthorized peer` on server | Add the client with `pqpn authorize <PEER_ID>` (or configure `client_ca` / `[kuipa]` dynamic admission). |
-| `unauthorized peer` on client | `--server-peer-id` does not match the gateway's `identity.json`. |
+| `gateway identity does not match the pinned peer ID` on client | The gateway is not the one the profile expects (`server_peer_id` / `--server-peer-id`). Confirm the new peer ID with its administrator before changing it. |
 | `cipher suite does not match key algorithm` | Keys generated with `--suite 1024` require `--suite 1024` on `connect`. |
 | `algorithm disabled by system crypto policy` | Check `update-crypto-policies --show` on Fedora/RHEL. |
 | Verbose diagnostics | Run with `-v` / `-vv` or `RUST_LOG=pqpn_transport=debug`. |
