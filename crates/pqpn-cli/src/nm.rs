@@ -81,6 +81,51 @@ struct Inner {
     interactive: bool,
     task: Option<tokio::task::JoinHandle<()>>,
     pending_secret: Option<oneshot::Sender<HashMap<String, String>>>,
+    /// UUID and name of the connection this process runs.
+    connection: (String, String),
+    /// Who may ask about it, besides root: its user, or for a connection of all
+    /// users the owner of the profile.
+    viewer: Option<u32>,
+    shares: Option<pqpn_transport::PushedShares>,
+}
+
+/// What a running connection tells its user (`pqpn nm shares`), on the same
+/// object as [`Plugin`]. The D-Bus policy lets everyone call it, so it checks
+/// the caller itself.
+struct ClientInfo {
+    inner: Arc<Mutex<Inner>>,
+}
+
+#[zbus::interface(name = "org.pqpn.Client1")]
+impl ClientInfo {
+    /// UUID and name of the connection, and a JSON array of the services shared
+    /// with this device (`null` if the gateway does not push them).
+    async fn shares(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> fdo::Result<(String, String, String)> {
+        let sender = header
+            .sender()
+            .ok_or_else(|| fdo::Error::AccessDenied("no sender".into()))?;
+        let caller = fdo::DBusProxy::new(conn)
+            .await?
+            .get_connection_unix_user(sender.to_owned().into())
+            .await?;
+        let inner = self.inner.lock().await;
+        if caller != 0 && Some(caller) != inner.viewer {
+            return Err(fdo::Error::AccessDenied(
+                "this connection belongs to another user".into(),
+            ));
+        }
+        let rows = inner
+            .shares
+            .as_ref()
+            .and_then(crate::status::current_shares);
+        let json = serde_json::to_string(&rows).map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        let (uuid, name) = inner.connection.clone();
+        Ok((uuid, name, json))
+    }
 }
 
 struct Plugin {
@@ -165,7 +210,11 @@ impl Plugin {
     async fn disconnect(&self) -> fdo::Result<()> {
         tracing::info!("NetworkManager requested disconnect");
         self.set_state(state::STOPPING).await;
-        let task = self.inner.lock().await.task.take();
+        let task = {
+            let mut inner = self.inner.lock().await;
+            inner.shares = None;
+            inner.task.take()
+        };
         if let Some(task) = task {
             task.abort();
             let _ = task.await;
@@ -355,6 +404,19 @@ impl Plugin {
         inner.state = state::STARTING;
         inner.interactive = interactive;
         inner.pending_secret = None;
+        inner.shares = None;
+        inner.connection = (
+            connection_field(&connection, "uuid"),
+            connection_field(&connection, "id"),
+        );
+        inner.viewer = if private {
+            Some(pqpn_tun::effective_uid())
+        } else {
+            settings.profile.as_deref().and_then(|p| {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::metadata(p).ok().map(|m| m.uid())
+            })
+        };
         let shared = Arc::clone(&self.inner);
         let conn = self.conn.clone();
         let persist = self.persist;
@@ -489,7 +551,11 @@ async fn run_tunnel(
         ip4.insert("routes", Value::from(v4_routes));
     }
     Plugin::ip4_config(emitter, ip4).await?;
-    shared.lock().await.state = state::STARTED;
+    {
+        let mut inner = shared.lock().await;
+        inner.state = state::STARTED;
+        inner.shares = Some(mux.shares());
+    }
     Plugin::emit_state_changed(emitter, state::STARTED).await?;
     tracing::info!(%tundev, %address, "VPN started");
 
@@ -637,6 +703,15 @@ async fn settings_from_connection(
     Ok(settings)
 }
 
+/// A text field of the `connection` setting, or an empty string.
+fn connection_field(connection: &Connection, field: &str) -> String {
+    connection
+        .get("connection")
+        .and_then(|c| c.get(field))
+        .and_then(|v| v.downcast_ref::<String>().ok())
+        .unwrap_or_default()
+}
+
 /// The one user a private connection belongs to (`user:NAME:` in
 /// `connection.permissions`), or `None` when it is for all users.
 ///
@@ -760,6 +835,10 @@ async fn serve(args: ServiceArgs) -> zbus::Result<()> {
         persist: args.persist,
     };
     conn.object_server().at(PLUGIN_PATH, plugin).await?;
+    let info = ClientInfo {
+        inner: Arc::clone(&shared),
+    };
+    conn.object_server().at(PLUGIN_PATH, info).await?;
     tracing::info!(bus_name = %args.bus_name, "pqpn NetworkManager service ready");
 
     // Wait for SIGTERM/SIGINT so teardown cancels any active tunnel cleanly.
@@ -865,6 +944,14 @@ pub enum NmCommand {
     Keyfile(NmKeyfileArgs),
     /// List `pqpn` VPN connections registered in `NetworkManager`.
     List,
+    /// Print the services shared with you over an active connection, as JSON.
+    ///
+    /// Asks the running connection, not the gateway, which keeps it up to date.
+    /// Prints `null` if the gateway or the running plugin is too old for that.
+    Shares {
+        /// Connection name or UUID.
+        connection: String,
+    },
     /// Remove a `NetworkManager` VPN connection by name.
     Remove {
         /// Connection name.
@@ -1242,6 +1329,34 @@ fn nm_list() -> Result<(), CliError> {
     Ok(())
 }
 
+async fn nm_shares(connection: &str) -> Result<(), CliError> {
+    let bus = zbus::Connection::system()
+        .await
+        .map_err(|e| format!("cannot reach the system bus: {e}"))?;
+    let names = fdo::DBusProxy::new(&bus).await?.list_names().await?;
+    // NetworkManager runs one process, with a name that starts like this, per connection.
+    for name in names.iter().filter(|n| n.starts_with(DEFAULT_BUS_NAME)) {
+        let call = bus.call_method(
+            Some(name.as_str()),
+            PLUGIN_PATH,
+            Some("org.pqpn.Client1"),
+            "Shares",
+            &(),
+        );
+        // Other connections may belong to other users, or run an older plugin.
+        let Ok(Ok(reply)) = tokio::time::timeout(Duration::from_secs(3), call).await else {
+            continue;
+        };
+        let (uuid, id, json): (String, String, String) = reply.body().deserialize()?;
+        if connection == uuid || connection == id {
+            println!("{json}");
+            return Ok(());
+        }
+    }
+    println!("null");
+    Ok(())
+}
+
 /// Run a `pqpn nm` subcommand.
 pub async fn nm_command(cmd: NmCommand) -> Result<(), CliError> {
     match cmd {
@@ -1249,6 +1364,7 @@ pub async fn nm_command(cmd: NmCommand) -> Result<(), CliError> {
         NmCommand::Add(a) => nm_add(&a),
         NmCommand::Keyfile(a) => nm_keyfile(&a),
         NmCommand::List => nm_list(),
+        NmCommand::Shares { connection } => nm_shares(&connection).await,
         NmCommand::Remove { name } => {
             let status = std::process::Command::new("nmcli")
                 .args(["connection", "delete", &name])

@@ -2544,6 +2544,7 @@ fn publish_status(
         tx_bytes: Some(tx_bytes),
         rx_bytes: Some(rx_bytes),
         last_reconnect,
+        shares: status::current_shares(&mux.shares()),
         profile: args.profile.clone(),
     };
     let mut guard = status::StatusFileGuard::write(&snapshot)?;

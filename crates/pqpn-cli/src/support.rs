@@ -164,6 +164,7 @@ mod tests {
             tx_bytes: Some(100),
             rx_bytes: Some(200),
             last_reconnect: None,
+            shares: Some(vec![secret.into()]),
             profile: None,
         }
     }
