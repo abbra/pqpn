@@ -61,7 +61,8 @@ printf '%s\nyes\n' "$PQPN_INVITE" | pqpn join --name ci
 - A token works once and expires after `--ttl` minutes (default 60). Only its
   hash is stored in `join_dir/tokens`.
 - Devices that joined are listed in `join_dir/peers` (`authorized_peers`
-  format, labelled with `--name`). Delete the line and reload to revoke.
+  format, labelled with `--name`). To take a device's access away, use
+  [`pqpn manage peers revoke`](managing.md#block-a-lost-or-stolen-device).
 - The join request is not covered by the post-quantum handshake, so devices
   send it only over a TLS connection that verifies: against the embedded
   certificate, or the system roots. Certificates made by older
@@ -85,8 +86,9 @@ The running `pqpn server` reloads `allow_peers_file` automatically:
 - **On file `mtime` change:** polled every 2 seconds automatically.
 
 Both peer IDs and `principal=` bindings are swapped atomically without
-dropping existing tunnels. Removing a line revokes future connections from
-that peer.
+dropping existing tunnels. Removing a line closes that peer's tunnel, but a
+certificate or kuipa may still admit it. To keep a device out whatever admits it,
+[suspend or revoke it](managing.md#block-a-lost-or-stolen-device).
 
 ## 2. FreeIPA / CA-signed ML-DSA client certificates
 

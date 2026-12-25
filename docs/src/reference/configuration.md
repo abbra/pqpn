@@ -54,7 +54,8 @@ forwarded_from = []        # CIDRs whose X-Forwarded-For is trusted as the clien
 # dns_stub = true                  # answer DNS for device-wide clients; pushes the gateway's tunnel address as their only DNS
 # dns_upstream = ["9.9.9.9"]       # names no rule claims (with dns_stub; REFUSED when empty)
 # dns_zones = { "ipa.test" = ["10.0.0.2"] }   # zone -> resolvers, longest zone wins (with dns_stub)
-# suspended_file = "/var/lib/pqpn/suspended"   # keeps `peers suspend` across restarts
+# suspended_file = "/var/lib/pqpn/suspended"   # keeps `peers suspend` across restarts (default: join_dir/suspended)
+# revoked_file = "/var/lib/pqpn/revoked"   # devices refused for good by `peers revoke` (default: join_dir/revoked)
 # directory_file = "/var/lib/pqpn/directory"   # keeps device last-seen times across restarts
 # events_file = "/var/lib/pqpn/events"         # keeps the admin event log across restarts
 # events_keep = 1000                            # newest N admin events are retained (memory and file)

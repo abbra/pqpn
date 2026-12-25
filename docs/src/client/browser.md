@@ -79,9 +79,9 @@ SSH and Gateway.
     features.
   - **Sessions:** connected devices. Administrators can disconnect
     or suspend them.
-  - **Peers:** allowed devices and their routes. Administrators can add and
-    remove devices if the gateway uses `allow_peers_file`, and suspend or
-    resume any device.
+  - **Peers:** allowed devices and their routes. Administrators can add
+    devices if the gateway uses `allow_peers_file`, and suspend, resume or
+    [revoke](../gateway/managing.md#block-a-lost-or-stolen-device) any device.
   - **Tokens:** browser access tokens. Administrators can create and revoke
     them; a new token is shown only once.
   - **Connect another device:** create and revoke invites, as described next,

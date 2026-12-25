@@ -151,14 +151,14 @@ device's credentials at the collector.
 - `authorized-peers.sh remove --restart kiosk-0412` still restarts the gateway
   (**every** tunnel drops and reconnects within about five seconds,
   `RestartSec`); it is no longer needed for this case.
-- There is no admin command to close one session other than removing its line. As a stopgap the gateway logs
-  `client authenticated … peer_id=… assigned_ip=…` on connect, so you can find
-  the device's current virtual address and drop it in nftables
-  (`nft insert rule inet pqpn_edge forward ip saddr <assigned_ip> drop`). Remove
-  that rule afterwards: addresses are recycled.
+- An administrator can do the same without shell access:
+  `pqpn manage peers revoke <peer-id>` closes the tunnel and refuses the device
+  for good, even if its line returns to `authorized_peers`. It needs
+  `revoked_file` (or `join_dir`) in `server.toml`.
 - A revoked device that is still powered on retries forever (every 5 s, backing
-  off to 5 min on systemd 254+). Revocation does not erase its key: if the same
-  key line ever returns to `authorized_peers`, it is admitted again.
+  off to 5 min on systemd 254+). Removing the line does not block its key: if
+  the same line ever returns to `authorized_peers`, it is admitted again, unless
+  the device was revoked with `peers revoke`.
 
 ## Key at rest
 

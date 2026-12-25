@@ -275,13 +275,14 @@ pqpn manage [OPTIONS] <SUBCOMMAND>
 | `tokens revoke <DIGEST>` | admin | Revoke a browser-proxy token by SHA-256 digest (optional `sha256:` prefix). |
 | `stats` | observer | Show live traffic, handshake, rekey and address-pool counters. |
 | `sessions kick --peer-id ID` / `--session-id SID` | admin | Disconnect only. Nothing changes in admission, and the reply says whether the device may reconnect and through which source (allowlist, or certificate/kuipa). |
-| `peers suspend <PEER_ID>` | admin | Close the device's sessions and refuse it at every admission source (allowlist, client certificate, kuipa) until resumed. Lasts until restart unless `suspended_file` is set. Cannot suspend the calling device. |
+| `peers revoke <PEER_ID>` | admin | Like `suspend`, but for good: also deletes the device's join entry and cancels pending invites that it created or that were to replace it. Needs `join_dir` or `revoked_file`. Cannot revoke the calling device. See [Block a lost or stolen device](../gateway/managing.md#block-a-lost-or-stolen-device). |
+| `peers suspend <PEER_ID>` | admin | Close the device's sessions and refuse it at every admission source (allowlist, client certificate, kuipa) until resumed. Lasts until restart unless `suspended_file` or `join_dir` is set. Cannot suspend the calling device. |
 | `peers resume <PEER_ID>` | admin | Lift a suspension. |
-| `peers remove <PEER_ID>` | admin | Live removal from the running allowlist only; a reload of `authorized_peers` or the join store restores it. For permanent revocation delete the file entry. |
+| `peers remove <PEER_ID>` | admin | Live removal from the running allowlist only; a reload of `authorized_peers` or the join store restores it. To keep a device out for good use `peers revoke`. |
 | `invites list` | observer | List pending one-time device invites (needs `join_dir`). |
 | `invites create [--name LABEL] [--ttl MIN]` | admin or member (members: TTL up to 1440 minutes) | Mint a one-time invite on the running gateway (TTL 1–43200 minutes, default 60). |
 | `invites create ... --replaces PEER_ID` | admin | The new device takes over the entry (label, principal, options) of a device that joined with an invite; the old identity is removed from the allowlist and its sessions are closed when the invite is redeemed (or approved). |
-| `invites history [--limit N]` | observer | Newest invite events (minted, redeemed, pending, approved, denied, replaced, revoked) with the device, invite hash and acting admin. |
+| `invites history [--limit N]` | observer | Newest invite events (minted, redeemed, pending, approved, denied, replaced, revoked, device-revoked) with the device, invite hash and acting admin. |
 | `enrollments list` | observer | Devices that redeemed an invite and wait for approval (`join_approval = true`). |
 | `enrollments approve\|deny <PEER_ID>` | admin | Let a waiting device connect, or turn it away. `pqpn join` tells the invitee when approval is pending. |
 | `invites revoke <HASH>` | admin | Revoke a pending invite by SHA-256 hash (optional `sha256:` prefix). |
