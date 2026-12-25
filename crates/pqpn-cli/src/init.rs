@@ -865,7 +865,7 @@ pub struct InitClientArgs {
     #[arg(long)]
     sni: Option<String>,
     /// CA bundle verifying the gateway's TLS certificate (recommended with a real certificate).
-    #[arg(long)]
+    #[arg(long, value_parser = from_current_dir)]
     ca_cert: Option<PathBuf>,
     /// Post-quantum suite for the generated keys.
     #[arg(long, value_enum, default_value_t = SuiteArg::Cat3)]
@@ -885,6 +885,15 @@ pub struct InitClientArgs {
     /// Gateway default-route decision recorded by `pqpn join`.
     #[arg(skip)]
     allow_default_route: Option<bool>,
+}
+
+/// A path given relative to the current directory; the profile would read it
+/// relative to its own.
+fn from_current_dir(path: &str) -> std::io::Result<PathBuf> {
+    Ok(config::resolve_path(
+        Path::new(path),
+        &std::env::current_dir()?,
+    ))
 }
 
 /// `pqpn init client`.
@@ -1137,6 +1146,16 @@ pub fn authorize(args: &AuthorizeArgs) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ca_path_given_on_the_command_line_survives_leaving_the_directory() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(from_current_dir("ca.pem").unwrap(), here.join("ca.pem"));
+        assert_eq!(
+            from_current_dir("/etc/ca.pem").unwrap(),
+            Path::new("/etc/ca.pem")
+        );
+    }
 
     #[test]
     fn set_expiry_edits_only_the_named_peer_and_keeps_the_label() {
