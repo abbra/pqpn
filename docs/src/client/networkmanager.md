@@ -141,13 +141,21 @@ Overview for the active NetworkManager routing scope when available.
 In the GTK4 editor, connections are listed on the left. The page on the right says
 whether the selected one is connected, what you can reach through it, and which
 services other devices share with you. **Connection Details** holds the gateway and
-device IDs, DNS and encryption. The ⋮ menu has the rest:
+device IDs, DNS and encryption.
+
+![GTK4 editor, connected](images/editor-gtk-overview.png)
+
+The ⋮ menu has the rest:
 
 - **Edit Connection…** opens all profile settings, key generation, NetworkManager
   sync and **Routing Preview**, which shows the unsaved form values, not the active routes.
 - **Manage Gateway…** opens the gateway administration page.
 - **Copy pqpn Command**, **Open Profile File** and **Export Keyfile…** help when you
   prefer a terminal.
+
+| | |
+|---|---|
+| ![Edit Connection in the GTK4 editor](images/editor-gtk-config.png) | ![Routing Preview in the GTK4 editor](images/editor-gtk-routing.png) |
 
 **Protect the Key…** appears on a computer enrolled with `kuipa`. It binds this
 device's key to the computer's TPM, a security key or a passphrase; see
@@ -162,6 +170,10 @@ marked with a warning. The connection is also added to NetworkManager if the plu
 The editor
 adds it for you only, so no administrator password is needed. A connection that already
 exists for all users stays that way.
+
+| | | |
+|---|---|---|
+| ![Join with an invite link](images/join-dialog.png) | ![Check the gateway and what you can reach](images/join-check-gateway.png) | ![Joined, ready to connect](images/join-done.png) |
 
 The Qt editor asks the same in two steps: it shows the gateway address and full peer ID,
 then the routes. Untick **Register in NetworkManager** there to skip that part.

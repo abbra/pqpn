@@ -67,6 +67,14 @@ to the identity key.) Then choose what opens the key:
 | A security key (FIDO2) | Touch it | The above, and use of your session without the security key |
 | A passphrase | Type it | Copied files, as well as the passphrase is strong |
 
+| | |
+|---|---|
+| ![Choose what opens the key](../client/images/protect-key.png) | ![The key is protected](../client/images/protect-key-done.png) |
+
+If a passphrase or PIN opens the key, GNOME asks for it when you connect:
+
+![GNOME asks for the passphrase](../client/images/gnome-open-key.png)
+
 The same in a terminal:
 
 ```sh
