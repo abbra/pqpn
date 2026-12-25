@@ -846,6 +846,32 @@ class BackendTests(unittest.TestCase):
         self.assertIsNone(tracker.observe("inactive", 200))
         self.assertIsNone(tracker.observe("inactive", 240))
 
+        tracker.observe("active", 300)
+        tracker.ended_by_user()
+        self.assertIsNone(tracker.observe("active", 301))  # a query from before the end
+        self.assertIsNone(tracker.observe("inactive", 302))
+        self.assertIsNone(tracker.observe("inactive", 340))
+        tracker.activated()
+        tracker.observe("active", 341)
+        self.assertIsNone(tracker.observe("inactive", 342))
+        self.assertEqual(tracker.observe("inactive", 372), "outage")
+
+    def test_qt_learns_which_connections_the_user_ended(self) -> None:
+        from pqpn_gui.qt_nm import VpnEnds
+
+        with patch("pqpn_gui.qt_nm.QDBusConnection"), \
+             patch.object(VpnEnds, "_get", lambda _s, path, _i, prop, then: prop == "Id" and then(path[1:])):
+            ends = VpnEnds()
+            up, ended = [], []
+            ends.activated.connect(up.append)
+            ends.ended_by_user.connect(ended.append)
+            for path in ("/a", "/b"):
+                ends._on_state(path, backend.VPN_ACTIVATED, 0)
+            ends._on_state("/a", backend.VPN_FAILED, 0)
+            ends._on_state("/b", backend.VPN_DISCONNECTED, 2)
+            ends._on_state("/unknown", backend.VPN_DISCONNECTED, 2)
+        self.assertEqual((up, ended), (["a", "b"], ["b"]))
+
     def test_qt_tray_selects_profile_without_connecting(self) -> None:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         from PyQt6.QtWidgets import QApplication, QSystemTrayIcon

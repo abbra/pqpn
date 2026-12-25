@@ -37,6 +37,7 @@ from PyQt6.QtWidgets import (
 from . import backend
 from .backend import ClientProfile
 from .qt_admin import QtAdminPane
+from .qt_nm import VpnEnds
 
 
 def app_icon() -> QIcon:
@@ -64,6 +65,12 @@ class PqpnQtWindow(QMainWindow):
         self._nm_active = False
         self._cli_active = False
         self._outage = backend.NmOutageTracker()
+        self._status_name = ""
+        self._vpn_ends = VpnEnds(self)
+        self._vpn_ends.activated.connect(lambda con: con == self._status_name and self._outage.activated())
+        self._vpn_ends.ended_by_user.connect(
+            lambda con: con == self._status_name and self._outage.ended_by_user()
+        )
         self._tray = None
         self._quitting = False
 
@@ -355,7 +362,6 @@ class PqpnQtWindow(QMainWindow):
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 3)
 
-        self._status_name = ""
         self._detected_lans = ([], "LAN detection pending (NetworkManager).")
         self._dispatch_status.connect(lambda callback: callback())
         self._lan_poller = backend.LanPoller(self._dispatch_status.emit, self._apply_local_lans)

@@ -148,7 +148,7 @@ disconnect anything. Closing the window keeps the editor running in the tray; us
 **Quit** to stop it. Without a tray, closing the window ends the editor.
 
 You get a notification when the selected connection has been down for 30 seconds,
-and another when it returns, but not when you disconnect it in the editor. This
+and another when it returns, but not when you disconnect it yourself. This
 follows the state in NetworkManager and does not test whether the gateway answers.
 
 **Start at login** starts the editor hidden in the tray, but does not connect. It
