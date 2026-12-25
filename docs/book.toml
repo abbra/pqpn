@@ -15,6 +15,9 @@ preferred-dark-theme = "navy"
 additional-css = ["theme/synta.css"]
 additional-js  = ["mermaid.min.js", "mermaid-init.js"]
 
+[output.html.redirect]
+"/reference/cross-platform.html" = "../development/platforms.html"
+
 [preprocessor]
 
 [preprocessor.mermaid]

@@ -73,21 +73,7 @@ on disk.
 
 ## Scalability
 
-- `SessionTable` is sharded across 16 `RwLock` buckets keyed by `SessionId`
-  to avoid global lock contention.
-- Each active `Session` uses a `tokio::sync::RwLock` with an atomic
-  `send_counter` and per-window replay locks, allowing full-duplex TX sealing
-  and in-place RX AEAD decryption (`open_wire_in_place`) to run concurrently.
-- Each client multiplexes TCP/UDP/IP flows over a persistent HTTP/2 connection
-  with 8 MiB per-stream / 16 MiB connection flow-control windows and 128 KiB max
-  frame size.
-- `L3Router::route_batch` validates and routes `IpPacketBatch` frames under a
-  single table read lock using zero-copy `Bytes` slices and a cached `AES-256-GCM`
-  `CipherAlg` descriptor; RFC 6455 WebSocket unmasking uses 32-byte chunked
-  operations so LLVM lowers bulk XOR to native SIMD.
-- Clients in `--netns`, `--tun`, or `NetworkManager` mode can attach up to 16
-  parallel connections (`shards = 4`) pinned per 5-tuple flow to scale across CPU
-  cores.
-- Release builds enable `[profile.release]` thin LTO (`lto = "thin"`,
-  `codegen-units = 1`); for dedicated gateway appliances, compile with
-  `RUSTFLAGS="-C target-cpu=native"` to unlock host-native AVX2/NEON codegen.
+One gateway serves many clients concurrently, and a client carries all its traffic
+over one connection by default. Clients in `--netns`, `--tun` or NetworkManager
+mode can open up to 16 (`shards`) to use more CPU cores. See
+[Performance and tuning](../reference/performance.md) for settings and results.

@@ -2,8 +2,7 @@
 
 ## RPM packages and COPR
 
-Fedora and RHEL 10 packages are built from `contrib/packages/pqpn.spec.in`
-and published to COPR [`abbra/pqpn`](https://copr.fedorainfracloud.org/coprs/abbra/pqpn/)
+Fedora and RHEL 10 packages are published to COPR [`abbra/pqpn`](https://copr.fedorainfracloud.org/coprs/abbra/pqpn/)
 (using [`abbra/rust-deps`](https://copr.fedorainfracloud.org/coprs/abbra/rust-deps/)
 for Rust dependencies):
 
@@ -15,27 +14,13 @@ for Rust dependencies):
 | `NetworkManager-pqpn-gnome` | GTK3/GTK4 `libnm` editor modules for GNOME Settings and `nm-connection-editor` |
 | `pqpn-editor` | Standalone GTK4/Qt6 desktop profile manager (`pqpn-editor`) |
 
-### Building an SRPM locally
-
-```sh
-make -C contrib/packages srpm
-```
-
-This creates the source tarball from `HEAD`, generates `pqpn.spec` from
-`pqpn.spec.in`, and writes `pqpn-<version>-<release>.src.rpm` into
-`contrib/packages/`.
-
 ## SELinux policy (`pqpn_t`)
 
 The `pqpn-server` package installs a policy module that defines a confined
-domain `pqpn_t` in
-`contrib/selinux/pqpn.te`:
+domain `pqpn_t`:
 
-- **Transition under `NoNewPrivileges=yes`:** uses
-  `init_nnp_daemon_domain(pqpn_t)` so `systemd` transitions `pqpn-server`
-  from `init_t` into `pqpn_t` even with `NoNewPrivileges=yes` enabled.
-- **Ports:** registers `8444/tcp` as `pqpn_port_t` in `%post server` and
-  also allows binding `http_port_t` (`443/tcp`).
+- **Ports:** `8444/tcp` (`pqpn_port_t`) and `443/tcp` (`http_port_t`). For another
+  port, label it with `semanage port -a -t pqpn_port_t -p tcp PORT`.
 - **File contexts:**
   - `/usr/libexec/pqpn-server` → `pqpn_exec_t`
   - `/etc/pqpn(/.*)?` → `pqpn_etc_t`
@@ -58,3 +43,6 @@ sudo ausearch -m avc,user_avc -ts recent </dev/null
 `PrivateTmp=yes`, `NoNewPrivileges=yes`, and `ReadWritePaths=/var/lib/pqpn /run/pqpn`,
 making it compatible with both current Fedora releases and `systemd >= 263`
 (where `/run` and `/tmp` are mounted read-only under `ProtectSystem=strict`).
+
+To build the packages yourself, see
+[Building from source](../development/building.md#rpm-packages).

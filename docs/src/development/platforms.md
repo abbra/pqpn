@@ -1,4 +1,4 @@
-# Cross-platform and mobile integration
+# Platform integration
 
 `pqpn-proto` has **zero OS or async runtime dependencies**, and
 `pqpn-transport` exposes the platform-agnostic `PacketDevice` trait and
@@ -27,16 +27,3 @@ tunnel fd from `VpnService.Builder.establish()` is bridged to `PacketDevice`.
 2. Apply `RouteConfig` to `NEPacketTunnelNetworkSettings`
    (`NEIPv4Settings`, `NEDNSSettings`, `mtu`).
 3. Bridge `packetFlow.readPackets` / `writePackets` to `TunnelMux`.
-
-## Benchmarks
-
-```sh
-# Protocol microbenchmarks (handshakes, epoch rekey, AEAD round-trip)
-cargo bench -p pqpn-proto --bench protocol
-
-# End-to-end HTTPS/2 + unprivileged proxy throughput
-cargo bench -p pqpn-transport --bench transport
-```
-
-See [Performance and tuning](performance.md) for measured results and tuning
-guidance.

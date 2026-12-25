@@ -213,8 +213,8 @@ journalctl -u pqpn-server | grep DeniedByAcl              # device-to-device / o
 - **Not run:** the unit under systemd as the `pqpn-edge` user (ambient
   capability, `DeviceAllow`, the syscall and address-family filters), the
   `useradd` path of `provision.sh`, traffic through the real nftables rules and
-  NAT to a collector, MQTT itself, device-to-device denial at runtime (from reading
-  the code: the destination ACL check runs before the peer lookup), the journal check
+  NAT to a collector, MQTT itself, device-to-device denial at runtime (the
+  gateway is designed to check the destination ACL before it looks up the peer), the journal check
   after `remove`, and `RestartSteps` on systemd older than 254.
 - Per-device ACLs are `allow_cidrs=` / `deny_cidrs=` on the device's
   `authorized_peers` line (there is no per-group syntax; generate lines per

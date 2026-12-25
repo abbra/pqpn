@@ -275,6 +275,15 @@ must be configured on the gateway. See `crates/pqpn-transport/src/join.rs`,
 [Gateway API and management](gateway-api.md) for the full HTTP endpoint and
 `pqpn-mgmt/v1` management reference.
 
+### `kuipa` messages
+
+`pqpn` does not link `kuipa` crates at compile time. `pqpn-proto::kuipa`
+implements read-only, bounds-checked inspectors for `IPUF`/`IPUS` sealed
+files, `IPEQ` escrow recovery requests, `IPJQ` join requests, and
+`ipa-ku1:`/`ipa-ku2:` enrollment strings, while delegating all cryptographic
+`kuipa` operations to the installed `kuipa` CLI through a local loopback
+`KUIPA_ENDPOINTS` shim.
+
 ## 10. Validation and limits
 
 | Evidence | What it covers | Status |

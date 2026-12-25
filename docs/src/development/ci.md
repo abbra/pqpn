@@ -1,5 +1,7 @@
 # Testing and FreeIPA CI
 
+To build PQPN itself, see [Building from source](building.md).
+
 ## Local CI runner
 
 Run the full local CI pipeline (mirroring `.github/workflows/ci.yml` and
@@ -23,6 +25,11 @@ The repository enforces zero `#[allow(clippy::...)]` suppressions in
 `pqpn-proto`, `pqpn-transport`, `pqpn-client`, `pqpn-browser`); `pqpn-tun`,
 `pqpn-android`, and `pqpn-cli` wrap narrow OS/FFI syscalls with `SAFETY:`
 comments.
+
+`crates/pqpn-cli/tests/fronting_proxy_e2e.sh` runs the
+[fronting proxy](../scenarios/fronting-proxy.md) examples in podman
+(`./contrib/ci/local-ci.sh fronting-e2e`). With `CLIENT_CA=1` it checks certificate
+admission, and that the same key without a certificate is refused.
 
 ## Browser, Android, and formal verification suites
 
@@ -53,13 +60,3 @@ running real multi-VM FreeIPA 4.14 + `kuipad` + `pqpn` clusters (with
   `ipa-client-install`, requests an ML-DSA-65 host certificate, starts
   persistent `pqpn-client.service`, and verifies SSSD, `kinit`, `ipa`, and
   GSSAPI SSH 100% over `pqpn0`.
-
-### Building the documentation locally
-
-```sh
-# Build static HTML into docs/book/
-mdbook build docs
-
-# Live preview in browser
-mdbook serve docs --open
-```

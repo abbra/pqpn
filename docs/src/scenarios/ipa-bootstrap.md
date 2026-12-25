@@ -91,7 +91,7 @@ ls /root/enroll.txt /etc/pqpn/bootstrap.toml                # both gone
 - **Not run end to end.** The configs pass `pqpn server --check` and
   `pqpn connect --check`; the cloud-init flow, `ipa-client-install` inside the
   tunnel and the seal steps were not exercised. For a tested enrollment run, see
-  `contrib/ci/freeipa/test-pqpn-bootstrap.sh`, which then uses a host
+  the [FreeIPA CI](../development/ci.md#live-freeipa-integration-testing-ci-freeipa), which then uses a host
   certificate instead of the seal.
 - The seal step needs the host to be in `vpn-clients` already. If the automember
   rule has not applied yet (rebuild is asynchronous), `kuipa seal device add`

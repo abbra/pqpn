@@ -2,40 +2,35 @@
 
 ## Virtual IP pool and route advertisement
 
-When a client completes the mutual post-quantum handshake, the gateway:
+When a client connects, the gateway:
 
 1. Allocates a unique virtual IPv4 address from `subnet` (default
    `10.100.0.0/16`). `.0` (network), `.1` (gateway), and the subnet broadcast
    address are reserved automatically.
-2. Installs a `/32` host route for that peer in `L3Router`.
-3. Sends an encrypted `FrameKind::RouteConfig` frame containing:
-   - `assigned_ipv4`
-   - `routes` (`push_routes`, defaulting to `[subnet]`)
-   - `dns_servers` (`dns`)
+2. Routes that address to the client.
+3. Sends the client its address and these settings from `server.toml`:
+   - `push_routes` (default: `[subnet]`)
+   - `dns`
    - `mtu` (`1380` default; `9000` recommended for high throughput over HTTP/2)
-4. Releases the virtual IP and `/32` route when the peer disconnects.
+4. Releases the address when the peer disconnects.
 
 ## L3 peer-to-peer routing and anti-spoofing
 
-Every incoming `FrameKind::IpPacket` goes through four checks in `L3Router`:
+Connected devices can reach each other through the gateway. It checks every packet:
 
-1. **Bounds-checked header validation** (`inspect_ip_packet`, zero `unsafe`).
-2. **Source anti-spoofing:** source IP must equal the sender's assigned
-   virtual IP; spoofed packets are dropped and logged.
-3. **Destination ACL check:** destination IP is evaluated against
-   `DestinationAcl`.
-4. **Longest-prefix-match forwarding:** packets targeting another connected
-   peer are queued to that peer's session, re-encrypted under its `TrafficKey`,
-   and delivered over its HTTP/2 stream.
+1. The header must be valid.
+2. The source must be the sender's own address, or a subnet it is authorized to
+   route. Other packets are dropped and logged.
+3. The destination must be allowed by the ACLs below.
+
+The packet then goes to the device with the most specific matching route.
 
 ## Client split-tunneling
 
-In proxy mode, `pqpn connect` builds a `SplitTunnelPolicy` using
-longest-prefix-match over:
+In proxy mode, `pqpn connect` decides by the most specific matching route:
 
-- Gateway-pushed routes (`RouteConfig.routes`) → `Tunnel`
-- Local `--route <CIDR>` overrides → `Tunnel`
-- Local `--exclude-route <CIDR>` overrides → `Direct`
+- Routes pushed by the gateway and `--route <CIDR>` go through the tunnel.
+- `--exclude-route <CIDR>` goes directly.
 
 ### Inspecting a route
 
@@ -62,11 +57,10 @@ policy details cannot provide a reliable prediction.
 
 ## Gateway destination ACLs (anti-SSRF)
 
-Because `Gateway` forwards `TcpOpen` connections on behalf of authenticated
-peers, `DestinationAcl` is enforced on **every** resolved IP address before
-dialing outbound TCP and on every L3 `IpPacket`.
+The gateway opens connections on behalf of its clients, so it checks **every**
+resolved address before connecting, and the destination of every forwarded packet.
 
-### Default blocked ranges (`DestinationAcl::default_secure()`)
+### Ranges blocked by default
 
 | CIDR | Reason |
 |---|---|
@@ -91,9 +85,8 @@ The same anti-spoofing, ACLs and per-peer `allow_cidrs`/`deny_cidrs` apply.
 Limits: only `--tun` and `--netns` clients configure the IPv6 address and
 routes (the NetworkManager profile and proxy mode are IPv4 only); the gateway
 does no NAT, so reaching the IPv6 internet needs your own NAT66 or routed
-prefix; the gateway still needs an IPv4 pool. I ran this only as a rootless
-`--netns` client against a local gateway (address and routes appeared in the
-namespace); I did not pass IPv6 traffic through a gateway TUN or test NM.
+prefix; the gateway still needs an IPv4 pool. So far only the address and routes of
+a `--netns` client were tested, not IPv6 traffic through a gateway's TUN.
 
 ### Customizing ACLs
 

@@ -47,7 +47,8 @@ RustCrypto or BoringSSL/`ring` dependencies.
   `systemd` sandbox, confined `pqpn_t` SELinux policy).
 - **Linux desktop NetworkManager integration** (`pqpn nm install`, `pqpn nm add`):
   native `NetworkManager` VPN plugin (`nm-pqpn-service`) exposing full OS-level
-  L3 routing, DNS, and desktop VPN toggles (see [NetworkManager and desktop GUI](docs/src/client/networkmanager.md)).
+  L3 routing, DNS, and desktop VPN toggles (see [The PQPN editor](docs/src/client/editor.md) and
+  [NetworkManager](docs/src/client/networkmanager.md)).
 - **FreeIPA & `kuipa` integration**: zero-restart client authorization via
   FreeIPA CA-signed ML-DSA-65/87 client certificates, `kuipa seal` in-RAM key
   unlock and dynamic seal/realm/device admission, live `SIGHUP`/`mtime` peer
@@ -73,7 +74,7 @@ RustCrypto or BoringSSL/`ring` dependencies.
   Chrome MV3 and Firefox extension using the gateway's authenticated HTTPS/2
   `CONNECT` proxy and RFC 8441 WebSocket (`pqpn/v1`) tunnel, Firefox
   container-tab profiles, and optional FreeIPA, LDAPv3, PQ SSH, and Gateway
-  Management consoles (see [Browser integration](docs/src/client/browser.md)).
+  Management consoles (see [Browser extension](docs/src/client/browser.md)).
 - **In-band gateway management & observability** (`pqpn manage`,
   `pqpn-mgmt/v1`): fail-closed `observer_peers` / `admin_peers` access over
   `@pqpn-mgmt` for live session, peer, router, and browser-token management
@@ -86,7 +87,7 @@ RustCrypto or BoringSSL/`ring` dependencies.
   `VpnService` app. iOS `NEPacketTunnelProvider`, Windows Wintun, and macOS
   `utun` integrations are designed but **not built yet**; use the SOCKS5 /
   `CONNECT` proxy or the browser extension there (see
-  [Cross-platform and mobile](docs/src/reference/cross-platform.md)).
+  [Platform integration](docs/src/development/platforms.md)).
 
 ## Quick Start
 

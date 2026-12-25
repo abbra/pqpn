@@ -54,4 +54,5 @@ system crypto policy and FIPS provider.
 - Connecting from a laptop, phone, or browser? See [Client users](client/connect.md).
 - Running a gateway or OpenWrt router? Read [Gateway and router administrators](gateway/deploy.md).
 - Integrating with FreeIPA and `kuipa`? Jump to [FreeIPA and kuipa integration](kuipa/overview.md) or browse worked [Scenarios](scenarios/overview.md).
-- Looking up flags, TOML keys, or wire formats? See [Reference](reference/commands.md).
+- Looking up flags or TOML keys? See [Reference](reference/commands.md).
+- Building, changing or embedding PQPN? See [Development](development/building.md), which also covers the [protocol](reference/design.md).

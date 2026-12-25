@@ -17,7 +17,7 @@ All files are in `contrib/examples/compliance-split/`.
 
 ## What pins the suite (read this first)
 
-`server.toml` has no `suite` key. The code decides like this:
+`server.toml` has no `suite` key. The suite is decided like this:
 
 - The client proposes a suite in its `ClientHello` (profile `suite = 768|1024`,
   default `768`). The gateway has no list of acceptable suites and does not
@@ -34,7 +34,7 @@ All files are in `contrib/examples/compliance-split/`.
   at all, whichever gateway it contacts.
 - There is no fallback and no downgrade path: a mismatch is an error.
 
-Observed on loopback with the debug binary (1024 and 768 gateways, 1024 and
+Observed in a local test (1024 and 768 gateways, 1024 and
 768 clients, all authorized):
 
 | Client key / `suite` | Gateway | Result |
@@ -49,7 +49,7 @@ What this gives you, and what it does not:
 
 | Guarantee | Basis |
 |---|---|
-| Every session on `gw-reg` uses suite 1024. | Gateway keys; checked in code and on loopback. |
+| Every session on `gw-reg` uses suite 1024. | Gateway keys; confirmed in a local test. |
 | A 768 client is refused by `gw-reg` even if it is in `authorized_peers` or holds a valid certificate. | Suite check runs before authorization. |
 | A host holding only ML-DSA-87 material cannot use `gw-gen`. | Same, in the other direction. |
 | **Not guaranteed:** that a regulated host uses `gw-reg` for regulated traffic. | The client chooses the gateway. Enforce it in the network: the enclave accepts only `gw-reg`. |
@@ -197,7 +197,7 @@ enclave and expect no route or a drop.
 
 ## Audit
 
-What the gateway writes at the default `info` level, per the code:
+What the gateway writes at the default `info` level:
 
 | Event | Message and fields |
 |---|---|

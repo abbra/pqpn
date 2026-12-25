@@ -79,18 +79,16 @@ allow-list (see [Trust boundary](#trust-boundary)):
 ### Pool sizing and churn
 
 `subnet = "10.100.0.0/20"` has 4096 addresses; `.0`, `.1` (gateway), and the
-broadcast address are reserved, leaving **4093**. From
-`docs/src/gateway/routing.md` and the allocator in
-`crates/pqpn-transport/src/router.rs`:
+broadcast address are reserved, leaving **4093**. The gateway
+hands them out like this (see also [Routing and ACLs](../gateway/routing.md)):
 
 - A runner gets one virtual IP when its handshake completes and a `/32` route
   for it. Extra `--shards` connections of the same runner share the address.
 - When the peer disconnects, the gateway removes the route and returns the
   address to the pool.
-- The allocator is a **round-robin cursor**: it moves forward on every
-  allocation and wraps at the end, skipping addresses in use. A freed address
-  is therefore not handed out again until the cursor has gone round, up to 4093
-  allocations later. Runner churn does not recycle an address quickly, so logs
+- Addresses are handed out **in turn**, starting over at the end and skipping
+  those in use. A freed address is therefore not reused until all others had
+  their turn, up to 4093 allocations later. Runner churn does not recycle an address quickly, so logs
   keyed by virtual IP stay unambiguous for a while, but it is not a guarantee.
 - The pool lives in gateway memory. After a gateway restart the runners'
   tunnels are gone and new ones get fresh addresses.
@@ -235,12 +233,12 @@ nft list table inet pqpn_ci                             # counters on the drop r
   scripts pass `sh -n` and the YAML parses.
 - **Untested:** `kuipad add-voucher-key`, the voucher join, the lease and
   host-group semantics, `ipa-client-install` on a runner, a host requesting an
-  ML-DSA certificate for its own principal (`contrib/ci/freeipa` does this with
-  an admin ticket), user namespaces on your runner image, nftables rules live,
+  ML-DSA certificate for its own principal (the [FreeIPA CI](../development/ci.md) does this
+  with an admin ticket), user namespaces on your runner image, nftables rules live,
   systemd, cloud-init, and the GitHub/GitLab snippets.
 - **The OTP-less enrollment string** (`ipa-ku1:IPA.TEST:<anchor>:<expiry>`)
-  is accepted by `pqpn` when a voucher is given, but I found no command that
-  prints it; take it from your `kuipa`/IPA deployment.
+  is accepted by `pqpn` when a voucher is given, but no command is known to
+  print it; take it from your `kuipa`/IPA deployment.
 - **Vouchers are bearer secrets until used.** `pqpn connect` can pass
   `kuipa_ephemeral_key` (`--kuipa-ephemeral-key`) to `kuipa enroll`, so a
   voucher issued with `--binding` can be used. This scenario's templates do not

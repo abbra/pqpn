@@ -1,9 +1,8 @@
 # Gateway API and management (`pqpn-mgmt/v1`)
 
-This page documents the gateway's HTTP endpoints and the in-band
-`pqpn-mgmt/v1` management and observability protocol. For `pqpn manage` CLI
-flags, see [Commands](commands.md#pqpn-manage). For browser extension usage, see
-[Browser integration](../client/browser.md).
+The gateway's HTTP endpoints and the in-band `pqpn-mgmt/v1` protocol, for writing
+clients and tools. To manage a gateway, see
+[Managing a gateway](../gateway/managing.md).
 
 ## 1. HTTP endpoints
 
@@ -65,7 +64,7 @@ Access is **fail-closed** and determined by the client's authenticated ML-DSA
   only.
 - **`member` role** (`member_peers` in `server.toml` or `--member-peer`): may
   only call `invites.create`, with a TTL of at most 24 hours, so an authorized
-  user can connect another device (`pqpn mgmt invites create`). Members cannot
+  user can connect another device (`pqpn manage invites create`). Members cannot
   list or revoke invites or see anything else.
 - **Other authenticated peers** (`peer` role): may call only `whoami`,
   `directory.list` and `dns.resolve`, and see only their own devices: the peer itself and peers
@@ -139,41 +138,3 @@ Require the `admin` role; calling them with an `observer` role returns
 | `enrollments.list` | none | Observer or admin; `{enrollments}` of `{peer_id, label, requested_unix, replaces?}` waiting for approval |
 | `enrollments.approve` / `enrollments.deny` | `peer_id` | Admin only; approve adds the device (and retires `replaces`, closing its sessions) and returns `{approved, peer_id, retired?}` |
 | `invites.revoke` | `hash` (64-hex SHA-256, optional `sha256:` prefix) | Requires `join_dir`; returns `{revoked, hash}` |
-
-## 3. Managing a gateway with `pqpn manage`
-
-Configure `observer_peers` and/or `admin_peers` in `server.toml`:
-
-```toml
-observer_peers = [
-    "<64-hex-char-monitoring-peer-id>",
-]
-admin_peers = [
-    "<64-hex-char-admin-peer-id>",
-]
-```
-
-Then run `pqpn manage` using a client profile (`~/.config/pqpn/client.toml` or
-`-p <profile>`):
-
-```sh
-# Read-only observability (observer or admin)
-pqpn manage info
-pqpn manage sessions list
-pqpn manage peers list
-pqpn manage --json router
-pqpn manage tokens list
-pqpn manage stats
-pqpn manage invites list
-
-# Live administration (admin only)
-pqpn manage sessions kick --peer-id <64-hex-char-peer-id>
-pqpn manage peers add <64-hex-char-peer-id>
-pqpn manage tokens create
-pqpn manage tokens revoke <64-hex-char-digest>
-pqpn manage invites create --name alice-phone --ttl 15
-pqpn manage invites revoke <64-hex-char-hash>
-
-# Raw RPC call
-pqpn manage raw gateway.info
-```

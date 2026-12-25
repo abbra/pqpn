@@ -1,7 +1,8 @@
 # Android app
 
-The Android app is an unprivileged `VpnService` client built on the same
-`pqpn-client` library as the CLI. Supported ABIs: `arm64-v8a` and `x86_64`.
+The Android app connects a phone or tablet to a gateway. It needs no root and runs
+on 64-bit ARM and x86 devices. To build the app, see
+[Building from source](../development/building.md#android-app).
 
 ## Joining a gateway
 
@@ -72,23 +73,3 @@ The home screen's **Always-on VPN and lockdown** button explains the options and
 With lockdown on and the gateway unreachable you have no internet until the gateway returns or you turn lockdown off. Menu names vary by Android version and vendor.
 
 Not done: trusted-network automation (connect or pause depending on the Wi-Fi), and detecting whether always-on or lockdown is currently enabled.
-
-## Building
-
-Only `podman` is needed; the image holds the NDK, Rust targets and Gradle.
-
-```sh
-./contrib/ci/android-build.sh apk       # debug APK
-./contrib/ci/android-build.sh release   # R8-minified APK (unsigned without a keystore)
-./contrib/ci/android-build.sh bundle    # release AAB for the Play Store
-```
-
-Signing uses `PQPN_KEYSTORE` (host path), `PQPN_KEYSTORE_PASSWORD`,
-`PQPN_KEY_ALIAS` (default `pqpn`) and `PQPN_KEY_PASSWORD`. An end-to-end test
-on an x86_64 emulator (needs `/dev/kvm`) is `./contrib/ci/android-emulator-test.sh`;
-set `VARIANT=release` to test the release APK.
-
-`./contrib/ci/android-iperf.sh` benchmarks the tunnel with iperf3 from the
-emulator, next to a no-VPN run that shows the emulator's own network ceiling
-(a few hundred Mbit/s); it needs a host `iperf3` as well. Throughput on a
-real phone is not comparable with either.

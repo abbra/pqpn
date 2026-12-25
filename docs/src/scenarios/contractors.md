@@ -29,7 +29,7 @@ All files are in `contrib/examples/contractors/`.
 
 ## What the gateway checks
 
-From the gateway code (`kuipa_relay.rs`, `gateway.rs`), exactly:
+Exactly these rules apply:
 
 - A peer in `authorized_peers` **with** `principal=P` is admitted only if `P`
   completed a `200 OK` kuipa unlock on the **same HTTPS/2 connection** at most
@@ -183,7 +183,7 @@ seal or a certificate instead of this file.
   `authorized_peers` line, so contractors of different projects can share a
   gateway; `push_routes` stays gateway-wide, and `routes=` is for subnets
   *behind* a peer, not an allow-list.
-- **IPA expiry may not stop the tunnel.** I did not verify whether `kuipad`
+- **IPA expiry may not stop the tunnel.** It was not verified whether `kuipad`
   refuses an unlock for an expired or disabled principal when the seal needs
   only a `device` factor. Treat the `authorized_peers` line as the control and
   IPA expiry and seal `--expires` as backups. Adding `ticket` to the seal

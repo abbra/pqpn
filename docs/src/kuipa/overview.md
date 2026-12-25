@@ -37,11 +37,5 @@ flowchart LR
    enrolling the host and admitting a bootstrap VPN session on the same
    HTTPS/2 connection.
 
-## Zero-dependency wire inspection
-
-`pqpn` does not link `kuipa` crates at compile time. `pqpn-proto::kuipa`
-implements read-only, bounds-checked inspectors for `IPUF`/`IPUS` sealed
-files, `IPEQ` escrow recovery requests, `IPJQ` join requests, and
-`ipa-ku1:`/`ipa-ku2:` enrollment strings, while delegating all cryptographic
-`kuipa` operations to the installed `kuipa` CLI through a local loopback
-`KUIPA_ENDPOINTS` shim.
+Sealed identities and bootstrapping need the `kuipa` command on the client, because
+`pqpn` runs it for all `kuipa` operations. Certificate admission does not.

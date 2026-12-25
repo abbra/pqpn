@@ -190,8 +190,8 @@ dig +short vpn.ipa.test          # nearest gateway
   the server names embedded in the sealed file; a regional gateway answers
   `404` for names outside its `[kuipa.servers]`. This works only if the file
   names at least one server of the region and `kuipa seal open` moves on to
-  the next endpoint after a `404`. [INFERENCE] not verified against your
-  `kuipa` version.
+  the next endpoint after a `404`. This was not verified; test it
+  with your `kuipa` version.
 - **Other regions are unreachable through a tunnel.** DNS SRV answers may
   still name servers in other regions; locations only reorder them, so SSSD or
   `kinit` can briefly try an unreachable server before the local one.
