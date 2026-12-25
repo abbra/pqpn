@@ -229,7 +229,7 @@ the gateway.
 **What pqpn does.** `pqpn manage` and the browser Gateway console speak
 `pqpn-mgmt/v1` over the in-band `@pqpn-mgmt` endpoint. `observer_peers` get
 read-only views (sessions, peers, routes); `admin_peers` can also kick
-sessions, add and remove peers in `dynamic` mode, and create or revoke
+sessions, add and remove peers in `dynamic` mode, suspend and revoke devices, and create or revoke
 browser-proxy tokens. Access is fail-closed.
 
 **Status:** works. See [Gateway API and management](reference/gateway-api.md).

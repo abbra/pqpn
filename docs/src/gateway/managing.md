@@ -49,12 +49,44 @@ pqpn manage tokens create
 pqpn manage tokens revoke <64-hex-char-digest>
 pqpn manage invites create --name alice-phone --ttl 15
 pqpn manage invites revoke <64-hex-char-hash>
-pqpn manage peers suspend <64-hex-char-peer-id>
+pqpn manage peers suspend <64-hex-char-peer-id>   # until `peers resume`
+pqpn manage peers revoke <64-hex-char-peer-id>    # for good
 pqpn manage enrollments approve <64-hex-char-peer-id>
 
 # Raw RPC call
 pqpn manage raw gateway.info
 ```
+
+### Block a lost or stolen device
+
+- **Suspend** it if it may turn up again. It is disconnected and refused until
+  you resume it.
+- **Revoke** it if it will not. It is disconnected and refused for good, whether
+  it was let in by `authorized_peers`, an invite, a certificate or kuipa. Its
+  entry in `join_dir/peers` is deleted. Pending invites that it created or that
+  were to replace it are cancelled, so revoke first and then invite the
+  replacement.
+
+Some things are left for you to do after revoking a device:
+
+- If you use kuipa or client certificates, also block the user's account, seal
+  or certificate if someone else may have it. pqpn refuses this device, but
+  another device could still be enrolled with them.
+- Revoke browser tokens that were used on the device: a token does not belong to
+  a device.
+- Delete its line in `authorized_peers`, if it has one. The device is refused
+  even with the line there.
+
+To let the same device join again, use a new profile name with `pqpn join`: the
+revoked profile keeps its revoked identity.
+
+Revoked devices are kept in `join_dir/revoked`, or in the file that
+`revoked_file` names. No command removes a device from it. If you revoked the
+wrong one, stop the gateway, delete the device's line from that file, start the
+gateway and invite the device again. The gateway does not start if it cannot read
+this file, because it would let revoked devices back in. `pqpn gateway-config backup`
+includes the file. After restoring an older backup, revoke the devices again that
+you revoked since.
 
 All subcommands are listed under [Commands](../reference/commands.md#pqpn-manage);
 the protocol is described in [Gateway API](../reference/gateway-api.md).

@@ -112,8 +112,12 @@ one-time invites.
 Administrators can also:
 
 - **Suspend** a device, under **Sessions** or **Peers & Routes**. It is disconnected and
-  refused until you press **Resume**, also after the gateway restarts if `suspended_file`
-  is set. **Remove** lasts only until the gateway next reads its list of devices.
+  refused until you press **Resume**.
+- **Revoke** a device, under **Peers & Routes**, for example because it was stolen. It is
+  disconnected and refused for good; see
+  [Block a lost or stolen device](../gateway/managing.md#block-a-lost-or-stolen-device).
+  A device that is not in the list, because it uses a certificate or kuipa, appears there
+  after you suspend it.
 - **Approve** or **Deny** devices that wait for approval, under **Invites**, if the gateway
   sets `join_approval`. Compare the ID with the one the new device shows. The
   same page lists what happened to earlier invites.
