@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from PyQt6.QtCore import QTimer, Qt, pyqtSignal
@@ -48,6 +49,7 @@ class PqpnQtWindow(QMainWindow):
 
         self._profiles: list[ClientProfile] = []
         self._current: ClientProfile | None = None
+        self._clean: ClientProfile | None = None  # form values as loaded; None: nothing to lose
         self._loading = False
         self._nm_active = False
         self._cli_active = False
@@ -389,6 +391,8 @@ class PqpnQtWindow(QMainWindow):
         self._tray_menu.addAction("Quit", self._quit)
 
     def _on_tray_switch(self, row: int) -> None:
+        if not self._resolve_unsaved():
+            return
         old = self._current.nm_connection_name() if self._current is not None and self._nm_active else None
         self._list.setCurrentRow(row)
         if self._current is None:
@@ -419,8 +423,10 @@ class PqpnQtWindow(QMainWindow):
 
     def _quit(self) -> None:
         self._quitting = True
-        self.close()
-        QApplication.instance().quit()
+        if self.close():
+            QApplication.instance().quit()
+        else:
+            self._quitting = False
 
     def _with_browse(self, edit: QLineEdit, title: str) -> QWidget:
         w = QWidget()
@@ -442,6 +448,34 @@ class PqpnQtWindow(QMainWindow):
         if bar is not None:
             bar.showMessage(msg, 5000)
 
+    def _is_dirty(self) -> bool:
+        if self._clean is None or self._current is None:
+            return False
+        return self._read_from_form(replace(self._current)) != self._clean
+
+    def _resolve_unsaved(self) -> bool:
+        """Offer to save edits before they are lost; False if the user cancels."""
+        if not self._is_dirty():
+            return True
+        assert self._current is not None
+        buttons = QMessageBox.StandardButton
+        answer = QMessageBox.question(
+            self, "Save Changes?", f"Profile '{self._current.name}' has unsaved changes.",
+            buttons.Save | buttons.Discard | buttons.Cancel, buttons.Save,
+        )
+        if answer == buttons.Save:
+            return self._on_save()
+        if answer == buttons.Discard:
+            self._revert_form()
+            return True
+        return False
+
+    def _revert_form(self) -> None:
+        """Drop unsaved edits, including those already copied into the profile object."""
+        assert self._current is not None and self._clean is not None
+        vars(self._current).update(vars(self._clean))
+        self._load_into_form(self._current)
+
     def _on_busy_changed(self) -> None:
         if self._tasks.busy:
             for button in (self._nm_toggle_btn, self._overview_toggle):
@@ -456,7 +490,13 @@ class PqpnQtWindow(QMainWindow):
         self._tabs.setEnabled(editable)
         self._list.setEnabled(editable)
 
+    def _select_row(self, name: str) -> None:
+        for idx, prof in enumerate(self._profiles):
+            if prof.name == name:
+                self._list.setCurrentRow(idx)
+
     def _reload_profiles(self, select_name: str | None = None) -> None:
+        self._clean = self._current = None
         self._profiles = backend.list_profiles()
         if not self._profiles:
             self._profiles = [ClientProfile.new_default("client")]
@@ -473,8 +513,22 @@ class PqpnQtWindow(QMainWindow):
         self._on_row_changed(target)
 
     def _on_row_changed(self, row: int) -> None:
-        if 0 <= row < len(self._profiles):
-            self._load_into_form(self._profiles[row])
+        if not 0 <= row < len(self._profiles):
+            return
+        prof = self._profiles[row]
+        if prof is self._current:
+            return
+        if self._is_dirty():
+            # After the click is fully handled, or Qt would still highlight the clicked row.
+            QTimer.singleShot(0, lambda: self._switch_from_dirty(prof.name))
+            return
+        self._load_into_form(prof)
+
+    def _switch_from_dirty(self, name: str) -> None:
+        if self._current is not None:
+            self._select_row(self._current.name)
+        if self._resolve_unsaved():
+            self._select_row(name)
 
     def _load_into_form(self, prof: ClientProfile) -> None:
         self._loading = True
@@ -504,6 +558,7 @@ class PqpnQtWindow(QMainWindow):
         self._kuipa_enroll_host.setText(prof.kuipa_enroll_hostname)
         self._kuipa_voucher.setText(prof.kuipa_voucher_file)
         self._loading = False
+        self._clean = self._read_from_form(replace(prof))
         self._refresh_client_peer_id()
         self._refresh_nm_status()
         self._refresh_routing_preview()
@@ -533,10 +588,11 @@ class PqpnQtWindow(QMainWindow):
         self._preview_ipv6.setText(ipv6)
         self._preview_overlaps.setText(overlaps)
 
-    def _read_from_form(self) -> ClientProfile | None:
-        if self._current is None:
+    def _read_from_form(self, prof: ClientProfile | None = None) -> ClientProfile | None:
+        """Write the form values into ``prof`` (default: the current profile)."""
+        prof = prof or self._current
+        if prof is None:
             return None
-        prof = self._current
         prof.server = self._server.text().strip()
         prof.server_peer_id = self._peer_id.text().strip()
         prof.sni = self._sni.text().strip()
@@ -626,6 +682,8 @@ class PqpnQtWindow(QMainWindow):
     def _on_join_invite(self, prefill_uri: str = "") -> None:
         from PyQt6.QtWidgets import QDialog, QDialogButtonBox
 
+        if not self._resolve_unsaved():
+            return
         dlg = QDialog(self)
         dlg.setWindowTitle("Join PQPN Gateway")
         layout = QFormLayout(dlg)
@@ -704,6 +762,8 @@ class PqpnQtWindow(QMainWindow):
             QMessageBox.critical(self, "Join Failed", out)
 
     def _on_new_profile(self) -> None:
+        if not self._resolve_unsaved():
+            return
         name, ok = QInputDialog.getText(
             self, "New Client Profile", "Profile name (~/.config/pqpn/<name>.toml):"
         )
@@ -846,6 +906,9 @@ class PqpnQtWindow(QMainWindow):
     def closeEvent(self, event: object) -> None:
         if self._tray is not None and self._tray.isVisible() and not self._quitting:
             self.hide()
+            event.ignore()  # type: ignore[attr-defined]
+            return
+        if not self._resolve_unsaved():
             event.ignore()  # type: ignore[attr-defined]
             return
         self._status_timer.stop()

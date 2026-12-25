@@ -563,6 +563,37 @@ class BackendTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
         return app, PqpnQtWindow()
 
+    def test_qt_switching_profiles_never_loses_edits_silently(self) -> None:
+        app, win = self._qt_window("a", "b")
+        from PyQt6.QtWidgets import QMessageBox
+
+        buttons = QMessageBox.StandardButton
+        with patch.object(QMessageBox, "question") as question:
+            win._list.setCurrentRow(1)  # clean form: no prompt
+            question.assert_not_called()
+            win._list.setCurrentRow(0)
+
+            question.return_value = buttons.Cancel
+            win._identity.setText("edited.json")
+            win._list.setCurrentRow(1)
+            pump_qt(app, lambda: question.call_count == 1)
+            self.assertEqual((win._current.name, win._list.currentRow()), ("a", 0))
+            self.assertEqual(win._identity.text(), "edited.json")
+            self.assertFalse(win.close())  # cancelling also keeps the window open
+
+            question.return_value = buttons.Discard
+            win._list.setCurrentRow(1)
+            pump_qt(app, lambda: win._current.name == "b")
+            win._list.setCurrentRow(0)
+            self.assertEqual(win._identity.text(), "a/identity.json")
+
+            question.return_value = buttons.Save
+            win._server.setText("new.example:443")
+            win._list.setCurrentRow(1)
+            pump_qt(app, lambda: win._current.name == "b")
+            self.assertEqual(ClientProfile.load(self.cfg_dir / "a.toml").server, "new.example:443")
+            self.assertTrue(win.close())
+
     def test_qt_connect_does_not_block_the_window(self) -> None:
         app, win = self._qt_window("a")
         release = threading.Event()
