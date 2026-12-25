@@ -191,6 +191,7 @@ one. See `crates/pqpn-proto/src/frame.rs`, `session.rs`, and
 | `IpPacketBatch` | `0b` | Repeated `u16be(length) || packet`; packets must be nonempty |
 | `ShardJoin` | `0c` | Primary session identifier, 16 bytes |
 | `TcpOpenOk` | `0d` | Empty; the gateway reached the target of the `TcpOpen` on the same stream. Older peers drop it as an unknown frame |
+| `Shares` | `0e` | JSON list of the services shared with this client, as `shares.list` returns it. The gateway sends it at the start of a session; after a change it follows the next frame sent to that client. Older peers drop it as an unknown frame |
 
 `stream_id = 0` is used for control and L3 traffic; TCP frames use a logical
 stream ID. The presence of a `UdpDatagram` tag does not imply support for
