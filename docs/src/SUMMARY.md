@@ -9,10 +9,11 @@
 # Client users
 
 - [Connecting](client/connect.md)
-- [NetworkManager and desktop GUI](client/networkmanager.md)
-- [Everyday use on the desktop](client/everyday.md)
+- [The PQPN editor](client/editor.md)
+- [NetworkManager](client/networkmanager.md)
+- [Everyday use](client/everyday.md)
 - [Android app](client/android.md)
-- [Browser integration](client/browser.md)
+- [Browser extension](client/browser.md)
 - [Rootless L3 mode](client/netns.md)
 
 # Gateway and router administrators
@@ -20,6 +21,8 @@
 - [Deploying a gateway](gateway/deploy.md)
 - [Authorizing clients](gateway/authorization.md)
 - [Routing and ACLs](gateway/routing.md)
+- [Managing a gateway](gateway/managing.md)
+- [Browser access](gateway/browser.md)
 - [OpenWrt routers and LuCI](gateway/openwrt.md)
 - [Packaging and SELinux](gateway/packaging.md)
 
@@ -53,12 +56,17 @@
 
 - [Commands](reference/commands.md)
 - [Configuration](reference/configuration.md)
-- [Gateway API and management](reference/gateway-api.md)
 - [Performance and tuning](reference/performance.md)
-- [Protocol and design](reference/design.md)
-- [Cross-platform and mobile](reference/cross-platform.md)
 
 # Development
 
+- [Building from source](development/building.md)
 - [Testing and FreeIPA CI](development/ci.md)
+- [Protocol and design](reference/design.md)
+- [Gateway API](reference/gateway-api.md)
+- [Data plane internals and benchmarks](development/dataplane.md)
+- [NetworkManager plugin internals](development/networkmanager-plugin.md)
+- [Browser extension internals](development/browser-extension.md)
+- [Browser engine adapter](development/browser-adapter.md)
+- [Platform integration](development/platforms.md)
 - [Direct paths and federation (evaluation)](development/direct-paths-and-federation.md)

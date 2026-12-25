@@ -19,13 +19,12 @@ allowed_san_suffixes = [".ipa.test"]
 require_cert_kuipa_match = false
 ```
 
-On every `ClientHello`, `pqpn-server`:
+When a client connects, `pqpn-server`:
 
-1. Verifies the X.509 certificate chain against `client_ca` using OpenSSL
-   `X509StoreCtx` (checking signatures, validity window, and trust chain).
-2. Confirms that the leaf certificate's ML-DSA public key equals
-   `ClientHello.client_identity_pk` (the key proven by `ClientFinish`'s
-   ML-DSA signature over the handshake transcript).
+1. Verifies the certificate chain against `client_ca`: signatures, validity
+   dates and trust chain.
+2. Confirms that the certificate belongs to the key the client proves to own
+   in the handshake.
 3. Checks that a DNS SAN or subject CN matches `allowed_san_suffixes`.
 4. If `require_cert_kuipa_match = true`, verifies that the same HTTPS/2
    connection recently completed a `200 OK` `kuipa` unlock for a principal

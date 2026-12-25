@@ -91,10 +91,10 @@ pqpn authorize <EDGE_CLIENT_PEER_ID> \
 This writes `routes=192.168.50.0/24` into `authorized_peers` (live-reloaded
 without restarting `pqpn-server`). When the edge router connects:
 
-- `L3Router` accepts packets sourced from `192.168.50.0/24` (in addition to
+- The gateway accepts packets sourced from `192.168.50.0/24` (in addition to
   the router's virtual IP), while still dropping any other spoofed source.
 - Return packets from FreeIPA / internal services destined for
-  `192.168.50.0/24` are routed back through `pqpn-gw0` → `L3Router` → the
+  `192.168.50.0/24` are routed back through `pqpn-gw0` and the
   edge router's encrypted tunnel — **bidirectional, zero NAT**.
 
 ### 2. Enable IP forwarding on the edge router

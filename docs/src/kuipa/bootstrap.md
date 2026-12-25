@@ -116,4 +116,5 @@ After `ipa-client-install` completes, request an ML-DSA-65 host certificate
 over the tunnel and run `pqpn connect --tun` persistently (for example via
 `pqpn-client.service` or `NetworkManager`) so **SSSD**, Kerberos, `ipa`, and
 SSH to IPA servers continue flowing transparently over `pqpn0`. See
-`contrib/ci/freeipa/test-pqpn-bootstrap.sh` for a complete automated example.
+[From blank VM to enrolled fleet member](../scenarios/ipa-bootstrap.md) for a
+complete example.

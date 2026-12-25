@@ -16,10 +16,10 @@ flowchart LR
 
 ## Why these choices
 
-| Constraint (from the code) | Consequence |
+| Constraint | Consequence |
 |---|---|
 | Sessions, virtual-IP pools and shard tables live in one gateway's memory. | Nodes share nothing, so each needs its **own non-overlapping `subnet` slice**. A client that reconnects to another node simply gets an address from that node's slice. |
-| Extra `shards` connections send `ShardJoin` with the primary's session id, resolved in that gateway's memory. | The balancer must send a client's connections to the **same node**: `balance source` with consistent hashing. |
+| Extra `shards` connections join a session that only one gateway knows. | The balancer must send a client's connections to the **same node**: `balance source` with consistent hashing. |
 | Kuipa admission (unlock, enrollment) is tied to the HTTPS/2 connection it happened on. | **Layer 4 only.** An L7 proxy that multiplexes several clients onto shared upstream connections would break admission; plain TCP forwarding cannot. |
 | Clients pin one `server_peer_id`. | All nodes share the same `identity.json`, so the pool has **one PeerId**. `kem.json` and TLS cert/key may differ per node (the PeerId derives from the identity key only). |
 | The kuipa rate limit keys on the socket peer address. | Set `proxy_protocol = true` on the gateways and `send-proxy-v2` on the HAProxy `server` lines: the limiter then sees the real client address. Set `proxy_protocol_from = ["<balancer CIDR>"]` so only the balancer may send the header (any other source is served as a direct client and cannot spoof its address). Plain `proxy_protocol = true` trusts every source and drops a connection without the header, so use it only when the port is reachable solely through the balancer. Without it, all clients look like one address: raise `rate_limit_per_min`, or use an address-preserving balancer. |

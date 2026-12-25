@@ -104,13 +104,9 @@ pqpn connect \
   ```sh
   chromium --proxy-server="socks5://127.0.0.1:1080"
   ```
-  For embedding PQPN into a Chromium-based engine (the `pqpn-browser`
-  adapter and its `ConnectJobFactory` / `HttpStreamPool` integration), see
-  [Browser integration](browser.md).
-- **Browser extension (Chrome / Firefox):** the PQPN extension in `browser/`
-  is self-contained: it connects straight to the gateway's HTTPS/2 `CONNECT`
-  proxy and needs no local `pqpn connect` process. See
-  [Browser integration](browser.md).
+- **Browser extension (Chrome / Firefox):** the PQPN extension connects
+  to the gateway itself and needs no local `pqpn connect` process. See
+  [Browser extension](browser.md).
 - **SSH (`~/.ssh/config`):**
   ```sshconfig
   Host *.internal.example

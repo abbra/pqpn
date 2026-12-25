@@ -6,36 +6,22 @@ You can deploy `pqpn` as a **gateway**, a **client**, or both simultaneously on
 - **GL.iNet GL-AX1800 (Flint)** (`qualcommax/ipq60xx`, either mainline OpenWrt
   25.12+ `.apk` or stock GL.iNet 4.x `.ipk`)
 
-Two OpenWrt packages are provided under `contrib/openwrt/feed/`:
+There are two packages:
 
-- **`pqpn`**: Statically linked `aarch64-unknown-linux-musl` `pqpn` binary
-  (with static OpenSSL 4.0 for ML-KEM / ML-DSA), UCI configuration
-  (`/etc/config/pqpn`), `procd` service (`/etc/init.d/pqpn`), and `fw4`
-  firewall zone integration (`/etc/uci-defaults/99-pqpn-firewall`).
+- **`pqpn`**: the program, its configuration (`/etc/config/pqpn`), service
+  (`/etc/init.d/pqpn`) and firewall zone. It needs only kernel TUN support
+  (`kmod-tun`) and CA certificates (`ca-bundle`) from the router.
 - **`luci-app-pqpn`**: Modern LuCI WebUI application under
   **Services → PQPN** with live status, active sessions, one-time invite
   minting (with built-in client-side SVG QR codes), peer authorization/revocation,
   gateway/client configuration, and live logs.
 
-## 1. Build the OpenWrt `.apk` and `.ipk` packages
+## 1. Get the packages
 
-The build runs in a self-contained Podman container using the official OpenWrt
-25.12.0 `mediatek/filogic` SDK and a cross-compiled static OpenSSL 4.0.4:
-
-```sh
-./contrib/ci/openwrt-build.sh packages   # builds binary + both .apk and .ipk
-./contrib/ci/openwrt-build.sh ipk        # fast path: binary + .ipk only
-```
-
-Artifacts are written to:
-
-- `target/openwrt/aarch64/pqpn` — static `aarch64` binary
-- `target/openwrt/packages/pqpn-*.apk` & `luci-app-pqpn-*.apk` (OpenWrt 25.12+)
-- `target/openwrt/packages/pqpn_*_aarch64_cortex-a53.ipk` & `luci-app-pqpn_*_all.ipk` (OpenWrt 21.02–24.10 / GL.iNet 4.x)
-
-> **Note:** `pqpn` is compiled statically against OpenSSL and musl, so it has
-> zero runtime shared-library dependencies beyond kernel TUN support (`kmod-tun`)
-> and CA certificates (`ca-bundle`).
+Build the packages on another computer; this needs only Podman and one command,
+see [Building from source](../development/building.md#openwrt-packages). OpenWrt
+25.12 and later use the `.apk` files, older releases and stock GL.iNet 4.x the
+`.ipk` files.
 
 ## 2. Install on the router
 
@@ -64,8 +50,8 @@ ssh root@192.168.8.1 '
 ```
 
 If an older GL.iNet QSDK build reports a different `opkg print-architecture`
-tag, override `IPK_ARCH=<tag> ./contrib/openwrt/mkipk.sh` (or pass
-`--force-architecture` to `opkg install`).
+tag, pass `--force-architecture` to `opkg install`, or
+[build the package for that tag](../development/building.md#openwrt-packages).
 
 On first install, `/etc/uci-defaults/99-pqpn-firewall` creates a `pqpn`
 firewall zone covering `pqpn-gw0` and `pqpn0` with masquerading and LAN
@@ -81,10 +67,8 @@ forwarding (`lan ↔ pqpn`).
    - Enable **Open WAN Firewall Port** if remote clients connect directly over
      the internet, then **Save & Apply**.
 2. **Peers & Invites** (**Services → PQPN → Peers & Invites**):
-   - Mint a one-time `pqpn://` invite URL (`--ca-pin` / `ca_sha256` keeps QR
-     codes compact ~45×45 even with large ML-DSA CAs, rendered client-side as
-     an inline SVG with zero router dependencies) for the PQPN Android app or
-     `pqpn join`, or paste an existing device's 64-hex `PeerId` to authorize it
+   - Mint a one-time `pqpn://` invite, shown as a link and QR code, for the PQPN
+     Android app or `pqpn join`, or paste an existing device's 64-hex `PeerId` to authorize it
      without restarting active tunnels.
 3. **Client** (**Services → PQPN → Client**):
    - Join a remote gateway in one click by pasting a `pqpn://` invite URL, or

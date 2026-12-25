@@ -51,8 +51,8 @@ admit them**.
 They are examples, not tested runbooks. The configurations are accepted by
 `pqpn server --check` and `pqpn connect --check`, and the pqpn mechanisms they
 rely on are covered by tests. The one exception is
-[Fronting TLS proxy](fronting-proxy.md), which has an end-to-end script
-(`crates/pqpn-cli/tests/fronting_proxy_e2e.sh`). The other pages were not run
+[Fronting TLS proxy](fronting-proxy.md), which has an automated
+end-to-end test. The other pages were not run
 end to end against real FreeIPA, kuipa, TPMs, load balancers or Kubernetes,
 although the kuipa seal and bootstrap mechanisms have a live FreeIPA suite
 (see [Testing and FreeIPA CI](../development/ci.md)). Each page's `Limits`

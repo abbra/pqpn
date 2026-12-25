@@ -20,11 +20,12 @@ sudo dnf install NetworkManager-pqpn   # optional Linux desktop plugin
 # Fedora / RHEL
 sudo dnf install cargo gcc clang-devel pkgconf-pkg-config openssl-devel
 
-# Build and test
 cargo build --release
-cargo test --workspace
 install -m 0755 target/release/pqpn ~/.local/bin/pqpn
 ```
+
+This builds only the `pqpn` command. For the desktop plugin, Android app and
+packages, see [Building from source](development/building.md).
 
 ## 2. Initialize a gateway
 
@@ -108,7 +109,8 @@ sudo pqpn connect --tun --exit-node    # route all IPv4 traffic, bypass for the 
 - Browser only: [browser extension](client/browser.md) with a
   `pqpn browser-token`.
 - Linux desktop: `pqpn join '<pqpn://...>' --nm`, see
-  [NetworkManager](client/networkmanager.md).
+  [NetworkManager](client/networkmanager.md), or use
+  [the PQPN editor](client/editor.md).
 
 Run `pqpn doctor` to check crypto, config and connectivity, and `pqpn status`
 to see active local tunnels.

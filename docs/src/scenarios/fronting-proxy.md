@@ -16,7 +16,7 @@ flowchart LR
 
 ## What the gateway requires of a proxy
 
-These come from the gateway code, not from taste:
+These are requirements, not recommendations:
 
 | Gateway behavior | What the proxy must do |
 |---|---|
@@ -223,13 +223,12 @@ proxy spoke HTTP/1.1 to the gateway, or did not trust its certificate.
 
 ## Limits
 
-- **Tested** with `crates/pqpn-cli/tests/fronting_proxy_e2e.sh`: each example
+- **Tested** by an [automated test](../development/ci.md#unit-and-integration-tests): each example
   runs in podman (Nginx 1.31 mainline, HAProxy, Envoy 1.34, Caddy) in front of a
   real `pqpn server`, with an L3 handshake, a 20 MiB download and upload, and for
   L7 a check that only `/pqpn/v1/` is proxied and the outer TLS negotiates
   X25519MLKEM768. Apache fails (see above); the rest pass.
-- `client_ca` admission works behind L7 (confirmed with
-  `CLIENT_CA=1 fronting_proxy_e2e.sh`, which also checks that the same key
-  without a certificate is refused). kuipa seals and enrollment still need L4.
+- `client_ca` admission works behind L7 (also
+  tested, including that the same key without a certificate is refused). kuipa seals and enrollment still need L4.
 - Behind an L7 proxy the gateway logs the proxy's address unless you set
   `forwarded_from` (below).

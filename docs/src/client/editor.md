@@ -1,0 +1,143 @@
+# The PQPN editor
+
+`pqpn-editor` is a desktop application for joining gateways, connecting and
+changing settings. Install the `pqpn-editor` package. It uses Qt on KDE Plasma and
+GTK on GNOME; `--gtk` or `--qt` selects one.
+
+To connect, it uses the
+[NetworkManager plugin](networkmanager.md#1-install-the-networkmanager-plugin).
+
+## Join a gateway
+
+Choose **+ → Join with an Invite…** and paste the `pqpn://` link
+(or open a picture of its QR code, if `zbarimg` is installed). The gateway first proves
+the identity named in the invite. The dialog then shows its short ID, which matches what
+`pqpn` prints, together with the routes and DNS it will set. The invite is
+sent only when you press **Join**. A gateway that routes all your traffic is
+marked with a warning.
+
+The connection is also added to NetworkManager if the plugin is installed. It is added
+for you only, so no administrator password is needed. A connection that already exists
+for all users stays that way.
+
+| | | |
+|---|---|---|
+| ![Join with an invite link](images/join-dialog.png) | ![Check the gateway and what you can reach](images/join-check-gateway.png) | ![Joined, ready to connect](images/join-done.png) |
+
+The Qt editor asks the same in two steps: it shows the gateway address and full peer ID,
+then the routes. Untick **Register in NetworkManager** there to skip that part.
+
+In the GTK4 editor, opening a `pqpn://` link while it is running fills the Join dialog in that window.
+
+## Connect
+
+Select a connection on the left, then press **Connect**. In the GTK editor this
+adds the connection to NetworkManager if it is missing. In the Qt editor, first
+register it with **Sync to NetworkManager** under Configure → NetworkManager.
+
+If connecting or joining fails, the editor says what to do next and keeps the
+original error under **Details** or **Error Details**.
+
+In the GTK editor, the page of a connection says whether it is connected, what you can reach through it, and which
+services other devices share with you. **Connection Details** holds the gateway and
+device IDs, DNS and encryption.
+
+![GTK4 editor, connected](images/editor-gtk-overview.png)
+
+The ⋮ menu has the rest:
+
+- **Edit Connection…** opens all profile settings, key generation, NetworkManager
+  sync and **Routing Preview**, which shows the unsaved form values, not the active routes.
+- **Manage Gateway…** opens the gateway administration page.
+- **Copy pqpn Command**, **Open Profile File** and **Export Keyfile…** help when you
+  prefer a terminal.
+
+| | |
+|---|---|
+| ![Edit Connection in the GTK4 editor](images/editor-gtk-config.png) | ![Routing Preview in the GTK4 editor](images/editor-gtk-routing.png) |
+
+## What the overview shows
+
+The overview shows the saved connection, not unsaved edits: its state, the routes
+and DNS server the gateway set, connection time and traffic. `all traffic` stands
+for a default route. **Shared with You** lists services other devices published to
+you, with their owner and the time left.
+
+- The routes are those NetworkManager reports for the VPN. Other routes on the
+  computer can still take precedence.
+- The NetworkManager plugin does not set up IPv6 routes. "No routes reported" means
+  the information is missing.
+- Latency is shown only for a `pqpn connect` session, because NetworkManager does
+  not report it.
+
+A change in the shared services appears within about 30 seconds. `pqpn nm shares
+CONNECTION` prints the same list.
+
+## Check routes before connecting
+
+**Routing Preview** compares the routes in the form, including unsaved edits, with
+the networks this computer is connected to. An overlap can cut off local access.
+In the GTK editor, open it from **⋮ → Edit Connection…**; in the Qt editor it is a
+tab. While connected, it also shows the routes the gateway pushed; before that they
+are unknown. Overlaps between routes and exclusions are marked too.
+
+It is a prediction, not the active routing:
+
+- It finds only the networks of physical Ethernet and Wi-Fi devices. Enter others,
+  such as those of bridges, VLANs and unmanaged interfaces, by hand.
+- It does not know other system routes, route priorities or what the gateway
+  allows.
+- Exclusions apply to proxy mode, not to NetworkManager connections.
+
+## Protect the key
+
+**Protect the Key…** appears on a computer enrolled with `kuipa`. It binds this
+device's key to the computer's TPM, a security key or a passphrase; see
+[Sealed client identities](../kuipa/sealed-identities.md).
+
+## Manage a gateway
+
+**Manage Gateway** (**Gateway Admin** in Qt) connects to the gateway with the
+selected profile, also when the VPN is off. Its device must be listed in `admin_peers` (or `observer_peers`
+for read-only access). It shows live stats, sessions, the peer allowlist and
+one-time invites.
+
+| | |
+|---|---|
+| ![Overview & Stats](images/admin-overview.png) | ![Sessions](images/admin-sessions.png) |
+| ![Peers & Routes](images/admin-peers.png) | ![Invites](images/admin-invites.png) |
+
+See [Managing a gateway](../gateway/managing.md) for the roles.
+
+## Tray icon (Qt)
+
+![Tray menu: Open PQPN, Select profile, Disconnect, Switch to, Start at login](images/qt-tray-menu.png)
+
+GNOME needs the AppIndicator extension to show the icon. The GTK editor has no
+tray icon or notifications.
+
+The icon can connect, disconnect, choose a profile and reopen the editor. Choosing
+a profile changes only which one is shown and watched; it does not connect or
+disconnect anything. Closing the window keeps the editor running in the tray; use
+**Quit** to stop it. Without a tray, closing the window ends the editor.
+
+You get a notification when the selected connection has been down for 30 seconds,
+and another when it returns, but not when you disconnect it in the editor. This
+follows the state in NetworkManager and does not test whether the gateway answers.
+
+**Start at login** starts the editor hidden in the tray, but does not connect. It
+creates `~/.config/autostart/org.pqpn.Editor.desktop`; unchecking it removes that
+file, unless it was not created by PQPN.
+
+## The Qt editor
+
+On KDE Plasma (or with `--qt`) the same editor runs as a Qt6 application, with
+the same profile list, invite joining, NetworkManager sync and Gateway Admin.
+
+| | | |
+|---|---|---|
+| ![Qt6 Connection tab](images/qt-connection.png) | ![Qt6 NetworkManager tab](images/qt-networkmanager.png) | ![Qt6 Gateway Admin sessions](images/qt-admin-sessions.png) |
+
+| | |
+|---|---|
+| ![Qt6 Overview, connected](images/qt-overview.png) | ![Qt6 Routing Preview](images/qt-routing.png) |

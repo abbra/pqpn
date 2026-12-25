@@ -17,9 +17,7 @@ shows how.
 | **partly** | the main path works; the chapter says what is missing |
 | **planned** | designed or proposed, not built yet |
 
-"Works" means pqpn does it, covered by tests: unit tests in the crates,
-`pqpn server --check` / `pqpn connect --check` validation, and
-benchmarks. It does not mean a scenario was run end to end — the
+"Works" means pqpn does it, covered by automated tests. It does not mean a scenario was run end to end — the
 scenario pages are example configurations, each ending with a `Limits`
 section that says what was and was not exercised.
 
@@ -103,14 +101,15 @@ profile manager ship with it, including interactive `kuipa` prompts on
 the desktop.
 
 **Status:** works. See
-[NetworkManager and desktop GUI](client/networkmanager.md).
+[The PQPN editor](client/editor.md) and
+[NetworkManager](client/networkmanager.md).
 
 ### Choose which traffic goes through the tunnel
 
 **Why.** Not everything should go through the tunnel, and the tunnel
 should not need manual route bookkeeping.
 
-**What pqpn does.** The gateway pushes a `RouteConfig` (virtual IP,
+**What pqpn does.** The gateway pushes the settings (virtual IP,
 routes, DNS, MTU) to each client. Clients split-tunnel with `--route` /
 `--exclude-route`, and `--on-demand` opens the tunnel on the first
 packet.
@@ -144,7 +143,7 @@ SSH and gateway-management consoles. Firefox container tabs can use different
 gateway profiles at once. The `pqpn-browser` crate is a fail-closed stream
 adapter for embedding in a browser engine.
 
-**Status:** works. See [Browser integration](client/browser.md).
+**Status:** works. See [Browser extension](client/browser.md).
 
 ### Join a device with an invite link or QR code
 
@@ -204,8 +203,8 @@ bindings.
 
 **What pqpn does.** The gateway keeps a virtual IPv4 pool
 (`10.100.0.0/16` default), does longest-prefix-match CIDR routing,
-source anti-spoofing and peer-to-peer L3 forwarding, and enforces an
-anti-SSRF `DestinationAcl` on egress by default, with per-peer
+source anti-spoofing and peer-to-peer L3 forwarding, and blocks
+loopback, link-local and cloud metadata addresses by default, with per-peer
 destination limits and pinned virtual IPs.
 
 **Status:** works. See [Routing and ACLs](gateway/routing.md).
@@ -431,4 +430,4 @@ Windows Wintun and macOS `utun`. The platform integrations themselves are
 not built yet; the built-in SOCKS5/`CONNECT` proxy and the browser extension
 are the available routes meanwhile.
 
-**Status:** planned. See [Cross-platform](reference/cross-platform.md).
+**Status:** planned. See [Platform integration](development/platforms.md).

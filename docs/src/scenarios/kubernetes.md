@@ -127,7 +127,7 @@ Only TCP, and only through programs that speak a proxy protocol:
 | Pattern | Proxy sidecar | Why |
 |---|---|---|
 | `ssh` with `ProxyCommand nc -X 5 -x 127.0.0.1:1080` | works (a server-speaks-first service was tested through the proxy with a raw client) | The server sends its banner first. |
-| HTTPS to the IPA API / web UI (`curl`, `requests`) | works for clients that honour `https_proxy`; the client-speaks-first path is covered by a gateway unit test, not run against curl in a cluster | The client sends the TLS `ClientHello` first. |
+| HTTPS to the IPA API / web UI (`curl`, `requests`) | works for clients that honour `https_proxy`; not run against curl in a cluster | The client sends the TLS `ClientHello` first. |
 | LDAP / LDAPS | only if the client supports a proxy | OpenLDAP has no proxy support. |
 | Kerberos (`kinit`, GSSAPI) | **does not work** | MIT Kerberos cannot use SOCKS or `CONNECT`, and UDP is not proxied. Use the L3 sidecar. |
 
@@ -136,7 +136,7 @@ Only TCP, and only through programs that speak a proxy protocol:
 - **Rootless `pqpn connect --netns` in a pod.** It needs `/dev/net/tun` and
   unprivileged user namespaces ([netns](../client/netns.md)). A pod's default
   seccomp profile will probably refuse `unshare(CLONE_NEWUSER)`
-  `[INFERENCE]`, so it needs `seccompProfile: Unconfined` (and possibly an
+  (not tested), so it needs `seccompProfile: Unconfined` (and possibly an
   AppArmor exception) plus the TUN device, which is a larger relaxation than
   `NET_ADMIN`. `pqpn` must also be the parent of the app, and the app would
   see only the tunnel routes, not the cluster network or DNS. The L3 sidecar
@@ -192,5 +192,5 @@ kubectl -n apps exec deploy/ipa-ssh-client -c app -- ssh master1.ipa.test true
   see the same IPA servers and ports. `hostAliases` repeats the server
   addresses and must be kept in sync with `push_routes`.
 - A sidecar whose tunnel drops exits and the kubelet restarts it; pods in
-  L3 mode lose IPA connectivity meanwhile `[INFERENCE]`, so the app needs
+  L3 mode should be expected to lose IPA connectivity meanwhile, so the app needs
   retries.
