@@ -705,6 +705,7 @@ class PqpnQtWindow(QMainWindow):
         uri_edit = QLineEdit(prefill_uri)
         uri_edit.setPlaceholderText("pqpn://join?...")
         nm_box = QCheckBox("Register in NetworkManager")
+        nm_box.setChecked(backend.nm_plugin_installed())
         layout.addRow("Profile Name:", name_edit)
         layout.addRow("Invite URI:", uri_edit)
         layout.addRow("", nm_box)
@@ -770,7 +771,11 @@ class PqpnQtWindow(QMainWindow):
         self._set_editable(True)
         if ok:
             self._reload_profiles(select_name=name)
-            QMessageBox.information(self, "Joined", f"Joined profile '{name}'.")
+            warning = backend.join_warning(out)
+            if warning:
+                QMessageBox.warning(self, "Joined, Not Yet Set Up", warning)
+            else:
+                QMessageBox.information(self, "Joined", f"Joined profile '{name}'.")
         else:
             QMessageBox.critical(self, "Could Not Join", backend.failure_text(out))
 

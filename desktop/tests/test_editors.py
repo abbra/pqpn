@@ -785,6 +785,19 @@ class BackendTests(unittest.TestCase):
                 release.set()
                 poller.close()
 
+    def test_join_that_only_fails_to_register_is_reported_as_joined(self) -> None:
+        uri = "pqpn://join?server=vpn.example:443&token=secret"
+        written = "Client profile written to ~/x.toml\nerror: nmcli failed"
+        with patch.object(backend, "_run", return_value=(False, written)):
+            ok, out = backend.join_invite(uri, "x", nm=True, approved=True)
+            self.assertTrue(ok)
+            self.assertIn("not added to NetworkManager", backend.join_warning(out) or "")
+            self.assertTrue(out.endswith("Details: error: nmcli failed"))
+            self.assertFalse(backend.join_invite(uri, "x", approved=True)[0])
+        with patch.object(backend, "_run", return_value=(False, "error: invite is invalid")):
+            self.assertFalse(backend.join_invite(uri, "x", nm=True, approved=True)[0])
+        self.assertIsNone(backend.join_warning("Client profile written to ~/x.toml"))
+
     def test_nm_switch_never_connects_after_failed_disconnect(self) -> None:
         with patch.object(backend, "nm_set_active", side_effect=[(False, "busy")]) as act:
             ok, msg = backend.nm_switch("old", "new")
