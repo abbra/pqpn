@@ -665,6 +665,43 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(backend.failure_text("something odd"), "something odd")
         self.assertIn("without an error", backend.failure_text(""))
 
+    def _saved(self, text: str, **changes: object) -> str:
+        path = self.cfg_dir / "kept.toml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        prof = ClientProfile.load(path)
+        for key, value in changes.items():
+            setattr(prof, key, value)
+        prof.save()
+        return path.read_text(encoding="utf-8")
+
+    def test_saving_keeps_what_the_editor_does_not_know(self) -> None:
+        text = ('# mine\nserver = "a:1"\nroutes = [\n  "10.0.0.0/8", # office\n]\n'
+                'allow_default_route = false\nfail_closed = true\nshards = 2')
+        self.assertEqual(self._saved(text), text)
+        self.assertEqual(
+            self._saved(text, server="b:2", routes=["10.1.0.0/16"], shards=1, exit_node=True),
+            '# mine\nserver = "b:2"\nroutes = ["10.1.0.0/16"]\n'
+            'allow_default_route = false\nfail_closed = true\nexit_node = true\n')
+        # After a table header a new key would belong to that table.
+        self.assertEqual(self._saved('server = "a:1"\n[later]\nx = 1\n', tun=True),
+                         'tun = true\nserver = "a:1"\n[later]\nx = 1\n')
+
+    def test_saving_keeps_changes_made_to_the_file_meanwhile(self) -> None:
+        path = self.cfg_dir / "kept.toml"
+        self._saved('server = "a:1"\nidentity = "key.json"\n')
+        prof = ClientProfile.load(path)
+        path.write_text('server = "a:1"\nidentity = "key.json.sealed"\n', encoding="utf-8")
+        prof.server = "b:2"
+        prof.save()
+        self.assertEqual(path.read_text(encoding="utf-8"), 'server = "b:2"\nidentity = "key.json.sealed"\n')
+
+    def test_a_file_the_editor_cannot_change_is_left_alone(self) -> None:
+        text = '"server" = "a:1"\n'
+        with self.assertRaises(ValueError):
+            self._saved(text, server="b:2")
+        self.assertEqual((self.cfg_dir / "kept.toml").read_text(encoding="utf-8"), text)
+
     def test_unopened_key_is_not_blamed_on_the_gateway(self) -> None:
         output = ("Warning: password for 'vpn.secrets.kuipa-passkey-pin' not given in 'passwd-file' and nmcli "
                   "cannot ask without '--ask' option.\nError: Connection activation failed: Unknown reason")

@@ -873,7 +873,11 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         if errs:
             self._toast(errs[0])
             return False
-        prof.save()
+        try:
+            prof.save()
+        except (OSError, ValueError) as exc:
+            self._toast(f"Not saved: {exc}")
+            return False
         self._failures.pop(prof.name, None)
         self._reload_profiles(select_name=prof.name)
         self._toast(f"Saved {prof.path}")
