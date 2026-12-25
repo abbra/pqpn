@@ -1207,13 +1207,24 @@ class NmOutageTracker:
     def __init__(self) -> None:
         self.reset()
 
+    def ended_by_user(self) -> None:
+        """Ignore statuses until ``activated()``: a query may still return the old one."""
+        self.reset()
+        self._ended = True
+
+    def activated(self) -> None:
+        self._ended = False
+
     def reset(self) -> None:
+        self._ended = False
         self._connected = False
         self._outage_since: float | None = None
         self._reported = False
 
     def observe(self, status: str, now: float | None = None) -> str | None:
         now = time.monotonic() if now is None else now
+        if self._ended:
+            return None
         if status == "active":
             recovered = self._reported
             self.reset()
