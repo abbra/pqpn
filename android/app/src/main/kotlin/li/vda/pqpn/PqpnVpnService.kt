@@ -119,7 +119,7 @@ class PqpnVpnService : VpnService() {
         // startForegroundService obliges a startForeground, even when there is nothing to connect to.
         startForeground(NOTIFICATION_ID, notification(conn?.name, "Connecting..."))
         if (conn == null) {
-            ui.value = VpnUi.Failed("no connection; add one first")
+            ui.value = VpnUi.Failed("There is no connection yet. Add one first.")
             handler.post(::teardown)
             return START_NOT_STICKY
         }

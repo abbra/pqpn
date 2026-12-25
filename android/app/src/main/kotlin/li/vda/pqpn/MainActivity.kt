@@ -97,7 +97,7 @@ class MainActivity : ComponentActivity() {
         ::fetchScope,
         ::join,
         background = { work -> thread(name = "pqpn-scope", block = work) },
-        onError = { e -> runOnUiThread { joinError = e.toString() } },
+        onError = { e -> runOnUiThread { joinError = failureText(e) } },
     )
 
     // The VPN may not be up, and a join must not go through it anyway.
@@ -164,8 +164,7 @@ class MainActivity : ComponentActivity() {
                         route = Route.Home
                     }
                 }
-                // Some Throwables (e.g. UnsatisfiedLinkError) have no message.
-                joinError = result.exceptionOrNull()?.let { android.util.Log.e("pqpn", "join failed", it); it.toString() }
+                joinError = result.exceptionOrNull()?.let { android.util.Log.e("pqpn", "join failed", it); failureText(it) }
             }
         }
     }
@@ -246,24 +245,36 @@ class MainActivity : ComponentActivity() {
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 item {
                     Column(Modifier.fillMaxWidth().padding(top = 24.dp, bottom = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Orb(ui, Modifier.size(200.dp))
+                        // Smaller on failure: the explanation must not push Connect off the screen.
+                        Orb(ui, Modifier.size(if (ui is VpnUi.Failed) 120.dp else 200.dp))
                         Text(
                             when (ui) {
                                 VpnUi.Disconnected -> "Not connected"
                                 VpnUi.Connecting -> "Connecting..."
                                 is VpnUi.Connected -> "Connected (${ui.ip})"
-                                is VpnUi.Failed -> "Failed: ${ui.message}"
+                                is VpnUi.Failed -> "Could not connect"
                             },
                             style = MaterialTheme.typography.headlineSmall,
                             color = if (ui is VpnUi.Failed) cs.error else cs.onBackground,
                             textAlign = TextAlign.Center,
                         )
-                        Text(
-                            activeConn?.let { "${it.name}  \u00b7  ${it.split.name}" } ?: "Post-quantum VPN",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = cs.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 4.dp),
-                        )
+                        if (ui is VpnUi.Failed) {
+                            Text(
+                                failureText(ui.message),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = cs.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(vertical = 8.dp),
+                            )
+                        }
+                        if (ui !is VpnUi.Failed) {
+                            Text(
+                                activeConn?.let { "${it.name}  \u00b7  ${it.split.name}" } ?: "Post-quantum VPN",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = cs.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                        }
                         traffic?.takeIf { ui is VpnUi.Connected }?.let {
                             Text(
                                 "\u2193 ${rate(it.rxRate)}   \u2191 ${rate(it.txRate)}",
@@ -500,7 +511,7 @@ class MainActivity : ComponentActivity() {
             Button(onClick = {
                 joinError = null
                 runCatching { approval.review(invite) }
-                    .onFailure { joinError = it.toString() }
+                    .onFailure { joinError = failureText(it) }
             }, enabled = invite.isNotBlank() && !joining, shape = RoundedCornerShape(16.dp), modifier = mod) {
                 Text(if (joining) "Joining..." else "Review invitation")
             }

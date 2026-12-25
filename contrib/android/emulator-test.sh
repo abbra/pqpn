@@ -54,7 +54,7 @@ sys.exit(1)' "$1" 2>/dev/null
 wait_for() {
     for _ in $(seq "${2:-30}"); do
         if xy=$(find_node "$1"); then echo "$xy"; return 0; fi
-        if find_node 'Failed: .*' >/dev/null; then fail "app reported an error while waiting for $1"; fi
+        if find_node 'Could not connect' >/dev/null; then fail "app reported an error while waiting for $1"; fi
         sleep 2
     done
     fail "timed out waiting for '$1'"
@@ -132,6 +132,23 @@ done
 ! adb shell dumpsys activity services "$PKG" | grep -q PqpnVpnService || fail "service still alive 10 s after Disconnect mid-handshake"
 adb shell iptables -D OUTPUT -d 10.0.2.2 -j DROP
 log "disconnect cancelled a stuck handshake"
+
+# A refused connection is explained in words, and connecting again still works.
+adb shell iptables -I OUTPUT -d 10.0.2.2 -p tcp -j REJECT --reject-with tcp-reset
+tap 'Connect'
+refused=
+for _ in $(seq 15); do  # not wait_for: it treats any error on screen as a failure
+    if find_node 'The gateway is not accepting connections(.|\n)*' >/dev/null; then refused=1; break; fi
+    sleep 2
+done
+[ -n "$refused" ] || fail "a refused connection is not explained"
+shot 8b-refused
+adb shell iptables -D OUTPUT -d 10.0.2.2 -p tcp -j REJECT --reject-with tcp-reset
+tap 'Connect'
+wait_for 'Connected \(.*\)' 60 >/dev/null
+tap 'Disconnect'
+wait_for 'Not connected' 15 >/dev/null
+log "a refused connection is explained"
 
 # A second split profile on the same connection: only Chrome goes through the VPN.
 tap 'Manage'
