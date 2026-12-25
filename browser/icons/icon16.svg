@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- desktop/org.pqpn.Editor.svg without the inner ring, which blurs at 16 px. Source of icon16.png. -->
+  <rect width="16" height="16" rx="3.5" fill="#0f6b61"/>
+  <g fill="none" stroke="#f0faf7" stroke-width="1.7" stroke-linecap="round">
+    <circle cx="7.3" cy="7.3" r="4.1"/>
+    <path d="M10.3 10.3C11 11.2 11.9 12.4 13.3 12.6"/>
+    <circle cx="8" cy="6.7" r="1.3" fill="#f0faf7" stroke="none"/>
+  </g>
+</svg>
