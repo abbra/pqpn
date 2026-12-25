@@ -82,21 +82,19 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         overview = Adw.PreferencesPage()
         overview_group = Adw.PreferencesGroup(
             title="Connection",
-            description="Select a profile in the sidebar. Connections use the saved NetworkManager profile.",
+            description="Uses the saved profile; unsaved changes do not apply.",
         )
         self._overview_status = Adw.ActionRow(title="Status", subtitle="Checking…")
         self._overview_toggle = Gtk.Button(label="Connect", valign=Gtk.Align.CENTER)
         self._overview_toggle.connect("clicked", self._on_nm_toggle)
         self._overview_status.add_suffix(self._overview_toggle)
         overview_group.add(self._overview_status)
-        self._overview_scope = Adw.ActionRow(title="Routing scope", subtitle="Unavailable")
+        self._overview_scope = Adw.ActionRow(title="Routes and DNS", visible=False)
         overview_group.add(self._overview_scope)
-        self._overview_elapsed = Adw.ActionRow(title="Elapsed time", subtitle="Unavailable unless connected")
+        self._overview_elapsed = Adw.ActionRow(title="Connected for", visible=False)
         overview_group.add(self._overview_elapsed)
-        self._overview_traffic = Adw.ActionRow(title="Traffic totals", subtitle="Unavailable unless connected")
+        self._overview_traffic = Adw.ActionRow(title="Traffic", visible=False)
         overview_group.add(self._overview_traffic)
-        for title in ("Latency",):
-            overview_group.add(Adw.ActionRow(title=title, subtitle="Unavailable for NetworkManager connections"))
         overview.add(overview_group)
         self._view_stack.add_titled_with_icon(
             overview, "overview", "Overview", "network-vpn-symbolic"
@@ -561,11 +559,10 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         if con != self._status_name:
             self._status_name = con
             self._nm_active = False
-            self._nm_status_row.set_subtitle(f"{con} — Checking…")
-            self._overview_status.set_subtitle(f"{con} — Checking…")
-            self._overview_scope.set_subtitle("Unavailable unless connected")
-            self._overview_elapsed.set_subtitle("Unavailable unless connected")
-            self._overview_traffic.set_subtitle("Unavailable unless connected")
+            self._nm_status_row.set_subtitle(f"{con}: Checking…")
+            self._overview_status.set_subtitle("Checking…")
+            for row in (self._overview_scope, self._overview_elapsed, self._overview_traffic):
+                row.set_visible(False)
             for button in (self._nm_toggle_btn, self._overview_toggle):
                 button.set_sensitive(False)
         self._status_poller.request(con)
@@ -576,21 +573,16 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             return  # the running task owns the status line and refreshes it when done
         self._nm_active = status == "active"
         self._cli_active = status.startswith("cli:")
-        labels = {
-            "active": f"{con} — Connected",
-            "inactive": f"{con} — Disconnected",
-            "not-registered": f"{con} — Not registered in NetworkManager; use Configuration → Sync to NM",
-            "unavailable": "NetworkManager is unavailable",
-            "transitioning": f"{con} — Connecting or disconnecting",
-        }
-        if status.startswith("cli:"):
-            labels[status] = f"{con} — Connected by {status[4:]}"
-        label = labels.get(status, status)
-        self._nm_status_row.set_subtitle(label)
+        label = backend.status_text(status)
+        self._nm_status_row.set_subtitle(f"{con}: {label}")
         self._overview_status.set_subtitle(label)
         self._overview_scope.set_subtitle(scope)
-        self._overview_elapsed.set_subtitle(backend.elapsed_text(since, cli=status.startswith("cli:")))
+        self._overview_elapsed.set_subtitle(backend.elapsed_text(since))
         self._overview_traffic.set_subtitle(backend.traffic_text(traffic))
+        connected = self._nm_active or self._cli_active
+        self._overview_scope.set_visible(connected)
+        self._overview_elapsed.set_visible(connected and since is not None)
+        self._overview_traffic.set_visible(connected and traffic is not None)
         for button in (self._nm_toggle_btn, self._overview_toggle):
             button.set_label("Disconnect" if self._nm_active or self._cli_active else "Connect")
             button.set_sensitive(status in ("active", "inactive") or self._cli_active)
@@ -845,7 +837,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         if self._cli_active:
             name = self._current.name
             self._tasks.run(
-                f"{con} — Disconnecting…",
+                "Disconnecting…",
                 lambda: backend.cli_down(name),
                 lambda ok, out: self._toast(
                     f"Stopped the `pqpn connect` session of {name}"
@@ -856,7 +848,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             return
         active = not self._nm_active
         self._tasks.run(
-            f"{con} — {'Connecting' if active else 'Disconnecting'}…",
+            "Connecting…" if active else "Disconnecting…",
             lambda: backend.nm_set_active(con, active),
             lambda ok, out: self._toast(
                 f"{'Connected' if active else 'Disconnected'} {con}"

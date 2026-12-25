@@ -26,7 +26,7 @@ The Overview shows the connection state, the routes and DNS server the gateway
 pushed, how long the connection has been up, traffic through the tunnel
 interface and, when other devices published services to you,
 `Shared with you: NAME at ADDR:PORT from OWNER (N m left)`.
-For a NetworkManager tunnel the latency is not available.
+Latency is shown only for a `pqpn connect` session.
 
 ## Routing preview
 

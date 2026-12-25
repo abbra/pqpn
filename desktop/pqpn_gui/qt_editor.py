@@ -101,9 +101,9 @@ class PqpnQtWindow(QMainWindow):
         overview = QWidget()
         overview_layout = QVBoxLayout(overview)
         overview_box = QGroupBox("Connection")
-        overview_form = QFormLayout(overview_box)
+        self._overview_form = overview_form = QFormLayout(overview_box)
         overview_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        overview_form.addRow(QLabel("Select a profile in the sidebar. Connections use the saved NetworkManager profile."))
+        overview_form.addRow(QLabel("Uses the saved profile; unsaved changes do not apply."))
         self._overview_status = QLabel("Checking…")
         self._overview_status.setWordWrap(True)
         self._overview_toggle = QPushButton("Connect")
@@ -112,15 +112,15 @@ class PqpnQtWindow(QMainWindow):
         overview_form.addRow("", self._overview_toggle)
         self._overview_scope = QLabel("Unavailable")
         self._overview_scope.setWordWrap(True)
-        overview_form.addRow("Routing scope:", self._overview_scope)
+        overview_form.addRow("Routes and DNS:", self._overview_scope)
         self._overview_elapsed = QLabel("Unavailable unless connected")
         self._overview_elapsed.setWordWrap(True)
-        overview_form.addRow("Elapsed time:", self._overview_elapsed)
+        overview_form.addRow("Connected for:", self._overview_elapsed)
         self._overview_traffic = QLabel("Unavailable unless connected")
         self._overview_traffic.setWordWrap(True)
-        overview_form.addRow("Traffic totals:", self._overview_traffic)
-        for title in ("Latency:",):
-            overview_form.addRow(title, QLabel("Unavailable for NetworkManager connections"))
+        overview_form.addRow("Traffic:", self._overview_traffic)
+        for row in (self._overview_scope, self._overview_elapsed, self._overview_traffic):
+            overview_form.setRowVisible(row, False)
         # Wrapped labels in a QFormLayout otherwise get a one-line height and clip.
         for label in overview_box.findChildren(QLabel):
             label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
@@ -648,11 +648,10 @@ class PqpnQtWindow(QMainWindow):
             self._status_name = con
             self._outage.reset()
             self._nm_active = False
-            self._nm_status.setText(f"{con} — Checking…")
-            self._overview_status.setText(f"{con} — Checking…")
-            self._overview_scope.setText("Unavailable unless connected")
-            self._overview_elapsed.setText("Unavailable unless connected")
-            self._overview_traffic.setText("Unavailable unless connected")
+            self._nm_status.setText(f"{con}: Checking…")
+            self._overview_status.setText("Checking…")
+            for row in (self._overview_scope, self._overview_elapsed, self._overview_traffic):
+                self._overview_form.setRowVisible(row, False)
             for button in (self._nm_toggle_btn, self._overview_toggle):
                 button.setEnabled(False)
         self._status_poller.request(con)
@@ -662,29 +661,24 @@ class PqpnQtWindow(QMainWindow):
         event = self._outage.observe(status)
         if event and self._tray is not None and QSystemTrayIcon.supportsMessages():
             message = (
-                f"{con} has been disconnected for at least 30 seconds."
+                f"{con} has been disconnected for 30 seconds."
                 if event == "outage" else f"{con} is connected again."
             )
-            self._tray.showMessage("PQPN NetworkManager connection", message)
+            self._tray.showMessage("PQPN", message)
         if self._tasks.busy:
             return  # the running task owns the status line and refreshes it when done
         self._nm_active = status == "active"
         self._cli_active = status.startswith("cli:")
-        labels = {
-            "active": f"{con} — Connected",
-            "inactive": f"{con} — Disconnected",
-            "not-registered": f"{con} — Not registered in NetworkManager; use the NetworkManager tab to sync",
-            "unavailable": "NetworkManager is unavailable",
-            "transitioning": f"{con} — Connecting or disconnecting",
-        }
-        if status.startswith("cli:"):
-            labels[status] = f"{con} — Connected by {status[4:]}"
-        label = labels.get(status, status)
-        self._nm_status.setText(label)
+        label = backend.status_text(status)
+        self._nm_status.setText(f"{con}: {label}")
         self._overview_status.setText(label)
         self._overview_scope.setText(scope)
-        self._overview_elapsed.setText(backend.elapsed_text(since, cli=status.startswith("cli:")))
+        self._overview_elapsed.setText(backend.elapsed_text(since))
         self._overview_traffic.setText(backend.traffic_text(traffic))
+        connected = self._nm_active or self._cli_active
+        self._overview_form.setRowVisible(self._overview_scope, connected)
+        self._overview_form.setRowVisible(self._overview_elapsed, connected and since is not None)
+        self._overview_form.setRowVisible(self._overview_traffic, connected and traffic is not None)
         for button in (self._nm_toggle_btn, self._overview_toggle):
             button.setText("Disconnect" if self._nm_active or self._cli_active else "Connect")
             button.setEnabled(status in ("active", "inactive") or self._cli_active)
@@ -879,7 +873,7 @@ class PqpnQtWindow(QMainWindow):
                 else:
                     QMessageBox.warning(self, "pqpn down failed", out)
 
-            self._tasks.run(f"{con} — Disconnecting…", lambda: backend.cli_down(name), stopped)
+            self._tasks.run("Disconnecting…", lambda: backend.cli_down(name), stopped)
             return
         active = not self._nm_active
 
@@ -892,7 +886,7 @@ class PqpnQtWindow(QMainWindow):
                 QMessageBox.warning(self, "NetworkManager Error", out)
 
         self._tasks.run(
-            f"{con} — {'Connecting' if active else 'Disconnecting'}…",
+            "Connecting…" if active else "Disconnecting…",
             lambda: backend.nm_set_active(con, active),
             done,
         )

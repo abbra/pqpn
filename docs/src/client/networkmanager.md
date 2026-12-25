@@ -88,11 +88,11 @@ shows IPv4 and IPv6 routes reported for the active VPN by NetworkManager when
 available. These are reported VPN routes, not proof of the effective system
 routing decision: other routes, policy rules and priorities may take precedence.
 The PQPN NetworkManager plugin currently does not configure IPv6 routes; missing
-route information is shown as unavailable, not as evidence of a default route.
-The NetworkManager service does not expose connection elapsed time, latency,
-or attributable tunnel traffic totals to the desktop client, so Overview marks
-them unavailable. They are not inferred from physical interface counters, a
-different CLI connection, or gateway-wide statistics.
+route information is shown as "no routes reported", not as evidence of a default
+route. `all traffic` stands for a default route, and the kernel's own link-local
+routes are left out. Overview hides what it does not know: connection time and
+traffic appear only while connected, and latency only for a `pqpn connect`
+session, because NetworkManager does not report it.
 
 On Qt desktops with a system tray, the PQPN icon offers profile selection,
 connection controls and reopening the editor. Selecting a profile changes
@@ -138,8 +138,7 @@ The GTK4 editor: profile list on the left, the selected profile on the right.
 ![GTK4 editor, Configure tab](images/editor-gtk-config.png)
 
 **Overview** shows the connection while it is active: the routes and DNS NetworkManager
-reports, time since NetworkManager last activated it, and tunnel-interface traffic.
-Latency is not available for NetworkManager connections. **Routing Preview** shows the
+reports, time since NetworkManager last activated it, and tunnel-interface traffic. **Routing Preview** shows the
 unsaved form values, not the active routes.
 
 | | |
