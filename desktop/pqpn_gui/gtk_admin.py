@@ -14,24 +14,30 @@ from gi.repository import Adw, Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
 
 from .backend import ClientProfile, failure_advice  # noqa: E402
 from .mgmt_client import (  # noqa: E402
+    CONFIRM_DENY,
     CONFIRM_KICK,
     CONFIRM_REMOVE_PEER,
     CONFIRM_REVOKE_INVITE,
     CONFIRM_REVOKE_TOKEN,
+    CONFIRM_SUSPEND,
     MgmtBridge,
     MgmtCancelled,
     MgmtError,
     StatsHistory,
     build_invite_uri,
+    confirm_approve,
+    enrollment_rows,
     format_bytes,
     format_rate,
     format_uptime,
+    history_rows,
     invite_qr_svg,
     token_mint_params,
     invite_detail,
-    peer_tags,
+    peer_rows,
     token_rows,
     short_hex,
+    suspend_result,
 )
 
 _POLL_INTERVALS: list[tuple[str, int | None]] = [
@@ -448,13 +454,28 @@ class GtkAdminPane(Gtk.Box):
         create_row.append(self._create_invite_btn)
         box.append(create_row)
 
-        self._invites_list = Gtk.ListBox()
-        self._invites_list.set_selection_mode(Gtk.SelectionMode.NONE)
-        self._invites_list.add_css_class("boxed-list")
+        lists = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self._pending_box, self._pending_list = self._headed_list("Waiting for Approval")
+        invites_box, self._invites_list = self._headed_list("Pending Invites")
+        self._history_box, self._history_list = self._headed_list("History")
+        for part in (self._pending_box, invites_box, self._history_box):
+            lists.append(part)
+        self._history_shown: list[dict[str, str]] | None = None
         scroll = Gtk.ScrolledWindow(vexpand=True)
-        scroll.set_child(self._invites_list)
+        scroll.set_child(lists)
         box.append(scroll)
         return box
+
+    @staticmethod
+    def _headed_list(title: str) -> tuple[Gtk.Box, Gtk.ListBox]:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        heading = Gtk.Label(label=title, xalign=0)
+        heading.add_css_class("heading")
+        rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        rows.add_css_class("boxed-list")
+        box.append(heading)
+        box.append(rows)
+        return box, rows
 
     def set_profile(self, profile: ClientProfile | None) -> None:
         """Bind the pane to `profile`, disconnecting any previous gateway session."""
@@ -787,6 +808,7 @@ class GtkAdminPane(Gtk.Box):
             row = Adw.ActionRow(title=title, subtitle=sub)
             row.set_subtitle_selectable(True)
             if is_admin:
+                row.add_suffix(self._suspend_button(pid, suspended=False))
                 kick_btn = Gtk.Button(label="Kick", valign=Gtk.Align.CENTER)
                 kick_btn.add_css_class("destructive-action")
                 kick_btn.connect("clicked", lambda _b, session_id=sid: self._on_kick(session_id))
@@ -801,20 +823,24 @@ class GtkAdminPane(Gtk.Box):
         is_admin = self._role == "admin"
         self._add_peer_btn.set_sensitive(is_admin and mode == "dynamic")
 
-        peers = p.get("peers") or []
-
-        if not peers and not p.get("peer_routes"):
+        peers = peer_rows(p)
+        if not peers:
             self._peers_list.append(Adw.ActionRow(title="No peers in allowlist"))
             return
 
-        for peer_id in peers:
-            tags = peer_tags(p, peer_id)
+        for peer in peers:
+            peer_id = peer["peer_id"]
             row = Adw.ActionRow(
-                title=peer_id,
-                subtitle=" · ".join(tags) if tags else "Authorized",
+                title=GLib.markup_escape_text(peer["title"] or peer_id),
+                subtitle=GLib.markup_escape_text(
+                    f"{peer_id}\n{peer['detail']}" if peer["title"] else peer["detail"]
+                ),
             )
             row.set_title_selectable(True)
-            if is_admin and mode == "dynamic":
+            row.set_subtitle_selectable(True)
+            if is_admin:
+                row.add_suffix(self._suspend_button(peer_id, peer["suspended"]))
+            if is_admin and mode == "dynamic" and peer["listed"]:
                 rm_btn = Gtk.Button(label="Remove", valign=Gtk.Align.CENTER)
                 rm_btn.add_css_class("destructive-action")
                 rm_btn.connect("clicked", lambda _b, pid=peer_id: self._on_remove_peer(pid))
@@ -887,12 +913,17 @@ class GtkAdminPane(Gtk.Box):
             on_result(res)
         return False
 
-    def _confirm(self, text: tuple[str, str, str], action: Callable[[], object]) -> None:
+    def _confirm(
+        self,
+        text: tuple[str, str, str],
+        action: Callable[[], object],
+        appearance: Adw.ResponseAppearance = Adw.ResponseAppearance.DESTRUCTIVE,
+    ) -> None:
         heading, body, label = text
         dlg = Adw.AlertDialog(heading=heading, body=body)
         dlg.add_response("cancel", "Cancel")
         dlg.add_response("go", label)
-        dlg.set_response_appearance("go", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_response_appearance("go", appearance)
         dlg.set_default_response("cancel")
         dlg.set_close_response("cancel")
         dlg.connect("response", lambda _d, resp: action() if resp == "go" else None)
@@ -924,6 +955,24 @@ class GtkAdminPane(Gtk.Box):
             {"peer_id": peer_id},
             lambda _res: self._toast_cb(f"Removed peer {short_hex(peer_id)}"),
         ))
+
+    def _suspend_button(self, peer_id: str, suspended: bool) -> Gtk.Button:
+        button = Gtk.Button(label="Resume" if suspended else "Suspend", valign=Gtk.Align.CENTER)
+        button.connect("clicked", lambda _b: self._on_suspend(peer_id, not suspended))
+        return button
+
+    def _on_suspend(self, peer_id: str, suspend: bool) -> None:
+        def run() -> None:
+            self._run_admin_rpc(
+                "peers.suspend" if suspend else "peers.resume",
+                {"peer_id": peer_id},
+                lambda res: self._toast_cb(suspend_result(res)),
+            )
+
+        if suspend:
+            self._confirm(CONFIRM_SUSPEND, run)
+        else:
+            run()
 
     def _on_mint_token(self, _btn: Gtk.Button) -> None:
         params = token_mint_params(
@@ -961,7 +1010,63 @@ class GtkAdminPane(Gtk.Box):
             lambda _res: self._toast_cb(f"Revoked token sha256:{short_hex(digest)}"),
         ))
 
+    def _render_joining(self) -> None:
+        """Devices waiting for approval, and what happened to invites."""
+        pending = enrollment_rows(self._snapshot.get("enrollments") or {})
+        self._clear_list_box(self._pending_list)
+        self._pending_box.set_visible(bool(pending))
+        self._stack.get_page(self._stack.get_child_by_name("invites")).set_needs_attention(
+            bool(pending)
+        )
+        for item in pending:
+            row = Adw.ActionRow(
+                title=GLib.markup_escape_text(item["title"]),
+                subtitle=GLib.markup_escape_text(f"{item['peer_id']}\n{item['detail']}"),
+            )
+            row.set_subtitle_selectable(True)
+            if self._role == "admin":
+                deny = Gtk.Button(label="Deny", valign=Gtk.Align.CENTER)
+                deny.connect("clicked", lambda _b, i=item: self._on_enrollment(i, False))
+                approve = Gtk.Button(label="Approve", valign=Gtk.Align.CENTER)
+                approve.add_css_class("suggested-action")
+                approve.connect("clicked", lambda _b, i=item: self._on_enrollment(i, True))
+                row.add_suffix(deny)
+                row.add_suffix(approve)
+            self._pending_list.append(row)
+
+        history = history_rows(self._snapshot.get("history") or {})
+        if history == self._history_shown:
+            return
+        self._history_shown = history
+        self._clear_list_box(self._history_list)
+        self._history_box.set_visible(bool(history))
+        for item in history:
+            row = Adw.ActionRow(
+                title=GLib.markup_escape_text(item["title"]),
+                subtitle=GLib.markup_escape_text(item["detail"]),
+            )
+            when = Gtk.Label(label=item["when"], valign=Gtk.Align.CENTER)
+            when.add_css_class("dim-label")
+            row.add_suffix(when)
+            self._history_list.append(row)
+
+    def _on_enrollment(self, item: dict[str, str], approve: bool) -> None:
+        def run() -> None:
+            self._run_admin_rpc(
+                "enrollments.approve" if approve else "enrollments.deny",
+                {"peer_id": item["peer_id"]},
+                lambda _res: self._toast_cb(
+                    f"{'Approved' if approve else 'Denied'} {item['title']}"
+                ),
+            )
+
+        if approve:
+            self._confirm(confirm_approve(item), run, Adw.ResponseAppearance.SUGGESTED)
+        else:
+            self._confirm(CONFIRM_DENY, run)
+
     def _render_invites(self) -> None:
+        self._render_joining()
         self._clear_list_box(self._invites_list)
         inv_state = self._snapshot.get("invites") or {}
         enabled = bool(inv_state.get("enabled", False))

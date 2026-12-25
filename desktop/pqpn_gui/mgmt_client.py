@@ -69,8 +69,19 @@ CONFIRM_KICK = (
 CONFIRM_REMOVE_PEER = (
     "Remove this peer?",
     "The device loses access now. This is not permanent: the gateway adds it back when it "
-    "reloads its authorized peers or join store, if the device is still listed there.",
+    "reloads its authorized peers or join store, if the device is still listed there. "
+    "To keep it out, suspend it instead.",
     "Remove",
+)
+CONFIRM_SUSPEND = (
+    "Suspend this device?",
+    "It is disconnected now and refused until you resume it, however it is authorized.",
+    "Suspend",
+)
+CONFIRM_DENY = (
+    "Deny this device?",
+    "It cannot connect. To join later it needs a new invite.",
+    "Deny",
 )
 CONFIRM_REVOKE_TOKEN = (
     "Revoke this browser token?",
@@ -112,6 +123,110 @@ def peer_tags(state: dict[str, Any], peer_id: str, now: float | None = None) -> 
         left = int(deadline - now)
         tags.append(f"access ends in {format_uptime(left)}" if left > 0 else "access expired")
     return tags
+
+
+def peer_rows(state: dict[str, Any], now: float | None = None) -> list[dict[str, Any]]:
+    """Rows `{peer_id, title, detail, listed, suspended}` for `peers.list`.
+
+    A suspended device that is not in the allowlist (it uses a certificate, or
+    was removed) is listed too, so that it can be resumed.
+    """
+    listed = list(state.get("peers") or [])
+    suspended = set(state.get("suspended_peers") or [])
+    labels = state.get("peer_labels") or {}
+    rows = []
+    for peer_id in listed + sorted(suspended.difference(listed)):
+        tags = peer_tags(state, peer_id, now)
+        if peer_id in suspended:
+            tags.insert(0, "suspended")
+        if peer_id not in listed:
+            tags.append("not in the allowlist")
+        rows.append(
+            {
+                "peer_id": peer_id,
+                "title": str(labels.get(peer_id) or ""),
+                "detail": " · ".join(tags) or "authorized",
+                "listed": peer_id in listed,
+                "suspended": peer_id in suspended,
+            }
+        )
+    return rows
+
+
+def suspend_result(res: dict[str, Any]) -> str:
+    """What to tell the user after `peers.suspend` or `peers.resume`."""
+    device = short_hex(str(res.get("peer_id", "")))
+    if "suspended" not in res:
+        return f"Resumed {device}"
+    if res.get("persistent"):
+        return f"Suspended {device}"
+    return f"Suspended {device} until the gateway restarts (suspended_file is not set)"
+
+
+def enrollment_rows(state: dict[str, Any], now: float | None = None) -> list[dict[str, str]]:
+    """Rows `{peer_id, title, detail, replaces}` for devices waiting for approval."""
+    now = time.time() if now is None else now
+    rows = []
+    for item in state.get("enrollments") or []:
+        waited = format_uptime(int(now - int(item.get("requested_unix", 0) or 0)))
+        replaces = str(item.get("replaces") or "")
+        detail = f"asked {waited} ago"
+        if replaces:
+            detail += f" · replaces {short_hex(replaces)}"
+        rows.append(
+            {
+                "peer_id": str(item.get("peer_id", "")),
+                "title": str(item.get("label") or "device"),
+                "detail": detail,
+                "replaces": replaces,
+            }
+        )
+    return rows
+
+
+def confirm_approve(row: dict[str, str]) -> tuple[str, str, str]:
+    """The question asked before one of `enrollment_rows` is let in."""
+    body = (
+        f"\u201c{row['title']}\u201d can then connect. Check that this is the ID the device "
+        f"shows:\n\n{row['peer_id']}"
+    )
+    if row["replaces"]:
+        body += f"\n\nThe device it replaces, {short_hex(row['replaces'])}, loses access."
+    return "Approve this device?", body, "Approve"
+
+
+_HISTORY_EVENTS = {
+    "minted": "Invite created",
+    "redeemed": "Device joined",
+    "pending": "Device asked to join",
+    "approved": "Device approved",
+    "denied": "Device denied",
+    "revoked": "Invite revoked",
+    "replaced": "Device replaced",
+}
+
+
+def history_rows(state: dict[str, Any]) -> list[dict[str, str]]:
+    """Rows `{when, title, detail}` for `invites.history`, newest first."""
+    rows = []
+    for event in reversed(state.get("events") or []):
+        kind = str(event.get("event", ""))
+        label = str(event.get("label") or "")
+        label = "" if label == "-" else label
+        title = _HISTORY_EVENTS.get(kind, kind)
+        details = [
+            f"{name} {short_hex(str(event[key]))}"
+            for name, key in (("device", "peer_id"), ("replaces", "replaces"), ("by", "actor"))
+            if event.get(key)
+        ]
+        rows.append(
+            {
+                "when": time.strftime("%Y-%m-%d %H:%M", time.localtime(int(event.get("unix", 0) or 0))),
+                "title": f"{title}: {label}" if label else title,
+                "detail": " · ".join(details),
+            }
+        )
+    return rows
 
 
 def invite_detail(inv: dict[str, Any]) -> str:
@@ -444,6 +559,9 @@ class MgmtBridge:
         peers = self.rpc("peers.list")
         tokens = self.rpc("browser_tokens.list")
         invites = self.rpc("invites.list")
+        joining = bool((invites or {}).get("enabled"))
+        enrollments = self.rpc("enrollments.list") if joining else {}
+        history = self.rpc("invites.history", {"limit": "50"}) if joining else {}
         return {
             "info": info,
             "stats": stats,
@@ -452,6 +570,8 @@ class MgmtBridge:
             "peers": peers,
             "tokens": tokens,
             "invites": invites,
+            "enrollments": enrollments,
+            "history": history,
         }
 
     def close(self) -> None:

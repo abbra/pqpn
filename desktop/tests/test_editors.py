@@ -70,6 +70,60 @@ class AccessLifetimeTests(unittest.TestCase):
         self.assertNotIn("access", mgmt_client.invite_detail({"hash": "cd" * 32}))
 
 
+class DeviceAdmissionTests(unittest.TestCase):
+    def test_peer_rows_list_suspended_devices_outside_the_allowlist(self) -> None:
+        a, b, c = "aa" * 32, "bb" * 32, "cc" * 32
+        rows = mgmt_client.peer_rows(
+            {"peers": [a, b], "suspended_peers": [c, a], "peer_labels": {a: "laptop"}}
+        )
+        self.assertEqual([r["peer_id"] for r in rows], [a, b, c])
+        self.assertEqual([r["suspended"] for r in rows], [True, False, True])
+        self.assertEqual([r["listed"] for r in rows], [True, True, False])
+        self.assertEqual([r["title"] for r in rows], ["laptop", "", ""])
+        self.assertEqual(
+            [r["detail"] for r in rows],
+            ["suspended", "authorized", "suspended · not in the allowlist"],
+        )
+
+    def test_suspend_result_says_when_a_restart_lifts_it(self) -> None:
+        res = {"peer_id": "aa" * 32, "suspended": True, "persistent": False}
+        self.assertIn("until the gateway restarts", mgmt_client.suspend_result(res))
+        self.assertNotIn("restarts", mgmt_client.suspend_result({**res, "persistent": True}))
+        self.assertIn("Resumed", mgmt_client.suspend_result({"peer_id": "aa" * 32, "resumed": True}))
+
+    def test_enrollment_rows_and_approval_question(self) -> None:
+        new, old = "aa" * 32, "bb" * 32
+        rows = mgmt_client.enrollment_rows(
+            {
+                "enrollments": [
+                    {"peer_id": new, "requested_unix": 940, "label": "phone", "replaces": old},
+                    {"peer_id": old, "requested_unix": 1000, "label": "tv", "replaces": None},
+                ]
+            },
+            now=1000,
+        )
+        self.assertIn("asked 1m 0s ago · replaces bbbb", rows[0]["detail"])
+        self.assertEqual(rows[1]["detail"], "asked 0s ago")
+        body = mgmt_client.confirm_approve(rows[0])[1]
+        self.assertIn(new, body)
+        self.assertIn("loses access", body)
+        self.assertNotIn("loses access", mgmt_client.confirm_approve(rows[1])[1])
+
+    def test_history_is_newest_first(self) -> None:
+        rows = mgmt_client.history_rows(
+            {
+                "events": [
+                    {"unix": 1, "event": "minted", "label": "phone", "actor": "cc" * 32},
+                    {"unix": 2, "event": "revoked", "label": "-"},
+                    {"unix": 3, "event": "someday", "label": "x", "peer_id": "aa" * 32},
+                ]
+            }
+        )
+        self.assertEqual([r["title"] for r in rows], ["someday: x", "Invite revoked", "Invite created: phone"])
+        self.assertIn("by cccc", rows[2]["detail"])
+        self.assertEqual(rows[1]["detail"], "")
+
+
 class CliSessionOverviewTests(unittest.TestCase):
     def test_session_is_found_by_profile_stem_and_summarised(self) -> None:
         from pqpn_gui import backend
@@ -656,10 +710,15 @@ class BackendTests(unittest.TestCase):
             for confirmed in (False, True):
                 with patch.object(pane, "_confirm", return_value=confirmed):
                     pane._on_kick("s")
+                    pane._on_suspend("ab" * 32, True)
+                    pane._on_enrollment({"peer_id": "ab" * 32, "title": "x", "replaces": ""}, True)
+                    pane._on_enrollment({"peer_id": "ab" * 32, "title": "x", "replaces": ""}, False)
                     pane._on_remove_peer("ab" * 32)
                     pane._on_revoke_token("cd" * 32)
                     pane._on_revoke_invite("ef" * 32)
-                self.assertEqual(rpc.call_count, 4 if confirmed else 0)
+                self.assertEqual(rpc.call_count, 7 if confirmed else 0)
+            pane._on_suspend("ab" * 32, False)  # letting a device back in cuts nobody off
+            self.assertEqual(rpc.call_args.args[0], "peers.resume")
         win.close()
 
     def test_failures_explain_what_to_do_and_keep_the_original_error(self) -> None:
@@ -1567,6 +1626,8 @@ class BackendTests(unittest.TestCase):
                 "count": 1,
                 "invites": [{"hash": "dd" * 32, "expiry_unix": 9999999999, "expires_in_secs": 3600, "label": "laptop", "created_by": "ab" * 32}],
             },
+            "enrollments": {"enrollments": [{"peer_id": "ee" * 32, "requested_unix": 1, "label": "phone"}]},
+            "history": {"events": [{"unix": 1, "event": "pending", "label": "phone", "peer_id": "ee" * 32}]},
         }
         win._admin_pane.apply_snapshot(snap1)
         snap2 = dict(snap1)
@@ -1582,6 +1643,13 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(win._admin_pane._tokens_table.rowCount(), 1)
         self.assertEqual(win._admin_pane._invites_table.rowCount(), 1)
         self.assertIn("abab", win._admin_pane._invites_table.item(0, 3).text())
+        pane = win._admin_pane
+        self.assertEqual(pane._tabs.tabText(4), "Invites (1 waiting)")
+        self.assertEqual(pane._pending_table.item(0, 0).text(), "phone")
+        self.assertEqual(pane._history_table.item(0, 1).text(), "Device asked to join: phone")
+        pane.apply_snapshot(dict(snap2, enrollments={}, history={}))
+        self.assertTrue(pane._pending_table.isHidden() and pane._history_table.isHidden())
+        self.assertEqual(pane._tabs.tabText(4), "Invites")
         pixmap = win._admin_pane._chart.grab()
         self.assertFalse(pixmap.isNull())
         win.close()

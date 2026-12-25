@@ -49,6 +49,8 @@ pqpn manage tokens create
 pqpn manage tokens revoke <64-hex-char-digest>
 pqpn manage invites create --name alice-phone --ttl 15
 pqpn manage invites revoke <64-hex-char-hash>
+pqpn manage peers suspend <64-hex-char-peer-id>
+pqpn manage enrollments approve <64-hex-char-peer-id>
 
 # Raw RPC call
 pqpn manage raw gateway.info
