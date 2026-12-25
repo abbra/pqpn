@@ -1440,6 +1440,42 @@ def overview(
     return Overview("off", "Not Connected", prof.server, "Connect", "connect")
 
 
+def reach_rows(scope: Scope) -> list[tuple[str, str, str]]:
+    """What a connection reaches, as ``(title, text, icon name)``."""
+    if scope.note:
+        return [("Unknown", scope.note, "dialog-question-symbolic")]
+    rows = []
+    all4, all6 = is_default_route(scope.routes4), is_default_route(scope.routes6)
+    private = ([] if all4 else scope.routes4) + ([] if all6 else scope.routes6)
+    if private:
+        rows.append(("Private network", ", ".join(private), "network-workgroup-symbolic"))
+    if scope.mode in ("netns", "proxy"):
+        text = ("Only programs that use the `pqpn connect` proxy" if scope.mode == "proxy"
+                else "Only programs started by `pqpn connect`")
+        rows.append(("Limited to some programs", text, "utilities-terminal-symbolic"))
+    elif all4 or all6:
+        version = "" if all4 and all6 else "IPv4 only. IPv6 is not covered." if all4 else "IPv6 only. IPv4 is not covered."
+        rows.append(("All internet traffic", version or "Goes through the gateway", "network-vpn-symbolic"))
+    else:
+        rows.append(("Everything else", "Uses your normal internet connection", "network-wired-symbolic"))
+    return rows + [("Address Conflict", text, "dialog-warning-symbolic") for text in scope.conflicts]
+
+
+def detail_rows(prof: ClientProfile, device_id: str, scope: Scope | None) -> list[tuple[str, str, str]]:
+    """Connection details as ``(title, text, what to copy or "")``; ``scope`` is None unless connected."""
+    suite = "ML-KEM-1024, ML-DSA-87" if prof.suite == "1024" else "ML-KEM-768, ML-DSA-65"
+    rows = [("Gateway", prof.server or "Not set", "")]
+    for title, peer in (("Gateway ID", prof.server_peer_id), ("This Device\u2019s ID", device_id)):
+        short = peer_fingerprint(peer)
+        rows.append((title, short or "Not set", peer if short else ""))
+    rows.append(("Encryption", f"{suite}, AES-256-GCM", ""))
+    if scope:
+        if scope.address:
+            rows.append(("Address", scope.address, ""))
+        rows.append(("DNS", ", ".join(scope.dns or []) or "None reported", ""))
+    return rows
+
+
 def peer_fingerprint(peer_id: str) -> str:
     """The short form of a peer ID, as `pqpn` prints it (``PeerId::short_fingerprint``); "" if invalid."""
     if not re.fullmatch(r"[0-9a-fA-F]{64}", peer_id):

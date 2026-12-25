@@ -132,8 +132,8 @@ class OverviewPage(Adw.PreferencesPage):
             row.add_suffix(self._copy_button("Copy error", error))
             self._add(self._error, row)
         if scope:
-            for row in self._reach_rows(scope):
-                self._add(self._reach, row)
+            for title, text, icon in backend.reach_rows(scope):
+                self._add(self._reach, info_row(title, text, icon))
         for share in shares:
             left = f"{share['minutes']} minute{'' if share['minutes'] == 1 else 's'} left"
             row = info_row(share["name"], f"From {share['owner']}  \u00b7  {left}", "folder-publicshare-symbolic")
@@ -151,46 +151,19 @@ class OverviewPage(Adw.PreferencesPage):
         group.add(row)
         self._rows.append((group, row))
 
-    def _reach_rows(self, scope: Scope) -> list[Gtk.Widget]:
-        rows = []
-        all4, all6 = backend.is_default_route(scope.routes4), backend.is_default_route(scope.routes6)
-        private = ([] if all4 else scope.routes4) + ([] if all6 else scope.routes6)
-        if scope.note:
-            return [info_row("Unknown", scope.note, "dialog-question-symbolic")]
-        if private:
-            rows.append(info_row("Private network", ", ".join(private), "network-workgroup-symbolic"))
-        if scope.mode in ("netns", "proxy"):
-            text = ("Only programs that use the `pqpn connect` proxy" if scope.mode == "proxy"
-                    else "Only programs started by `pqpn connect`")
-            rows.append(info_row("Limited to some programs", text, "utilities-terminal-symbolic"))
-        elif all4 or all6:
-            version = "" if all4 and all6 else "IPv4 only. IPv6 is not covered." if all4 else "IPv6 only. IPv4 is not covered."
-            rows.append(info_row("All internet traffic", version or "Goes through the gateway", "network-vpn-symbolic"))
-        else:
-            rows.append(info_row("Everything else", "Uses your normal internet connection", "network-wired-symbolic"))
-        for text in scope.conflicts:
-            rows.append(info_row("Address Conflict", text, "dialog-warning-symbolic"))
-        return rows
-
     def _show_connection_details(self, prof: ClientProfile, device_id: str, scope: Scope | None) -> None:
         for row in self._detail_rows:
             self._details.remove(row)
         self._detail_rows.clear()
-        suite = ("ML-KEM-1024, ML-DSA-87" if prof.suite == "1024" else "ML-KEM-768, ML-DSA-65") + ", AES-256-GCM"
-        rows = [info_row("Gateway", prof.server or "Not set", prop=True)]
-        for title, peer in (("Gateway ID", prof.server_peer_id), ("This Device\u2019s ID", device_id)):
-            row = info_row(title, backend.peer_fingerprint(peer) or "Not set", prop=True)
-            if backend.peer_fingerprint(peer):
-                row.set_tooltip_text(peer)
-                row.add_suffix(self._copy_button("Copy full ID", peer))
+        rows = []
+        for title, text, full in backend.detail_rows(prof, device_id, scope):
+            row = info_row(title, text, prop=True)
+            if full:
+                row.set_tooltip_text(full)
+                row.add_suffix(self._copy_button("Copy full ID", full))
             rows.append(row)
-        rows.append(info_row("Encryption", suite, prop=True))
-        if scope:
-            if scope.address:
-                rows.append(info_row("Address", scope.address, prop=True))
-            rows.append(info_row("DNS", ", ".join(scope.dns or []) or "None reported", prop=True))
-            if scope.latency_ms is not None:
-                rows.append(self._latency)
+        if scope and scope.latency_ms is not None:
+            rows.append(self._latency)
         for row in rows:
             self._details.add_row(row)
         self._detail_rows = rows
