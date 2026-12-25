@@ -1644,36 +1644,6 @@ def check_invite(invite_url: str) -> tuple[bool, str, InviteCheck | None]:
         return False, str(exc), None
 
 
-def preview_invite(invite_url: str) -> tuple[bool, str]:
-    """Get the CLI's validated, token-free gateway preview."""
-    try:
-        server, peer = _invite_gateway(invite_url)
-    except InviteError as exc:
-        return False, str(exc)
-    return True, (
-        f"Gateway: {server}\nGateway peer ID: {peer}\n"
-        "The gateway's routing scope is shown after it proves this identity, before the invite is sent."
-    )
-
-
-def preview_scope(invite_url: str) -> tuple[bool, str, bool, str]:
-    """Fetch the gateway-signed routing scope (no token is sent).
-
-    Returns ``(ok, text, default_route, scope_id)``; ``text`` is the error when
-    not ok. Pass ``scope_id`` to ``join_invite`` so a changed scope is refused.
-    """
-    try:
-        routes, dns, default, scope_id = _invite_scope(invite_url)
-    except InviteError as exc:
-        return False, str(exc), False, ""
-    lines = ["Gateway identity verified.", "Routes the gateway pushes to clients:"]
-    lines += [f"  {r}" for r in routes] or ["  (none)"]
-    lines += [f"DNS server: {d}" for d in dns]
-    if default:
-        lines.append("\nWARNING: this gateway routes ALL traffic through itself.")
-    return True, "\n".join(lines), default, scope_id
-
-
 def invite_from_image(path: Path) -> tuple[bool, str]:
     """Read a ``pqpn://`` invite from a picture of its QR code (needs ``zbarimg``)."""
     ok, output = _run(["zbarimg", "--quiet", "--raw", str(path)], timeout=15)

@@ -538,12 +538,7 @@ class BackendTests(unittest.TestCase):
         uri = "pqpn://join?server=vpn.example:443&peer=" + "a" * 64 + "&token=secret"
         result = '{"server":"vpn.example:443","server_peer_id":"' + "a" * 64 + '","routing_scope":null}'
         with patch.object(backend, "_run", return_value=(True, result)) as run:
-            ok, preview = backend.preview_invite(uri)
-            self.assertTrue(ok)
-            self.assertIn("vpn.example:443", preview)
-            self.assertIn("a" * 64, preview)
-            self.assertIn("after it proves", preview)
-            self.assertNotIn("secret", preview)
+            self.assertEqual(backend._invite_gateway(uri), ("vpn.example:443", "a" * 64))
             self.assertEqual(run.call_args.args[0][-2:], ["join", "--preview"])
             self.assertEqual(run.call_args.kwargs["input_text"], f"{uri}\n")
             run.reset_mock()
@@ -553,9 +548,9 @@ class BackendTests(unittest.TestCase):
             self.assertNotIn(uri, run.call_args.args[0])
             self.assertEqual(run.call_args.kwargs["input_text"], f"{uri}\nyes\n")
             run.return_value = (True, '{"server":"x","server_peer_id":"bad","routing_scope":null}')
-            self.assertFalse(backend.preview_invite(uri)[0])
+            self.assertFalse(backend.check_invite(uri)[0])
             run.return_value = (False, uri)
-            self.assertNotIn("secret", backend.preview_invite(uri)[1])
+            self.assertNotIn("secret", backend.check_invite(uri)[1])
             self.assertNotIn("secret", backend.join_invite(uri, "home", approved=True)[1])
 
     def test_launcher_moves_the_invite_out_of_the_arguments(self) -> None:
@@ -584,10 +579,9 @@ class BackendTests(unittest.TestCase):
         uri = "pqpn://join?server=vpn.example:443&peer=" + "a" * 64 + "&token=secret"
         scope = '{"routes":["0.0.0.0/0"],"dns_servers":["10.0.0.1"],"default_route":true,"scope_id":"0.0.0.0/0|10.0.0.1"}'
         with patch.object(backend, "_run", return_value=(True, scope)) as run:
-            ok, text, default, sid = backend.preview_scope(uri)
-            self.assertEqual((ok, default, sid), (True, True, "0.0.0.0/0|10.0.0.1"))
-            self.assertIn("0.0.0.0/0", text)
-            self.assertIn("ALL traffic", text)
+            self.assertEqual(
+                backend._invite_scope(uri), (["0.0.0.0/0"], ["10.0.0.1"], True, "0.0.0.0/0|10.0.0.1")
+            )
             self.assertEqual(run.call_args.args[0][-2:], ["join", "--scope"])
             self.assertEqual(run.call_args.kwargs["input_text"], f"{uri}\n")
             backend.join_invite(uri, "home", approved=True)
@@ -597,60 +591,120 @@ class BackendTests(unittest.TestCase):
             backend.join_invite(uri, "home", approved=True, scope_id="x|y")
             self.assertEqual(run.call_args.args[0][-2:], ["--expect-scope", "x|y"])
             run.return_value = (True, '{"routes":["bad route"],"dns_servers":[],"default_route":false,"scope_id":""}')
-            self.assertFalse(backend.preview_scope(uri)[0])
+            with self.assertRaises(backend.InviteError):
+                backend._invite_scope(uri)
             run.return_value = (False, "failed for " + uri)
-            ok, text, _, _ = backend.preview_scope(uri)
-            self.assertFalse(ok)
-            self.assertNotIn("secret", text)
+            with self.assertRaises(backend.InviteError) as refused:
+                backend._invite_scope(uri)
+            self.assertNotIn("secret", str(refused.exception))
 
-    def test_qt_declined_invite_is_not_redeemed(self) -> None:
-        os.environ["QT_QPA_PLATFORM"] = "offscreen"
-        from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox, QSystemTrayIcon
-        from pqpn_gui.qt_editor import PqpnQtWindow
-
-        app = QApplication.instance() or QApplication([])
-        uri = "pqpn://join?server=vpn.example:443&peer=" + "a" * 64 + "&token=secret"
-        with patch.object(backend, "NmStatusPoller"), \
-             patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=False), \
-             patch.object(QDialog, "exec", return_value=QDialog.DialogCode.Accepted), \
-             patch.object(backend, "preview_invite", return_value=(True, "Gateway: vpn.example:443")) as preview, \
-             patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No), \
-             patch.object(backend, "join_invite") as join:
-            win = PqpnQtWindow()
-            win._on_join_invite(uri)
-            preview.assert_called_once_with(uri)
-            join.assert_not_called()
-            win.close()
-            app.processEvents()
-
-    def test_qt_default_route_scope_must_be_confirmed_before_redeeming(self) -> None:
-        os.environ["QT_QPA_PLATFORM"] = "offscreen"
-        from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox, QSystemTrayIcon
-        from pqpn_gui.qt_editor import PqpnQtWindow
-
-        app = QApplication.instance() or QApplication([])
-        uri = "pqpn://join?server=vpn.example:443&peer=" + "a" * 64 + "&token=secret"
-        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
-        with patch.object(backend, "NmStatusPoller"), \
-             patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=False), \
-             patch.object(QDialog, "exec", return_value=QDialog.DialogCode.Accepted), \
-             patch.object(backend, "preview_invite", return_value=(True, "Gateway: vpn.example:443")), \
-             patch.object(backend, "preview_scope", return_value=(True, "0.0.0.0/0", True, "0.0.0.0/0|")), \
-             patch.object(QMessageBox, "question", side_effect=[yes, no, yes, yes]) as question, \
-             patch.object(backend, "join_invite", return_value=(False, "x")) as join, \
-             patch.object(QMessageBox, "critical") as critical:
-            win = PqpnQtWindow()
-            win._on_join_invite(uri)
-            self.assertFalse(win.centralWidget().isEnabled())
+    def _qt_join(self, app, win, *, default_route: bool = False, uri: str = "pqpn://join?token=secret"):
+        """The join dialog of ``win``, with the gateway checked."""
+        route = "0.0.0.0/0" if default_route else "10.0.0.0/8"
+        check = backend.InviteCheck("vpn.example:443", "a" * 64, [route], ["10.0.0.1"], default_route, "scope")
+        win._on_join_invite(uri)
+        with patch.object(backend, "check_invite", return_value=(True, "", check)) as asked:
+            win._join_dialog.continue_btn.click()
             pump_qt(app, lambda: not win._tasks.busy)
-            self.assertTrue(win.centralWidget().isEnabled())
+        asked.assert_called_once_with(uri)
+        return win._join_dialog
+
+    def test_qt_join_shows_the_gateway_before_redeeming(self) -> None:
+        app, win = self._qt_window("a")
+        with patch.object(backend, "join_invite") as join:
+            dlg = self._qt_join(app, win)
+            self.assertEqual(dlg.gateway.rows[0].title, "vpn.example:443")
+            self.assertEqual([r.title for r in dlg.reach.rows], ["10.0.0.0/8", "Everything else"])
+            dlg.step.buttons["Back"].click()
+            self.assertIs(dlg.step, dlg._first)
+            self.assertEqual(dlg.windowTitle(), "Join with an Invite")
+            self.assertEqual(dlg.uri_edit.text(), "pqpn://join?token=secret")
+            dlg.reject()
+            dlg = self._qt_join(app, win)
+            win._on_join_invite("pqpn://other")  # must not swap the invite being looked at
+            self.assertIs(win._join_dialog, dlg)
+            self.assertEqual(dlg.uri_edit.text(), "pqpn://join?token=secret")
+            dlg.reject()
+            self.assertFalse(dlg.is_open)
             join.assert_not_called()
-            win._on_join_invite(uri)
-            pump_qt(app, lambda: critical.called)
-            self.assertIn("ALL traffic", question.call_args_list[-1].args[2])
-            self.assertTrue(join.call_args.kwargs["accept_default_route"])
-            win.close()
-            app.processEvents()
+        win.close()
+
+    def test_qt_join_checks_the_name_and_reports_an_unusable_invite(self) -> None:
+        app, win = self._qt_window("a")
+        win._on_join_invite()
+        dlg = win._join_dialog
+        self.assertFalse(dlg.continue_btn.isEnabled())
+        dlg.uri_edit.setText("pqpn://join?token=secret")
+        with patch.object(backend, "check_invite", return_value=(False, "<b>no</b>", None)) as check:
+            for name, says in (("a", "already have"), ("../x", "cannot contain")):
+                dlg.name_edit.setText(name)
+                dlg.continue_btn.click()
+                self.assertIn(says, dlg.step.message.text())
+            check.assert_not_called()
+            dlg.name_edit.setText("b")
+            dlg.continue_btn.click()
+            self.assertFalse(dlg.name_edit.isEnabled())
+            pump_qt(app, lambda: not win._tasks.busy)
+        self.assertIn("<b>no</b>", dlg.step.message.text())
+        self.assertTrue(dlg.continue_btn.isEnabled() and dlg.name_edit.isEnabled())
+        dlg.reject()
+        win.close()
+
+    def test_qt_join_with_a_default_route_says_so_and_connects_when_asked(self) -> None:
+        app, win = self._qt_window("a")
+
+        def joins(_uri: str, name: str, **_options: object) -> tuple[bool, str]:
+            ClientProfile.new_default(name, self.cfg_dir).save()
+            return True, "Joined"
+
+        with patch.object(backend, "nm_plugin_installed", return_value=True), \
+             patch.object(backend, "nm_connect", return_value=(True, "")) as connect, \
+             patch.object(backend, "join_invite", side_effect=[(False, "refused")]) as join:
+            dlg = self._qt_join(app, win, default_route=True)
+            self.assertEqual(dlg.join_btn.text(), "Route All Traffic and Join")
+            self.assertTrue(dlg.step.buttons["Back"].isDefault() and not dlg.join_btn.isDefault())
+            self.assertEqual(dlg.reach.rows[0].title, "All internet traffic")
+            dlg.join_btn.click()
+            self.assertFalse(dlg.join_btn.isEnabled())
+            pump_qt(app, lambda: not win._tasks.busy)
+            self.assertIn("refused", dlg.step.message.text())
+            join.side_effect = joins
+            dlg.join_btn.click()
+            pump_qt(app, lambda: not win._tasks.busy)
+            options = join.call_args.kwargs
+            self.assertTrue(options["accept_default_route"] and options["approved"])
+            self.assertEqual(options["scope_id"], "scope")
+            self.assertEqual(win._current.name, "client")
+            connect.assert_not_called()
+            dlg.step.buttons["Connect Now"].click()
+            pump_qt(app, lambda: not win._tasks.busy)
+            self.assertEqual(connect.call_args.args[0].name, "client")
+            self.assertFalse(dlg.isVisible())
+        win.close()
+
+    def test_qt_join_finishes_after_its_dialog_was_closed(self) -> None:
+        app, win = self._qt_window("a")
+        from PyQt6.QtWidgets import QMessageBox
+
+        for ok in (True, False):
+            release = threading.Event()
+
+            def slow(_uri: str, name: str, ok=ok, release=release, **_options: object) -> tuple[bool, str]:
+                release.wait(5)
+                if ok:
+                    ClientProfile.new_default(name, self.cfg_dir).save()
+                return ok, "output"
+
+            with patch.object(backend, "join_invite", side_effect=slow), \
+                 patch.object(QMessageBox, "open") as told:
+                dlg = self._qt_join(app, win)
+                dlg.join_btn.click()
+                dlg.reject()
+                release.set()
+                pump_qt(app, lambda: not win._tasks.busy)
+                self.assertEqual(told.called, not ok)
+            self.assertEqual(win._current.name, "client")
+        win.close()
 
     def _qt_window(self, *names: str):
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -703,16 +757,16 @@ class BackendTests(unittest.TestCase):
 
     def test_joining_says_when_an_administrator_must_approve(self) -> None:
         app, win = self._qt_window()
-        from PyQt6.QtWidgets import QMessageBox
-
         out = f"Joined vpn:1, but an administrator must approve this device ({'ab' * 32}) before it can connect."
         self.assertEqual(backend.pending_approval(out), "ab" * 32)
         self.assertIsNone(backend.pending_approval("Joined vpn:1"))
-        with patch.object(QMessageBox, "information") as shown:
-            win._on_joined("x", True, out)
-            win._on_joined("x", True, "Joined vpn:1")
-        self.assertIn("ab" * 32, shown.call_args_list[0].args[2])
-        self.assertEqual(shown.call_args_list[1].args[1], "Joined")
+        with patch.object(backend, "nm_plugin_installed", return_value=True), \
+             patch.object(backend, "join_invite", return_value=(True, out)):
+            dlg = self._qt_join(app, win)
+            dlg.join_btn.click()
+            pump_qt(app, lambda: not win._tasks.busy)
+        self.assertEqual(list(dlg.step.buttons), ["Close"])  # connecting would be refused
+        dlg.step.buttons["Close"].click()
         win.close()
 
     def test_qt_delete_needs_confirmation(self) -> None:
@@ -1367,8 +1421,6 @@ class BackendTests(unittest.TestCase):
 
     def test_qt_protect_asks_for_the_passphrase_twice_and_loads_the_new_profile(self) -> None:
         app, win = self._qt_window("a")
-        from PyQt6.QtWidgets import QInputDialog, QMessageBox
-
         found = backend.Protection(seals=["pqpn"])
 
         def protect(prof: ClientProfile, *_args: str) -> tuple[bool, str]:
@@ -1378,17 +1430,31 @@ class BackendTests(unittest.TestCase):
             return True, ""
 
         with patch.object(backend, "check_protection", return_value=(True, "", found)), \
-             patch.object(backend, "protect_key", side_effect=protect) as run, \
-             patch.object(QInputDialog, "getItem", return_value=("A passphrase", True)), \
-             patch.object(QInputDialog, "getText", side_effect=[("x", True), ("y", True), ("x", True), ("x", True)]), \
-             patch.object(QMessageBox, "warning") as warning, patch.object(QMessageBox, "information") as told:
+             patch.object(backend, "protect_key", side_effect=[(False, "no touch")]) as run:
             win._on_protect()
-            pump_qt(app, lambda: warning.called)
-            run.assert_not_called()
-            win._on_protect()
-            pump_qt(app, lambda: told.called)
+            dlg = win._protect_dialog
+            pump_qt(app, lambda: not win._tasks.busy)
+            self.assertEqual(list(dlg.choice_buttons), ["security-key", "passphrase"])
+            self.assertTrue(dlg.protect_btn.isEnabled())  # a security key may have no PIN
+            dlg.secret_edit.setText("1234")
+            dlg.choice_buttons["passphrase"].click()
+            self.assertEqual(dlg.secret_edit.text(), "")
+            dlg.secret_edit.setText("x")
+            dlg.again_edit.setText("y")
+            self.assertFalse(dlg.protect_btn.isEnabled())
+            dlg.again_edit.setText("x")
+            dlg.protect_btn.click()
+            dlg.reject()
+            self.assertTrue(dlg.is_open)  # not while the key is being replaced
+            pump_qt(app, lambda: not win._tasks.busy)
+            self.assertIn("no touch", dlg.step.message.text())
+            run.side_effect = protect
+            dlg.protect_btn.click()
+            pump_qt(app, lambda: not win._tasks.busy)
             self.assertEqual(run.call_args.args[1:], ("passphrase", "pqpn", "x"))
             self.assertEqual(win._identity.text(), "a/identity.json.sealed")
+            dlg.step.buttons["Close"].click()
+            self.assertFalse(dlg.is_open)
         win.close()
         app.processEvents()
 

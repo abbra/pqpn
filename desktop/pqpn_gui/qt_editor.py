@@ -41,8 +41,10 @@ from PyQt6.QtWidgets import (
 from . import backend
 from .backend import ClientProfile
 from .qt_admin import QtAdminPane
+from .qt_join import JoinDialog
 from .qt_nm import VpnEnds
 from .qt_overview import OverviewPage
+from .qt_protect import ProtectDialog
 from .qt_util import copy_text, dot_icon, text_label
 
 
@@ -73,6 +75,8 @@ class PqpnQtWindow(QMainWindow):
         self._cli_active = False
         self._state: tuple = ("checking", backend.NOT_CONNECTED, None, None)
         self._failures: dict[str, str] = {}  # connection name: output of its failed connect
+        self._join_dialog: JoinDialog | None = None
+        self._protect_dialog: ProtectDialog | None = None
         self._connecting = ""  # name of the connection a running task connects or disconnects
         self._active_names: set[str] = set()
         self._device_id = ""
@@ -643,10 +647,6 @@ class PqpnQtWindow(QMainWindow):
             self._active_poller.request()
         self._refresh_overview()
 
-    def _set_editable(self, editable: bool) -> None:
-        """Lock the pages and the list; the window itself stays responsive."""
-        self._root.setEnabled(editable)
-
     def _select_row(self, name: str) -> None:
         for idx, prof in enumerate(self._profiles):
             if prof.name == name:
@@ -838,165 +838,47 @@ class PqpnQtWindow(QMainWindow):
         self._refresh_marks()
 
     def _on_join_invite(self, prefill_uri: str = "") -> None:
-        from PyQt6.QtWidgets import QDialog, QDialogButtonBox
-
+        if self._join_dialog is not None and self._join_dialog.is_open:
+            if prefill_uri:
+                self._join_dialog.prefill(prefill_uri)
+            self._join_dialog.raise_()
+            return
         if not self._resolve_unsaved():
             return
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Join PQPN Gateway")
-        layout = QFormLayout(dlg)
-        layout.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        name_edit = QLineEdit("client")
-        uri_edit = QLineEdit(prefill_uri)
-        uri_edit.setPlaceholderText("pqpn://join?...")
-        nm_box = QCheckBox("Register in NetworkManager")
-        nm_box.setChecked(backend.nm_plugin_installed())
-        layout.addRow("Profile Name:", name_edit)
-        layout.addRow("Invite URI:", uri_edit)
-        layout.addRow("", nm_box)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        self._join_dialog = JoinDialog(
+            self, self._tasks, self._on_joined, self._on_join_failed, self._protect_new, prefill_uri
         )
-        buttons.accepted.connect(dlg.accept)
-        buttons.rejected.connect(dlg.reject)
-        layout.addRow(buttons)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        name = name_edit.text().strip()
-        uri = uri_edit.text().strip()
-        ok, preview = backend.preview_invite(uri)
-        if not ok:
-            QMessageBox.warning(self, "Invite Not Usable", backend.failure_text(preview))
-            return
-        if QMessageBox.question(
-            self, "Confirm Gateway", preview + "\n\nJoin this gateway?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        ) != QMessageBox.StandardButton.Yes:
-            return
-        # The gateway now proves the invited identity and states its routes.
-        if not self._tasks.run(
-            "Asking the gateway to prove its identity…",
-            lambda: backend.preview_scope(uri),
-            lambda *result: self._confirm_scope(uri, name, nm_box.isChecked(), *result),
-        ):
-            QMessageBox.information(self, "Join", "Another operation is still running.")
-            return
-        self._set_editable(False)
-        self._status("Asking the gateway to prove its identity…")
+        self._join_dialog.open()
 
-    def _confirm_scope(
-        self, uri: str, name: str, nm: bool, ok: bool, scope: str, default: bool, scope_id: str
-    ) -> None:
-        self._set_editable(True)
-        if not ok:
-            QMessageBox.critical(self, "Could Not Join", backend.failure_text(scope))
-            return
-        if QMessageBox.question(
-            self, "Confirm Routing Scope",
-            scope + ("\n\nRoute ALL traffic through this gateway and join?" if default
-                     else "\n\nJoin with this scope?"),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        ) != QMessageBox.StandardButton.Yes:
-            return
-        if not self._tasks.run(
-            f"Joining {name}…",
-            lambda: backend.join_invite(
-                uri, name, nm=nm, approved=True, accept_default_route=default,
-                scope_id=scope_id),
-            lambda *result: self._on_joined(name, *result),
-        ):
-            QMessageBox.information(self, "Join", "Another operation is still running.")
-            return
-        self._set_editable(False)
-        self._status(f"Joining {name}…")
+    def _on_joined(self, name: str, connect: bool) -> None:
+        if not connect:
+            # The dialog may be closed by now, and something else being edited.
+            if self._resolve_unsaved():
+                self._reload_profiles(select_name=name)
+                self._show_page(self._overview)
+        elif self._current is not None and self._current.name == name:
+            self._connect()
 
-    def _on_joined(self, name: str, ok: bool, out: str) -> None:
-        self._set_editable(True)
-        if ok:
-            self._reload_profiles(select_name=name)
-            warning = backend.join_warning(out)
-            if warning:
-                QMessageBox.warning(self, "Joined, Not Yet Set Up", warning)
-            elif waiting_id := backend.pending_approval(out):
-                QMessageBox.information(
-                    self, "Waiting for Approval",
-                    "An administrator of the gateway must approve this device before it can "
-                    f"connect. They may ask for its ID:\n\n{waiting_id}",
-                )
-            else:
-                QMessageBox.information(self, "Joined", f"Joined profile '{name}'.")
-        else:
-            QMessageBox.critical(self, "Could Not Join", backend.failure_text(out))
+    def _on_join_failed(self, output: str) -> None:
+        box = QMessageBox(QMessageBox.Icon.Warning, "Could Not Join", "", parent=self)
+        box.setTextFormat(Qt.TextFormat.PlainText)  # the gateway chooses some of it
+        box.setText(backend.failure_text(output))
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        box.open()
+
+    def _protect_new(self, name: str) -> None:
+        if self._current is not None and self._current.name == name:
+            self._on_protect()
 
     def _on_protect(self) -> None:
         if not self._resolve_unsaved() or self._current is None:
             return
         prof = self._current
-        if self._tasks.run(
-            "Checking key protection…", lambda: backend.check_protection(prof),
-            lambda *result: self._confirm_protect(prof, *result),
-        ):
-            self._set_editable(False)
-        else:
-            QMessageBox.information(self, "Protect the Key", "Another operation is still running.")
-
-    def _confirm_protect(
-        self, prof: ClientProfile, ok: bool, error: str, found: backend.Protection | None
-    ) -> None:
-        self._set_editable(True)
-        if not ok or found is None or found.problem:
-            text = found.problem if found else backend.failure_text(error)
-            QMessageBox.warning(self, "Key Cannot Be Protected", text)
-            return
-        choices = {backend.UNLOCK_TEXT[c][0]: c for c in found.choices()}
-        help_text = "\n".join(f"{t}: {backend.UNLOCK_TEXT[c][1]}" for t, c in choices.items())
-        title, accepted = QInputDialog.getItem(
-            self, "Protect the Key", f"{help_text}\n\n{backend.LOST_KEY_TEXT}\n\nThe key is opened by:",
-            list(choices), 0, False,
+        # Its file changes: load it again, or the next Save would bring the old key's name back.
+        self._protect_dialog = ProtectDialog(
+            self, self._tasks, prof, lambda: self._reload_profiles(select_name=prof.name)
         )
-        if not accepted:
-            return
-        unlock, seal, secret = choices[title], found.seal, ""
-        if len(found.seals) > 1:
-            seals = list(dict.fromkeys([found.seal, *found.seals]))
-            seal, accepted = QInputDialog.getItem(self, "Protect the Key", "Seal:", seals, 0, False)
-            if not accepted:
-                return
-        if unlock != "tpm":
-            label = "Security key PIN, if it has one:" if unlock == "security-key" else "Passphrase or PIN:"
-            hidden = QLineEdit.EchoMode.Password
-            secret, accepted = QInputDialog.getText(self, "Protect the Key", label, hidden)
-            if accepted and unlock == "passphrase" and not found.device:
-                again, accepted = QInputDialog.getText(
-                    self, "Protect the Key", "The same passphrase again:", hidden
-                )
-                if accepted and again != secret:
-                    QMessageBox.warning(self, "Protect the Key", "The passphrases differ.")
-                    return
-            if not accepted:
-                return
-        if not self._tasks.run(
-            "Protecting the key…", lambda: backend.protect_key(prof, unlock, seal, secret),
-            lambda *result: self._on_protected(prof, *result),
-        ):
-            QMessageBox.information(self, "Protect the Key", "Another operation is still running.")
-            return
-        self._set_editable(False)
-        self._status("Touch your security key each time it blinks" if unlock == "security-key"
-                     else "Protecting the key…")
-
-    def _on_protected(self, prof: ClientProfile, ok: bool, text: str) -> None:
-        self._set_editable(True)
-        if not ok:
-            QMessageBox.critical(self, "Could Not Protect the Key", backend.failure_text(text))
-            return
-        self._reload_profiles(select_name=prof.name)
-        QMessageBox.information(
-            self, "The Key Is Protected",
-            text or "The gateway accepted the protected key, and the unprotected file is deleted.",
-        )
+        self._protect_dialog.open()
 
     def _on_new_profile(self) -> None:
         if not self._resolve_unsaved():
