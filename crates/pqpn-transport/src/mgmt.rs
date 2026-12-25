@@ -212,7 +212,8 @@ pub(crate) struct MgmtContext {
     pub(crate) join: Option<Arc<dyn JoinAuthority>>,
     pub(crate) allowlist: Arc<PeerAllowlist>,
     pub(crate) unverifiable_peers: Arc<std::sync::RwLock<HashSet<PeerId>>>,
-    pub(crate) suspended: Arc<crate::suspend::Suspensions>,
+    pub(crate) suspended: Arc<crate::blocklist::BlockList>,
+    pub(crate) revoked: Arc<crate::blocklist::BlockList>,
     pub(crate) shares: Arc<crate::shares::ShareRegistry>,
     pub(crate) events: Arc<crate::events::EventLog>,
     pub(crate) tls_not_after: Arc<std::sync::atomic::AtomicU64>,
@@ -393,6 +394,7 @@ fn is_admin_action(method: &str) -> bool {
             | "peers.remove"
             | "peers.suspend"
             | "peers.resume"
+            | "peers.revoke"
             | "browser_tokens.create"
             | "browser_tokens.revoke"
             | "invites.create"
@@ -520,6 +522,7 @@ async fn dispatch_admin(req: &RpcRequest, ctx: &MgmtContext) -> Result<String, S
         "peers.suspend" | "peers.resume" => {
             handle_peers_suspend(&req.params, ctx, req.method == "peers.suspend").await
         }
+        "peers.revoke" => handle_peers_revoke(&req.params, ctx).await,
         "browser_tokens.create" => handle_browser_tokens_create(&req.params, ctx),
         "browser_tokens.revoke" => handle_browser_tokens_revoke(&req.params, ctx),
         "invites.create" => handle_invites_create::<Admin>(&req.params, ctx).await,
@@ -1144,10 +1147,19 @@ fn handle_peers_list(ctx: &MgmtContext) -> String {
     let suspended: Vec<String> = ctx
         .suspended
         .list()
-        .iter()
-        .map(ToString::to_string)
+        .into_iter()
+        .map(|(peer, _)| peer)
         .collect();
     push_kv_str_array(&mut out, "suspended_peers", &suspended, false);
+    out.push_str(",\"revoked_peers\":[");
+    for (idx, (peer, b)) in ctx.revoked.list().iter().enumerate() {
+        out.push_str(if idx > 0 { ",{" } else { "{" });
+        push_kv_str(&mut out, "peer_id", peer, true);
+        push_kv_u64(&mut out, "revoked_unix", b.unix, false);
+        push_kv_str(&mut out, "label", &b.label, false);
+        out.push('}');
+    }
+    out.push(']');
     out.push_str(",\"peer_routes\":{");
     for (idx, (peer, nets)) in routes.iter().enumerate() {
         if idx > 0 {
@@ -1390,10 +1402,11 @@ async fn handle_sessions_kick(
 }
 
 /// Admission state of a peer, centralized so every report agrees on whether
-/// the peer may reconnect. Precedence: suspended, then expired, then
+/// the peer may reconnect. Precedence: revoked, suspended, then expired, then
 /// allowlist, then unlisted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AdmissionState {
+    Revoked,
     Suspended,
     Expired,
     Allowlist,
@@ -1403,7 +1416,9 @@ enum AdmissionState {
 impl AdmissionState {
     #[must_use]
     fn decide(ctx: &MgmtContext, peer: PeerId) -> Self {
-        if ctx.suspended.contains(peer) {
+        if ctx.revoked.contains(peer) {
+            Self::Revoked
+        } else if ctx.suspended.contains(peer) {
             Self::Suspended
         } else if ctx.router.peer_expired(peer) {
             Self::Expired
@@ -1417,6 +1432,7 @@ impl AdmissionState {
     #[must_use]
     const fn name(self) -> &'static str {
         match self {
+            Self::Revoked => "revoked",
             Self::Suspended => "suspended",
             Self::Expired => "expired",
             Self::Allowlist => "allowlist",
@@ -1428,7 +1444,7 @@ impl AdmissionState {
     #[must_use]
     fn may_reconnect(self, other_sources: bool) -> bool {
         match self {
-            Self::Suspended | Self::Expired => false,
+            Self::Revoked | Self::Suspended | Self::Expired => false,
             Self::Allowlist => true,
             Self::Unlisted => other_sources,
         }
@@ -1436,7 +1452,7 @@ impl AdmissionState {
 }
 
 /// Append `"admission":{...}`: whether `peer` may reconnect and which source decides.
-/// `state` is `suspended` (refused everywhere), `expired` (time-limited access
+/// `state` is `revoked` (refused for good), `suspended` (refused everywhere), `expired` (time-limited access
 /// ended), `allowlist` (in the live allowlist) or `unlisted`; `other_sources`
 /// is true when a client-certificate or kuipa policy could still admit the device.
 fn push_admission(out: &mut String, ctx: &MgmtContext, peer: PeerId) {
@@ -1449,6 +1465,66 @@ fn push_admission(out: &mut String, ctx: &MgmtContext, peer: PeerId) {
         state.may_reconnect(other),
         other
     );
+}
+
+const REVOKED: &str = "this device was revoked; it needs a new identity and invite to join again";
+
+fn label_of(ctx: &MgmtContext, peer: PeerId) -> String {
+    ctx.peer_labels
+        .read()
+        .ok()
+        .and_then(|l| l.get(&peer).cloned())
+        .unwrap_or_default()
+}
+
+/// Refuse a device for good, whatever admitted it, and forget it.
+async fn handle_peers_revoke(
+    params: &HashMap<String, String>,
+    ctx: &MgmtContext,
+) -> Result<String, String> {
+    let peer_id: PeerId = params
+        .get("peer_id")
+        .ok_or_else(|| "missing required param: peer_id".to_owned())?
+        .parse()
+        .map_err(|e| format!("invalid peer_id: {e}"))?;
+    if peer_id == ctx.caller {
+        return Err("refusing to revoke the calling device".to_owned());
+    }
+    if !ctx.revoked.is_persistent() {
+        return Err(
+            "this gateway has nowhere to keep revoked devices: set `revoked_file` (or `join_dir`) \
+             in server.toml. Until then, suspend the device"
+                .to_owned(),
+        );
+    }
+    // From here on the device is refused; the rest only tidies up.
+    let changed = ctx.revoked.add(peer_id, &label_of(ctx, peer_id))?;
+    if let PeerAllowlist::Dynamic(lock) = ctx.allowlist.as_ref()
+        && let Ok(mut peers) = lock.write()
+    {
+        peers.remove(&peer_id);
+    }
+    let closed = ctx.sessions.kick_peer(peer_id).await;
+    ctx.peers_generation.send_modify(|g| *g += 1);
+    let mut invites = 0;
+    if let Some(join) = ctx.join.clone() {
+        let actor = ctx.caller.to_string();
+        invites = tokio::task::spawn_blocking(move || join.forget_device(peer_id, &actor))
+            .await
+            .map_err(|_| "task failed".to_owned())
+            .and_then(|r| r.map_err(|_| "invite store unavailable".to_owned()))
+            .map_err(|e| {
+                format!("the device is revoked, but the invites it created may still work: {e}")
+            })?;
+    }
+    let mut out = String::from("{");
+    push_kv_bool(&mut out, "revoked", changed, true);
+    push_kv_str(&mut out, "peer_id", &peer_id.to_string(), false);
+    push_kv_u64(&mut out, "sessions_closed", closed as u64, false);
+    push_kv_u64(&mut out, "invites_revoked", invites as u64, false);
+    push_admission(&mut out, ctx, peer_id);
+    out.push('}');
+    Ok(out)
 }
 
 async fn handle_peers_suspend(
@@ -1464,7 +1540,14 @@ async fn handle_peers_suspend(
     if suspend && peer_id == ctx.caller {
         return Err("refusing to suspend the calling device".to_owned());
     }
-    let changed = ctx.suspended.set(peer_id, suspend)?;
+    if ctx.revoked.contains(peer_id) {
+        return Err(REVOKED.to_owned());
+    }
+    let changed = if suspend {
+        ctx.suspended.add(peer_id, &label_of(ctx, peer_id))?
+    } else {
+        ctx.suspended.remove(peer_id)?
+    };
     let closed = if suspend {
         ctx.sessions.kick_peer(peer_id).await
     } else {
@@ -1496,6 +1579,9 @@ fn handle_peers_add(params: &HashMap<String, String>, ctx: &MgmtContext) -> Resu
     let PeerAllowlist::Dynamic(lock) = ctx.allowlist.as_ref() else {
         return Err("gateway allowlist is not dynamic".to_owned());
     };
+    if ctx.revoked.contains(peer_id) {
+        return Err(REVOKED.to_owned());
+    }
     let added = {
         let mut guard = lock
             .write()
@@ -1733,6 +1819,9 @@ async fn handle_enrollment_approve(
         .ok_or_else(|| "missing required param: peer_id".to_owned())?
         .parse()
         .map_err(|e| format!("invalid peer_id: {e}"))?;
+    if ctx.revoked.contains(peer) {
+        return Err(REVOKED.to_owned());
+    }
     let actor = ctx.caller.to_string();
     let outcome = tokio::task::spawn_blocking(move || join.approve_enrollment(peer, &actor))
         .await
@@ -2287,6 +2376,7 @@ mod tests {
             allowlist: Arc::new(PeerAllowlist::AllowAny),
             unverifiable_peers: Arc::default(),
             suspended: Arc::default(),
+            revoked: Arc::default(),
             shares: Arc::default(),
             events: Arc::new(crate::events::EventLog::load(None, 10)),
             tls_not_after: Arc::default(),

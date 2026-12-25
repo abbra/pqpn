@@ -124,6 +124,7 @@ fn backup_set(
             &cfg.client_ca,
             &cfg.client_crl,
             &cfg.suspended_file,
+            &cfg.revoked_file,
             &cfg.directory_file,
             &cfg.events_file,
         ])

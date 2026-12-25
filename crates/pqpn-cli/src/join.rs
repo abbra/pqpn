@@ -9,9 +9,11 @@
 //! - `pending`: with `join_approval`, devices that redeemed an invite and wait
 //!   for an administrator, `<peer> <unix> <label> <replaces|->` per line.
 //! - `history`: append-only record of invite events (minted, redeemed,
-//!   pending, approved, denied, revoked, replaced), capped to the newest lines.
+//!   pending, approved, denied, revoked, replaced, device-revoked), capped to the newest lines.
 //! - `peers`: devices that joined, in `authorized_peers` format. The gateway
-//!   merges it with `allow_peers_file`; delete a line and reload to revoke.
+//!   merges it with `allow_peers_file`.
+//! - `suspended`, `revoked`: devices the gateway refuses, unless `suspended_file`
+//!   and `revoked_file` name other files. The gateway writes them.
 //!
 //! `pqpn invite` and the gateway both rewrite `tokens`, so both hold an
 //! exclusive `flock` on the directory while they do.
@@ -464,6 +466,46 @@ impl JoinStore {
         }
         Ok(retired)
     }
+
+    /// See [`JoinAuthority::forget_device`].
+    fn forget(&self, peer: &str, actor: &str) -> io::Result<usize> {
+        let _lock = lock(&self.dir)?;
+        // First what could still let someone in. An invite for a replacement goes
+        // too: without the old entry it would drop that entry's limits.
+        let mut tokens = read_tokens(&self.dir)?;
+        let before = tokens.len();
+        tokens.retain(|t| t.minter != peer && t.replaces != peer);
+        let cancelled = before - tokens.len();
+        if cancelled > 0 {
+            write_tokens(&self.dir, &tokens)?;
+        }
+        let mut waiting = read_waiting(&self.dir)?;
+        let before = waiting.len();
+        waiting.retain(|w| w.peer != peer && w.replaces != peer);
+        if waiting.len() != before {
+            write_waiting(&self.dir, &waiting)?;
+        }
+        let path = peers_file(&self.dir);
+        let text = fs::read_to_string(&path)?;
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|l| l.split_whitespace().next() != Some(peer))
+            .collect();
+        if kept.len() != text.lines().count() {
+            let tmp = self.dir.join("peers.tmp");
+            let mut f = File::create(&tmp)?;
+            for line in kept {
+                writeln!(f, "{line}")?;
+            }
+            f.sync_all()?;
+            fs::rename(tmp, &path)?;
+        }
+        record(
+            &self.dir,
+            &Event::new("device-revoked").peer(&peer).actor(actor),
+        )?;
+        Ok(cancelled)
+    }
 }
 
 impl JoinAuthority for JoinStore {
@@ -779,6 +821,13 @@ impl JoinAuthority for JoinStore {
         )
         .map_err(unavailable)?;
         Ok(true)
+    }
+
+    fn forget_device(&self, peer: PeerId, actor: &str) -> Result<usize, JoinRefusal> {
+        self.forget(&peer.to_string(), actor).map_err(|e| {
+            tracing::error!(error = %e, dir = %self.dir.display(), "cannot forget a revoked device");
+            JoinRefusal::Unavailable
+        })
     }
 }
 
@@ -1134,6 +1183,42 @@ mod tests {
             events,
             ["minted", "redeemed", "minted", "redeemed", "replaced"]
         );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_revoked_device_leaves_nothing_behind_that_lets_someone_in() {
+        let d = dir("forget");
+        let store = JoinStore::open(&d, None, true).unwrap();
+        let (gone, other) = (peer("11"), peer("22"));
+        let join = |p| {
+            let t = minted(&store, None).unwrap();
+            store.redeem(&t, p).unwrap();
+            store.approve_enrollment(p, "admin").unwrap();
+        };
+        join(gone);
+        join(other);
+        let mint = |by: PeerId, replaces| {
+            store
+                .create_invite(600, "x", &by.to_string(), replaces, None)
+                .unwrap()
+                .token
+        };
+        mint(gone, None);
+        mint(other, Some(gone));
+        let waiting = mint(other, Some(gone));
+        store.redeem(&waiting, peer("33")).unwrap();
+        let kept = mint(other, None);
+
+        assert_eq!(store.forget_device(gone, "admin").unwrap(), 2);
+        let peers = fs::read_to_string(peers_file(&d)).unwrap();
+        assert!(!peers.contains(&gone.to_string()) && peers.contains(&other.to_string()));
+        assert_eq!(store.list_invites().unwrap().len(), 1);
+        assert!(store.pending_enrollments().unwrap().is_empty());
+        assert!(store.redeem(&kept, peer("44")).is_ok());
+        assert_eq!(store.forget_device(gone, "admin").unwrap(), 0);
+        let history = store.history(50).unwrap();
+        assert!(history.iter().any(|e| e.event == "device-revoked"));
         let _ = fs::remove_dir_all(&d);
     }
 

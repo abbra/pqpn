@@ -235,9 +235,12 @@ struct ServerArgs {
     /// File that keeps device last-seen times across restarts (device directory).
     #[arg(long)]
     directory_file: Option<PathBuf>,
-    /// File that keeps suspended devices across restarts.
+    /// File that keeps suspended devices across restarts (default: `suspended` in `join_dir`).
     #[arg(long)]
     suspended_file: Option<PathBuf>,
+    /// File that keeps revoked devices (default: `revoked` in `join_dir`).
+    #[arg(long)]
+    revoked_file: Option<PathBuf>,
     /// Private DNS suffix under which device names and service aliases resolve
     /// on the gateway (e.g. `pqpn.internal`).
     #[arg(long)]
@@ -589,6 +592,7 @@ struct ServerSettings {
     shared_pool_dir: Option<PathBuf>,
     directory_file: Option<PathBuf>,
     suspended_file: Option<PathBuf>,
+    revoked_file: Option<PathBuf>,
     events_file: Option<PathBuf>,
     events_keep: usize,
     metrics_listen: Option<std::net::SocketAddr>,
@@ -976,6 +980,7 @@ struct Runtime {
     shared_pool_dir: Option<PathBuf>,
     directory_file: Option<PathBuf>,
     suspended_file: Option<PathBuf>,
+    revoked_file: Option<PathBuf>,
     events_file: Option<PathBuf>,
     events_keep: usize,
     metrics_listen: Option<std::net::SocketAddr>,
@@ -1020,10 +1025,10 @@ fn resolve_runtime(
         .directory_file
         .clone()
         .or_else(|| file.directory_file.clone());
-    let suspended_file = args
-        .suspended_file
-        .clone()
-        .or_else(|| file.suspended_file.clone());
+    let blocked_file = |flag: &Option<PathBuf>, set: &Option<PathBuf>, name| {
+        let default = || file.join_dir.as_ref().map(|d| d.join(name));
+        flag.clone().or_else(|| set.clone()).or_else(default)
+    };
     let names = pqpn_transport::NameConfig {
         suffix: args.dns_suffix.clone().or_else(|| file.dns_suffix.clone()),
         aliases: file
@@ -1080,7 +1085,8 @@ fn resolve_runtime(
         dead_secs,
         shared_pool_dir,
         directory_file,
-        suspended_file,
+        suspended_file: blocked_file(&args.suspended_file, &file.suspended_file, "suspended"),
+        revoked_file: blocked_file(&args.revoked_file, &file.revoked_file, "revoked"),
         events_file: file.events_file.clone(),
         events_keep: file.events_keep.unwrap_or(0),
         metrics_listen: file.metrics_listen,
@@ -1225,6 +1231,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             shared_pool_dir: rt.shared_pool_dir,
             directory_file: rt.directory_file,
             suspended_file: rt.suspended_file,
+            revoked_file: rt.revoked_file,
             events_file: rt.events_file,
             events_keep: rt.events_keep,
             metrics_listen: rt.metrics_listen,
@@ -2004,6 +2011,7 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         shared_pool_dir: args.shared_pool_dir.clone(),
         directory_file: args.directory_file.clone(),
         suspended_file: args.suspended_file.clone(),
+        revoked_file: args.revoked_file.clone(),
         events_file: args.events_file.clone(),
         events_keep: args.events_keep,
         names: args.names.clone(),
