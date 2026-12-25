@@ -1,0 +1,320 @@
+//! Which destinations a device or browser token may reach: its own limits and
+//! the group rules of `[access]`. The router, the browser proxy and
+//! `pqpn access check` all decide with [`Limits::check`].
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+
+use pqpn_crypto::VerifiedClientCert;
+use pqpn_proto::IpNet;
+
+use crate::router::PeerPolicy;
+
+/// Names that were verified when a session was admitted.
+#[derive(Debug, Clone, Default)]
+pub struct Identity {
+    /// Kerberos principals: of a `kuipa` unlock, a host enrollment, or the
+    /// `principal=` of an allowlisted device.
+    pub principals: Vec<String>,
+    /// The client certificate.
+    pub cert: Option<VerifiedClientCert>,
+}
+
+impl Identity {
+    /// An identity known by one principal.
+    #[must_use]
+    pub fn principal(principal: impl Into<String>) -> Self {
+        Self {
+            principals: vec![principal.into()],
+            cert: None,
+        }
+    }
+
+    /// Whether `member`, as written in a group, names this identity.
+    ///
+    /// A certificate matches by its email address, by `host/NAME@REALM` for its
+    /// DNS names, or by its bare common name. It does not say which realm a common
+    /// name belongs to, so `alice` matches `CN=alice` but `alice@REALM` does not.
+    fn is(&self, member: &str) -> bool {
+        if self.principals.iter().any(|p| p == member) {
+            return true;
+        }
+        let Some(cert) = &self.cert else {
+            return false;
+        };
+        let (local, realm) = member
+            .split_once('@')
+            .map_or((member, None), |(l, r)| (l, Some(r)));
+        if let Some(host) = local.strip_prefix("host/") {
+            return cert.dns_names.iter().any(|d| d.eq_ignore_ascii_case(host));
+        }
+        match realm {
+            Some(_) => cert.emails.iter().any(|e| e.eq_ignore_ascii_case(member)),
+            None => cert
+                .subject_cn
+                .as_deref()
+                .is_some_and(|cn| cn.eq_ignore_ascii_case(member)),
+        }
+    }
+}
+
+/// One network that a group may reach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    /// The group.
+    pub group: String,
+    /// The resource the network belongs to.
+    pub resource: String,
+    /// The network.
+    pub net: IpNet,
+}
+
+/// A group of `[access.groups]` with what `[access.allow]` gives it.
+#[derive(Debug, Clone, Default)]
+pub struct AccessGroup {
+    /// Principals or certificate names.
+    pub members: Vec<String>,
+    /// Resource names and their networks.
+    pub allow: Vec<(String, IpNet)>,
+}
+
+/// The rules of `[access]`.
+#[derive(Debug, Clone)]
+pub struct AccessRules {
+    /// Groups by name.
+    pub groups: BTreeMap<String, AccessGroup>,
+    /// Whether a device in no group may reach everything (or nothing).
+    pub default_allow: bool,
+}
+
+impl Default for AccessRules {
+    /// No rules: nothing is limited.
+    fn default() -> Self {
+        Self {
+            groups: BTreeMap::new(),
+            default_allow: true,
+        }
+    }
+}
+
+impl AccessRules {
+    /// What a device with `policy` may reach when `identity` uses it. Its own
+    /// `allow_cidrs` replace the group rules.
+    #[must_use]
+    pub fn device_limits(&self, policy: &PeerPolicy, identity: &Identity) -> Limits {
+        let groups: Vec<String> = self
+            .groups
+            .iter()
+            .filter(|(_, g)| g.members.iter().any(|m| identity.is(m)))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut limits = self.group_limits(groups);
+        limits.deny.clone_from(&policy.deny_cidrs);
+        if !policy.allow_cidrs.is_empty() {
+            limits.scope = Scope::Device(policy.allow_cidrs.clone());
+        }
+        limits
+    }
+
+    /// What members of `groups` may reach. Being in a group that is granted
+    /// nothing, or that does not exist, gives no access.
+    #[must_use]
+    pub fn group_limits(&self, groups: Vec<String>) -> Limits {
+        let scope = if groups.is_empty() && self.default_allow {
+            Scope::Everything
+        } else {
+            let grants = groups.iter().filter_map(|name| {
+                let group = self.groups.get(name)?;
+                Some(group.allow.iter().map(|(resource, net)| Grant {
+                    group: name.clone(),
+                    resource: resource.clone(),
+                    net: *net,
+                }))
+            });
+            Scope::Grants(grants.flatten().collect())
+        };
+        Limits {
+            deny: Vec::new(),
+            groups,
+            scope,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Scope {
+    Everything,
+    Device(Vec<IpNet>),
+    Grants(Vec<Grant>),
+}
+
+/// What one session or browser token may reach, besides the gateway-wide ACL.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    deny: Vec<IpNet>,
+    groups: Vec<String>,
+    scope: Scope,
+}
+
+/// A decision of [`Limits::check`] and what it rests on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict<'a> {
+    /// Allowed: nothing limits this device.
+    Unlimited,
+    /// Allowed by the device's own `allow_cidrs`.
+    DeviceAllows(IpNet),
+    /// Allowed by a group rule.
+    Granted(&'a Grant),
+    /// Denied by the device's own `deny_cidrs`.
+    DeviceDenies(IpNet),
+    /// Denied: outside the device's own `allow_cidrs`.
+    OutsideDevice,
+    /// Denied: no rule of these groups covers it.
+    NotGranted(&'a [String]),
+}
+
+impl Verdict<'_> {
+    /// Whether the destination may be reached.
+    #[must_use]
+    pub const fn allowed(&self) -> bool {
+        matches!(
+            self,
+            Self::Unlimited | Self::DeviceAllows(_) | Self::Granted(_)
+        )
+    }
+}
+
+impl Limits {
+    /// Decide about `dst`.
+    #[must_use]
+    pub fn check(&self, dst: IpAddr) -> Verdict<'_> {
+        let dst = dst.to_canonical();
+        if let Some(net) = self.deny.iter().find(|n| n.contains(dst)) {
+            return Verdict::DeviceDenies(*net);
+        }
+        match &self.scope {
+            Scope::Everything => Verdict::Unlimited,
+            Scope::Device(nets) => nets
+                .iter()
+                .find(|n| n.contains(dst))
+                .map_or(Verdict::OutsideDevice, |n| Verdict::DeviceAllows(*n)),
+            Scope::Grants(grants) => grants
+                .iter()
+                .find(|g| g.net.contains(dst))
+                .map_or(Verdict::NotGranted(&self.groups), Verdict::Granted),
+        }
+    }
+
+    /// The groups that were found.
+    #[must_use]
+    pub fn groups(&self) -> &[String] {
+        &self.groups
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rules(default_allow: bool) -> AccessRules {
+        let group = |members: &[&str], allow: &[(&str, &str)]| AccessGroup {
+            members: members.iter().map(ToString::to_string).collect(),
+            allow: allow
+                .iter()
+                .map(|(r, n)| ((*r).to_owned(), n.parse().unwrap()))
+                .collect(),
+        };
+        AccessRules {
+            groups: BTreeMap::from([
+                (
+                    "dba".to_owned(),
+                    group(&["alice@X", "bob"], &[("db", "10.0.5.0/24")]),
+                ),
+                (
+                    "web".to_owned(),
+                    group(
+                        &["alice@X", "host/kiosk.x@X", "carol@mail.x"],
+                        &[("www", "10.0.6.0/24")],
+                    ),
+                ),
+                ("empty".to_owned(), group(&["dave@X"], &[])),
+            ]),
+            default_allow,
+        }
+    }
+
+    fn reaches(limits: &Limits, dst: &str) -> bool {
+        limits.check(dst.parse().unwrap()).allowed()
+    }
+
+    #[test]
+    fn groups_add_up_and_a_member_is_never_unlimited() {
+        let own = PeerPolicy::default();
+        for default_allow in [true, false] {
+            let rules = rules(default_allow);
+            let alice = rules.device_limits(&own, &Identity::principal("alice@X"));
+            assert_eq!(alice.groups(), ["dba", "web"]);
+            assert!(reaches(&alice, "10.0.5.1") && reaches(&alice, "::ffff:10.0.6.1"));
+            assert!(!reaches(&alice, "10.0.7.1"));
+            // No rule for the group: nothing, whatever the default.
+            let dave = rules.device_limits(&own, &Identity::principal("dave@X"));
+            assert!(!reaches(&dave, "10.0.5.1"));
+            let stranger = rules.device_limits(&own, &Identity::principal("eve@X"));
+            assert_eq!(reaches(&stranger, "10.0.5.1"), default_allow);
+            // A token whose group was deleted.
+            assert!(!reaches(
+                &rules.group_limits(vec!["gone".into()]),
+                "10.0.5.1"
+            ));
+        }
+        let none = AccessRules::default();
+        assert!(reaches(
+            &none.device_limits(&own, &Identity::default()),
+            "10.0.5.1"
+        ));
+    }
+
+    #[test]
+    fn the_limits_of_a_device_replace_its_groups() {
+        let own = PeerPolicy {
+            allow_cidrs: vec!["10.9.0.0/16".parse().unwrap()],
+            deny_cidrs: vec!["10.9.9.0/24".parse().unwrap()],
+            ..Default::default()
+        };
+        let alice = rules(false).device_limits(&own, &Identity::principal("alice@X"));
+        assert!(reaches(&alice, "10.9.0.1"));
+        assert!(!reaches(&alice, "10.9.9.1") && !reaches(&alice, "10.0.5.1"));
+        let denied = PeerPolicy {
+            deny_cidrs: vec!["10.0.5.9/32".parse().unwrap()],
+            ..Default::default()
+        };
+        let alice = rules(false).device_limits(&denied, &Identity::principal("alice@X"));
+        assert!(reaches(&alice, "10.0.5.1") && !reaches(&alice, "10.0.5.9"));
+    }
+
+    #[test]
+    fn a_certificate_matches_only_names_it_proves() {
+        let cert = |cn: &str, dns: &[&str], emails: &[&str]| Identity {
+            principals: Vec::new(),
+            cert: Some(VerifiedClientCert {
+                subject_cn: Some(cn.to_owned()),
+                dns_names: dns.iter().map(ToString::to_string).collect(),
+                emails: emails.iter().map(ToString::to_string).collect(),
+            }),
+        };
+        let groups = |id: &Identity| {
+            let limits = rules(false).device_limits(&PeerPolicy::default(), id);
+            limits.groups().to_vec()
+        };
+        assert_eq!(groups(&cert("bob", &[], &[])), ["dba"]);
+        assert_eq!(groups(&cert("x", &["kiosk.x"], &[])), ["web"]);
+        assert_eq!(groups(&cert("x", &[], &["carol@mail.x"])), ["web"]);
+        let nobody: [&str; 0] = [];
+        // CN=alice does not say that it is alice of realm X.
+        assert_eq!(groups(&cert("alice", &[], &[])), nobody);
+        assert_eq!(groups(&cert("alice@X", &[], &[])), nobody);
+        assert_eq!(groups(&cert("kiosk.x", &["evil.kiosk.x"], &[])), nobody);
+        // Bare names are for certificates; a principal is compared in full.
+        assert_eq!(groups(&Identity::principal("bob@Y")), nobody);
+    }
+}

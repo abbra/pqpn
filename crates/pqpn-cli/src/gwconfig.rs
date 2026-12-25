@@ -343,10 +343,20 @@ fn preview_acc(out: &mut String, cfg: &config::ServerFile, warn: &mut Vec<String
         Ok(()) => {
             let _ = writeln!(
                 out,
-                "  {} resource(s), {} group(s); valid",
+                "  {} resource(s), {} group(s); valid\n  a device in no group may reach {}",
                 cfg.access.resources.len(),
-                cfg.access.groups.len()
+                cfg.access.groups.len(),
+                if cfg.access.default_allow() {
+                    "everything"
+                } else {
+                    "nothing"
+                }
             );
+            for group in cfg.access.groups_without_rules() {
+                warn.push(format!(
+                    "access.groups.{group} has no access.allow entry: its members reach nothing"
+                ));
+            }
         }
         Err(e) => warn.push(format!("access rules: {e}")),
     }

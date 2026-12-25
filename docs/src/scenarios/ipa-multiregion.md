@@ -199,7 +199,8 @@ dig +short vpn.ipa.test          # nearest gateway
 - **Admission is fleet-wide.** One seal id in every `allow_seals` means every
   `vpn-clients` host may use every region. To restrict a host to some regions,
   use more than one seal and list only the right ones per gateway.
-- **Gateway ACL is gateway-wide.** `allow_cidrs` cannot differ by user or
-  group; ports are restricted only in nftables.
+- **Gateway ACL is gateway-wide.** To let users or hosts reach different
+  addresses, list their principals in [access rules](../reference/configuration.md#access-rules-by-group);
+  IPA groups cannot be used there yet. Ports are restricted only in nftables.
 - Removing a host from `vpn-clients` stops new connections in every region, but
   a tunnel already up stays until it reconnects (as in ipa-cloud).

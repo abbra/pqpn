@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use crate::access::{AccessRules, Identity, Limits};
 use bytes::Bytes;
 use pqpn_crypto::PeerId;
 use pqpn_proto::{
@@ -340,14 +341,17 @@ pub struct PeerPolicy {
     pub ip: Option<Ipv4Addr>,
     /// Unix time (seconds) after which the device is no longer admitted.
     pub expires_at: Option<u64>,
+    /// The IPA principal the device is bound to; it decides the device's groups.
+    pub principal: Option<String>,
 }
 
-impl PeerPolicy {
-    fn allows(&self, dst: IpAddr) -> bool {
-        let dst = dst.to_canonical();
-        !self.deny_cidrs.iter().any(|n| n.contains(dst))
-            && (self.allow_cidrs.is_empty() || self.allow_cidrs.iter().any(|n| n.contains(dst)))
-    }
+/// A live session and what it may reach.
+struct SessionLimits {
+    peer_id: PeerId,
+    /// Names verified at admission; `None` for an allowlisted device, whose
+    /// principal may change with a reload.
+    identity: Option<Identity>,
+    limits: Limits,
 }
 
 /// Why [`L3Router::register_peer_with_subnets`] refused a peer.
@@ -389,6 +393,8 @@ pub struct L3Router {
     table: RwLock<RoutingTable<PeerRouteHandle>>,
     by_session: Mutex<HashMap<SessionId, Ipv4Addr>>,
     policies: std::sync::RwLock<HashMap<PeerId, PeerPolicy>>,
+    rules: AccessRules,
+    limits: std::sync::RwLock<HashMap<SessionId, SessionLimits>>,
     egress_tx: RwLock<Option<mpsc::Sender<Bytes>>>,
     /// Optional IPv6 prefix (length <= 96): a peer with IPv4 address `a` also
     /// owns the IPv6 address whose low 32 bits are `a`.
@@ -406,6 +412,8 @@ impl L3Router {
             by_session: Mutex::new(HashMap::new()),
             policies: std::sync::RwLock::new(HashMap::new()),
             egress_tx: RwLock::new(None),
+            rules: AccessRules::default(),
+            limits: std::sync::RwLock::new(HashMap::new()),
             ipv6: None,
         }
     }
@@ -504,6 +512,47 @@ impl L3Router {
         &self.acl
     }
 
+    /// Use the group rules of `[access]`.
+    #[must_use]
+    pub fn with_access_rules(mut self, rules: AccessRules) -> Self {
+        self.rules = rules;
+        self
+    }
+
+    /// The group rules of `[access]`.
+    #[must_use]
+    pub const fn access_rules(&self) -> &AccessRules {
+        &self.rules
+    }
+
+    fn limits_of(&self, peer: PeerId, identity: Option<&Identity>) -> Limits {
+        let policies = self
+            .policies
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let policy = policies.get(&peer).cloned().unwrap_or_default();
+        let listed = Identity {
+            principals: policy.principal.iter().cloned().collect(),
+            cert: None,
+        };
+        self.rules
+            .device_limits(&policy, identity.unwrap_or(&listed))
+    }
+
+    /// Apply the limits of `identity`, whose names were verified when the
+    /// registered `session` was admitted, instead of those of the device's
+    /// allowlist entry.
+    pub fn identify(&self, session: SessionId, identity: Identity) {
+        let mut sessions = self
+            .limits
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = sessions.get_mut(&session) {
+            entry.limits = self.limits_of(entry.peer_id, Some(&identity));
+            entry.identity = Some(identity);
+        }
+    }
+
     /// Replace all per-peer policies (applies to live sessions immediately) and
     /// the pool's pinned addresses.
     pub fn set_peer_policies(&self, policies: HashMap<PeerId, PeerPolicy>) {
@@ -513,6 +562,13 @@ impl L3Router {
             .policies
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = policies;
+        let mut sessions = self
+            .limits
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in sessions.values_mut() {
+            entry.limits = self.limits_of(entry.peer_id, entry.identity.as_ref());
+        }
     }
 
     /// Whether `dst` is permitted by the global gateway ACL (for un-peered
@@ -538,17 +594,29 @@ impl L3Router {
         self.peer_expiry(peer).is_some_and(|t| unix_now() >= t)
     }
 
-    /// Whether `peer` may reach `dst`: the global ACL and the peer's policy
-    /// must both allow it.
+    /// Whether `session` may reach `dst`: the global ACL and the session's
+    /// limits must both allow it. A session that has ended may reach nothing.
     #[must_use]
-    pub fn dest_allowed(&self, peer: PeerId, dst: IpAddr, port: Option<u16>) -> bool {
+    pub fn dest_allowed(&self, session: SessionId, dst: IpAddr, port: Option<u16>) -> bool {
         self.global_dest_allowed(dst, port)
             && self
-                .policies
+                .limits
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&peer)
-                .is_none_or(|p| p.allows(dst))
+                .get(&session)
+                .is_some_and(|s| s.limits.check(dst).allowed())
+    }
+
+    /// Whether a live session of `peer` may reach `dst`.
+    #[must_use]
+    pub fn peer_dest_allowed(&self, peer: PeerId, dst: IpAddr) -> bool {
+        self.global_dest_allowed(dst, None)
+            && self
+                .limits
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .any(|s| s.peer_id == peer && s.limits.check(dst).allowed())
     }
 
     /// Allocate a virtual IP for a newly authenticated peer and install its
@@ -616,6 +684,20 @@ impl L3Router {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(session_id, assigned_ip);
+        // Locked first, so that a reload in between cannot leave old limits here.
+        let mut sessions = self
+            .limits
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let limits = self.limits_of(peer_id, None);
+        sessions.insert(
+            session_id,
+            SessionLimits {
+                peer_id,
+                identity: None,
+                limits,
+            },
+        );
         Ok(assigned_ip)
     }
 
@@ -679,6 +761,10 @@ impl L3Router {
         {
             let mut table = self.table.write().await;
             if let Some(handle) = table.remove(IpNet::host(IpAddr::V4(assigned_ip))) {
+                self.limits
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&handle.session_id);
                 if let Some(v6) = handle.assigned_ip6 {
                     let _ = table.remove(IpNet::host(IpAddr::V6(v6)));
                 }
@@ -700,10 +786,20 @@ impl L3Router {
         self.pool.release(assigned_ip);
     }
 
+    /// Whether the peer behind `handle` may send from `src`.
+    fn owns(&self, handle: &PeerRouteHandle, src: IpAddr) -> bool {
+        src == IpAddr::V4(handle.assigned_ip)
+            || self.v6_of(handle.assigned_ip).map(IpAddr::V6) == Some(src)
+            || handle.routed_subnets.iter().any(|net| net.contains(src))
+    }
+
     /// Validate and forward a plaintext L3 IP packet originating from `sender_ip`
-    /// (or from one of that peer's registered `routed_subnets`).
+    /// (or from one of that peer's registered `routed_subnets`). `sender` is the
+    /// session that was assigned the address, for a data shard its primary: a shard
+    /// may outlive it, and the address may then belong to another device.
     pub async fn route_packet(
         &self,
+        sender: SessionId,
         sender_ip: Ipv4Addr,
         raw_packet: impl Into<Bytes>,
     ) -> RouteOutcome {
@@ -711,28 +807,16 @@ impl L3Router {
         let Ok(meta) = inspect_ip_packet(&raw_packet) else {
             return RouteOutcome::Malformed;
         };
-        let src_ok = if meta.src == IpAddr::V4(sender_ip)
-            || self.v6_of(sender_ip).map(IpAddr::V6) == Some(meta.src)
-        {
-            true
-        } else {
+        let src_ok = {
             let table = self.table.read().await;
             table
                 .lookup(IpAddr::V4(sender_ip))
-                .is_some_and(|(_, h)| h.routed_subnets.iter().any(|net| net.contains(meta.src)))
+                .is_some_and(|(_, h)| h.session_id == sender && self.owns(h, meta.src))
         };
         if !src_ok {
             return RouteOutcome::SpoofedSource;
         }
-        let sender_peer = {
-            let table = self.table.read().await;
-            table.lookup(IpAddr::V4(sender_ip)).map(|(_, h)| h.peer_id)
-        };
-        let allowed = match sender_peer {
-            Some(peer) => self.dest_allowed(peer, meta.dst, None),
-            None => self.acl.check(meta.dst, None) == RouteAction::Allow,
-        };
-        if !allowed {
+        if !self.dest_allowed(sender, meta.dst, None) {
             return RouteOutcome::DeniedByAcl;
         }
 
@@ -767,14 +851,17 @@ impl L3Router {
     /// delivered (`SpoofedSource`, `DeniedByAcl`, or `NoRoute`).
     pub async fn route_batch(
         &self,
+        sender: SessionId,
         sender_ip: Ipv4Addr,
         backing: &Bytes,
         packets: &[&[u8]],
     ) -> Vec<(usize, RouteOutcome)> {
         let mut issues = Vec::new();
         let table = self.table.read().await;
-        let sender_handle = table.lookup(IpAddr::V4(sender_ip)).map(|(_, h)| h);
-        let sender_v6 = self.v6_of(sender_ip).map(IpAddr::V6);
+        let sender_handle = table
+            .lookup(IpAddr::V4(sender_ip))
+            .map(|(_, h)| h)
+            .filter(|h| h.session_id == sender);
         let mut last_dst: Option<(IpAddr, Option<&PeerRouteHandle>)> = None;
         let mut egress_guard: Option<
             tokio::sync::RwLockReadGuard<'_, Option<mpsc::Sender<Bytes>>>,
@@ -785,19 +872,11 @@ impl L3Router {
                 issues.push((idx, RouteOutcome::Malformed));
                 continue;
             };
-            let src_ok = meta.src == IpAddr::V4(sender_ip)
-                || sender_v6 == Some(meta.src)
-                || sender_handle
-                    .is_some_and(|h| h.routed_subnets.iter().any(|net| net.contains(meta.src)));
-            if !src_ok {
+            if !sender_handle.is_some_and(|h| self.owns(h, meta.src)) {
                 issues.push((idx, RouteOutcome::SpoofedSource));
                 continue;
             }
-            let allowed = match sender_handle {
-                Some(h) => self.dest_allowed(h.peer_id, meta.dst, None),
-                None => self.acl.check(meta.dst, None) == RouteAction::Allow,
-            };
-            if !allowed {
+            if !self.dest_allowed(sender, meta.dst, None) {
                 issues.push((idx, RouteOutcome::DeniedByAcl));
                 continue;
             }
@@ -946,11 +1025,11 @@ mod tests {
         for sport in 40000..40200u16 {
             let pkt = tcp4(a_ip, b_ip, sport);
             assert!(matches!(
-                r.route_packet(a_ip, pkt.clone()).await,
+                r.route_packet(sid(1), a_ip, pkt.clone()).await,
                 RouteOutcome::DeliveredToPeer(_)
             ));
             assert!(matches!(
-                r.route_packet(a_ip, pkt).await,
+                r.route_packet(sid(1), a_ip, pkt).await,
                 RouteOutcome::DeliveredToPeer(_)
             ));
             let on_primary = b_rx.try_recv().is_ok();
@@ -968,7 +1047,7 @@ mod tests {
         // After detaching, everything goes to the primary again.
         r.detach_shard(b_ip, &b2_tx).await;
         assert!(matches!(
-            r.route_packet(a_ip, tcp4(a_ip, b_ip, 40001)).await,
+            r.route_packet(sid(1), a_ip, tcp4(a_ip, b_ip, 40001)).await,
             RouteOutcome::DeliveredToPeer(_)
         ));
         assert!(b_rx.try_recv().is_ok());
@@ -1048,7 +1127,7 @@ mod tests {
                 allow_cidrs: vec!["192.168.100.0/24".parse().expect("cidr")],
                 deny_cidrs: vec!["192.168.100.66/32".parse().expect("cidr")],
                 ip: Some(pinned),
-                expires_at: None,
+                ..Default::default()
             },
         )]));
         let (egress_tx, mut egress_rx) = mpsc::channel(8);
@@ -1076,14 +1155,14 @@ mod tests {
 
         let pkt = |dst| tcp4(pinned, dst, 5000);
         assert_eq!(
-            r.route_packet(pinned, pkt(Ipv4Addr::new(192, 168, 100, 10)))
+            r.route_packet(sid(1), pinned, pkt(Ipv4Addr::new(192, 168, 100, 10)))
                 .await,
             RouteOutcome::DeliveredToEgress
         );
         assert!(egress_rx.try_recv().is_ok());
         for dst in [Ipv4Addr::new(192, 168, 100, 66), Ipv4Addr::new(8, 8, 8, 8)] {
             assert_eq!(
-                r.route_packet(pinned, pkt(dst)).await,
+                r.route_packet(sid(1), pinned, pkt(dst)).await,
                 RouteOutcome::DeniedByAcl,
                 "{dst}"
             );
@@ -1091,7 +1170,7 @@ mod tests {
         // Peers without a policy keep the global ACL only.
         let other = Ipv4Addr::new(10, 100, 0, 2);
         assert_eq!(
-            r.route_packet(other, tcp4(other, Ipv4Addr::new(8, 8, 8, 8), 1))
+            r.route_packet(sid(2), other, tcp4(other, Ipv4Addr::new(8, 8, 8, 8), 1))
                 .await,
             RouteOutcome::DeliveredToEgress
         );
@@ -1115,7 +1194,8 @@ mod tests {
         let rhel7_ip = Ipv4Addr::new(192, 168, 50, 10);
         let ipa_ip = Ipv4Addr::new(192, 168, 100, 10);
         assert_eq!(
-            r.route_packet(gw_ip, tcp4(rhel7_ip, ipa_ip, 50000)).await,
+            r.route_packet(sid(1), gw_ip, tcp4(rhel7_ip, ipa_ip, 50000))
+                .await,
             RouteOutcome::DeliveredToEgress
         );
         assert!(egress_rx.try_recv().is_ok());
@@ -1123,7 +1203,8 @@ mod tests {
         // Spoofed source outside peer 1's assigned IP and routed_subnets is still blocked.
         let spoof_ip = Ipv4Addr::new(192, 168, 99, 10);
         assert_eq!(
-            r.route_packet(gw_ip, tcp4(spoof_ip, ipa_ip, 50001)).await,
+            r.route_packet(sid(1), gw_ip, tcp4(spoof_ip, ipa_ip, 50001))
+                .await,
             RouteOutcome::SpoofedSource
         );
 
@@ -1154,6 +1235,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn group_rules_follow_the_verified_name_of_each_session() {
+        let group = |member: &str, net: &str| crate::access::AccessGroup {
+            members: vec![member.into()],
+            allow: vec![("r".into(), net.parse().unwrap())],
+        };
+        let r = router().with_access_rules(AccessRules {
+            groups: [
+                ("a".to_owned(), group("alice@X", "192.0.2.0/25")),
+                ("b".to_owned(), group("bob@X", "192.0.2.128/25")),
+            ]
+            .into(),
+            default_allow: false,
+        });
+        let reach = |s| {
+            ["192.0.2.1", "192.0.2.200"].map(|d| r.dest_allowed(sid(s), d.parse().unwrap(), None))
+        };
+        // Two sessions of one device, used by different people.
+        for s in [1, 2] {
+            let (tx, _rx) = mpsc::channel(1);
+            r.register_peer(sid(s), pid(1), tx).await.unwrap();
+            assert_eq!(reach(s), [false, false], "nobody is known yet");
+        }
+        r.identify(sid(1), Identity::principal("alice@X"));
+        r.identify(sid(2), Identity::principal("bob@X"));
+        assert_eq!((reach(1), reach(2)), ([true, false], [false, true]));
+
+        // A reload rebinds allowlisted devices only, and keeps verified names.
+        let (tx, _rx) = mpsc::channel(1);
+        r.register_peer(sid(3), pid(3), tx).await.unwrap();
+        let bound = |principal: &str| PeerPolicy {
+            principal: Some(principal.into()),
+            ..Default::default()
+        };
+        r.set_peer_policies(HashMap::from([
+            (pid(1), bound("bob@X")),
+            (pid(3), bound("bob@X")),
+        ]));
+        assert_eq!((reach(1), reach(3)), ([true, false], [false, true]));
+        assert_eq!(reach(9), [false, false], "no such session");
+    }
+
+    #[tokio::test]
+    async fn a_shard_cannot_use_the_address_after_its_primary_has_ended() {
+        let r = router();
+        let (tx, _rx) = mpsc::channel(8);
+        let ip = r.register_peer(sid(1), pid(1), tx).await.unwrap();
+        let (shard, _shard_rx) = mpsc::channel(8);
+        assert_eq!(r.attach_shard(sid(1), pid(1), shard).await, Some(ip));
+        r.unregister_peer(ip).await;
+        // The address goes to another device.
+        let pinned = PeerPolicy {
+            ip: Some(ip),
+            ..Default::default()
+        };
+        r.set_peer_policies(HashMap::from([(pid(2), pinned)]));
+        let (tx, _rx) = mpsc::channel(8);
+        assert_eq!(r.register_peer(sid(2), pid(2), tx).await, Some(ip));
+        let packet = Bytes::from(tcp4(ip, Ipv4Addr::new(192, 0, 2, 1), 1));
+        assert_eq!(
+            r.route_packet(sid(1), ip, packet.clone()).await,
+            RouteOutcome::SpoofedSource
+        );
+        let batch = r.route_batch(sid(1), ip, &packet, &[&packet]).await;
+        assert_eq!(batch, [(0, RouteOutcome::SpoofedSource)]);
+        assert!(!r.dest_allowed(sid(1), Ipv4Addr::new(192, 0, 2, 1).into(), None));
+        assert_eq!(
+            r.route_packet(sid(2), ip, packet).await,
+            RouteOutcome::NoRoute
+        );
+    }
+
+    #[tokio::test]
     async fn dual_stack_peers_route_over_derived_ipv6_and_release_it() {
         let prefix: IpNet = "fd64:100::/64".parse().unwrap();
         let r = router().with_ipv6_prefix(prefix).unwrap();
@@ -1176,13 +1329,13 @@ mod tests {
         assert!(prefix.contains(IpAddr::V6(a6)) && a6 != b6);
 
         assert_eq!(
-            r.route_packet(a, tcp6(a6, b6)).await,
+            r.route_packet(sid(1), a, tcp6(a6, b6)).await,
             RouteOutcome::DeliveredToPeer(sid(2))
         );
         assert!(b_rx.try_recv().is_ok());
         // A peer cannot source another peer's IPv6 address.
         assert_eq!(
-            r.route_packet(a, tcp6(b6, a6)).await,
+            r.route_packet(sid(1), a, tcp6(b6, a6)).await,
             RouteOutcome::SpoofedSource
         );
         // Without a prefix there is no IPv6 identity at all.
@@ -1190,11 +1343,14 @@ mod tests {
         let (p_tx, _p_rx) = mpsc::channel(8);
         let p = plain.register_peer(sid(1), pid(1), p_tx).await.unwrap();
         assert_eq!(
-            plain.route_packet(p, tcp6(a6, b6)).await,
+            plain.route_packet(sid(1), p, tcp6(a6, b6)).await,
             RouteOutcome::SpoofedSource
         );
 
         r.unregister_peer(b).await;
-        assert_eq!(r.route_packet(a, tcp6(a6, b6)).await, RouteOutcome::NoRoute);
+        assert_eq!(
+            r.route_packet(sid(1), a, tcp6(a6, b6)).await,
+            RouteOutcome::NoRoute
+        );
     }
 }
