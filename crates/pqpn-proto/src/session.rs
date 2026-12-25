@@ -285,7 +285,7 @@ impl Session<Client, HelloSent> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::UnauthorizedPeer`] if the server's `PeerId` does not
+    /// Returns [`Error::WrongGateway`] if the server's `PeerId` does not
     /// match the pinned identity, [`Error::Crypto`] if ML-DSA verification or
     /// ML-KEM fails, or [`Error::SuiteMismatch`].
     pub fn handle_server_hello(
@@ -300,7 +300,7 @@ impl Session<Client, HelloSent> {
         let server_id_pk =
             IdentityPublicKey::from_bytes(st.suite.sig(), &server_hello.server_identity_pk)?;
         if server_id_pk.peer_id() != st.pinned_server {
-            return Err(Error::UnauthorizedPeer(server_id_pk.peer_id()));
+            return Err(Error::WrongGateway(server_id_pk.peer_id()));
         }
 
         let h1 = transcript_h1(

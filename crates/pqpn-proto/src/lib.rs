@@ -208,4 +208,25 @@ mod tests {
             .expect_err("must reject unauthorized peer");
         assert!(matches!(err, Error::UnauthorizedPeer(_)));
     }
+
+    #[test]
+    fn client_rejects_a_gateway_with_another_identity() {
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let server_id = IdentityKeyPair::generate(suite.sig()).expect("server id");
+        let server_kem = KemKeyPair::generate(suite.kem()).expect("server kem");
+        let client_id = IdentityKeyPair::generate(suite.sig()).expect("client id");
+        let expected = IdentityKeyPair::generate(suite.sig()).expect("expected gateway id");
+
+        let (client, hello) = Session::new_client()
+            .start_handshake(suite, &client_id, expected.peer_id())
+            .expect("start");
+        let (_s, server_hello) = Session::new_server()
+            .accept_client_hello(&server_id, &server_kem, &|_| true, &hello)
+            .expect("accept");
+        let err = client
+            .handle_server_hello(&client_id, &server_hello)
+            .expect_err("must reject the wrong gateway");
+        assert!(matches!(&err, Error::WrongGateway(id) if *id == server_id.peer_id()));
+        assert!(!err.to_string().contains("unauthorized"), "{err}");
+    }
 }

@@ -2467,6 +2467,13 @@ fn annotate_connect_error_msg(
              pass `--ca-cert <gateway-cert.pem>` or join via a `pqpn://` invite"
         );
     }
+    if lower.contains("gateway identity does not match") {
+        return format!(
+            "{msg}\nhint: this may not be your gateway; do not continue until its administrator \
+             confirms the new peer ID. Then join again with a new invite, or update \
+             `server_peer_id` in the profile"
+        );
+    }
     if lower.contains("403")
         || lower.contains("forbidden")
         || lower.contains("unauthorized")
@@ -3280,6 +3287,11 @@ mod tests {
         );
         assert!(auth.contains(&format!("pqpn authorize {pid}")), "{auth}");
         assert!(auth.contains(&pid.short_fingerprint()), "{auth}");
+
+        let wrong_gateway = pqpn_proto::Error::WrongGateway(pid).to_string();
+        let wrong = crate::annotate_connect_error_msg(&wrong_gateway, Some(pid), true);
+        assert!(wrong.contains("may not be your gateway"), "{wrong}");
+        assert!(!wrong.contains("pqpn authorize"), "{wrong}");
     }
 
     #[test]
