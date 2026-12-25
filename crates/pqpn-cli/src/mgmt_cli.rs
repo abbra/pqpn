@@ -485,38 +485,49 @@ pub(crate) async fn run_ping(args: PingArgs) -> Result<(), CliError> {
     run_directory(args.dir, MgmtCommand::Ping { name: args.name }).await
 }
 
-/// One read-only RPC `method` over a fresh management session (for callers
-/// that need the raw reply).
-pub(crate) async fn query(args: &DirectoryArgs, method: &str) -> Result<Value, CliError> {
-    query_with(args, method, &Map::new()).await
+/// A management session kept for several requests, so a sealed key is opened
+/// only once, and reopened if it ended.
+pub(crate) struct MgmtLink {
+    settings: MgmtSettings,
+    mux: Option<TunnelMux>,
 }
 
-/// [`query`] with request parameters.
-pub(crate) async fn query_with(
-    args: &DirectoryArgs,
-    method: &str,
-    params: &Map<String, Value>,
-) -> Result<Value, CliError> {
-    let margs = MgmtArgs {
-        profile: args.profile.clone(),
-        config: args.config.clone(),
-        server: None,
-        sni: None,
-        server_peer_id: None,
-        identity: None,
-        client_cert: None,
-        ca_cert: None,
-        suite: None,
-        timeout: 10,
-        json: true,
-        command: MgmtCommand::Whoami,
-    };
-    let settings = resolve_mgmt_settings(&margs)?;
-    let timeout = Duration::from_secs(margs.timeout);
-    let mux = open_mgmt_mux(&settings).await?;
-    let res = mgmt_rpc_call(&mux, method, params, timeout).await;
-    drop(mux);
-    res
+impl MgmtLink {
+    /// Read the profile. Connects with the first [`call`](Self::call).
+    pub(crate) fn new(args: &DirectoryArgs) -> Result<Self, CliError> {
+        let settings = resolve_mgmt_settings(&MgmtArgs {
+            profile: args.profile.clone(),
+            config: args.config.clone(),
+            server: None,
+            sni: None,
+            server_peer_id: None,
+            identity: None,
+            client_cert: None,
+            ca_cert: None,
+            suite: None,
+            timeout: 10,
+            json: true,
+            command: MgmtCommand::Whoami,
+        })?;
+        Ok(Self {
+            settings,
+            mux: None,
+        })
+    }
+
+    /// The raw reply to one request.
+    pub(crate) async fn call(
+        &mut self,
+        method: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Value, CliError> {
+        let mux = match self.mux.take().filter(|mux| !mux.is_closed()) {
+            Some(mux) => mux,
+            None => open_mgmt_mux(&self.settings).await?,
+        };
+        let mux = self.mux.insert(mux);
+        mgmt_rpc_call(mux, method, params, Duration::from_secs(10)).await
+    }
 }
 
 async fn run_directory(args: DirectoryArgs, command: MgmtCommand) -> Result<(), CliError> {
