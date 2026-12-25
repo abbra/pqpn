@@ -1,7 +1,8 @@
 # Scenarios overview
 
 The pages in this chapter are worked deployments. Each one pairs a short
-design discussion with complete configuration files under `contrib/examples/`,
+design discussion with complete configuration files under `contrib/examples/`
+(in `/usr/share/doc/pqpn-doc/examples/` with the `pqpn-doc` package),
 pulled into the page, and ends with a `Limits` section that says what was and
 was not exercised. Start from the question you are answering, not from the
 order of the pages.

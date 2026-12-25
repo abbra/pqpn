@@ -16,7 +16,8 @@ flowchart LR
     end
 ```
 
-All files are in `contrib/examples/admin-access/`.
+All files are in `contrib/examples/admin-access/`,
+or in `/usr/share/doc/pqpn-doc/examples/admin-access/` with the `pqpn-doc` package.
 
 | Concern | Choice |
 |---|---|

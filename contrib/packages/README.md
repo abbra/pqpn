@@ -22,11 +22,12 @@ make -C contrib/packages mock        # rebuild in mock with abbra/rust-deps
 
 | Package | Contents |
 |---|---|
-| `pqpn` | `/usr/bin/pqpn`, bash/zsh/fish completions, docs |
+| `pqpn` | `/usr/bin/pqpn`, bash/zsh/fish completions |
 | `pqpn-server` | `/usr/libexec/pqpn-server`, `pqpn-server.service`, `sysusers.d/pqpn.conf`, `tmpfiles.d/pqpn.conf`, `/etc/pqpn/server.toml.example`, `pqpn.pp` SELinux module |
 | `NetworkManager-pqpn` | `/usr/libexec/nm-pqpn-service`, `nm-pqpn-service.name`, D-Bus policy, `libnm-vpn-plugin-pqpn.so`, `pqpn_nm.pp` SELinux module |
 | `NetworkManager-pqpn-gnome` | `libnm-gtk4-vpn-plugin-pqpn-editor.so` (and `libnm-gtk3-vpn-plugin-pqpn-editor.so` on Fedora) |
 | `pqpn-editor` | Standalone GTK4/Libadwaita and PyQt6 desktop editor (`/usr/bin/pqpn-editor`, `/usr/share/pqpn/pqpn_gui/`, `.desktop` entry) |
+| `pqpn-doc` | HTML manual (`/usr/share/doc/pqpn-doc/html/`) and example configurations (`/usr/share/doc/pqpn-doc/examples/`) (`noarch`) |
 
 ## Build Switches
 
@@ -38,6 +39,7 @@ make -C contrib/packages mock        # rebuild in mock with abbra/rust-deps
 | `nm_gnome` | on | Build GTK4/GTK3 `libnm` editor modules |
 | `gtk3` | on (Fedora), off (RHEL 10) | Build GTK3 `libnm` editor module |
 | `editor` | on | Package standalone `pqpn-editor` GUI (`noarch`) |
+| `doc` | on | Build the manual with `mdbook` and package `pqpn-doc` |
 
 ## COPR Setup (`abbra/pqpn`)
 

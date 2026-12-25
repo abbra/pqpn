@@ -16,7 +16,8 @@ flowchart LR
     end
 ```
 
-All files are in `contrib/examples/kubernetes/`. The gateway side is the same
+All files are in `contrib/examples/kubernetes/`,
+or in `/usr/share/doc/pqpn-doc/examples/kubernetes/` with the `pqpn-doc` package. The gateway side is the same
 as in [FreeIPA in the cloud](ipa-cloud.md) (reuse its nftables and sysctl
 files); the cluster only adds a peer entry.
 

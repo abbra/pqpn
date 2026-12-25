@@ -22,7 +22,8 @@ flowchart LR
     U -.- A
 ```
 
-All files are in `contrib/examples/ipa-multiregion/`.
+All files are in `contrib/examples/ipa-multiregion/`,
+or in `/usr/share/doc/pqpn-doc/examples/ipa-multiregion/` with the `pqpn-doc` package.
 
 | Concern | Choice |
 |---|---|

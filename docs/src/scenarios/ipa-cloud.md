@@ -14,7 +14,8 @@ flowchart LR
     end
 ```
 
-All files are in `contrib/examples/ipa-cloud/`.
+All files are in `contrib/examples/ipa-cloud/`,
+or in `/usr/share/doc/pqpn-doc/examples/ipa-cloud/` with the `pqpn-doc` package.
 
 | Concern | Choice |
 |---|---|

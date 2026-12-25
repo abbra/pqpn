@@ -47,24 +47,24 @@ RustCrypto or BoringSSL/`ring` dependencies.
   `systemd` sandbox, confined `pqpn_t` SELinux policy).
 - **Linux desktop NetworkManager integration** (`pqpn nm install`, `pqpn nm add`):
   native `NetworkManager` VPN plugin (`nm-pqpn-service`) exposing full OS-level
-  L3 routing, DNS, and desktop VPN toggles (see [The PQPN editor](docs/src/client/editor.md) and
-  [NetworkManager](docs/src/client/networkmanager.md)).
+  L3 routing, DNS, and desktop VPN toggles (see [The PQPN editor](https://abbra.github.io/pqpn/client/editor.html) and
+  [NetworkManager](https://abbra.github.io/pqpn/client/networkmanager.html)).
 - **FreeIPA & `kuipa` integration**: zero-restart client authorization via
   FreeIPA CA-signed ML-DSA-65/87 client certificates, `kuipa seal` in-RAM key
   unlock and dynamic seal/realm/device admission, live `SIGHUP`/`mtime` peer
   reloads, and zero-line-of-sight unenrolled host bootstrapping using `kuipa`
-  enrollment strings (see [FreeIPA and kuipa integration](docs/src/kuipa/overview.md)).
+  enrollment strings (see [FreeIPA and kuipa integration](https://abbra.github.io/pqpn/kuipa/overview.html)).
 - **One-time invites** (`pqpn invite` / `pqpn join`): a gateway mints a
   `pqpn://join` link or QR code; the device generates its own key and is
   authorized without hand-copying peer IDs.
 - **Android app** (`android/`): join with a one-time invite link or QR code,
   several saved gateways, per-app split tunnel, Quick Settings tile (see
-  [Android app](docs/src/client/android.md)).
+  [Android app](https://abbra.github.io/pqpn/client/android.html)).
 - **OpenWrt router & LuCI integration** (`contrib/openwrt/`): static `aarch64`
   `.apk` (OpenWrt 25.12+) and `.ipk` (OpenWrt 21.02–24.10 / GL.iNet 4.x)
   packages for routers such as ASUS ZenWiFi BT8 and GL.iNet GL-AX1800, with
   multi-profile client, one-click `pqpn://` join, client-side SVG QR codes,
-  role presets, and live logs (see [OpenWrt routers and LuCI](docs/src/gateway/openwrt.md)).
+  role presets, and live logs (see [OpenWrt routers and LuCI](https://abbra.github.io/pqpn/gateway/openwrt.html)).
 - **Onboarding, exit-node & diagnostics**: `pqpn init server --preset home-lan|cloud-exit`,
   `ca_sha256` compact QR invites (compatible with large ML-DSA CAs),
   `--exit-node` / `exit_node = true`, zero-downtime TLS cert hot-reload,
@@ -74,11 +74,11 @@ RustCrypto or BoringSSL/`ring` dependencies.
   Chrome MV3 and Firefox extension using the gateway's authenticated HTTPS/2
   `CONNECT` proxy and RFC 8441 WebSocket (`pqpn/v1`) tunnel, Firefox
   container-tab profiles, and optional FreeIPA, LDAPv3, PQ SSH, and Gateway
-  Management consoles (see [Browser extension](docs/src/client/browser.md)).
+  Management consoles (see [Browser extension](https://abbra.github.io/pqpn/client/browser.html)).
 - **In-band gateway management & observability** (`pqpn manage`,
   `pqpn-mgmt/v1`): fail-closed `observer_peers` / `admin_peers` access over
   `@pqpn-mgmt` for live session, peer, router, and browser-token management
-  (see [Gateway API and management](docs/src/reference/gateway-api.md)).
+  (see [Gateway API and management](https://abbra.github.io/pqpn/reference/gateway-api.html)).
 - **Formal verification** (`contrib/tamarin/`): Tamarin symbolic models
   verifying all 54 lemmas across `handshake.spthy`, `rekey.spthy`,
   `replay.spthy`, `join.spthy`, and `join_lifecycle.spthy` (`contrib/tamarin/prove.sh`).
@@ -87,7 +87,7 @@ RustCrypto or BoringSSL/`ring` dependencies.
   `VpnService` app. iOS `NEPacketTunnelProvider`, Windows Wintun, and macOS
   `utun` integrations are designed but **not built yet**; use the SOCKS5 /
   `CONNECT` proxy or the browser extension there (see
-  [Platform integration](docs/src/development/platforms.md)).
+  [Platform integration](https://abbra.github.io/pqpn/development/platforms.html)).
 
 ## Quick Start
 
@@ -118,8 +118,8 @@ air-gapped authorization, initialize the client with
 `pqpn init client --server vpn.example.com:8444 --server-peer-id <GATEWAY_ID>`
 and run `pqpn authorize <CLIENT_ID> --name laptop` on the gateway.
 
-See [Quick start](docs/src/quickstart.md) and
-[Configuration](docs/src/reference/configuration.md) for details. The manual,
+See [Quick start](https://abbra.github.io/pqpn/quickstart.html) and
+[Configuration](https://abbra.github.io/pqpn/reference/configuration.html) for details. The manual,
 flag-by-flag setup follows.
 
 ### Requirements
@@ -207,19 +207,19 @@ mdbook serve docs --open    # live preview in your browser
 
 Key chapters (source in `docs/src/`):
 
-- [Introduction & Quick Start](docs/src/quickstart.md) — Installation (COPR or
+- [Introduction & Quick Start](https://abbra.github.io/pqpn/quickstart.html) — Installation (COPR or
   source), setup, and troubleshooting
-- [Gateway Administrators](docs/src/gateway/deploy.md) — Systemd deployment,
-  [OpenWrt routers and LuCI](docs/src/gateway/openwrt.md), zero-restart
+- [Gateway Administrators](https://abbra.github.io/pqpn/gateway/deploy.html) — Systemd deployment,
+  [OpenWrt routers and LuCI](https://abbra.github.io/pqpn/gateway/openwrt.html), zero-restart
   authorization, routing/ACLs, RPM packaging & SELinux (`pqpn_t`)
-- [Client Users](docs/src/client/connect.md) — Proxy mode, rootless L3
+- [Client Users](https://abbra.github.io/pqpn/client/connect.html) — Proxy mode, rootless L3
   (`--netns`), browser extension (`browser/`), NetworkManager, and Android app
-- [FreeIPA & `kuipa` Integration](docs/src/kuipa/overview.md) — Sealed client
+- [FreeIPA & `kuipa` Integration](https://abbra.github.io/pqpn/kuipa/overview.html) — Sealed client
   identities, ML-DSA client certificates, dynamic seal/realm admission, and
   unenrolled host bootstrapping
-- [Reference & Protocol Design](docs/src/reference/commands.md) — Complete CLI
-  flags, TOML configuration, [Gateway API and management](docs/src/reference/gateway-api.md),
-  [Performance and tuning](docs/src/reference/performance.md),
+- [Reference & Protocol Design](https://abbra.github.io/pqpn/reference/commands.html) — Complete CLI
+  flags, TOML configuration, [Gateway API and management](https://abbra.github.io/pqpn/reference/gateway-api.html),
+  [Performance and tuning](https://abbra.github.io/pqpn/reference/performance.html),
   `pqpn/v1` handshake/typestate design, and cross-platform integration
 
 ## Workspace Crates
