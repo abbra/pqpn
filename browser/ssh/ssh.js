@@ -43,10 +43,10 @@ const term = new Terminal({
   fontSize: 13,
   fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
   theme: {
-    background: "#0b1120",
+    background: "#0a1014",
     foreground: "#e2e8f0",
-    cursor: "#60a5fa",
-    selectionBackground: "rgba(96, 165, 250, 0.3)",
+    cursor: "#5eead4",
+    selectionBackground: "rgba(94, 234, 212, 0.3)",
     black: "#1e293b",
     red: "#f87171",
     green: "#4ade80",
