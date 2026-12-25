@@ -83,8 +83,7 @@ struct Inner {
     pending_secret: Option<oneshot::Sender<HashMap<String, String>>>,
     /// UUID and name of the connection this process runs.
     connection: (String, String),
-    /// Who may ask about it, besides root: its user, or for a connection of all
-    /// users the owner of the profile.
+    /// Who may ask about it, besides root: the user it runs as.
     viewer: Option<u32>,
     shares: Option<pqpn_transport::PushedShares>,
 }
@@ -362,10 +361,10 @@ impl Plugin {
         }
     }
 
-    /// Report `error` for a private connection and stop this process, which may
+    /// Report why a connection cannot start and stop this process, which may
     /// have given up root already.
     fn refuse(&self, error: &dyn std::error::Error) -> fdo::Error {
-        tracing::error!(%error, "cannot start private connection");
+        tracing::error!(%error, "cannot start the connection");
         if !self.persist {
             schedule_exit(1);
         }
@@ -386,20 +385,10 @@ impl Plugin {
             vpn_string_map(vpn, "data").map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
         let exit_node =
             exit_node_override(&data).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
-        let (user, tun) = match private_user(&connection) {
-            Ok(None) => (None, None),
-            Ok(Some(name)) => match drop_to_private_user(&name).await {
-                Ok((user, tun)) => (Some(user), Some(tun)),
-                Err(e) => return Err(self.refuse(&*e)),
-            },
+        let (mut settings, tun) = match prepare(&connection, &data).await {
+            Ok(prepared) => prepared,
+            // Perhaps no longer root, so of no use to another connection.
             Err(e) => return Err(self.refuse(&*e)),
-        };
-        let private = user.is_some();
-        let mut settings = match settings_from_connection(&connection, user).await {
-            Ok(settings) => settings,
-            // No longer root, so of no use to another connection.
-            Err(e) if private => return Err(self.refuse(&*e)),
-            Err(e) => return Err(fdo::Error::InvalidArgs(e.to_string())),
         };
         inner.state = state::STARTING;
         inner.interactive = interactive;
@@ -409,14 +398,7 @@ impl Plugin {
             connection_field(&connection, "uuid"),
             connection_field(&connection, "id"),
         );
-        inner.viewer = if private {
-            Some(pqpn_tun::effective_uid())
-        } else {
-            settings.profile.as_deref().and_then(|p| {
-                use std::os::unix::fs::MetadataExt;
-                std::fs::metadata(p).ok().map(|m| m.uid())
-            })
-        };
+        inner.viewer = Some(pqpn_tun::effective_uid());
         let shared = Arc::clone(&self.inner);
         let conn = self.conn.clone();
         let persist = self.persist;
@@ -674,10 +656,160 @@ fn vpn_string_map(vpn: &Setting, field: &str) -> Result<HashMap<String, String>,
         .unwrap_or_default())
 }
 
-async fn settings_from_connection(
+/// Read the settings, as root only while nobody else has a say in them.
+///
+/// The tunnel is the system's, but the profile, keys and `kuipa` seal may be a
+/// user's: those name files to read and even the program to run. This process
+/// then becomes that user, for good, before it uses any of them. Only the TUN
+/// device needs root, and `NetworkManager` itself sets up addresses and routes.
+/// The user is, for
+///
+/// - a private connection, the one it belongs to. An administrator has not seen
+///   its settings at all, and `nm-pqpn-service.name` promises this to
+///   `NetworkManager` (`supports-safe-private-file-access`);
+/// - a connection of all users, whoever controls a file it names, or a file named
+///   in a profile that only root controls.
+async fn prepare(
     connection: &Connection,
-    private_user: Option<RunAs>,
-) -> Result<ConnectSettings, CliError> {
+    data: &HashMap<String, String>,
+) -> Result<(ConnectSettings, Option<Tun>), CliError> {
+    let private = private_user(connection)?;
+    if pqpn_tun::effective_uid() != 0 && private.is_none() {
+        return Ok((settings_from_connection(connection)?, None)); // a test, on the session bus
+    }
+    let user = match private {
+        Some(name) => Some(RunAs::for_user(&name).await?),
+        None => controlling_user(named_files(data)).await?,
+    };
+    if let Some(user) = user {
+        let tun = become_user(&user)?;
+        let mut settings = settings_from_connection(connection)?;
+        settings.kuipa.run_as = Some(user);
+        return Ok((settings, Some(tun)));
+    }
+    let mut settings = settings_from_connection(connection)?;
+    let Some(user) = controlling_user(settings_files(&settings)).await? else {
+        return Ok((settings, None));
+    };
+    let tun = become_user(&user)?;
+    settings.kuipa.run_as = Some(user);
+    Ok((settings, Some(tun)))
+}
+
+/// Files the connection itself names, the profile first.
+fn named_files(data: &HashMap<String, String>) -> Vec<PathBuf> {
+    [
+        "config",
+        "identity",
+        "client-cert",
+        "ca-cert",
+        "kuipa-bin",
+        "kuipa-passphrase-file",
+        "kuipa-passkey-pin-file",
+        "kuipa-host-keytab",
+    ]
+    .into_iter()
+    .filter_map(|key| data.get(key).map(|v| (key, v.trim())))
+    // A bare program name is looked up in the service's own `PATH`.
+    .filter(|(key, v)| !v.is_empty() && (*key != "kuipa-bin" || v.contains('/')))
+    .map(|(_, v)| PathBuf::from(v))
+    .collect()
+}
+
+/// Files the resolved settings name.
+fn settings_files(settings: &ConnectSettings) -> Vec<PathBuf> {
+    let kuipa = &settings.kuipa;
+    let mut files: Vec<Option<PathBuf>> = vec![
+        settings.identity.clone(),
+        settings.client_cert.clone(),
+        settings.ca_cert.clone(),
+        kuipa.bin.contains('/').then(|| PathBuf::from(&kuipa.bin)),
+        kuipa.passphrase_file.clone(),
+        kuipa.passkey_pin_file.clone(),
+        kuipa.host_keytab.clone(),
+    ];
+    if let Some(enroll) = &settings.kuipa_enroll {
+        files.extend([
+            Some(enroll.enrollment_file.clone()),
+            enroll.voucher_file.clone(),
+            enroll.ephemeral_key.clone(),
+        ]);
+    }
+    files.into_iter().flatten().collect()
+}
+
+/// The first user other than root who can change what one of `files` says.
+async fn controlling_user(files: Vec<PathBuf>) -> Result<Option<RunAs>, CliError> {
+    for file in files {
+        // Off the executor: a home directory may be on a slow network file system.
+        let uid = tokio::task::spawn_blocking(move || controlling_uid(&file)).await??;
+        if let Some(uid) = uid {
+            return RunAs::for_uid(uid).await.map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// The first owner other than root met on the way to `path`: of a directory, a
+/// symbolic link or the file. The owner of the file alone says little, since a
+/// user can put a link to a file of root in its place.
+///
+/// Such a user can change the answer at any time, but only to their own
+/// disadvantage: `None` means that every step is root's.
+fn controlling_uid(path: &Path) -> Result<Option<u32>, CliError> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    let steps = |p: &Path| -> Vec<OsString> {
+        p.components()
+            .rev()
+            .filter(|c| *c != Component::CurDir)
+            .map(|c| c.as_os_str().to_owned())
+            .collect()
+    };
+    let mut todo = steps(&std::path::absolute(path)?);
+    let mut at = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(step) = todo.pop() {
+        if step == ".." {
+            at.pop();
+            continue;
+        }
+        let next = at.join(&step);
+        let meta = std::fs::symlink_metadata(&next)
+            .map_err(|e| format!("cannot use {}: {e}", path.display()))?;
+        if meta.uid() != 0 {
+            return Ok(Some(meta.uid()));
+        }
+        if meta.is_symlink() {
+            links += 1;
+            if links > 40 {
+                return Err(format!("too many symbolic links in {}", path.display()).into());
+            }
+            // An absolute target starts over: joining "/" replaces the path.
+            todo.extend(steps(&std::fs::read_link(&next)?));
+            continue;
+        }
+        if others_can_change(meta.mode(), meta.gid(), meta.is_dir()) {
+            return Err(format!(
+                "{} belongs to root but others can write to it; run `chmod go-w` on it",
+                next.display()
+            )
+            .into());
+        }
+        at = next;
+    }
+    Ok(None)
+}
+
+/// Whether someone besides root can change something that belongs to root. In a
+/// sticky directory such as `/tmp` they can only add files, which are then theirs.
+const fn others_can_change(mode: u32, gid: u32, is_dir: bool) -> bool {
+    let writable = mode & 0o002 != 0 || (mode & 0o020 != 0 && gid != 0);
+    writable && !(is_dir && mode & 0o1000 != 0)
+}
+
+fn settings_from_connection(connection: &Connection) -> Result<ConnectSettings, CliError> {
     let vpn = connection
         .get("vpn")
         .ok_or("connection has no `vpn` setting")?;
@@ -692,14 +824,6 @@ async fn settings_from_connection(
     if let Some(pin) = secrets.get("kuipa-passkey-pin").filter(|s| !s.is_empty()) {
         settings.kuipa.passkey_pin_secret = Some(pin.clone());
     }
-    settings.kuipa.run_as = match (private_user, settings.identity.as_deref()) {
-        (Some(user), _) => Some(user),
-        // For a connection of all users this service is root; the identity file
-        // belongs to some user, so `kuipa` runs as that owner rather than as root.
-        // This covers sealed *and* raw identity files alike.
-        (None, Some(identity)) => RunAs::for_identity(identity).await?,
-        (None, None) => None,
-    };
     Ok(settings)
 }
 
@@ -715,7 +839,7 @@ fn connection_field(connection: &Connection, field: &str) -> String {
 /// The one user a private connection belongs to (`user:NAME:` in
 /// `connection.permissions`), or `None` when it is for all users.
 ///
-/// Anything else is an error rather than "all users": those connections run as root.
+/// Anything else is an error rather than "all users": those connections may run as root.
 fn private_user(connection: &Connection) -> Result<Option<String>, CliError> {
     let Some(value) = connection
         .get("connection")
@@ -746,18 +870,15 @@ fn open_tun() -> Result<Tun, CliError> {
     })
 }
 
-/// Continue as the user a private connection belongs to, for good.
-///
-/// Its settings are that user's own, unseen by an administrator: they name files
-/// to read and even the `kuipa` program to run. So this comes before any of them
-/// is used, and `nm-pqpn-service.name` promises it to `NetworkManager`
-/// (`supports-safe-private-file-access`). Only the TUN device needs root.
-async fn drop_to_private_user(name: &str) -> Result<(RunAs, Tun), CliError> {
-    let user = RunAs::for_user(name).await?;
+/// Create the TUN device, then continue as `user` for good.
+fn become_user(user: &RunAs) -> Result<Tun, CliError> {
     let tun = open_tun()?;
     user.become_permanently()?;
-    tracing::info!(user = name, "private connection: continuing as its user");
-    Ok((user, tun))
+    tracing::info!(
+        user = user.name(),
+        "continuing as the user whose files are used"
+    );
+    Ok(tun)
 }
 
 /// Parsed service command line.
@@ -1433,6 +1554,40 @@ mod tests {
         let parsed = ArgvParser::try_parse_from(argv).unwrap();
         assert_eq!(parsed.args.routes.len(), 2);
         assert!(parsed.args.mode.proxy);
+    }
+
+    #[test]
+    fn whoever_controls_a_step_of_the_path_controls_the_file() {
+        let dir = std::env::temp_dir().join(format!("pqpn-nm-owner-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let me = pqpn_tun::effective_uid();
+        let mine = (me != 0).then_some(me);
+        let file = dir.join("work.toml");
+        std::fs::write(&file, "").unwrap();
+        // A file of root, but the link to it can be changed.
+        let link = dir.join("link.toml");
+        std::os::unix::fs::symlink("/etc/passwd", &link).unwrap();
+        for path in [
+            &file,
+            &link,
+            &dir.join("../").join(dir.file_name().unwrap()),
+        ] {
+            assert_eq!(controlling_uid(path).unwrap(), mine, "{}", path.display());
+        }
+        assert_eq!(controlling_uid(Path::new("/etc/passwd")).unwrap(), None);
+        assert_eq!(
+            controlling_uid(Path::new("/usr/../etc/./passwd")).unwrap(),
+            None
+        );
+        assert!(controlling_uid(Path::new("/nonexistent/x")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(!others_can_change(0o644, 0, false));
+        assert!(!others_can_change(0o664, 0, false), "root's own group");
+        assert!(others_can_change(0o664, 100, false));
+        assert!(others_can_change(0o777, 0, true));
+        assert!(!others_can_change(0o1777, 0, true), "/tmp");
+        assert!(others_can_change(0o1666, 0, false), "sticky file");
     }
 
     #[test]

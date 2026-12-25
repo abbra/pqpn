@@ -72,31 +72,17 @@ pub struct RunAs {
 }
 
 impl RunAs {
-    /// The user `kuipa` should run as for the sealed identity at `path`: its
-    /// owner, when this process is root and the owner is not.
+    /// The user with this ID.
     ///
     /// # Errors
     ///
-    /// Fails when the owner cannot be looked up.
-    /// The NSS lookup runs off the async executor under a bounded timeout, so
-    /// a slow NSS/SSSD backend cannot stall activation.
+    /// Fails when there is no such user, or the lookup does not finish in time.
+    /// It runs off the async executor, so a slow NSS/SSSD backend cannot stall activation.
     #[cfg(target_os = "linux")]
-    pub async fn for_identity(path: &Path) -> Result<Option<Self>, CliError> {
-        use std::os::unix::fs::MetadataExt as _;
-
-        if pqpn_tun::effective_uid() != 0 {
-            return Ok(None);
-        }
-        let uid = fs::metadata(path)
-            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
-            .uid();
-        if uid == 0 {
-            return Ok(None);
-        }
+    pub async fn for_uid(uid: u32) -> Result<Self, CliError> {
         Self::look_up(move || lookup_user(uid))
             .await?
             .ok_or_else(|| format!("no passwd entry for uid {uid}").into())
-            .map(Some)
     }
 
     /// The user called `name`.
@@ -131,6 +117,12 @@ impl RunAs {
         .await
         .map_err(|_| "timed out looking up a user (NSS/SSSD slow?)")?
         .map_err(|e| format!("user lookup failed: {e}"))?)
+    }
+
+    /// The user's login name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// Turn this whole process into that user for good, so that the kernel
