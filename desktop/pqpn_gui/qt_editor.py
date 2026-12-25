@@ -39,6 +39,16 @@ from .backend import ClientProfile
 from .qt_admin import QtAdminPane
 
 
+def app_icon() -> QIcon:
+    """The PQPN icon: installed, else from the source tree, else a generic VPN icon."""
+    source = Path(__file__).resolve().parents[1] / "org.pqpn.Editor.svg"
+    for icon in (QIcon.fromTheme("org.pqpn.Editor"), QIcon(str(source))):
+        # An SVG file without the qtsvg plugin gives a non-null icon that draws nothing.
+        if not icon.pixmap(32, 32).isNull():
+            return icon
+    return QIcon.fromTheme("network-vpn")
+
+
 class PqpnQtWindow(QMainWindow):
     _dispatch_status = pyqtSignal(object)
 
@@ -354,7 +364,7 @@ class PqpnQtWindow(QMainWindow):
         self._status_timer.timeout.connect(self._poll_local_lans)
         self._status_timer.start(5000)
         if QSystemTrayIcon.isSystemTrayAvailable():
-            icon = QIcon.fromTheme("network-vpn")
+            icon = app_icon()
             if icon.isNull():
                 icon = self.style().standardIcon(self.style().StandardPixmap.SP_ComputerIcon)
             self._tray = QSystemTrayIcon(icon, self)
@@ -943,6 +953,7 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication(cleaned)
     app.setApplicationName("PQPN VPN Editor")
     app.setDesktopFileName("org.pqpn.Editor")
+    app.setWindowIcon(app_icon())
     win = PqpnQtWindow()
     # Login start stays in the tray; without one the window is the only way in.
     if not (background and win._tray is not None):

@@ -204,6 +204,7 @@ Requires:       %{name} = %{version}-%{release}
 Requires:       python3
 Requires:       python3-qrcode
 Requires:       librsvg2
+Requires:       hicolor-icon-theme
 Recommends:     python3-gobject
 Recommends:     gtk4
 Recommends:     libadwaita
@@ -220,6 +221,7 @@ and NetworkManager connections using GTK4/Libadwaita or PyQt6.
 %{_bindir}/pqpn-editor
 %{_datadir}/pqpn/
 %{_datadir}/applications/org.pqpn.Editor.desktop
+%{_datadir}/icons/hicolor/scalable/apps/org.pqpn.Editor.svg
 %endif
 
 
@@ -335,6 +337,8 @@ install -d -m 0755 %{buildroot}%{_datadir}/pqpn/pqpn_gui
 install -pm 0644 desktop/pqpn_gui/*.py %{buildroot}%{_datadir}/pqpn/pqpn_gui/
 install -Dpm 0644 desktop/org.pqpn.Editor.desktop \
     %{buildroot}%{_datadir}/applications/org.pqpn.Editor.desktop
+install -Dpm 0644 desktop/org.pqpn.Editor.svg \
+    %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/org.pqpn.Editor.svg
 %endif
 
 # SELinux modules

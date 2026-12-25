@@ -893,6 +893,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
 class PqpnGtkApp(Adw.Application):
     def __init__(self, join_uri: str = "") -> None:
         super().__init__(application_id="org.pqpn.Editor")
+        Gtk.Window.set_default_icon_name("org.pqpn.Editor")
         self._join_uri = join_uri
         # A pqpn:// link clicked while the editor is already open starts a second
         # process that hands the URI to this one through this action.
