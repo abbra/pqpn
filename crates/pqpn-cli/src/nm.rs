@@ -578,32 +578,50 @@ fn exit_node_override(data: &HashMap<String, String>) -> Result<Option<bool>, Cl
     }
 }
 
+/// Secrets `kuipa` may ask for while connecting (`classify_prompt_key`).
+const ASKED_SECRETS: [&str; 4] = [
+    "kuipa-passphrase",
+    "kuipa-passkey-pin",
+    "kuipa-password",
+    "kuipa-response",
+];
+
+/// `vpn.data` telling `NetworkManager` to ask for them each time and never store
+/// them. Without it, it drops what an unprivileged user's desktop answers.
+fn ask_each_time() -> impl Iterator<Item = (String, String)> {
+    ASKED_SECRETS
+        .iter()
+        .map(|s| (format!("{s}-flags"), "2".to_owned()))
+}
+
 /// Translate `NetworkManager` VPN data into arguments for the shared settings resolver.
 fn connect_argv(data: &HashMap<String, String>) -> Result<Vec<OsString>, CliError> {
     for key in data.keys() {
-        if !matches!(
-            key.as_str(),
-            "config"
-                | "gateway"
-                | "sni"
-                | "server-peer-id"
-                | "identity"
-                | "client-cert"
-                | "ca-cert"
-                | "suite"
-                | "shards"
-                | "routes"
-                | "exit-node"
-                | "kuipa-bin"
-                | "kuipa-passphrase-file"
-                | "kuipa-passkey-pin-file"
-                | "kuipa-request"
-                | "kuipa-host-keytab"
-                | "kuipa-ask-passphrase"
-                | "kuipa-ask-passkey-pin"
-                | "service-type"
-                | "connection-type"
-        ) {
+        if !ASKED_SECRETS.contains(&key.strip_suffix("-flags").unwrap_or_default())
+            && !matches!(
+                key.as_str(),
+                "config"
+                    | "gateway"
+                    | "sni"
+                    | "server-peer-id"
+                    | "identity"
+                    | "client-cert"
+                    | "ca-cert"
+                    | "suite"
+                    | "shards"
+                    | "routes"
+                    | "exit-node"
+                    | "kuipa-bin"
+                    | "kuipa-passphrase-file"
+                    | "kuipa-passkey-pin-file"
+                    | "kuipa-request"
+                    | "kuipa-host-keytab"
+                    | "kuipa-ask-passphrase"
+                    | "kuipa-ask-passkey-pin"
+                    | "service-type"
+                    | "connection-type"
+            )
+        {
             return Err(format!("unknown vpn.data key `{key}`").into());
         }
     }
@@ -1082,19 +1100,20 @@ pub enum NmCommand {
     Service(NmServiceArgs),
 }
 
-fn nm_paths(root: &Path) -> [PathBuf; 3] {
+fn nm_paths(root: &Path) -> [PathBuf; 4] {
     let at = |p: &str| root.join(p.trim_start_matches('/'));
     [
         at("/usr/lib/NetworkManager/VPN/nm-pqpn-service.name"),
         at("/usr/share/dbus-1/system.d/nm-pqpn-service.conf"),
         at("/usr/libexec/nm-pqpn-service"),
+        at("/usr/libexec/nm-pqpn-auth-dialog"),
     ]
 }
 
 fn nm_install(args: &NmInstallArgs) -> Result<(), CliError> {
-    let [name_path, conf_path, program_path] = nm_paths(&args.root);
+    let [name_path, conf_path, program_path, dialog_path] = nm_paths(&args.root);
     if args.uninstall {
-        for p in [&name_path, &conf_path, &program_path] {
+        for p in [&name_path, &conf_path, &program_path, &dialog_path] {
             match std::fs::remove_file(p) {
                 Ok(()) => println!("removed {}", p.display()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1121,14 +1140,12 @@ fn nm_install(args: &NmInstallArgs) -> Result<(), CliError> {
     if let Some(dir) = program_path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let _ = std::fs::remove_file(&program_path);
-    std::os::unix::fs::symlink(&program, &program_path)
-        .map_err(|e| format!("cannot create {}: {e}", program_path.display()))?;
-    println!(
-        "linked    {} -> {}",
-        program_path.display(),
-        program.display()
-    );
+    for link in [&program_path, &dialog_path] {
+        let _ = std::fs::remove_file(link);
+        std::os::unix::fs::symlink(&program, link)
+            .map_err(|e| format!("cannot create {}: {e}", link.display()))?;
+        println!("linked    {} -> {}", link.display(), program.display());
+    }
     // GNOME Settings and nm-connection-editor list a VPN type only when the
     // libnm plugin named in the .name file loads, which this command does not
     // install: it comes from the NetworkManager-pqpn packages or nm-plugin/.
@@ -1167,7 +1184,8 @@ fn vpn_data_for_profile(profile: &str, inline: bool) -> Result<Vec<(String, Stri
     let (settings, _) = resolve_connect(probe.args)?;
 
     if !inline {
-        return Ok(vec![("config".to_owned(), abs.display().to_string())]);
+        let config = ("config".to_owned(), abs.display().to_string());
+        return Ok(std::iter::once(config).chain(ask_each_time()).collect());
     }
     let mut pairs = vec![
         ("gateway".to_owned(), settings.server),
@@ -1204,6 +1222,7 @@ fn vpn_data_for_profile(profile: &str, inline: bool) -> Result<Vec<(String, Stri
             .join(",");
         pairs.push(("routes".to_owned(), joined));
     }
+    pairs.extend(ask_each_time());
     Ok(pairs)
 }
 

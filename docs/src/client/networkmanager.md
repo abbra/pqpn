@@ -16,8 +16,8 @@ sudo systemctl restart NetworkManager
 ```
 
 This installs `/usr/lib/NetworkManager/VPN/nm-pqpn-service.name`,
-`/usr/share/dbus-1/system.d/nm-pqpn-service.conf`, and
-`/usr/libexec/nm-pqpn-service`.
+`/usr/share/dbus-1/system.d/nm-pqpn-service.conf`,
+`/usr/libexec/nm-pqpn-service`, and `/usr/libexec/nm-pqpn-auth-dialog`.
 
 This registers the VPN service for `nmcli`. To also see **PQPN** in GNOME
 Settings and `nm-connection-editor`, the `libnm` plugin and its GTK editor
@@ -200,6 +200,7 @@ the same profile list, invite joining, NetworkManager sync and Gateway Admin.
 | `routes` | Comma-separated extra IPv4 CIDRs. |
 | `exit-node` | `yes` forces the IPv4 default route; `no` suppresses it; omitted follows gateway and profile routes. |
 | `kuipa-bin`, `kuipa-passphrase-file`, `kuipa-passkey-pin-file`, `kuipa-request`, `kuipa-host-keytab` | `kuipa seal open` options. |
+| `kuipa-passphrase-flags`, `kuipa-passkey-pin-flags`, `kuipa-password-flags`, `kuipa-response-flags` | `2`: ask each time and never store the answer. `pqpn nm add` sets them. Without them NetworkManager drops the answer of a user who may not change the connection. |
 | `kuipa-ask-passphrase`, `kuipa-ask-passkey-pin` | Set `yes` to pre-request `kuipa-passphrase` / `kuipa-passkey-pin` via `NetworkManager` `NeedSecrets`. |
 
 ## Whose files a connection uses
@@ -241,7 +242,8 @@ a no-echo POSIX PTY and bridges prompts directly to the desktop secret agent:
 - Credential prompts (`Passphrase:`, `Passkey PIN:`, KDC OTP / RADIUS / IdP
   challenges) emit `org.freedesktop.NetworkManager.VPN.Plugin.SecretsRequired`
   and wait for `NewSecrets`, writing the answer to the PTY and wiping it
-  immediately.
+  immediately. GNOME runs `nm-pqpn-auth-dialog` to learn what to ask; the helper does
+  not see the answer.
 - Physical interaction and status notices (such as `"Touch your security key"`
   or approval wait messages) are forwarded via the `Banner` D-Bus signal.
 - In CLI mode (`pqpn connect`), `stdin` and `stderr` remain attached to the

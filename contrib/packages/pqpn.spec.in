@@ -169,6 +169,7 @@ descriptor, D-Bus policy, native `libnm` VPN plugin module, and SELinux policy.
 %files -n NetworkManager-pqpn
 %license LICENSE
 %{_libexecdir}/nm-pqpn-service
+%{_libexecdir}/nm-pqpn-auth-dialog
 %{_prefix}/lib/NetworkManager/VPN/nm-pqpn-service.name
 %{_datadir}/dbus-1/system.d/nm-pqpn-service.conf
 %{_libdir}/NetworkManager/libnm-vpn-plugin-pqpn.so
@@ -323,6 +324,7 @@ install -d -m 0755 %{buildroot}%{_rundir}/pqpn
 # NetworkManager VPN service and native libnm plugin modules
 %if %{with nm}
 install -Dpm 0755 %{SOURCE4} %{buildroot}%{_libexecdir}/nm-pqpn-service
+ln -s %{_bindir}/pqpn %{buildroot}%{_libexecdir}/nm-pqpn-auth-dialog
 install -Dpm 0644 crates/pqpn-cli/dist/networkmanager/nm-pqpn-service.name \
     %{buildroot}%{_prefix}/lib/NetworkManager/VPN/nm-pqpn-service.name
 install -Dpm 0644 crates/pqpn-cli/dist/networkmanager/nm-pqpn-service.conf \
