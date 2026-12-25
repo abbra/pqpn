@@ -77,12 +77,15 @@ SSH and Gateway.
   `PeerId` (click to copy) and your role.
   - **Overview:** version, uptime, subnets, routes, DNS servers and enabled
     features.
-  - **Sessions:** connected devices. Administrators can disconnect them.
+  - **Sessions:** connected devices. Administrators can disconnect
+    or suspend them.
   - **Peers:** allowed devices and their routes. Administrators can add and
-    remove devices if the gateway uses `allow_peers_file`.
+    remove devices if the gateway uses `allow_peers_file`, and suspend or
+    resume any device.
   - **Tokens:** browser access tokens. Administrators can create and revoke
     them; a new token is shown only once.
-  - **Connect another device:** create and revoke invites, as described next.
+  - **Connect another device:** create and revoke invites, as described next,
+    approve or deny devices waiting for approval, and see the history.
 
 ### Connect another device
 

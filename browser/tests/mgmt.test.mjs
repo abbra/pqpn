@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { runMgmtRpc, formatUptime, tokenRows, tokenMintParams } from '../lib/mgmt.js';
+import {
+  approveQuestion, formatUptime, historyRows, peerRows, runMgmtRpc, suspendNotice, tokenMintParams, tokenRows,
+} from '../lib/mgmt.js';
 import { encodeMatrix, toSvg } from '../lib/qrcode.js';
 
 test('invite QR SVG renders each encoded module with a four-module quiet zone', () => {
@@ -128,4 +130,48 @@ test('token rows show label, expiry and last use, and tolerate gateways without 
 test('token mint params omit empty labels and zero lifetimes', () => {
   assert.deepEqual(tokenMintParams('  ', 0), {});
   assert.deepEqual(tokenMintParams(' CI runner ', 90), { label: 'CI runner', ttl_secs: '5400' });
+});
+
+test('peer rows list suspended devices outside the allowlist, so they can be resumed', () => {
+  const [a, b, c] = ['aa', 'bb', 'cc'].map((x) => x.repeat(32));
+  const rows = peerRows({
+    peers: [a, b],
+    suspended_peers: [c, a],
+    peer_labels: { [a]: 'laptop' },
+    peer_routes: { [b]: ['10.0.0.0/24'] },
+    peer_expiry: { [b]: 1060 },
+  }, 1000);
+  assert.deepEqual(rows.map((r) => r.peerId), [a, b, c]);
+  assert.deepEqual(rows.map((r) => r.suspended), [true, false, true]);
+  assert.deepEqual(rows.map((r) => r.listed), [true, true, false]);
+  assert.equal(rows[0].label, 'laptop');
+  assert.deepEqual(rows.map((r) => r.detail), [
+    'suspended',
+    'routes: 10.0.0.0/24 · access ends in 1m 0s',
+    'suspended · not in the allowlist',
+  ]);
+});
+
+test('a suspension that a restart lifts is pointed out', () => {
+  assert.match(suspendNotice({ suspended: true, persistent: false }), /until the gateway restarts/);
+  assert.equal(suspendNotice({ suspended: true, persistent: true }), '');
+  assert.equal(suspendNotice({ resumed: true, persistent: false }), '');
+});
+
+test('approving shows the full device ID and what is replaced', () => {
+  const id = 'aa'.repeat(32);
+  assert.ok(approveQuestion({ label: 'tv', peer_id: id }).includes(id));
+  assert.doesNotMatch(approveQuestion({ label: 'tv', peer_id: id }), /loses access/);
+  assert.match(approveQuestion({ label: 'tv', peer_id: id, replaces: 'bb'.repeat(32) }), /bbbb.*loses access/);
+});
+
+test('invite history is newest first and keeps unknown events', () => {
+  const rows = historyRows({ events: [
+    { unix: 1, event: 'minted', label: 'phone', actor: 'cc'.repeat(32) },
+    { unix: 2, event: 'revoked', label: '-' },
+    { unix: 3, event: 'constructor', label: 'x' },
+  ] });
+  assert.deepEqual(rows.map((r) => r.event), ['constructor', 'Invite revoked', 'Invite created']);
+  assert.equal(rows[1].label, '');
+  assert.match(rows[2].detail, /^by cccc/);
 });
