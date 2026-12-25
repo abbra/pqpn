@@ -17,6 +17,7 @@ from gi.repository import Adw, Gio, GLib, Gtk, Pango  # noqa: E402
 from . import backend  # noqa: E402
 from .backend import ClientProfile  # noqa: E402
 from .gtk_admin import GtkAdminPane  # noqa: E402
+from .gtk_join import JoinDialog  # noqa: E402
 from .gtk_overview import OverviewPage  # noqa: E402
 from .gtk_util import copy_text, install_css, pill_button  # noqa: E402
 
@@ -47,6 +48,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._active_names: set[str] = set()
         self._row_marks: dict[str, tuple[Gtk.Widget, Gtk.Label]] = {}
         self._device_id = ""
+        self._join_dialog: JoinDialog | None = None
         self._add_actions()
 
         self._toast_overlay = Adw.ToastOverlay()
@@ -552,12 +554,6 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             self._active_poller.request()
         self._refresh_overview()
 
-    def _set_editable(self, editable: bool) -> None:
-        """Lock the form and profile list; the window itself stays responsive."""
-        self._view_stack.set_sensitive(editable)
-        self._menu_btn.set_sensitive(editable)
-        self._list_box.set_sensitive(editable)
-
     def _reload_profiles(self, select_name: str | None = None) -> None:
         self._clean = self._current = None
         self._profiles = backend.list_profiles()
@@ -769,104 +765,27 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._resolve_unsaved(lambda: self._show_join_dialog(prefill_uri))
 
     def _show_join_dialog(self, prefill_uri: str) -> None:
-        dlg = Adw.AlertDialog(
-            heading="Join PQPN Gateway",
-            body="Redeem a single-use pqpn:// invite URL:",
+        if self._join_dialog is not None and self._join_dialog.is_open:
+            if prefill_uri:
+                self._join_dialog.prefill(prefill_uri)
+            return
+        self._join_dialog = JoinDialog(
+            self._tasks, self._on_joined,
+            lambda output: self._show_failure("Could Not Join", output), prefill_uri,
         )
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        name_entry = Gtk.Entry(placeholder_text="Profile name (e.g. home)")
-        name_entry.set_text("client")
-        uri_entry = Gtk.Entry(placeholder_text="pqpn://join?...")
-        if prefill_uri:
-            uri_entry.set_text(prefill_uri)
-        nm_check = Gtk.CheckButton(
-            label="Register in NetworkManager", active=backend.nm_plugin_installed()
-        )
-        box.append(name_entry)
-        box.append(uri_entry)
-        box.append(nm_check)
-        dlg.set_extra_child(box)
-        dlg.add_response("cancel", "Cancel")
-        dlg.add_response("join", "Join")
-        dlg.set_response_appearance("join", Adw.ResponseAppearance.SUGGESTED)
+        self._join_dialog.present(self)
 
-        def on_resp(_d: Adw.AlertDialog, resp: str) -> None:
-            if resp != "join":
-                return
-            name = name_entry.get_text().strip()
-            uri = uri_entry.get_text().strip()
-            nm = nm_check.get_active()
-            ok, preview = backend.preview_invite(uri)
-            if not ok:
-                self._show_failure("Invite Not Usable", preview)
-                return
-            confirm = Adw.AlertDialog(heading="Confirm Gateway", body=preview)
-            confirm.add_response("cancel", "Cancel")
-            confirm.add_response("join", "Join")
-            confirm.set_default_response("cancel")
-            confirm.set_close_response("cancel")
+    def _on_joined(self, name: str, connect: bool) -> None:
+        def show() -> None:
+            self._reload_profiles(select_name=name)
+            self._show_page("overview")
+            self._split.set_show_content(True)
 
-            def on_confirm(_dialog: Adw.AlertDialog, response: str) -> None:
-                if response != "join":
-                    return
-                # The gateway now proves the invited identity and states its routes.
-                if not self._tasks.run(
-                    "Asking the gateway to prove its identity…",
-                    lambda: backend.preview_scope(uri), on_scope_ready,
-                ):
-                    self._toast("Another operation is still running")
-                    return
-                self._set_editable(False)
-                self._toast("Asking the gateway to prove its identity…")
-
-            def on_scope_ready(s_ok: bool, scope: str, default: bool, scope_id: str) -> None:
-                self._set_editable(True)
-                if not s_ok:
-                    self._show_failure("Could Not Join", scope)
-                    return
-                scope_dlg = Adw.AlertDialog(heading="Confirm Routing Scope", body=scope)
-                scope_dlg.add_response("cancel", "Cancel")
-                scope_dlg.add_response("join", "Route all traffic and join" if default else "Join")
-                if default:
-                    scope_dlg.set_response_appearance("join", Adw.ResponseAppearance.DESTRUCTIVE)
-                scope_dlg.set_default_response("cancel")
-                scope_dlg.set_close_response("cancel")
-
-                def on_scope(_d: Adw.AlertDialog, resp: str) -> None:
-                    if resp != "join":
-                        return
-                    if not self._tasks.run(
-                        f"Joining {name}…",
-                        lambda: backend.join_invite(
-                            uri, name, nm=nm, approved=True, accept_default_route=default,
-                            scope_id=scope_id),
-                        on_joined,
-                    ):
-                        self._toast("Another operation is still running")
-                        return
-                    self._set_editable(False)
-                    self._toast(f"Joining {name}…")
-
-                def on_joined(joined: bool, out: str) -> None:
-                    self._set_editable(True)
-                    if joined:
-                        self._reload_profiles(select_name=name)
-                        warning = backend.join_warning(out)
-                        if warning:
-                            self._show_message("Joined, Not Yet Set Up", warning)
-                        else:
-                            self._toast(f"Joined {name}")
-                    else:
-                        self._show_failure("Could Not Join", out)
-
-                scope_dlg.connect("response", on_scope)
-                scope_dlg.present(self)
-
-            confirm.connect("response", on_confirm)
-            confirm.present(self)
-
-        dlg.connect("response", on_resp)
-        dlg.present(self)
+        if not connect:
+            # The dialog may be closed by now, and something else being edited.
+            self._resolve_unsaved(show)
+        elif self._current is not None and self._current.name == name:
+            self._connect()
 
     def _on_new_profile(self) -> None:
         self._resolve_unsaved(self._show_new_profile_dialog)
