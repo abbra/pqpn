@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -664,6 +665,11 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(backend.failure_text("something odd"), "something odd")
         self.assertIn("without an error", backend.failure_text(""))
 
+    def test_unopened_key_is_not_blamed_on_the_gateway(self) -> None:
+        output = ("Warning: password for 'vpn.secrets.kuipa-passkey-pin' not given in 'passwd-file' and nmcli "
+                  "cannot ask without '--ask' option.\nError: Connection activation failed: Unknown reason")
+        self.assertIn("passphrase or PIN", backend.failure_text(output))
+
     def test_timeout_error_does_not_quote_the_invite(self) -> None:
         exc = backend.subprocess.TimeoutExpired(["pqpn", "join", "pqpn://join?token=secret"], 30)
         with patch.object(backend.subprocess, "run", side_effect=exc):
@@ -1072,6 +1078,97 @@ class BackendTests(unittest.TestCase):
             sync.assert_called_once()
             up.assert_called_once_with("pqpn-work", True)
 
+    def _protectable(self) -> ClientProfile:
+        prof = ClientProfile.new_default("work", self.cfg_dir)
+        prof.server, prof.server_peer_id = "work.example:443", "a" * 64
+        prof.save()
+        (self.cfg_dir / "work").mkdir(exist_ok=True)
+        (self.cfg_dir / "work" / "identity.json").write_text("{}")
+        return prof
+
+    def test_protection_is_offered_only_where_it_can_work(self) -> None:
+        prof = self._protectable()
+        realm = self.cfg_dir / "realm.json"
+        with patch.object(backend, "_KUIPA_REALM", realm), \
+             patch.object(backend.shutil, "which", return_value="/usr/bin/kuipa") as which:
+            self.assertFalse(backend.can_offer_protection(prof))  # not enrolled
+            realm.write_text("{}")
+            self.assertTrue(backend.can_offer_protection(prof))
+            which.return_value = None
+            self.assertFalse(backend.can_offer_protection(prof))
+            which.return_value = "/usr/bin/kuipa"
+            prof.identity = "work/identity.json.sealed"
+            self.assertFalse(backend.can_offer_protection(prof))
+            self.assertTrue(backend.is_protected(prof))
+
+    def test_check_protection_explains_problems_and_lists_choices(self) -> None:
+        prof = self._protectable()
+        answer = {"protected": False, "problem": None, "device": None, "tpm": True, "seals": ["a"], "seal": "pqpn"}
+
+        def check(**change: object) -> tuple:
+            text = json.dumps({**answer, **change}) + "\n2026 WARN the certificate does not verify"
+            with patch.object(backend, "_run", return_value=(True, text)):
+                return backend.check_protection(prof)
+
+        found = check()[2]
+        self.assertEqual((found.problem, found.seal, found.seals), ("", "pqpn", ["a"]))
+        self.assertEqual(found.choices(), ["tpm", "security-key", "passphrase"])
+        self.assertEqual(check(tpm=False)[2].choices(), ["security-key", "passphrase"])
+        self.assertEqual(check(device="security-key")[2].choices(), ["security-key"])
+        problem = check(problem={"code": "no-ticket", "text": "gss_acquire_cred"})[2].problem
+        self.assertIn("Sign in", problem)
+        self.assertIn("gss_acquire_cred", problem)
+        self.assertEqual(check(problem={"code": "new", "text": "odd"})[2].problem, "odd")
+        with patch.object(backend, "_run", return_value=(False, "WARN certificate\nerror: no such file")):
+            self.assertEqual(backend.check_protection(prof), (False, "no such file", None))
+
+    def test_protect_keeps_the_secret_off_the_command_line_and_updates_inline_connections(self) -> None:
+        prof = self._protectable()
+        key = prof.resolved_identity()
+        inline = f"gateway = work.example:443, identity = {key}, suite = 768"
+        config = f"config = {prof.path}"
+        for data, synced, modified in (
+            (inline, True, False), (config, False, True), (f"{config}, kuipa-passphrase-flags = 2", False, False),
+        ):
+            with patch.object(backend, "_run", side_effect=[(True, ""), (True, data), (True, "")]) as run, \
+                 patch.object(backend, "nm_sync_profile", return_value=(True, "")) as sync:
+                self.assertEqual(backend.protect_key(prof, "passphrase", "pqpn", "hush"), (True, ""))
+            self.assertNotIn("hush", " ".join(run.call_args_list[0].args[0]))
+            self.assertEqual(run.call_args_list[0].kwargs["input_text"], "hush\n")
+            self.assertEqual(sync.called, synced)
+            self.assertEqual("modify" in run.call_args.args[0], modified)
+        with patch.object(backend, "_run", return_value=(False, "WARN certificate\nerror: wrong passphrase")) as run:
+            self.assertEqual(backend.protect_key(prof, "token", "pqpn", "x"), (False, "wrong passphrase"))
+            run.assert_called_once()
+            self.assertNotIn("--with", run.call_args.args[0])  # the existing device key decides
+
+    def test_qt_protect_asks_for_the_passphrase_twice_and_loads_the_new_profile(self) -> None:
+        app, win = self._qt_window("a")
+        from PyQt6.QtWidgets import QInputDialog, QMessageBox
+
+        found = backend.Protection(seals=["pqpn"])
+
+        def protect(prof: ClientProfile, *_args: str) -> tuple[bool, str]:
+            changed = ClientProfile.load(prof.path)
+            changed.identity += ".sealed"
+            changed.save()
+            return True, ""
+
+        with patch.object(backend, "check_protection", return_value=(True, "", found)), \
+             patch.object(backend, "protect_key", side_effect=protect) as run, \
+             patch.object(QInputDialog, "getItem", return_value=("A passphrase", True)), \
+             patch.object(QInputDialog, "getText", side_effect=[("x", True), ("y", True), ("x", True), ("x", True)]), \
+             patch.object(QMessageBox, "warning") as warning, patch.object(QMessageBox, "information") as told:
+            win._on_protect()
+            pump_qt(app, lambda: warning.called)
+            run.assert_not_called()
+            win._on_protect()
+            pump_qt(app, lambda: told.called)
+            self.assertEqual(run.call_args.args[1:], ("passphrase", "pqpn", "x"))
+            self.assertEqual(win._identity.text(), "a/identity.json.sealed")
+        win.close()
+        app.processEvents()
+
     def test_active_connections_are_vpns_with_unescaped_names(self) -> None:
         out = "vpn:activated:pqpn-work\nvpn:activating:pqpn-b\n802-3-ethernet:activated:eth\nvpn:activated:a\\:b"
         with patch.object(backend, "_run", return_value=(True, out)):
@@ -1197,12 +1294,13 @@ class BackendTests(unittest.TestCase):
         app.processEvents()
 
     def test_gtk4_module_imports_cleanly(self) -> None:
-        from pqpn_gui import gtk_admin, gtk_editor, gtk_join, gtk_overview
+        from pqpn_gui import gtk_admin, gtk_editor, gtk_join, gtk_overview, gtk_protect
 
         self.assertTrue(hasattr(gtk_editor, "PqpnGtkWindow"))
         self.assertTrue(hasattr(gtk_editor, "PqpnGtkApp"))
         self.assertTrue(hasattr(gtk_admin, "GtkAdminPane"))
         self.assertTrue(hasattr(gtk_join, "JoinDialog"))
+        self.assertTrue(hasattr(gtk_protect, "ProtectDialog"))
         self.assertTrue(hasattr(gtk_overview, "OverviewPage"))
         self.assertTrue(hasattr(gtk_admin, "GtkTrafficChart"))
 

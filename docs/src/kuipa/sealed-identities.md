@@ -55,8 +55,53 @@ pqpn authorize <CLIENT_PEER_ID> --name laptop --principal alice@IPA.TEST
 
 ## Client configuration
 
-Seal `identity.json` (or a PKCS#8 PEM ML-DSA private key) while on the
-corporate network:
+### In the editor or with one command
+
+On a computer enrolled with `kuipa`, open the connection in the PQPN editor and
+choose **Protect the Key…**. (In the Qt editor, it is the **Protect…** button next
+to the identity key.) Then choose what opens the key:
+
+| Choice | When you connect | Protects against |
+|---|---|---|
+| This computer (TPM) | Nothing to do while you are signed in | Copied files, backups, a stolen disk |
+| A security key (FIDO2) | Touch it | The above, and use of your session without the security key |
+| A passphrase | Type it | Copied files, as well as the passphrase is strong |
+
+The same in a terminal:
+
+```sh
+kinit
+pqpn protect work                       # the TPM, or the device key kuipa already has here
+pqpn protect work --with security-key
+pqpn protect work --check               # only tell whether it is possible
+```
+
+This creates your seal `pqpn` (or uses one of yours whose name starts with `pqpn`),
+registers this computer in it, seals the key, and connects to the gateway with
+the sealed copy. Only when the gateway has accepted it does the profile change
+and the plain key get deleted. If any step fails, the profile and its key stay
+as they were.
+
+It needs a Kerberos ticket, a reachable server of the realm, and a gateway with
+the `[kuipa]` relay above. If the realm is reachable only through the VPN,
+connect first.
+
+- `kuipa` has **one device key per user and computer**. If you already have one,
+  it opens this key too, and there is nothing to choose.
+- If the TPM, security key or passphrase is lost, so is the key. Join the
+  gateway again with a new invite, and have the old device removed.
+- The deleted file is overwritten first, but file system snapshots, backups and
+  worn flash cells may still hold it. If the plain key may have been copied
+  already, join again and protect the new key instead.
+- The device's public peer ID is kept in `identity.json.sealed.peer-id`, so that
+  `pqpn peer-id` and the editor can show it without opening the seal.
+- A `NetworkManager` connection created with `pqpn nm add --inline` names the key
+  file itself. The editors update it; after `pqpn protect`, add it again.
+
+### By hand
+
+For other seal policies, such as sessions, tickets or shared seals, seal
+`identity.json` (or a PKCS#8 PEM ML-DSA private key) yourself:
 
 ```sh
 kuipa seal create pqpn --require device,passkey --session-hours 8

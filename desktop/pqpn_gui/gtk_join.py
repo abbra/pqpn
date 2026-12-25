@@ -14,23 +14,28 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from . import backend  # noqa: E402
 from .backend import InviteCheck, TaskRunner  # noqa: E402
-from .gtk_util import copy_text, icon_button, info_row, pill_button  # noqa: E402
+from .gtk_util import (  # noqa: E402
+    copy_text, dialog_page, icon_button, info_row, message_group, pill_button, set_message,
+)
 
 
 class JoinDialog(Adw.Dialog):
     """``joined(name, connect)`` runs once the device has joined, even if the dialog was closed.
 
     ``failed(output)`` runs only if joining fails after the dialog was closed.
+    ``protect(name)``, if given, offers to protect the new key.
     """
 
     def __init__(
         self, tasks: TaskRunner, joined: Callable[[str, bool], object],
         failed: Callable[[str], object], uri: str = "",
+        protect: Callable[[str], object] | None = None,
     ) -> None:
         super().__init__(title="Join with an Invite", content_width=460, content_height=560)
         self._tasks = tasks
         self._joined = joined
         self._failed = failed
+        self._protect = protect
         self.is_open = True
         self._busy = False  # this dialog waits for its own task
         self.connect("closed", self._on_closed)
@@ -57,12 +62,12 @@ class JoinDialog(Adw.Dialog):
         names = Adw.PreferencesGroup()
         names.add(self.name_row)
         page.add(names)
-        self._status_group, self.status = self._message_group()
+        self._status_group, self.status = message_group()
         page.add(self._status_group)
         for row in (self.uri_row, self.name_row):
             row.connect("changed", lambda *_: self._on_edited())
             row.connect("entry-activated", lambda *_: self._check())
-        self._nav.push(self._page("Join with an Invite", page, cancel, self.continue_btn))
+        self._nav.push(dialog_page("Join with an Invite", page, cancel, self.continue_btn))
         self.prefill(uri)
 
     def prefill(self, uri: str) -> None:
@@ -71,30 +76,6 @@ class JoinDialog(Adw.Dialog):
             self.uri_row.set_text(uri)
         self._on_edited()
 
-    @staticmethod
-    def _message_group() -> tuple[Adw.PreferencesGroup, Gtk.Label]:
-        label = Gtk.Label(wrap=True, xalign=0, selectable=True)
-        group = Adw.PreferencesGroup(visible=False)
-        group.add(label)
-        return group, label
-
-    @staticmethod
-    def _page(title: str, content: Gtk.Widget, start: Gtk.Widget | None, end: Gtk.Widget) -> Adw.NavigationPage:
-        header = Adw.HeaderBar(show_start_title_buttons=False, show_end_title_buttons=False)
-        if start is not None:
-            header.pack_start(start)
-        header.pack_end(end)
-        view = Adw.ToolbarView()
-        view.add_top_bar(header)
-        view.set_content(content)
-        return Adw.NavigationPage.new(view, title)
-
-    @staticmethod
-    def _message(group: Adw.PreferencesGroup, label: Gtk.Label, text: str, *, error: bool = True) -> None:
-        group.set_visible(bool(text))
-        label.set_label(text)
-        (label.add_css_class if error else label.remove_css_class)("error")
-
     def _on_closed(self, *_args: object) -> None:
         self.is_open = False
 
@@ -102,7 +83,7 @@ class JoinDialog(Adw.Dialog):
         self.continue_btn.set_sensitive(
             bool(self.uri_row.get_text().strip() and self.name_row.get_text().strip()) and not self._busy
         )
-        self._message(self._status_group, self.status, "")
+        set_message(self._status_group, self.status, "")
 
     # ── Step 1: the invite ───────────────────────────────────────────────
 
@@ -145,9 +126,9 @@ class JoinDialog(Adw.Dialog):
 
         if self._tasks.run(label, work, finished):
             self._set_busy(True)
-            self._message(self._status_group, self.status, label, error=False)
+            set_message(self._status_group, self.status, label, error=False)
         else:
-            self._message(self._status_group, self.status, "Another operation is still running. Try again shortly.")
+            set_message(self._status_group, self.status, "Another operation is still running. Try again shortly.")
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
@@ -155,7 +136,7 @@ class JoinDialog(Adw.Dialog):
             widget.set_sensitive(not busy)
 
     def _on_picture(self, ok: bool, text: str) -> None:
-        self._message(self._status_group, self.status, "" if ok else text)
+        set_message(self._status_group, self.status, "" if ok else text)
         if ok:
             self.uri_row.set_text(text)
 
@@ -164,10 +145,10 @@ class JoinDialog(Adw.Dialog):
             return
         uri, name = self.uri_row.get_text().strip(), self.name_row.get_text().strip()
         if "/" in name or name in (".", ".."):
-            self._message(self._status_group, self.status, "A name cannot contain “/”.")
+            set_message(self._status_group, self.status, "A name cannot contain “/”.")
             return
         if (backend.config_dir() / f"{name}.toml").exists():
-            self._message(self._status_group, self.status, f"You already have a connection called “{name}”.")
+            set_message(self._status_group, self.status, f"You already have a connection called “{name}”.")
             return
         self._run(
             "Asking the gateway to prove its identity…",
@@ -179,9 +160,9 @@ class JoinDialog(Adw.Dialog):
 
     def _on_checked(self, uri: str, name: str, ok: bool, error: str, check: InviteCheck | None) -> None:
         if not ok or check is None:
-            self._message(self._status_group, self.status, backend.failure_text(error))
+            set_message(self._status_group, self.status, backend.failure_text(error))
             return
-        self._message(self._status_group, self.status, "")
+        set_message(self._status_group, self.status, "")
         page = Adw.PreferencesPage()
         gateway = Adw.PreferencesGroup(
             title="Gateway", description="If in doubt, ask your administrator to read you this ID."
@@ -212,12 +193,12 @@ class JoinDialog(Adw.Dialog):
             dns = Adw.PreferencesGroup()
             dns.add(info_row("DNS", ", ".join(check.dns), prop=True))
             page.add(dns)
-        group, label = self._message_group()
+        group, label = message_group()
 
         self.join_btn = Gtk.Button(label="Route All Traffic and Join" if check.default_route else "Join")
         self.join_btn.add_css_class("destructive-action" if check.default_route else "suggested-action")
         self.join_btn.connect("clicked", lambda *_: self._join(uri, name, check, group, label))
-        self._check_page = self._page("Check the Gateway", page, None, self.join_btn)
+        self._check_page = dialog_page("Check the Gateway", page, None, self.join_btn)
         # Below the page rather than in it, so that a long list of routes cannot hide it.
         for side in ("top", "bottom", "start", "end"):
             group.set_property(f"margin-{side}", 12)
@@ -245,14 +226,14 @@ class JoinDialog(Adw.Dialog):
                 self._show_done(name, backend.join_warning(output))
                 return
             self.join_btn.set_sensitive(True)
-            self._message(group, label, backend.failure_text(output))
+            set_message(group, label, backend.failure_text(output))
 
         if not self._tasks.run(f"Joining {name}…", work, done):
-            self._message(group, label, "Another operation is still running. Try again shortly.")
+            set_message(group, label, "Another operation is still running. Try again shortly.")
             return
         self.join_btn.set_sensitive(False)
         self._check_page.set_can_pop(False)
-        self._message(group, label, "Joining…", error=False)
+        set_message(group, label, "Joining…", error=False)
 
     # ── Step 3: done ─────────────────────────────────────────────────────
 
@@ -266,12 +247,24 @@ class JoinDialog(Adw.Dialog):
             icon_name="object-select-symbolic", title=f"{GLib.markup_escape_text(name)} Is Ready", description=text
         )
         status.add_css_class("compact")
+        buttons = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER)
         if backend.nm_plugin_installed():
-            status.set_child(pill_button("Connect Now", lambda: self._finish(name), "suggested-action"))
+            buttons.append(pill_button("Connect Now", lambda: self._finish(name), "suggested-action"))
+        if self._can_protect(name):
+            buttons.append(pill_button("Protect Its Key…", lambda: (self.close(), self._protect(name))))
+        status.set_child(buttons)
         close = Gtk.Button(label="Close")
         close.connect("clicked", lambda *_: self.close())
-        page = self._page("Joined", status, None, close)
+        page = dialog_page("Joined", status, None, close)
         self._nav.replace([page])
+
+    def _can_protect(self, name: str) -> bool:
+        try:
+            return self._protect is not None and backend.can_offer_protection(
+                backend.ClientProfile.load(backend.config_dir() / f"{name}.toml")
+            )
+        except (OSError, ValueError):
+            return False
 
     def _finish(self, name: str) -> None:
         self.close()

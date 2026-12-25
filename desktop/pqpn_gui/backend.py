@@ -575,6 +575,129 @@ def read_peer_id(identity_path: Path) -> tuple[bool, str]:
     return _run([find_pqpn_bin(), "peer-id", "--identity", str(identity_path)])
 
 
+# ── Protecting the identity key with kuipa ───────────────────────────────────
+
+_KUIPA_REALM = Path("/etc/ipa/ku/realm.json")  # there, and readable, on an enrolled computer
+
+UNLOCK_TEXT = {  # what opens the key: how it is called, and what that means
+    "tpm": ("This computer",
+            "Opens by itself while you are signed in. A copy of your files is useless elsewhere."),
+    "security-key": ("A security key", "You touch it each time you connect."),
+    "passphrase": ("A passphrase", "You type it each time you connect."),
+    "token": ("A smart card or token", "You enter its PIN each time you connect."),
+    "other": ("The device key kuipa already has here", ""),
+}
+LOST_KEY_TEXT = (
+    "If what opens the key is lost, so is the key. You would then join the gateway again with a new invite."
+)
+
+# As `pqpn nm add` sets it: ask for these secrets each time and never store them.
+_ASK_EACH_TIME = ", ".join(
+    f"kuipa-{secret}-flags=2" for secret in ("passphrase", "passkey-pin", "password", "response")
+)
+
+_PROTECT_PROBLEMS = {
+    "no-kuipa": "kuipa is not installed on this computer.",
+    "not-enrolled": "This computer is not enrolled in a FreeIPA realm with kuipa. Ask your administrator.",
+    "no-ticket": "Sign in to your organization first: add your account in Settings, Online Accounts, "
+                 "or run kinit in a terminal.",
+    "realm-unreachable": "Your organization's servers did not answer. If they are only reachable "
+                         "through a VPN, connect first and try again.",
+    "no-relay": "This gateway cannot open protected keys, so you could not connect any more. Ask its "
+                "administrator to turn on the kuipa relay.",
+    "shared-key": "Another connection uses the same key. Give each connection a key of its own first.",
+}
+
+
+@dataclass
+class Protection:
+    """Whether and how a connection's key can be protected; ``problem`` is empty if it can."""
+
+    problem: str = ""
+    device: str = ""  # what opens the device key kuipa already has here
+    tpm: bool = False
+    seals: list[str] = field(default_factory=list)
+    seal: str = "pqpn"
+
+    def choices(self) -> list[str]:
+        if self.device:
+            return [self.device]
+        return (["tpm"] if self.tpm else []) + ["security-key", "passphrase"]
+
+
+def is_protected(prof: ClientProfile) -> bool:
+    return prof.identity.strip().lower().endswith(".sealed")
+
+
+def can_offer_protection(prof: ClientProfile) -> bool:
+    """A quick look, without the network: does it make sense to mention kuipa at all?"""
+    # Not `kuipa status`, which tells everyone but root that the computer is not enrolled.
+    key = prof.resolved_identity()
+    return bool(
+        key and key.is_file() and not is_protected(prof)
+        and _KUIPA_REALM.is_file() and shutil.which(prof.kuipa_bin.strip() or "kuipa")
+    )
+
+
+def _pqpn_error(output: str) -> str:
+    """The error a pqpn command ended with, without the log lines before it."""
+    return re.split(r"^error: ", output, flags=re.MULTILINE)[-1].strip()
+
+
+def check_protection(prof: ClientProfile) -> tuple[bool, str, Protection | None]:
+    """Ask kuipa and the gateway whether this connection's key can be protected."""
+    ok, out = _run([find_pqpn_bin(), "-q", "protect", str(prof.path), "--check", "--json"], timeout=90)
+    if not ok:
+        return False, _pqpn_error(out), None
+    try:
+        data = json.loads(out.splitlines()[0])
+        problem = data["problem"]
+        text = ""
+        if data["protected"]:
+            text = "This key is protected already."
+        elif problem:
+            advice = _PROTECT_PROBLEMS.get(problem["code"]) or failure_advice(problem["text"])
+            text = f"{advice}\n\nDetails: {problem['text']}" if advice else problem["text"]
+        return True, "", Protection(
+            text, data["device"] or "", data["tpm"], list(data["seals"]), data["seal"]
+        )
+    except (ValueError, KeyError, IndexError, TypeError):
+        return False, out or "pqpn did not answer.", None
+
+
+def protect_key(prof: ClientProfile, unlock: str, seal: str, secret: str = "") -> tuple[bool, str]:
+    """Seal the key, check it with the gateway and delete the plain one.
+
+    On success the text is empty, or says what is left to do.
+    """
+    old = str(prof.resolved_identity())
+    cmd = [find_pqpn_bin(), "-q", "protect", str(prof.path), "--seal", seal, "--secret-stdin"]
+    if unlock in ("tpm", "security-key", "passphrase"):
+        cmd += ["--with", unlock]
+    ok, out = _run(cmd, input_text=f"{secret}\n")
+    if not ok:
+        return False, _pqpn_error(out)
+    con = prof.nm_connection_name()
+    exists, data = _run(["nmcli", "-g", "vpn.data", "connection", "show", "id", con])
+    if not exists:
+        return True, ""
+    if re.search(rf"\bidentity\s*=\s*{re.escape(old)}\s*(,|$)", data):
+        # A connection synced with all settings inside names the key file itself.
+        try:
+            ok, out = nm_sync_profile(ClientProfile.load(prof.path), inline=True)
+        except (OSError, ValueError) as exc:
+            ok, out = False, str(exc)
+    elif "kuipa-passphrase-flags" not in data:
+        # Added by an older version: let NetworkManager take what the desktop asks the user for.
+        ok, out = _run(["nmcli", "connection", "modify", "id", con, "+vpn.data", _ASK_EACH_TIME])
+    if not ok:
+        return True, (
+            "The key is protected, but the connection in NetworkManager could not be updated for it. "
+            f"Edit the connection and sync it to NetworkManager.\n\nDetails: {out}"
+        )
+    return True, ""
+
+
 def generate_keys(target_dir: Path, suite: str = "768") -> tuple[bool, str]:
     """Run `pqpn keygen --dir <dir> --suite <suite>`."""
     return _run([find_pqpn_bin(), "keygen", "--dir", str(target_dir), "--suite", suite])
@@ -1007,6 +1130,9 @@ _FAILURES = [
      "an administrator's password."),
     (r"support private connections",
      "NetworkManager still uses an older PQPN plugin. Restart the computer to finish the update."),
+    # nmcli adds this whenever the desktop had to ask the user for something.
+    (r"cannot ask without '--ask'",
+     "This device's protected key was not opened. Try again and check the passphrase or PIN."),
     (r"connection activation failed",
      "NetworkManager could not start the VPN. Check that the gateway is reachable and that this "
      "device is authorized."),

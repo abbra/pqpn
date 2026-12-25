@@ -149,6 +149,10 @@ device IDs, DNS and encryption. The ⋮ menu has the rest:
 - **Copy pqpn Command**, **Open Profile File** and **Export Keyfile…** help when you
   prefer a terminal.
 
+**Protect the Key…** appears on a computer enrolled with `kuipa`. It binds this
+device's key to the computer's TPM, a security key or a passphrase; see
+[Sealed client identities](../kuipa/sealed-identities.md).
+
 To join a gateway, choose **+ → Join with an Invite…** and paste the `pqpn://` link
 (or open a picture of its QR code, if `zbarimg` is installed). The gateway first proves
 the identity named in the invite. The dialog then shows its short ID, which matches what
