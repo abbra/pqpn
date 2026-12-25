@@ -42,8 +42,15 @@ pqpn invite --server vpn.example.com:8444 --name alice-phone --ttl 15
 # self-signed certificate: embed it so the device can verify the gateway
 pqpn invite --server vpn.example.com:8444 --ca-cert /etc/pqpn/cert.pem
 
-# on a computer instead of a phone
-pqpn join 'pqpn://join?...'
+# on a computer instead of a phone; asks for the link
+pqpn join
+```
+
+In scripts, pipe the link and the answer to standard input. `printf` is part of the
+shell, so the link does not show up in the list of processes:
+
+```sh
+printf '%s\nyes\n' "$PQPN_INVITE" | pqpn join --name ci
 ```
 
 - With `--ca-cert`, each certificate is embedded as `ca=<base64url DER>`

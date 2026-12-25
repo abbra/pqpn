@@ -59,8 +59,11 @@ This prints a single-use `pqpn://join?...` link (and a terminal QR code if
 `qrencode` is installed). On your workstation, redeem it in one step:
 
 ```sh
-pqpn join '<pqpn://...>'          # add --nm to register in NetworkManager
+pqpn join                         # add --nm to register in NetworkManager
 ```
+
+Paste the link when it asks. The link is not shown, and it is not an argument because
+other users of the computer could see it there.
 
 ### Manual / air-gapped authorization
 
@@ -108,7 +111,7 @@ sudo pqpn connect --tun --exit-node    # route all IPv4 traffic, bypass for the 
   [Android app](client/android.md).
 - Browser only: [browser extension](client/browser.md) with a
   `pqpn browser-token`.
-- Linux desktop: `pqpn join '<pqpn://...>' --nm`, see
+- Linux desktop: `pqpn join --nm`, see
   [NetworkManager](client/networkmanager.md), or use
   [the PQPN editor](client/editor.md).
 

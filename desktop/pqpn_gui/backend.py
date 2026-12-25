@@ -440,7 +440,7 @@ def _run(
             timeout=2 if args[0] == "nmcli" and "show" in args else timeout,
         )
     except subprocess.TimeoutExpired as exc:
-        # Not str(exc): it quotes the command line, which can hold an invite token.
+        # Not str(exc): it quotes the command line, which is long and can hold private paths.
         return False, f"No answer within {exc.timeout:g} seconds."
     except OSError as exc:
         return False, str(exc)
@@ -1564,7 +1564,7 @@ def _invite_uri(invite_url: str) -> str:
 
 def _invite_gateway(invite_url: str) -> tuple[str, str]:
     """The invited gateway's address and peer ID, validated by the CLI. Works offline."""
-    ok, output = _run([find_pqpn_bin(), "join", _invite_uri(invite_url), "--preview"])
+    ok, output = _run([find_pqpn_bin(), "join", "--preview"], input_text=f"{_invite_uri(invite_url)}\n")
     if not ok:
         raise InviteError("Unable to preview invite. Check the URL and pqpn version.")
     try:
@@ -1584,7 +1584,7 @@ def _invite_scope(invite_url: str) -> tuple[list[str], list[str], bool, str]:
     """The gateway-signed (routes, DNS servers, default route, scope ID). Sends no token."""
     uri = _invite_uri(invite_url)
     # Nothing is redeemed yet, so giving up on a silent gateway is safe.
-    ok, output = _run([find_pqpn_bin(), "join", uri, "--scope"], timeout=30)
+    ok, output = _run([find_pqpn_bin(), "join", "--scope"], input_text=f"{uri}\n", timeout=30)
     if not ok:
         raise InviteError("Gateway could not prove its identity or routing scope.\n"
                           + output.replace(uri, "[invite redacted]"))
@@ -1666,14 +1666,15 @@ def join_invite(
     if not approved:
         return False, "Gateway preview must be approved before joining."
     target_dir = base_dir or config_dir()
-    cmd = [find_pqpn_bin(), "join", uri, "--name", clean_name, "--dir", str(target_dir)]
+    cmd = [find_pqpn_bin(), "join", "--name", clean_name, "--dir", str(target_dir)]
     if force:
         cmd.append("--force")
     if accept_default_route:
         cmd.append("--accept-default-route")
     if scope_id is not None:
         cmd += ["--expect-scope", scope_id]
-    ok, output = _run(cmd, input_text="yes\n")
+    # On standard input: other users can see the arguments.
+    ok, output = _run(cmd, input_text=f"{uri}\nyes\n")
     output = output.replace(uri, "[invite redacted]")
     if ok and nm:
         # The invite is spent and the device has joined, even if this fails.

@@ -136,8 +136,9 @@ fn render(
              # gateway and store it as the secret PQPN_INVITE:\n\
              #   pqpn invite --name ci-$RUN_ID --ttl 60        (minutes; or: pqpn manage invites create)\n\
              # Then, in the job (GitHub Actions shown):\n\
-             - name: Join private network\n  run: |\n    \
-             pqpn join \"$PQPN_INVITE\" --name ci\n    \
+             - name: Join private network\n  env:\n    PQPN_INVITE: ${{{{ secrets.PQPN_INVITE }}}}\n  run: |\n    \
+             # The invite and the answer; `printf` is part of the shell, so neither shows in `ps`.\n    \
+             printf '%s\\nyes\\n' \"$PQPN_INVITE\" | pqpn join --name ci\n    \
              pqpn connect ci &\n    \
              sleep 3\n\
              - name: Build\n  env:\n    ALL_PROXY: socks5h://{proxy}\n    HTTPS_PROXY: socks5h://{proxy}\n  run: make test\n\

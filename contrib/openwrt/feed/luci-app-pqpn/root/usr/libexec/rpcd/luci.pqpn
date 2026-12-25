@@ -273,12 +273,13 @@ EOF
 			client_join_preview)
 				json_load "$input"
 				json_get_var invite_url invite_url ""
-				if ! preview="$("$PQPN_BIN" join "$invite_url" --preview 2>/dev/null)"; then
+				# Through a pipe: arguments are visible to other users.
+				if ! preview="$(printf '%s\n' "$invite_url" | "$PQPN_BIN" join --preview 2>/dev/null)"; then
 					json_err "invalid invite"
 					exit 0
 				fi
 				# The gateway proves its identity and signs its routing scope; no token is sent.
-				if ! scope="$("$PQPN_BIN" join "$invite_url" --scope 2>/dev/null)"; then
+				if ! scope="$(printf '%s\n' "$invite_url" | "$PQPN_BIN" join --scope 2>/dev/null)"; then
 					json_err "could not verify the gateway's routing scope"
 					exit 0
 				fi
@@ -330,7 +331,7 @@ EOF
 					exit 0
 				fi
 				# shellcheck disable=SC2086
-				if ! printf 'yes\n' | "$PQPN_BIN" join "$invite_url" --name "$name" --dir "$join_base" --force $accept_flag --expect-scope "$scope_id" >/dev/null 2>&1; then
+				if ! printf '%s\nyes\n' "$invite_url" | "$PQPN_BIN" join --name "$name" --dir "$join_base" --force $accept_flag --expect-scope "$scope_id" >/dev/null 2>&1; then
 					json_err "failed to redeem invite (check URL, expiry, network, or default-route approval)"
 					exit 0
 				fi

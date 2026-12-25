@@ -44,7 +44,20 @@ def _launch_qt(rest: list[str]) -> int:
     return main([sys.argv[0], *rest])
 
 
+# Holds an invite link across a restart of this script.
+_LINK_VAR = "PQPN_EDITOR_LINK"
+
+
+def _hide_link(uri: str) -> None:
+    """Start again without the link: other users can see arguments, not the environment."""
+    args = list(sys.orig_argv)
+    args.remove(uri)
+    os.execve(sys.executable, args, {**os.environ, _LINK_VAR: uri})
+
+
 def main() -> int:
+    # Removed at once, so that no program started from here inherits it.
+    link = os.environ.pop(_LINK_VAR, "")
     parser = argparse.ArgumentParser(
         prog="pqpn-editor",
         description="Desktop configuration editor for PQPN VPN profiles and NetworkManager.",
@@ -55,7 +68,9 @@ def main() -> int:
     parser.add_argument("uri", nargs="?", help="Optional pqpn:// invite URI to redeem")
     args, rest = parser.parse_known_args()
     if args.uri:
-        rest = ["--join-uri", args.uri, *rest]
+        _hide_link(args.uri)
+    if link:
+        rest = ["--join-uri", link, *rest]
 
     order = (
         [_launch_gtk]

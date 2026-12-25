@@ -1469,8 +1469,10 @@ pub struct JoinInspect {
 /// Arguments of `pqpn join`.
 #[derive(Debug, clap::Args)]
 pub struct JoinArgs {
-    /// The `pqpn://join?...` link from `pqpn invite`.
-    invite: pqpn_client::Invite,
+    /// Not accepted, as other users can see arguments. Parsed only because
+    /// clap's own error would print it.
+    #[arg(hide = true)]
+    refused: Vec<String>,
     /// Profile name; the file is `<dir>/<name>.toml`.
     #[arg(long, default_value = "client")]
     name: String,
@@ -1564,21 +1566,21 @@ fn approve_scope(
     .is_ok_and(|a| a.eq_ignore_ascii_case("yes"))
 }
 
-/// Handle `--preview` / `--scope`; `true` when one of them was served.
-async fn join_inspect(args: &JoinArgs) -> Result<bool, CliError> {
-    if args.inspect.preview {
+/// Handle `--preview` / `--scope`.
+async fn join_inspect(inspect: &JoinInspect, invite: &pqpn_client::Invite) -> Result<(), CliError> {
+    if inspect.preview {
         println!(
             "{}",
             serde_json::json!({
-                "server": args.invite.server(),
-                "server_peer_id": args.invite.server_peer_id().to_string(),
+                "server": invite.server(),
+                "server_peer_id": invite.server_peer_id().to_string(),
                 "routing_scope": null,
             })
         );
-        return Ok(true);
+        return Ok(());
     }
-    if args.inspect.scope {
-        let scope = pqpn_client::fetch_scope(&args.invite, None).await?;
+    if inspect.scope {
+        let scope = pqpn_client::fetch_scope(invite, None).await?;
         println!(
             "{}",
             serde_json::json!({
@@ -1588,15 +1590,19 @@ async fn join_inspect(args: &JoinArgs) -> Result<bool, CliError> {
                 "scope_id": scope_id(&scope),
             })
         );
-        return Ok(true);
+        return Ok(());
     }
-    Ok(false)
+    Ok(())
 }
 
-/// `pqpn join`: generate keys, redeem the invite, write the profile.
+/// `pqpn join`: read the invite, generate keys, redeem it, write the profile.
 pub async fn join(args: JoinArgs) -> Result<(), CliError> {
-    if join_inspect(&args).await? {
-        return Ok(());
+    if !args.refused.is_empty() {
+        return Err(crate::invite_input::REFUSED_ARGUMENT.into());
+    }
+    if args.inspect.preview || args.inspect.scope {
+        let invite = crate::invite_input::read_invite()?;
+        return join_inspect(&args.inspect, &invite).await;
     }
     if args.name.contains('/') || args.name.is_empty() {
         return Err("--name must be a simple profile name".into());
@@ -1610,7 +1616,7 @@ pub async fn join(args: JoinArgs) -> Result<(), CliError> {
         )
         .into());
     }
-    let invite = args.invite;
+    let invite = crate::invite_input::read_invite()?;
     confirm_join(
         &invite,
         &mut std::io::stdin().lock(),
