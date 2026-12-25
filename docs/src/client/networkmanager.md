@@ -62,6 +62,31 @@ Other IPv6 traffic uses the underlying network. The MTU must be at least 1280. A
 by an older version has IPv6 disabled; allow it with
 `nmcli connection modify pqpn-work ipv6.method auto`.
 
+### If the gateway goes away
+
+When the gateway restarts or stops answering, the connection stays up and the plugin
+tries to reconnect, first after a second and then at least every 15 seconds or so.
+Programs do not have to be restarted, but their open connections may break. Meanwhile
+the routes stay, so traffic meant for the VPN waits instead of going around it.
+
+After 5 minutes the plugin gives up and NetworkManager ends the connection. To keep
+trying until you disconnect:
+
+```bash
+nmcli connection modify pqpn-work vpn.persistent yes
+```
+
+It gives up sooner if trying again is no use:
+
+- The gateway refuses this device, for example because it was suspended or revoked.
+- The gateway has another identity than before.
+- The key is [protected](#prompts-for-protected-keys) and you would have to type a
+  passphrase or PIN again. Connect again yourself then. A key bound to this computer
+  opens without you. For a security key that needs only a touch, you are asked once.
+
+A silent gateway is noticed after 90 seconds, one that closes the connection at once.
+This is not a kill switch: when the plugin gives up, traffic uses your normal connection.
+
 ## 4. The PQPN editor
 
 [The PQPN editor](editor.md) joins gateways, changes settings and adds connections

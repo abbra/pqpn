@@ -41,7 +41,8 @@ tunnel ended and its last failed attempt, if any. In `--json` output such
 entries follow the connected ones and are recognised by a `state` key.
 Both kinds carry a `profile` key: the canonical path of the profile file the session was started from, or `null` when it was started with flags only (`pqpn list`, `up` and `switch` use it).
 
-Only on-demand TUN reconnects automatically. After a previously open tunnel
+Of the modes of `pqpn connect`, only on-demand TUN reconnects automatically (a
+[NetworkManager connection](networkmanager.md#if-the-gateway-goes-away) does too). After a previously open tunnel
 ends and opens again, its active status reports `last_reconnect`: the first
 observed termination reason and time, reconnection time, and the most recent
 failed retry time if any. Reasons distinguish gateway silence, gateway close,
