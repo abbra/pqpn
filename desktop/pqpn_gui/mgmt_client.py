@@ -66,12 +66,12 @@ CONFIRM_KICK = (
     "The device is disconnected now. It can reconnect while its peer is authorized.",
     "Kick",
 )
-CONFIRM_REMOVE_PEER = (
-    "Remove this peer?",
-    "The device loses access now. This is not permanent: the gateway adds it back when it "
-    "reloads its authorized peers or join store, if the device is still listed there. "
-    "To keep it out, suspend it instead.",
-    "Remove",
+CONFIRM_REVOKE_PEER = (
+    "Revoke this device?",
+    "It is disconnected now and refused for good, however it is authorized. Invites it created "
+    "stop working. This cannot be undone here: to come back, the device needs a new profile and "
+    "a new invite. To block it for a while, suspend it instead.",
+    "Revoke",
 )
 CONFIRM_SUSPEND = (
     "Suspend this device?",
@@ -126,13 +126,15 @@ def peer_tags(state: dict[str, Any], peer_id: str, now: float | None = None) -> 
 
 
 def peer_rows(state: dict[str, Any], now: float | None = None) -> list[dict[str, Any]]:
-    """Rows `{peer_id, title, detail, listed, suspended}` for `peers.list`.
+    """Rows `{peer_id, title, detail, listed, suspended, revoked}` for `peers.list`.
 
     A suspended device that is not in the allowlist (it uses a certificate, or
-    was removed) is listed too, so that it can be resumed.
+    was removed) is listed too, so that it can be resumed. Revoked devices come last.
     """
-    listed = list(state.get("peers") or [])
-    suspended = set(state.get("suspended_peers") or [])
+    now = time.time() if now is None else now
+    revoked = {str(r.get("peer_id", "")): r for r in state.get("revoked_peers") or []}
+    listed = [p for p in state.get("peers") or [] if p not in revoked]
+    suspended = set(state.get("suspended_peers") or []).difference(revoked)
     labels = state.get("peer_labels") or {}
     rows = []
     for peer_id in listed + sorted(suspended.difference(listed)):
@@ -148,6 +150,19 @@ def peer_rows(state: dict[str, Any], now: float | None = None) -> list[dict[str,
                 "detail": " · ".join(tags) or "authorized",
                 "listed": peer_id in listed,
                 "suspended": peer_id in suspended,
+                "revoked": False,
+            }
+        )
+    for peer_id, item in revoked.items():
+        since = int(item.get("revoked_unix", 0) or 0)
+        rows.append(
+            {
+                "peer_id": peer_id,
+                "title": str(item.get("label") or ""),
+                "detail": f"revoked {format_uptime(int(now - since))} ago" if since else "revoked",
+                "listed": False,
+                "suspended": False,
+                "revoked": True,
             }
         )
     return rows
@@ -161,6 +176,17 @@ def suspend_result(res: dict[str, Any]) -> str:
     if res.get("persistent"):
         return f"Suspended {device}"
     return f"Suspended {device} until the gateway restarts (suspended_file is not set)"
+
+
+def revoke_result(res: dict[str, Any]) -> str:
+    """What to tell the user after `peers.revoke`."""
+    text = f"Revoked {short_hex(str(res.get('peer_id', '')))}"
+    invites = int(res.get("invites_revoked", 0) or 0)
+    if invites:
+        text += f" and cancelled {invites} invite(s)"
+    if (res.get("admission") or {}).get("other_sources"):
+        text += ". Its user may still enroll another device through kuipa or a certificate"
+    return text
 
 
 def enrollment_rows(state: dict[str, Any], now: float | None = None) -> list[dict[str, str]]:
@@ -203,6 +229,7 @@ _HISTORY_EVENTS = {
     "denied": "Device denied",
     "revoked": "Invite revoked",
     "replaced": "Device replaced",
+    "device-revoked": "Device revoked",
 }
 
 

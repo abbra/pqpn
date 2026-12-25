@@ -35,7 +35,7 @@ from .backend import ClientProfile, failure_advice
 from .mgmt_client import (
     CONFIRM_DENY,
     CONFIRM_KICK,
-    CONFIRM_REMOVE_PEER,
+    CONFIRM_REVOKE_PEER,
     CONFIRM_REVOKE_INVITE,
     CONFIRM_REVOKE_TOKEN,
     CONFIRM_SUSPEND,
@@ -54,6 +54,7 @@ from .mgmt_client import (
     peer_rows,
     token_rows,
     short_hex,
+    revoke_result,
     suspend_result,
 )
 
@@ -788,11 +789,11 @@ class QtAdminPane(QWidget):
             for col, text in enumerate((peer_id, peer["title"] or "-", peer["detail"])):
                 self._peers_table.setItem(row_idx, col, QTableWidgetItem(text))
             if is_admin:
-                buttons = [self._suspend_button(peer_id, peer["suspended"])]
-                if mode == "dynamic" and peer["listed"]:
-                    rm_btn = QPushButton("Remove")
-                    rm_btn.clicked.connect(lambda _c=False, pid=peer_id: self._on_remove_peer(pid))
-                    buttons.append(rm_btn)
+                buttons = []
+                if not peer["revoked"]:
+                    rm_btn = QPushButton("Revoke")
+                    rm_btn.clicked.connect(lambda _c=False, pid=peer_id: self._on_revoke_peer(pid))
+                    buttons = [self._suspend_button(peer_id, peer["suspended"]), rm_btn]
                 self._peers_table.setCellWidget(row_idx, 3, self._buttons(*buttons))
 
     def _render_tokens(self) -> None:
@@ -897,13 +898,13 @@ class QtAdminPane(QWidget):
             ),
         )
 
-    def _on_remove_peer(self, peer_id: str) -> None:
-        if not self._confirm(CONFIRM_REMOVE_PEER):
+    def _on_revoke_peer(self, peer_id: str) -> None:
+        if not self._confirm(CONFIRM_REVOKE_PEER):
             return
         self._run_admin_rpc(
-            "peers.remove",
+            "peers.revoke",
             {"peer_id": peer_id},
-            lambda _res: self._status_cb(f"Removed peer {short_hex(peer_id)}"),
+            lambda res: self._status_cb(revoke_result(res)),
         )
 
     @staticmethod

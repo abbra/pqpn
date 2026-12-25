@@ -85,6 +85,25 @@ class DeviceAdmissionTests(unittest.TestCase):
             ["suspended", "authorized", "suspended · not in the allowlist"],
         )
 
+    def test_a_revoked_device_is_listed_once_and_last(self) -> None:
+        a, b = "aa" * 32, "bb" * 32
+        rows = mgmt_client.peer_rows(
+            {
+                "peers": [a, b],
+                "suspended_peers": [a],
+                "revoked_peers": [{"peer_id": a, "revoked_unix": 940, "label": "phone"}],
+            },
+            now=1000,
+        )
+        self.assertEqual([r["peer_id"] for r in rows], [b, a])
+        self.assertEqual([r["revoked"] for r in rows], [False, True])
+        self.assertEqual((rows[1]["title"], rows[1]["detail"]), ("phone", "revoked 1m 0s ago"))
+
+    def test_revoke_result_mentions_other_ways_in(self) -> None:
+        res = {"peer_id": "aa" * 32, "invites_revoked": 2, "admission": {"other_sources": True}}
+        self.assertIn("cancelled 2 invite(s). Its user may", mgmt_client.revoke_result(res))
+        self.assertNotIn("invite", mgmt_client.revoke_result({"peer_id": "aa" * 32}))
+
     def test_suspend_result_says_when_a_restart_lifts_it(self) -> None:
         res = {"peer_id": "aa" * 32, "suspended": True, "persistent": False}
         self.assertIn("until the gateway restarts", mgmt_client.suspend_result(res))
@@ -739,7 +758,7 @@ class BackendTests(unittest.TestCase):
                     pane._on_suspend("ab" * 32, True)
                     pane._on_enrollment({"peer_id": "ab" * 32, "title": "x", "replaces": ""}, True)
                     pane._on_enrollment({"peer_id": "ab" * 32, "title": "x", "replaces": ""}, False)
-                    pane._on_remove_peer("ab" * 32)
+                    pane._on_revoke_peer("ab" * 32)
                     pane._on_revoke_token("cd" * 32)
                     pane._on_revoke_invite("ef" * 32)
                 self.assertEqual(rpc.call_count, 7 if confirmed else 0)
