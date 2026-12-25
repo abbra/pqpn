@@ -210,6 +210,7 @@ function renderSessions() {
     </div>`;
   for (const btn of tabPanel.querySelectorAll(".kick-btn")) {
     btn.onclick = async () => {
+      if (!confirm("Kick this session? The device is disconnected now, but can reconnect while its peer is authorized.")) return;
       setError("");
       try {
         await rpc("sessions.kick", { session_id: btn.dataset.sid });
@@ -283,6 +284,7 @@ function renderPeers() {
   }
   for (const btn of tabPanel.querySelectorAll(".revoke-peer-btn")) {
     btn.onclick = async () => {
+      if (!confirm("Remove this peer? The device loses access now. This is not permanent: the gateway adds it back when it reloads its authorized peers or join store, if the device is still listed there.")) return;
       setError("");
       try {
         await rpc("peers.remove", { peer_id: btn.dataset.peer });
@@ -380,6 +382,7 @@ function renderTokens() {
   }
   for (const btn of tabPanel.querySelectorAll(".revoke-tok-btn")) {
     btn.onclick = async () => {
+      if (!confirm("Revoke this browser token? Browsers using it lose access and need a new token.")) return;
       setError("");
       try {
         await rpc("browser_tokens.revoke", { digest: btn.dataset.digest });
@@ -477,6 +480,7 @@ function renderInvites() {
   };
   for (const btn of tabPanel.querySelectorAll(".revoke-invite-btn")) {
     btn.onclick = async () => {
+      if (!confirm("Revoke this invite? It can no longer be used to join. Devices that already joined are not affected.")) return;
       setError("");
       try {
         await rpc("invites.revoke", { hash: btn.dataset.hash }, loadedGateway);

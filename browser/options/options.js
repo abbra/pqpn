@@ -242,10 +242,13 @@ async function render() {
     };
   }
   for (const btn of listEl.querySelectorAll("[data-delete]")) {
-    btn.onclick = () => change(async () => {
-      await remove(btn.dataset.delete);
-      if (form.elements.id.value === btn.dataset.delete) resetForm();
-    });
+    btn.onclick = () => {
+      if (!confirm("Delete this profile and its access token? This cannot be undone.")) return;
+      return change(async () => {
+        await remove(btn.dataset.delete);
+        if (form.elements.id.value === btn.dataset.delete) resetForm();
+      });
+    };
   }
 }
 
