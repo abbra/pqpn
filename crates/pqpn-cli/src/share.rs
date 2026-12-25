@@ -13,13 +13,13 @@ use std::time::Duration;
 
 use clap::Args;
 use pqpn_proto::IpNet;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::config::CliError;
-use crate::mgmt_cli::{self, DirectoryArgs};
+use crate::mgmt_cli::{DirectoryArgs, MgmtLink};
 
 const REFRESH: Duration = Duration::from_secs(30);
 const MAX_EXPIRY: Duration = Duration::from_secs(30 * 86_400);
@@ -202,6 +202,7 @@ pub(crate) async fn run_share(args: ShareArgs) -> Result<(), CliError> {
     if args.bind.is_unspecified() {
         return Err("--bind must be this device's VPN address, not a wildcard address".into());
     }
+    let mut link = MgmtLink::new(&args.dir)?;
     let mut audience = Audience::default();
     for item in &args.to {
         match parse_net(item) {
@@ -210,14 +211,14 @@ pub(crate) async fn run_share(args: ShareArgs) -> Result<(), CliError> {
         }
     }
     if !audience.named.is_empty() {
-        let list = mgmt_cli::query(&args.dir, "directory.list").await?;
+        let list = link.call("directory.list", &Map::new()).await?;
         for (name, _) in &audience.named {
             device_net(&list, name)?;
         }
         refresh_named(&mut audience, &list);
     }
     let devices: Vec<String> = audience.named.iter().map(|(n, _)| n.clone()).collect();
-    let dir = args.dir.clone();
+    let link = Arc::new(tokio::sync::Mutex::new(link));
     let tracked = !devices.is_empty();
     let audience = Arc::new(RwLock::new(audience));
 
@@ -237,13 +238,14 @@ pub(crate) async fn run_share(args: ShareArgs) -> Result<(), CliError> {
 
     let refresher = tracked.then(|| {
         let audience = Arc::clone(&audience);
-        let dir = dir.clone();
+        let link = Arc::clone(&link);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(REFRESH);
             tick.tick().await;
             loop {
                 tick.tick().await;
-                if let Ok(list) = mgmt_cli::query(&dir, "directory.list").await
+                let list = link.lock().await.call("directory.list", &Map::new()).await;
+                if let Ok(list) = list
                     && let Ok(mut a) = audience.write()
                 {
                     refresh_named(&mut a, &list);
@@ -256,7 +258,7 @@ pub(crate) async fn run_share(args: ShareArgs) -> Result<(), CliError> {
     let published = if devices.is_empty() {
         false
     } else {
-        let mut p = serde_json::Map::new();
+        let mut p = Map::new();
         p.insert("name".into(), Value::String(args.name.clone()));
         p.insert("address".into(), Value::String(args.bind.to_string()));
         p.insert("port".into(), Value::String(listen_port.to_string()));
@@ -265,7 +267,7 @@ pub(crate) async fn run_share(args: ShareArgs) -> Result<(), CliError> {
             "expires_secs".into(),
             Value::String(args.expires.as_secs().to_string()),
         );
-        match mgmt_cli::query_with(&dir, "shares.publish", &p).await {
+        match link.lock().await.call("shares.publish", &p).await {
             Ok(_) => {
                 println!(
                     "Published to {} device(s); they can run `pqpn manage shares`.",
@@ -285,9 +287,9 @@ pub(crate) async fn run_share(args: ShareArgs) -> Result<(), CliError> {
         r.abort();
     }
     if published {
-        let mut p = serde_json::Map::new();
+        let mut p = Map::new();
         p.insert("name".into(), Value::String(args.name.clone()));
-        let _ = mgmt_cli::query_with(&dir, "shares.withdraw", &p).await;
+        let _ = link.lock().await.call("shares.withdraw", &p).await;
     }
     println!("Share `{}` {why}; its connections are closed.", args.name);
     Ok(())

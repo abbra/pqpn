@@ -886,7 +886,7 @@ fn spawn_session_tasks(
             ip_tx,
             route_tx,
         },
-        out_tx.clone(),
+        out_tx.downgrade(),
         raw_tx,
         (stop_tx, liveness.dead_after()),
         MuxShared {
@@ -895,28 +895,32 @@ fn spawn_session_tasks(
             termination,
         },
     );
-    spawn_liveness_probes(out_tx.clone(), liveness.probe_interval());
+    spawn_liveness_probes(out_tx.downgrade(), liveness.probe_interval());
     out_tx
 }
 
 /// Queue a sealed `Keepalive` every `every` until the writer is gone. The
 /// gateway echoes it, so any reply resets the reader's dead-peer deadline.
-fn spawn_liveness_probes(tx: mpsc::Sender<PlainFrame>, every: Duration) {
+///
+/// Holds only a weak sender, as the reader does: once the last [`TunnelMux`] is
+/// dropped the writer ends and the gateway drops the session.
+fn spawn_liveness_probes(tx: mpsc::WeakSender<PlainFrame>, every: Duration) {
     tokio::spawn(async move {
         let mut tick = interval(every);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         tick.tick().await;
         loop {
-            tokio::select! {
-                _ = tick.tick() => {}
-                () = tx.closed() => return,
-            }
+            tick.tick().await;
+            let Some(tx) = tx.upgrade() else { return };
             // A full queue means real traffic is already flowing.
-            let _ = tx.try_send(PlainFrame {
+            let probe = tx.try_send(PlainFrame {
                 kind: FrameKind::Keepalive,
                 stream_id: 0,
                 payload: Vec::new(),
             });
+            if matches!(probe, Err(mpsc::error::TrySendError::Closed(_))) {
+                return;
+            }
         }
     });
 }
@@ -1053,7 +1057,7 @@ fn spawn_mux_reader(
         ip_tx,
         route_tx,
     }: ReaderSinks,
-    ack_tx: mpsc::Sender<PlainFrame>,
+    ack_tx: mpsc::WeakSender<PlainFrame>,
     raw_tx: mpsc::UnboundedSender<Vec<u8>>,
     (stop, dead_after): (oneshot::Sender<()>, Duration),
     MuxShared {
@@ -1143,7 +1147,9 @@ fn spawn_mux_reader(
                 FrameKind::Keepalive => {
                     if payload == [0x01] {
                         record_probe_reply(&probe, &telemetry);
-                    } else if payload.is_empty() {
+                    } else if payload.is_empty()
+                        && let Some(ack_tx) = ack_tx.upgrade()
+                    {
                         let _ = ack_tx.try_send(PlainFrame {
                             kind: FrameKind::Keepalive,
                             stream_id: 0,

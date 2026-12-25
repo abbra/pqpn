@@ -743,6 +743,37 @@ mod tests {
         assert!(at > 0);
     }
 
+    #[tokio::test]
+    async fn dropping_the_last_handle_ends_the_session() {
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let server_identity = IdentityKeyPair::generate(suite.sig()).expect("server id");
+        let client_identity = IdentityKeyPair::generate(suite.sig()).expect("client id");
+        let gw_peer_id = server_identity.peer_id();
+        let gateway = Arc::new(Gateway::new(
+            server_identity,
+            KemKeyPair::generate(suite.kem()).expect("server kem"),
+            PeerAllowlist::AllowAny,
+        ));
+        let (c_stream, s_stream) = tokio::io::duplex(65_536);
+        let served = tokio::spawn(Arc::clone(&gateway).serve_h2_io(s_stream));
+        let mut mux = Tunnel::new()
+            .connect_over_io(c_stream, "gw.test")
+            .await
+            .expect("h2")
+            .handshake(suite, &client_identity, gw_peer_id)
+            .await
+            .expect("hs")
+            .into_multiplexed();
+        mux.wait_route_config().await.expect("route config");
+        assert!(!served.is_finished());
+        drop(mux);
+        tokio::time::timeout(std::time::Duration::from_secs(5), served)
+            .await
+            .expect("the gateway must see the connection end")
+            .expect("serve task")
+            .expect("clean end");
+    }
+
     #[derive(Debug)]
     struct OneToken(std::sync::Mutex<Option<PeerId>>);
 
