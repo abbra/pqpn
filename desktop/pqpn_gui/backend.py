@@ -347,7 +347,6 @@ def routing_preview(
             f"Proxy exclusions: {', '.join(direct) if direct else 'none configured'}\n"
             + ("CLI IPv4 exit node requested.\n" if version == 4 and exit_node else "")
             + _gateway_line(gateway_routes, version)
-            + ("\nNetworkManager does not configure IPv6 routes." if version == 6 else "")
         )
 
     if detected is not None:

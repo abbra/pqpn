@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use pqpn_proto::IpNet;
+use pqpn_proto::{IpNet, RouteConfig};
 use pqpn_transport::SocketHook;
 use tokio::sync::{Mutex, oneshot};
 use zbus::fdo;
@@ -278,6 +278,12 @@ impl Plugin {
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
+    async fn ip6_config(
+        emitter: &SignalEmitter<'_>,
+        config: HashMap<&str, Value<'_>>,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
     async fn failure(emitter: &SignalEmitter<'_>, reason: u32) -> zbus::Result<()>;
 
     #[zbus(signal)]
@@ -454,21 +460,38 @@ fn ne(ip: Ipv4Addr) -> u32 {
     u32::from_ne_bytes(ip.octets())
 }
 
-async fn resolve_gateway_v4(server: &str) -> Result<Ipv4Addr, CliError> {
-    tokio::net::lookup_host(server)
-        .await
-        .map_err(|e| format!("cannot resolve {server}: {e}"))?
-        .find_map(|a| match a.ip() {
-            IpAddr::V4(v4) => Some(v4),
-            IpAddr::V6(_) => None,
-        })
-        .ok_or_else(|| {
-            format!("{server} has no IPv4 address (IPv6 gateways are not supported yet)").into()
-        })
+/// An address as `NetworkManager`'s D-Bus API expects it: a network-byte-order
+/// `u32`, or 16 bytes for IPv6.
+fn nm_address(ip: IpAddr) -> Value<'static> {
+    match ip {
+        IpAddr::V4(v4) => Value::from(ne(v4)),
+        IpAddr::V6(v6) => Value::from(v6.octets().to_vec()),
+    }
 }
 
-/// An address no network uses (RFC 5737), to look up the default route.
-const DEFAULT_ROUTE_PROBE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+/// The gateway's address, IPv4 if it has one.
+async fn resolve_gateway(server: &str) -> Result<IpAddr, CliError> {
+    let addresses: Vec<IpAddr> = tokio::net::lookup_host(server)
+        .await
+        .map_err(|e| format!("cannot resolve {server}: {e}"))?
+        .map(|a| a.ip().to_canonical())
+        .collect();
+    addresses
+        .iter()
+        .find(|ip| ip.is_ipv4())
+        .or(addresses.first())
+        .copied()
+        .ok_or_else(|| format!("{server} has no address").into())
+}
+
+/// An address no network uses (RFC 5737, RFC 3849), to look up the default
+/// route of the same family as `ip`.
+fn default_route_probe(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => Ipv4Addr::new(192, 0, 2, 1).into(),
+        IpAddr::V6(_) => Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(),
+    }
+}
 
 /// The body of an activation: connect, create the TUN (unless given), report, then pump
 /// packets until the tunnel dies or `Disconnect()` aborts this task.
@@ -479,16 +502,16 @@ async fn run_tunnel(
     exit_node: Option<bool>,
     tun: Option<Tun>,
 ) -> Result<(), CliError> {
-    let gateway_ip = resolve_gateway_v4(&settings.server).await?;
+    let gateway_ip = resolve_gateway(&settings.server).await?;
     // NetworkManager pins a host route to the gateway on the default-route
     // device. On a host whose gateway is reached over another NIC (a separate
     // management NIC holds the default route) that route is wrong, so keep the
     // control connection on the interface it uses now, before NM changes routes.
-    let gateway_dev = pqpn_tun::route_interface(IpAddr::V4(gateway_ip)).ok();
+    let gateway_dev = pqpn_tun::route_interface(gateway_ip).ok();
     // Do not tell NetworkManager the gateway's address then: its route would cut
     // off all other sessions, such as `pqpn manage`. The route in use now is more
     // specific than a default route through the tunnel, so it stays in effect.
-    let default_dev = pqpn_tun::route_interface(IpAddr::V4(DEFAULT_ROUTE_PROBE)).ok();
+    let default_dev = pqpn_tun::route_interface(default_route_probe(gateway_ip)).ok();
     let pin_gateway = default_dev.is_none() || gateway_dev.is_none() || gateway_dev == default_dev;
     let socket_hook = gateway_dev
         .map(|ifname| SocketHook::new(move |sock| sock.bind_device(Some(ifname.as_bytes()))));
@@ -514,15 +537,23 @@ async fn run_tunnel(
             IpAddr::V6(_) => None,
         })
         .collect();
+    let ip6 = nm_ip6_config(&route, &settings.routes);
+    // `~` makes these routing-only domains: just these names use the pushed
+    // resolvers; the rest keep the host's own.
+    let domains: Vec<String> = route.dns_domains.iter().map(|d| format!("~{d}")).collect();
 
     let mut config: HashMap<&str, Value<'_>> = HashMap::new();
     config.insert("tundev", Value::from(tundev.clone()));
     // NetworkManager requires an address. A route to our own is harmless.
-    let pinned = if pin_gateway { gateway_ip } else { address };
-    config.insert("gateway", Value::from(ne(pinned)));
+    let pinned = if pin_gateway {
+        gateway_ip
+    } else {
+        address.into()
+    };
+    config.insert("gateway", nm_address(pinned));
     config.insert("mtu", Value::from(u32::from(route.mtu)));
     config.insert("has-ip4", Value::from(true));
-    config.insert("has-ip6", Value::from(false));
+    config.insert("has-ip6", Value::from(ip6.is_some()));
     Plugin::config(emitter, config).await?;
 
     let mut ip4: HashMap<&str, Value<'_>> = HashMap::new();
@@ -533,16 +564,19 @@ async fn run_tunnel(
     if !dns.is_empty() {
         ip4.insert("dns", Value::from(dns));
     }
-    if !route.dns_domains.is_empty() {
-        // `~` makes these routing-only domains: just these names use the pushed
-        // resolvers; the rest keep the host's own.
-        let domains: Vec<String> = route.dns_domains.iter().map(|d| format!("~{d}")).collect();
-        ip4.insert("domains", Value::from(domains));
+    if !domains.is_empty() {
+        ip4.insert("domains", Value::from(domains.clone()));
     }
     if !v4_routes.is_empty() {
         ip4.insert("routes", Value::from(v4_routes));
     }
     Plugin::ip4_config(emitter, ip4).await?;
+    if let Some(mut ip6) = ip6 {
+        if ip6.contains_key("dns") && !domains.is_empty() {
+            ip6.insert("domains", Value::from(domains));
+        }
+        Plugin::ip6_config(emitter, ip6).await?;
+    }
     {
         let mut inner = shared.lock().await;
         inner.state = state::STARTED;
@@ -573,10 +607,70 @@ fn nm_ipv4_routes<'a>(
                 network,
                 prefix_len,
             } => v4_routes.push(vec![ne(network), u32::from(prefix_len), 0, 0]),
-            IpNet::V6 { .. } => tracing::warn!(%net, "skipping IPv6 route"),
+            IpNet::V6 { .. } => {} // nm_ip6_config
         }
     }
     (v4_routes, exit_node.unwrap_or(default_route))
+}
+
+/// The smallest MTU IPv6 works with (RFC 8200).
+const IPV6_MIN_MTU: u16 = 1280;
+
+/// `Ip6Config` for the plugin, or `None` when the gateway gives us no usable
+/// IPv6 address. The `exit-node` setting is about IPv4 only: IPv6 has a default
+/// route exactly when the gateway or the profile names `::/0`.
+fn nm_ip6_config(
+    route: &RouteConfig,
+    extra: &[IpNet],
+) -> Option<HashMap<&'static str, Value<'static>>> {
+    let mut routes = Vec::new();
+    let mut default_route = false;
+    for net in route.routes.iter().chain(extra) {
+        match *net {
+            IpNet::V6 { prefix_len: 0, .. } => default_route = true,
+            IpNet::V6 {
+                network,
+                prefix_len,
+            } => routes.push((
+                network.octets().to_vec(),
+                u32::from(prefix_len),
+                Ipv6Addr::UNSPECIFIED.octets().to_vec(),
+                0u32,
+            )),
+            IpNet::V4 { .. } => {}
+        }
+    }
+    let Some(address) = route.assigned_ipv6 else {
+        if default_route || !routes.is_empty() {
+            tracing::warn!("the gateway assigned no IPv6 address: skipping IPv6 routes");
+        }
+        return None;
+    };
+    if route.mtu < IPV6_MIN_MTU {
+        tracing::warn!(mtu = route.mtu, "the tunnel MTU is too small for IPv6");
+        return None;
+    }
+    let dns: Vec<Vec<u8>> = route
+        .dns_servers
+        .iter()
+        .filter_map(|d| match d {
+            IpAddr::V6(v6) => Some(v6.octets().to_vec()),
+            IpAddr::V4(_) => None,
+        })
+        .collect();
+
+    let mut ip6: HashMap<&str, Value<'_>> = HashMap::new();
+    ip6.insert("address", nm_address(address.into()));
+    ip6.insert("prefix", Value::from(128u32));
+    ip6.insert("mtu", Value::from(u32::from(route.mtu)));
+    ip6.insert("never-default", Value::from(!default_route));
+    if !dns.is_empty() {
+        ip6.insert("dns", Value::from(dns));
+    }
+    if !routes.is_empty() {
+        ip6.insert("routes", Value::from(routes));
+    }
+    Some(ip6)
 }
 
 fn exit_node_override(data: &HashMap<String, String>) -> Result<Option<bool>, CliError> {
@@ -1339,7 +1433,7 @@ fn render_keyfile(name: &str, data: &[(String, String)]) -> String {
     let _ = writeln!(out, "method=auto");
     let _ = writeln!(out);
     let _ = writeln!(out, "[ipv6]");
-    let _ = writeln!(out, "method=disabled");
+    let _ = writeln!(out, "method=auto");
     out
 }
 
@@ -1670,6 +1764,53 @@ mod tests {
         assert_eq!(
             nm_ipv4_routes(routes[1..].iter(), Some(true)),
             (specific, true)
+        );
+    }
+
+    #[test]
+    fn ipv6_follows_what_the_gateway_pushes() {
+        let nets =
+            |list: &[&str]| -> Vec<IpNet> { list.iter().map(|s| s.parse().unwrap()).collect() };
+        let mut route = RouteConfig {
+            assigned_ipv6: Some("fd64:100::a64:2".parse().unwrap()),
+            routes: nets(&["10.0.0.0/8", "fd64:100::/64"]),
+            dns_servers: vec!["10.0.0.1".parse().unwrap(), "fd64:100::1".parse().unwrap()],
+            mtu: 1400,
+            ..RouteConfig::default()
+        };
+        let bytes = |s: &str| s.parse::<Ipv6Addr>().unwrap().octets().to_vec();
+        let config = nm_ip6_config(&route, &nets(&["fd01::/48"])).unwrap();
+        assert_eq!(config["address"], Value::from(bytes("fd64:100::a64:2")));
+        assert_eq!(config["never-default"], Value::from(true));
+        assert_eq!(config["dns"], Value::from(vec![bytes("fd64:100::1")]));
+        assert_eq!(config["routes"].value_signature(), "a(ayuayu)");
+        assert_eq!(
+            config["routes"],
+            Value::from(vec![
+                (bytes("fd64:100::"), 64u32, bytes("::"), 0u32),
+                (bytes("fd01::"), 48, bytes("::"), 0),
+            ])
+        );
+
+        let config = nm_ip6_config(&route, &nets(&["::/0"])).unwrap();
+        assert_eq!(config["never-default"], Value::from(false));
+
+        route.mtu = 1200;
+        assert!(nm_ip6_config(&route, &[]).is_none());
+        route.mtu = 1400;
+        route.assigned_ipv6 = None;
+        assert!(nm_ip6_config(&route, &[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_gateway_may_have_only_an_ipv6_address() {
+        let ip = resolve_gateway("[2001:db8::7]:443").await.unwrap();
+        assert_eq!(ip, "2001:db8::7".parse::<IpAddr>().unwrap());
+        assert_eq!(nm_address(ip).value_signature(), "ay");
+        assert!(default_route_probe(ip).is_ipv6());
+        assert_eq!(
+            nm_address("10.0.0.1".parse().unwrap()).value_signature(),
+            "u"
         );
     }
 

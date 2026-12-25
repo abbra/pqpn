@@ -53,8 +53,14 @@ The **IPv4 exit node** setting can follow the gateway and profile routes
 (the default for existing connections), force the IPv4 default route through
 the VPN, or prevent that default route even if advertised. More-specific routes
 still apply. An exit requires gateway forwarding and authorization; it is not a
-kill switch. The native plugin does not configure IPv6 routes or DNS, so IPv6
-is not covered by this control and can use the underlying network.
+kill switch.
+
+IPv6 is not covered by this control. If the gateway assigns an IPv6 address
+([`ipv6_subnet`](../gateway/routing.md#ipv6-dual-stack)), the plugin sets it up with the
+IPv6 routes and DNS servers the gateway sends, including a default route if it sends `::/0`.
+Other IPv6 traffic uses the underlying network. The MTU must be at least 1280. A connection added
+by an older version has IPv6 disabled; allow it with
+`nmcli connection modify pqpn-work ipv6.method auto`.
 
 ## 4. The PQPN editor
 
@@ -73,7 +79,7 @@ to NetworkManager for you.
 | `ca-cert` | Optional PEM CA bundle for outer TLS verification (default: the system trust store). |
 | `suite` | `768` (default) or `1024`. |
 | `shards` | Parallel tunnel connections (`1`–`16`, default `1`). |
-| `routes` | Comma-separated extra IPv4 CIDRs. |
+| `routes` | Comma-separated extra CIDRs (IPv6 ones need an IPv6 address from the gateway). |
 | `exit-node` | `yes` forces the IPv4 default route; `no` suppresses it; omitted follows gateway and profile routes. |
 | `kuipa-bin`, `kuipa-passphrase-file`, `kuipa-passkey-pin-file`, `kuipa-request`, `kuipa-host-keytab` | `kuipa seal open` options. |
 | `kuipa-passphrase-flags`, `kuipa-passkey-pin-flags`, `kuipa-password-flags`, `kuipa-response-flags` | `2`: ask each time and never store the answer. `pqpn nm add` sets them. Without them NetworkManager drops the answer of a user who may not change the connection. |

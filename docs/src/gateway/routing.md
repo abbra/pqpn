@@ -82,11 +82,13 @@ address is the prefix with the peer's IPv4 address in the low 32 bits
 releases apply to both families, and the gateway TUN gets the `.1` equivalent.
 The same anti-spoofing, ACLs and per-peer `allow_cidrs`/`deny_cidrs` apply.
 
-Limits: only `--tun` and `--netns` clients configure the IPv6 address and
-routes (the NetworkManager profile and proxy mode are IPv4 only); the gateway
-does no NAT, so reaching the IPv6 internet needs your own NAT66 or routed
-prefix; the gateway still needs an IPv4 pool. So far only the address and routes of
-a `--netns` client were tested, not IPv6 traffic through a gateway's TUN.
+If you set `push_routes`, list the IPv6 prefix there too; it is sent by itself only
+when `push_routes` is empty.
+
+Limits: the gateway does no NAT, so reaching the IPv6 internet needs your own
+NAT66 or routed prefix, and it still needs an IPv4 pool. Clients in proxy mode
+have no tunnel address of either family. IPv6 traffic through a gateway's TUN was
+tested with NetworkManager.
 
 ### Customizing ACLs
 
