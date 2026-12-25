@@ -16,7 +16,7 @@ from .backend import ClientProfile, failure_advice  # noqa: E402
 from .mgmt_client import (  # noqa: E402
     CONFIRM_DENY,
     CONFIRM_KICK,
-    CONFIRM_REMOVE_PEER,
+    CONFIRM_REVOKE_PEER,
     CONFIRM_REVOKE_INVITE,
     CONFIRM_REVOKE_TOKEN,
     CONFIRM_SUSPEND,
@@ -37,6 +37,7 @@ from .mgmt_client import (  # noqa: E402
     peer_rows,
     token_rows,
     short_hex,
+    revoke_result,
     suspend_result,
 )
 
@@ -838,12 +839,11 @@ class GtkAdminPane(Gtk.Box):
             )
             row.set_title_selectable(True)
             row.set_subtitle_selectable(True)
-            if is_admin:
+            if is_admin and not peer["revoked"]:
                 row.add_suffix(self._suspend_button(peer_id, peer["suspended"]))
-            if is_admin and mode == "dynamic" and peer["listed"]:
-                rm_btn = Gtk.Button(label="Remove", valign=Gtk.Align.CENTER)
+                rm_btn = Gtk.Button(label="Revoke", valign=Gtk.Align.CENTER)
                 rm_btn.add_css_class("destructive-action")
-                rm_btn.connect("clicked", lambda _b, pid=peer_id: self._on_remove_peer(pid))
+                rm_btn.connect("clicked", lambda _b, pid=peer_id: self._on_revoke_peer(pid))
                 row.add_suffix(rm_btn)
             self._peers_list.append(row)
 
@@ -951,11 +951,11 @@ class GtkAdminPane(Gtk.Box):
             ),
         )
 
-    def _on_remove_peer(self, peer_id: str) -> None:
-        self._confirm(CONFIRM_REMOVE_PEER, lambda: self._run_admin_rpc(
-            "peers.remove",
+    def _on_revoke_peer(self, peer_id: str) -> None:
+        self._confirm(CONFIRM_REVOKE_PEER, lambda: self._run_admin_rpc(
+            "peers.revoke",
             {"peer_id": peer_id},
-            lambda _res: self._toast_cb(f"Removed peer {short_hex(peer_id)}"),
+            lambda res: self._toast_cb(revoke_result(res)),
         ))
 
     def _suspend_button(self, peer_id: str, suspended: bool) -> Gtk.Button:
