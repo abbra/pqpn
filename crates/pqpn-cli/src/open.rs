@@ -248,8 +248,10 @@ mod tests {
     fn detects_a_running_process_by_executable_name() {
         // This test binary is running as this user.
         let exe = std::env::current_exe().unwrap();
+        // Not that nothing is found: a child another test is just starting still
+        // has this executable until it runs its own.
         assert!(
-            running_instances(exe.as_os_str()).is_empty(),
+            !running_instances(exe.as_os_str()).contains(&std::process::id()),
             "own pid is excluded"
         );
         let mut child = std::process::Command::new("sleep")
