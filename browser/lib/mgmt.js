@@ -71,6 +71,73 @@ export function tokenRows(state, nowSecs = Date.now() / 1000) {
   });
 }
 
+export const shortId = (id) => (id && id.length > 19 ? `${id.slice(0, 12)}…${id.slice(-6)}` : id || "");
+
+/**
+ * Rows `{peerId, label, detail, listed, suspended}` for `peers.list`. A suspended device outside
+ * the allowlist (it uses a certificate, or was removed) is listed too, so that it can be resumed.
+ */
+export function peerRows(state, nowSecs = Date.now() / 1000) {
+  const listed = state.peers || [];
+  const suspended = state.suspended_peers || [];
+  const others = suspended.filter((p) => !listed.includes(p)).sort();
+  return [...listed, ...others].map((peerId) => {
+    const notes = [];
+    if (suspended.includes(peerId)) notes.push("suspended");
+    if (state.unverifiable_peers?.includes(peerId)) notes.push("unverifiable");
+    const routes = state.peer_routes?.[peerId];
+    if (routes?.length) notes.push(`routes: ${routes.join(", ")}`);
+    const deadline = state.peer_expiry?.[peerId];
+    if (deadline != null) {
+      notes.push(deadline > nowSecs ? `access ends in ${formatUptime(deadline - nowSecs)}` : "access expired");
+    }
+    if (!listed.includes(peerId)) notes.push("not in the allowlist");
+    return {
+      peerId,
+      label: state.peer_labels?.[peerId] || "",
+      detail: notes.join(" · ") || "authorized",
+      listed: listed.includes(peerId),
+      suspended: suspended.includes(peerId),
+    };
+  });
+}
+
+/** What to tell the user after `peers.suspend`; empty when the suspension outlives a restart. */
+export function suspendNotice(res) {
+  return "suspended" in res && !res.persistent
+    ? "Suspended until the gateway restarts (suspended_file is not set there)."
+    : "";
+}
+
+/** The question asked before a device from `enrollments.list` is let in. */
+export function approveQuestion(item) {
+  const text = `Approve “${item.label}”? It can then connect. Check that this is the ID the device shows:\n\n${item.peer_id}`;
+  return item.replaces ? `${text}\n\nThe device it replaces, ${shortId(item.replaces)}, loses access.` : text;
+}
+
+const HISTORY_EVENTS = {
+  minted: "Invite created",
+  redeemed: "Device joined",
+  pending: "Device asked to join",
+  approved: "Device approved",
+  denied: "Device denied",
+  revoked: "Invite revoked",
+  replaced: "Device replaced",
+};
+
+/** Rows `{unix, event, label, detail}` for `invites.history`, newest first. */
+export function historyRows(state) {
+  return (state.events || []).toReversed().map((e) => ({
+    unix: e.unix,
+    event: Object.hasOwn(HISTORY_EVENTS, e.event) ? HISTORY_EVENTS[e.event] : e.event,
+    label: e.label === "-" ? "" : e.label || "",
+    detail: [["device", e.peer_id], ["replaces", e.replaces], ["by", e.actor]]
+      .filter(([, id]) => id)
+      .map(([name, id]) => `${name} ${shortId(id)}`)
+      .join(" · "),
+  }));
+}
+
 /** `browser_tokens.create` params; a zero or empty lifetime means the token never expires. */
 export function tokenMintParams(label, ttlMinutes) {
   const params = {};

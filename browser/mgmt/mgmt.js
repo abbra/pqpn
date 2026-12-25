@@ -1,6 +1,14 @@
 // Extension-native Gateway Management & Observability console over @pqpn-mgmt.
 
-import { formatUptime, tokenMintParams, tokenRows } from "../lib/mgmt.js";
+import {
+  approveQuestion,
+  formatUptime,
+  historyRows,
+  peerRows,
+  suspendNotice,
+  tokenMintParams,
+  tokenRows,
+} from "../lib/mgmt.js";
 import { deviceInviteUri } from "../lib/invite.js";
 import { applyAppVisibility } from "../lib/features.js";
 import { toSvg } from "../lib/qrcode.js";
@@ -27,7 +35,7 @@ let myPeerId = "";
 let mintedToken = null;
 let mintedInvite = null;
 let loadedGateway = null;
-const cache = { info: null, router: null, sessions: null, peers: null, tokens: null, invites: null };
+const cache = { info: null, router: null, sessions: null, peers: null, tokens: null, invites: null, enrollments: [], history: {} };
 
 function esc(s) {
   return String(s ?? "").replace(
@@ -95,6 +103,10 @@ async function loadAll() {
           rpc("browser_tokens.list"),
           rpc("invites.list"),
         ]);
+    const joining = !member && invites.enabled;
+    const [enrollments, history] = joining
+      ? await Promise.all([rpc("enrollments.list"), rpc("invites.history", { limit: "50" })])
+      : [{}, {}];
     const gateway = info.gateway;
     if (!gateway || gateway.peerId !== info.gatewayPeerId?.toLowerCase() ||
         gateway.peerId !== info.result.peer_id?.toLowerCase()) {
@@ -110,11 +122,17 @@ async function loadAll() {
     cache.peers = peers;
     cache.tokens = tokens;
     cache.invites = invites;
+    cache.enrollments = enrollments.enrollments || [];
+    cache.history = history;
     loadedGateway = gateway;
     currentRole = info.result.role;
     if (member) activeTab = "invites";
     for (const btn of tabBtns) {
       btn.hidden = member && btn.dataset.tab !== "invites";
+      if (btn.dataset.tab === "invites") {
+        const waiting = cache.enrollments.length;
+        btn.textContent = `Connect another device${waiting ? ` (${waiting} waiting)` : ""}`;
+      }
       btn.classList.toggle("active", btn.dataset.tab === activeTab);
     }
     setRolePill(currentRole);
@@ -172,6 +190,35 @@ function renderOverview() {
     </div>`;
 }
 
+const SUSPEND_QUESTION =
+  "Suspend this device? It is disconnected now and refused until you resume it, however it is authorized.";
+
+const suspendButton = (peerId, suspended) =>
+  `<button class="btn suspend-btn" data-peer="${esc(peerId)}" data-suspended="${suspended}" type="button">${suspended ? "Resume" : "Suspend"}</button>`;
+
+/** Run one administrator action, reload, then show `notice(result)` if it returns text. */
+async function act(method, params, notice = () => "") {
+  setError("");
+  try {
+    const result = await rpc(method, params, loadedGateway);
+    await loadAll();
+    const text = notice(result);
+    if (text) setError(text);
+  } catch (err) {
+    setError(err instanceof Error ? err.message : String(err));
+  }
+}
+
+function wireSuspendButtons() {
+  for (const btn of tabPanel.querySelectorAll(".suspend-btn")) {
+    btn.onclick = () => {
+      const suspended = btn.dataset.suspended === "true";
+      if (!suspended && !confirm(SUSPEND_QUESTION)) return;
+      void act(suspended ? "peers.resume" : "peers.suspend", { peer_id: btn.dataset.peer }, suspendNotice);
+    };
+  }
+}
+
 function renderSessions() {
   const list = cache.sessions;
   if (!list) {
@@ -192,7 +239,7 @@ function renderSessions() {
         <td class="mono">${esc(s.assigned_ipv4)}${s.assigned_ipv6 ? `<br/><span class="muted">${esc(s.assigned_ipv6)}</span>` : ""}</td>
         <td class="mono">${esc(s.epoch)}</td>
         <td class="mono">${esc(formatUptime(s.connected_secs))}</td>
-        ${isAdmin ? `<td><button class="btn btn-danger kick-btn" data-sid="${esc(s.session_id)}" type="button">Kick</button></td>` : ""}
+        ${isAdmin ? `<td>${suspendButton(s.peer_id, false)} <button class="btn btn-danger kick-btn" data-sid="${esc(s.session_id)}" type="button">Kick</button></td>` : ""}
       </tr>`,
     )
     .join("");
@@ -208,6 +255,7 @@ function renderSessions() {
         <tbody>${rows}</tbody>
       </table>
     </div>`;
+  wireSuspendButtons();
   for (const btn of tabPanel.querySelectorAll(".kick-btn")) {
     btn.onclick = async () => {
       if (!confirm("Kick this session? The device is disconnected now, but can reconnect while its peer is authorized.")) return;
@@ -230,16 +278,15 @@ function renderPeers() {
   }
   const isAdmin = currentRole === "admin";
   const isDynamic = p.mode === "dynamic";
-  const rows = (p.peers || [])
-    .map((pid) => {
-      const routes = (p.peer_routes && p.peer_routes[pid]) || [];
-      return `
+  const rows = peerRows(p)
+    .map(
+      (r) => `
         <tr>
-          <td class="mono">${esc(pid)}</td>
-          <td class="mono">${esc(routes.join(", ") || "—")}</td>
-          ${isAdmin && isDynamic ? `<td><button class="btn btn-danger revoke-peer-btn" data-peer="${esc(pid)}" type="button">Revoke</button></td>` : ""}
-        </tr>`;
-    })
+          <td>${r.label ? `<strong>${esc(r.label)}</strong><br/>` : ""}<span class="mono">${esc(r.peerId)}</span></td>
+          <td>${esc(r.detail)}</td>
+          ${isAdmin ? `<td>${suspendButton(r.peerId, r.suspended)}${isDynamic && r.listed ? ` <button class="btn btn-danger revoke-peer-btn" data-peer="${esc(r.peerId)}" type="button">Remove</button>` : ""}</td>` : ""}
+        </tr>`,
+    )
     .join("");
 
   tabPanel.innerHTML = `
@@ -262,7 +309,7 @@ function renderPeers() {
       ${
         rows
           ? `<table class="data-table">
-               <thead><tr><th>PeerId</th><th>Routed Subnets</th>${isAdmin && isDynamic ? "<th>Action</th>" : ""}</tr></thead>
+               <thead><tr><th>PeerId</th><th>Details</th>${isAdmin ? "<th>Action</th>" : ""}</tr></thead>
                <tbody>${rows}</tbody>
              </table>`
           : `<div class="muted">${p.mode === "allow_any" ? "allow_any mode enabled (all valid ML-DSA peers admitted)." : "No peers in allowlist."}</div>`
@@ -282,9 +329,10 @@ function renderPeers() {
       }
     };
   }
+  wireSuspendButtons();
   for (const btn of tabPanel.querySelectorAll(".revoke-peer-btn")) {
     btn.onclick = async () => {
-      if (!confirm("Remove this peer? The device loses access now. This is not permanent: the gateway adds it back when it reloads its authorized peers or join store, if the device is still listed there.")) return;
+      if (!confirm("Remove this peer? The device loses access now. This is not permanent: the gateway adds it back when it reloads its authorized peers or join store, if the device is still listed there. To keep it out, suspend it instead.")) return;
       setError("");
       try {
         await rpc("peers.remove", { peer_id: btn.dataset.peer });
@@ -409,7 +457,29 @@ function renderInvites() {
       <td class="mono">${esc(invite.created_by ? `${invite.created_by.slice(0, 12)}…` : "this gateway")}</td>
       ${admin ? `<td><button class="btn btn-danger revoke-invite-btn" data-hash="${esc(invite.hash)}" type="button">Revoke</button></td>` : ""}
     </tr>`).join("");
+  const waiting = cache.enrollments
+    .map(
+      (e, i) => `
+      <tr><td>${esc(e.label)}</td>
+        <td class="mono">${esc(e.peer_id)}</td>
+        <td>${esc(formatUptime(Date.now() / 1000 - e.requested_unix))} ago</td>
+        ${admin ? `<td><button class="btn btn-primary enroll-btn" data-index="${i}" data-method="enrollments.approve" type="button">Approve</button>
+          <button class="btn btn-danger enroll-btn" data-index="${i}" data-method="enrollments.deny" type="button">Deny</button></td>` : ""}
+      </tr>`,
+    )
+    .join("");
+  const events = historyRows(cache.history)
+    .map(
+      (e) => `
+      <tr><td>${esc(new Date(e.unix * 1000).toLocaleString())}</td>
+        <td>${esc(e.event)}</td><td>${esc(e.label)}</td><td class="mono">${esc(e.detail)}</td></tr>`,
+    )
+    .join("");
   tabPanel.innerHTML = `
+    ${waiting ? `<div class="card stack">
+      <strong>Waiting for approval (${cache.enrollments.length})</strong>
+      <table class="data-table"><thead><tr><th>Label</th><th>PeerId</th><th>Asked</th>${admin ? "<th>Action</th>" : ""}</tr></thead><tbody>${waiting}</tbody></table>
+    </div>` : ""}
     <div class="card stack">
       <strong>Connect another device (${esc(state.count)} pending)</strong>
       ${!admin && !member ? '<div class="muted">Only gateway administrators and invite members can create device invites.</div>' : ""}
@@ -431,7 +501,22 @@ function renderInvites() {
         <button id="copy-invite-btn" class="btn" type="button">Copy Invite URI</button>
       </div>` : ""}
       ${rows ? `<table class="data-table"><thead><tr><th>Label</th><th>Expires in</th><th>SHA-256</th><th>Created by</th>${admin ? "<th>Action</th>" : ""}</tr></thead><tbody>${rows}</tbody></table>` : '<div class="muted">No pending device invites.</div>'}
-    </div>`;
+    </div>
+    ${events ? `<div class="card stack">
+      <strong>History</strong>
+      <table class="data-table"><thead><tr><th>When</th><th>Event</th><th>Label</th><th>Details</th></tr></thead><tbody>${events}</tbody></table>
+    </div>` : ""}`;
+
+  for (const btn of tabPanel.querySelectorAll(".enroll-btn")) {
+    btn.onclick = () => {
+      const item = cache.enrollments[Number(btn.dataset.index)];
+      const approve = btn.dataset.method === "enrollments.approve";
+      const question = approve
+        ? approveQuestion(item)
+        : "Deny this device? It cannot connect. To join later it needs a new invite.";
+      if (confirm(question)) void act(btn.dataset.method, { peer_id: item.peer_id });
+    };
+  }
 
   if (mintedInvite) {
     try {

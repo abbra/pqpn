@@ -14,7 +14,14 @@ test('an administrator creates and displays a gateway-bound one-time device invi
   };
   const qr = { innerHTML: '', firstElementChild: { style: {} } };
   const copy = {};
-  const panel = { innerHTML: '', querySelectorAll: () => [] };
+  let waiting = [{ peer_id: 'ef'.repeat(32), label: '<b>phone</b>', requested_unix: 1 }];
+  const approve = { dataset: { index: '0', method: 'enrollments.approve' } };
+  const panel = {
+    innerHTML: '',
+    querySelectorAll(selector) {
+      return selector === '.enroll-btn' && this.innerHTML.includes('enroll-btn') ? [approve] : [];
+    },
+  };
   nodes['tab-panel'] = panel;
   const tabs = ['overview', 'invites'].map((tab) => ({
     dataset: { tab }, classList: { toggle() {} },
@@ -36,6 +43,9 @@ test('an administrator creates and displays a gateway-bound one-time device invi
       'router.status': {}, 'sessions.list': {}, 'peers.list': {}, 'browser_tokens.list': {},
       'invites.list': { enabled: true, count: 0, invites: [] },
       'invites.create': { token: '0123456789abcdef0123456789abcdef' },
+      'enrollments.list': { enrollments: waiting },
+      'invites.history': { events: [{ unix: 1, event: 'pending', label: '<b>phone</b>' }] },
+      'enrollments.approve': { approved: true },
     }[msg.method];
     return { ok: true, gatewayPeerId: peerId, gateway, result };
   } } };
@@ -51,4 +61,23 @@ test('an administrator creates and displays a gateway-bound one-time device invi
   tabs[0].onclick();
   tabs[1].onclick();
   assert.doesNotMatch(panel.innerHTML, /0123456789abcdef0123456789abcdef/);
+
+  assert.equal(tabs[1].textContent, 'Connect another device (1 waiting)');
+  assert.match(panel.innerHTML, /Device asked to join/);
+  assert.doesNotMatch(panel.innerHTML, /<b>phone/);
+  let asked = '';
+  globalThis.confirm = (text) => { asked = text; return false; };
+  approve.onclick();
+  assert.match(asked, /(ef){32}/);
+  assert.ok(!calls.some((call) => call.method === 'enrollments.approve'));
+  globalThis.confirm = () => true;
+  waiting = [];
+  approve.onclick();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  const approved = calls.find((call) => call.method === 'enrollments.approve');
+  assert.deepEqual(approved.params, { peer_id: 'ef'.repeat(32) });
+  assert.deepEqual(approved.expectedGateway, gateway);
+  assert.equal(tabs[1].textContent, 'Connect another device');
+  assert.doesNotMatch(panel.innerHTML, /Waiting for approval/);
 });
