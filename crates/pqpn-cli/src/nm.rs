@@ -467,6 +467,9 @@ async fn resolve_gateway_v4(server: &str) -> Result<Ipv4Addr, CliError> {
         })
 }
 
+/// An address no network uses (RFC 5737), to look up the default route.
+const DEFAULT_ROUTE_PROBE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+
 /// The body of an activation: connect, create the TUN (unless given), report, then pump
 /// packets until the tunnel dies or `Disconnect()` aborts this task.
 async fn run_tunnel(
@@ -481,8 +484,13 @@ async fn run_tunnel(
     // device. On a host whose gateway is reached over another NIC (a separate
     // management NIC holds the default route) that route is wrong, so keep the
     // control connection on the interface it uses now, before NM changes routes.
-    let socket_hook = pqpn_tun::route_interface(IpAddr::V4(gateway_ip))
-        .ok()
+    let gateway_dev = pqpn_tun::route_interface(IpAddr::V4(gateway_ip)).ok();
+    // Do not tell NetworkManager the gateway's address then: its route would cut
+    // off all other sessions, such as `pqpn manage`. The route in use now is more
+    // specific than a default route through the tunnel, so it stays in effect.
+    let default_dev = pqpn_tun::route_interface(IpAddr::V4(DEFAULT_ROUTE_PROBE)).ok();
+    let pin_gateway = default_dev.is_none() || gateway_dev.is_none() || gateway_dev == default_dev;
+    let socket_hook = gateway_dev
         .map(|ifname| SocketHook::new(move |sock| sock.bind_device(Some(ifname.as_bytes()))));
     let Established { mux, route } = open_session(&settings, settings.shards, socket_hook).await?;
     let address = route
@@ -509,7 +517,9 @@ async fn run_tunnel(
 
     let mut config: HashMap<&str, Value<'_>> = HashMap::new();
     config.insert("tundev", Value::from(tundev.clone()));
-    config.insert("gateway", Value::from(ne(gateway_ip)));
+    // NetworkManager requires an address. A route to our own is harmless.
+    let pinned = if pin_gateway { gateway_ip } else { address };
+    config.insert("gateway", Value::from(ne(pinned)));
     config.insert("mtu", Value::from(u32::from(route.mtu)));
     config.insert("has-ip4", Value::from(true));
     config.insert("has-ip6", Value::from(false));

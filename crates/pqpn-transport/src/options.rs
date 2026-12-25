@@ -32,11 +32,12 @@ impl fmt::Debug for SocketHook {
     }
 }
 
+/// How long one address may take to accept. The system's own limit is over two
+/// minutes, during which a fallback gateway or an error message would wait.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Connect to `addr`, running `hook` (if any) on each candidate socket first.
 pub(crate) async fn connect_tcp(addr: &str, hook: Option<&SocketHook>) -> io::Result<TcpStream> {
-    let Some(hook) = hook else {
-        return TcpStream::connect(addr).await;
-    };
     let mut last = None;
     for sa in lookup_host(addr).await? {
         let socket = if sa.is_ipv4() {
@@ -44,10 +45,18 @@ pub(crate) async fn connect_tcp(addr: &str, hook: Option<&SocketHook>) -> io::Re
         } else {
             TcpSocket::new_v6()?
         };
-        (hook.0)(&socket)?;
-        match socket.connect(sa).await {
-            Ok(stream) => return Ok(stream),
-            Err(err) => last = Some(err),
+        if let Some(hook) = hook {
+            (hook.0)(&socket)?;
+        }
+        match tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(sa)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(err)) => last = Some(err),
+            Err(_) => {
+                last = Some(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("connecting to {sa} timed out"),
+                ));
+            }
         }
     }
     Err(last.unwrap_or_else(|| {
