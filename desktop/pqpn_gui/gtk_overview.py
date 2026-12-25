@@ -34,7 +34,7 @@ class OverviewPage(Adw.PreferencesPage):
         super().__init__()
         self._on_action = on_action
         self._toast = toast
-        self._action = ""
+        self.action = ""
         self._shown: object = None  # what the variable rows were built from
 
         hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=6)
@@ -46,7 +46,7 @@ class OverviewPage(Adw.PreferencesPage):
         self.text_label.add_css_class("dim-label")
         self.button = Gtk.Button(halign=Gtk.Align.CENTER, margin_top=10)
         self.button.add_css_class("pill")
-        self.button.connect("clicked", lambda *_: self._on_action(self._action))
+        self.button.connect("clicked", lambda *_: self._on_action(self.action))
         for child in (self._icon, self.title_label, self.text_label, self.button):
             hero.append(child)
         top = Adw.PreferencesGroup()
@@ -79,7 +79,7 @@ class OverviewPage(Adw.PreferencesPage):
         self.add(more)
 
     def show_state(self, view: Overview) -> None:
-        self._action = view.action
+        self.action = view.action
         self._icon.set_from_icon_name(_ICONS[view.kind])
         for kind in _ICONS:
             self._icon.remove_css_class(kind)
