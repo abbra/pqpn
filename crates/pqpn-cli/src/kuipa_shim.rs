@@ -75,17 +75,13 @@ impl RunAs {
     /// The user `kuipa` should run as for the sealed identity at `path`: its
     /// owner, when this process is root and the owner is not.
     ///
-    /// `permitted` lists the users the connection is restricted to (`NetworkManager`'s
-    /// `connection.permissions`); when it is not empty the owner must be one of them,
-    /// so a connection of one user cannot unlock another user's identity.
-    ///
     /// # Errors
     ///
-    /// Fails when the owner is not a permitted user or cannot be looked up.
+    /// Fails when the owner cannot be looked up.
     /// The NSS lookup runs off the async executor under a bounded timeout, so
     /// a slow NSS/SSSD backend cannot stall activation.
     #[cfg(target_os = "linux")]
-    pub async fn for_identity(path: &Path, permitted: &[String]) -> Result<Option<Self>, CliError> {
+    pub async fn for_identity(path: &Path) -> Result<Option<Self>, CliError> {
         use std::os::unix::fs::MetadataExt as _;
 
         if pqpn_tun::effective_uid() != 0 {
@@ -97,39 +93,68 @@ impl RunAs {
         if uid == 0 {
             return Ok(None);
         }
-        let (name, gid, home, groups) = tokio::time::timeout(
+        Self::look_up(move || lookup_user(uid))
+            .await?
+            .ok_or_else(|| format!("no passwd entry for uid {uid}").into())
+            .map(Some)
+    }
+
+    /// The user called `name`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there is no such user, or the lookup does not finish in time.
+    #[cfg(target_os = "linux")]
+    pub async fn for_user(name: &str) -> Result<Self, CliError> {
+        let wanted = name.to_owned();
+        Self::look_up(move || lookup_user_by_name(&wanted))
+            .await?
+            .ok_or_else(|| format!("no user `{name}`").into())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn look_up(
+        find: impl FnOnce() -> Option<PasswdEntry> + Send + 'static,
+    ) -> Result<Option<Self>, CliError> {
+        Ok(tokio::time::timeout(
             std::time::Duration::from_secs(10),
             tokio::task::spawn_blocking(move || {
-                lookup_user(uid).map(|(name, gid, home)| {
-                    let groups = lookup_groups(&name, gid);
-                    (name, gid, home, groups)
+                find().map(|(name, uid, gid, home)| Self {
+                    groups: lookup_groups(&name, gid),
+                    uid,
+                    gid,
+                    name,
+                    home,
                 })
             }),
         )
         .await
-        .map_err(|_| "timed out looking up the sealed identity's owner (NSS/SSSD slow?)")?
-        .map_err(|e| format!("user lookup failed: {e}"))?
-        .ok_or_else(|| format!("no passwd entry for uid {uid}"))?;
-        if !permitted.is_empty() && !permitted.contains(&name) {
-            return Err(format!(
-                "{} belongs to {name}, who may not use this connection",
-                path.display()
-            )
-            .into());
+        .map_err(|_| "timed out looking up a user (NSS/SSSD slow?)")?
+        .map_err(|e| format!("user lookup failed: {e}"))?)
+    }
+
+    /// Turn this whole process into that user for good, so that the kernel
+    /// checks every file it opens and program it runs against their permissions.
+    ///
+    /// # Errors
+    ///
+    /// Fails when this process is neither root nor that user already.
+    #[cfg(target_os = "linux")]
+    pub fn become_permanently(&self) -> Result<(), CliError> {
+        if pqpn_tun::effective_uid() == self.uid {
+            return Ok(());
         }
-        Ok(Some(Self {
-            uid,
-            gid,
-            name,
-            home,
-            groups,
-        }))
+        pqpn_tun::become_user(self.uid, self.gid, &self.groups)
+            .map_err(|e| format!("cannot continue as user {}: {e}", self.name).into())
     }
 
     #[cfg(target_os = "linux")]
     fn apply(&self, cmd: &mut Command) {
         let runtime = PathBuf::from(format!("/run/user/{}", self.uid));
-        pqpn_tun::run_as(cmd, self.uid, self.gid, self.groups.clone());
+        // Nothing to drop (nor any right to) after `become_permanently`.
+        if pqpn_tun::effective_uid() != self.uid {
+            pqpn_tun::run_as(cmd, self.uid, self.gid, self.groups.clone());
+        }
         cmd.env("HOME", &self.home)
             .env("USER", &self.name)
             .env("LOGNAME", &self.name)
@@ -146,29 +171,54 @@ impl RunAs {
     fn apply(&self, _cmd: &mut Command) {}
 }
 
+/// Name, user ID, primary group ID and home directory.
+#[cfg(target_os = "linux")]
+pub(crate) type PasswdEntry = (String, u32, u32, PathBuf);
+
 /// Resolve `uid` through the system's NSS configuration.
 #[cfg(target_os = "linux")]
-fn lookup_user(uid: u32) -> Option<(String, u32, PathBuf)> {
+pub(crate) fn lookup_user(uid: u32) -> Option<PasswdEntry> {
+    // SAFETY: `lookup_passwd` passes pointers that are valid for the call.
+    lookup_passwd(|entry, buf, len, result| unsafe {
+        libc::getpwuid_r(uid, entry, buf, len, result)
+    })
+}
+
+/// Resolve the user `name` through the system's NSS configuration.
+#[cfg(target_os = "linux")]
+fn lookup_user_by_name(name: &str) -> Option<PasswdEntry> {
+    let name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: as above; `name` is NUL-terminated and outlives the call.
+    lookup_passwd(|entry, buf, len, result| unsafe {
+        libc::getpwnam_r(name.as_ptr(), entry, buf, len, result)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_passwd(
+    query: impl FnOnce(
+        *mut libc::passwd,
+        *mut libc::c_char,
+        libc::size_t,
+        *mut *mut libc::passwd,
+    ) -> libc::c_int,
+) -> Option<PasswdEntry> {
     use std::{ffi::CStr, mem::MaybeUninit, os::unix::ffi::OsStringExt};
 
     let mut buffer = vec![0_u8; 16 * 1024];
     let mut entry = MaybeUninit::<libc::passwd>::uninit();
     let mut result = std::ptr::null_mut();
-    // SAFETY: `entry`, `result`, and `buffer` are writable for the duration of the call.
-    let status = unsafe {
-        libc::getpwuid_r(
-            uid,
-            entry.as_mut_ptr(),
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            &raw mut result,
-        )
-    };
+    let status = query(
+        entry.as_mut_ptr(),
+        buffer.as_mut_ptr().cast(),
+        buffer.len(),
+        &raw mut result,
+    );
     if status != 0 || result.is_null() {
         return None;
     }
 
-    // SAFETY: successful getpwuid_r initialized entry and returned non-null strings.
+    // SAFETY: a successful query initialized entry and returned non-null strings.
     let entry = unsafe { entry.assume_init() };
     // SAFETY: NSS supplies NUL-terminated strings for a successful passwd entry.
     let name = unsafe { CStr::from_ptr(entry.pw_name) }
@@ -178,6 +228,7 @@ fn lookup_user(uid: u32) -> Option<(String, u32, PathBuf)> {
     let home = unsafe { CStr::from_ptr(entry.pw_dir) };
     Some((
         name,
+        entry.pw_uid,
         entry.pw_gid,
         PathBuf::from(std::ffi::OsString::from_vec(home.to_bytes().to_vec())),
     ))
@@ -1084,15 +1135,18 @@ mod tests {
     fn lookup_user_resolves_current_uid_through_nss() {
         // SAFETY: getuid has no preconditions or pointer arguments.
         let uid = unsafe { libc::getuid() };
-        let (name, _, _) = lookup_user(uid).expect("current uid should resolve through NSS");
-        assert_ne!(name, "");
+        let entry = lookup_user(uid).expect("current uid should resolve through NSS");
+        assert_ne!(entry.0, "");
+        assert_eq!(entry.1, uid);
+        assert_eq!(lookup_user_by_name(&entry.0), Some(entry));
+        assert_eq!(lookup_user_by_name("no such user"), None);
     }
     #[cfg(target_os = "linux")]
     #[test]
     fn lookup_groups_resolves_current_user_through_nss() {
         // SAFETY: getuid has no preconditions or pointer arguments.
         let uid = unsafe { libc::getuid() };
-        let (name, gid, _) = lookup_user(uid).expect("current uid should resolve through NSS");
+        let (name, _, gid, _) = lookup_user(uid).expect("current uid should resolve through NSS");
         assert!(lookup_groups(&name, gid).contains(&gid));
     }
 

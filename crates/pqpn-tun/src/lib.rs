@@ -37,7 +37,7 @@ mod tun;
 
 use std::net::{IpAddr, Ipv4Addr};
 
-pub use creds::{effective_uid, run_as};
+pub use creds::{become_user, effective_uid, run_as};
 pub use netns::{HELPER_ARG, NetnsChild, NetnsSpec, helper_main, spawn_netns};
 pub use pty::{Pty, open_pty};
 pub use tun::{TunDevice, open_tun, open_tun_queues};

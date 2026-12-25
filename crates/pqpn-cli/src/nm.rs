@@ -40,7 +40,7 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedValue, Value};
 
 use crate::config::SuiteArg;
-use crate::kuipa_shim::KuipaPrompter;
+use crate::kuipa_shim::{KuipaPrompter, RunAs};
 use crate::{CliError, ConnectArgs, ConnectSettings, Established, open_session, resolve_connect};
 
 /// Object path every `NetworkManager` VPN plugin exports.
@@ -313,6 +313,16 @@ impl Plugin {
         }
     }
 
+    /// Report `error` for a private connection and stop this process, which may
+    /// have given up root already.
+    fn refuse(&self, error: &dyn std::error::Error) -> fdo::Error {
+        tracing::error!(%error, "cannot start private connection");
+        if !self.persist {
+            schedule_exit(1);
+        }
+        fdo::Error::InvalidArgs(error.to_string())
+    }
+
     /// Validate the request synchronously (so `NetworkManager` gets an
     /// immediate error for bad settings), then run the tunnel in the background.
     async fn start(&self, connection: Connection, interactive: bool) -> fdo::Result<()> {
@@ -320,9 +330,6 @@ impl Plugin {
         if inner.task.is_some() {
             return Err(fdo::Error::Failed("a connection is already active".into()));
         }
-        let mut settings = settings_from_connection(&connection)
-            .await
-            .map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
         let vpn = connection
             .get("vpn")
             .ok_or_else(|| fdo::Error::InvalidArgs("missing vpn setting".into()))?;
@@ -330,6 +337,21 @@ impl Plugin {
             vpn_string_map(vpn, "data").map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
         let exit_node =
             exit_node_override(&data).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
+        let (user, tun) = match private_user(&connection) {
+            Ok(None) => (None, None),
+            Ok(Some(name)) => match drop_to_private_user(&name).await {
+                Ok((user, tun)) => (Some(user), Some(tun)),
+                Err(e) => return Err(self.refuse(&*e)),
+            },
+            Err(e) => return Err(self.refuse(&*e)),
+        };
+        let private = user.is_some();
+        let mut settings = match settings_from_connection(&connection, user).await {
+            Ok(settings) => settings,
+            // No longer root, so of no use to another connection.
+            Err(e) if private => return Err(self.refuse(&*e)),
+            Err(e) => return Err(fdo::Error::InvalidArgs(e.to_string())),
+        };
         inner.state = state::STARTING;
         inner.interactive = interactive;
         inner.pending_secret = None;
@@ -356,7 +378,7 @@ impl Plugin {
                 }
             };
             let _ = Plugin::emit_state_changed(&emitter, state::STARTING).await;
-            if let Err(err) = run_tunnel(&emitter, &shared, settings, exit_node).await {
+            if let Err(err) = run_tunnel(&emitter, &shared, settings, exit_node, tun).await {
                 tracing::error!(error = %err, "tunnel failed");
                 {
                     let mut guard = shared.lock().await;
@@ -401,13 +423,14 @@ async fn resolve_gateway_v4(server: &str) -> Result<Ipv4Addr, CliError> {
         })
 }
 
-/// The body of an activation: connect, create the TUN, report, then pump
+/// The body of an activation: connect, create the TUN (unless given), report, then pump
 /// packets until the tunnel dies or `Disconnect()` aborts this task.
 async fn run_tunnel(
     emitter: &SignalEmitter<'_>,
     shared: &Arc<Mutex<Inner>>,
     settings: ConnectSettings,
     exit_node: Option<bool>,
+    tun: Option<Tun>,
 ) -> Result<(), CliError> {
     let gateway_ip = resolve_gateway_v4(&settings.server).await?;
     // NetworkManager pins a host route to the gateway on the default-route
@@ -422,8 +445,10 @@ async fn run_tunnel(
         .assigned_ipv4
         .ok_or("gateway did not assign an IPv4 address")?;
 
-    let (fd, tundev) = pqpn_tun::open_tun("pqpn%d")
-        .map_err(|e| format!("cannot create TUN device (is the service running as root?): {e}"))?;
+    let (fd, tundev) = match tun {
+        Some(tun) => tun,
+        None => open_tun()?,
+    };
     let device = pqpn_tun::TunDevice::new(fd)?;
     let mut bridge = AbortOnDrop(mux.bridge_packet_device(Arc::new(device)).await?);
 
@@ -583,7 +608,10 @@ fn vpn_string_map(vpn: &Setting, field: &str) -> Result<HashMap<String, String>,
         .unwrap_or_default())
 }
 
-async fn settings_from_connection(connection: &Connection) -> Result<ConnectSettings, CliError> {
+async fn settings_from_connection(
+    connection: &Connection,
+    private_user: Option<RunAs>,
+) -> Result<ConnectSettings, CliError> {
     let vpn = connection
         .get("vpn")
         .ok_or("connection has no `vpn` setting")?;
@@ -598,31 +626,63 @@ async fn settings_from_connection(connection: &Connection) -> Result<ConnectSett
     if let Some(pin) = secrets.get("kuipa-passkey-pin").filter(|s| !s.is_empty()) {
         settings.kuipa.passkey_pin_secret = Some(pin.clone());
     }
-    // This service is root; the identity file belongs to some user, so `kuipa`
-    // runs as that owner rather than as root. This covers sealed *and* raw
-    // identity files alike. For a system-wide profile `permitted_users` is
-    // empty, so the permitted-user check is skipped, but the owner-based
-    // `RunAs` still confines `kuipa` to the identity's owner.
-    if let Some(identity) = settings.identity.as_deref() {
-        settings.kuipa.run_as =
-            crate::kuipa_shim::RunAs::for_identity(identity, &permitted_users(connection)).await?;
-    }
+    settings.kuipa.run_as = match (private_user, settings.identity.as_deref()) {
+        (Some(user), _) => Some(user),
+        // For a connection of all users this service is root; the identity file
+        // belongs to some user, so `kuipa` runs as that owner rather than as root.
+        // This covers sealed *and* raw identity files alike.
+        (None, Some(identity)) => RunAs::for_identity(identity).await?,
+        (None, None) => None,
+    };
     Ok(settings)
 }
 
-/// Users named by `connection.permissions` (`user:NAME:`), empty when the
-/// connection is available system-wide.
-fn permitted_users(connection: &Connection) -> Vec<String> {
-    connection
+/// The one user a private connection belongs to (`user:NAME:` in
+/// `connection.permissions`), or `None` when it is for all users.
+///
+/// Anything else is an error rather than "all users": those connections run as root.
+fn private_user(connection: &Connection) -> Result<Option<String>, CliError> {
+    let Some(value) = connection
         .get("connection")
         .and_then(|c| c.get("permissions"))
-        .and_then(|v| v.try_clone().ok())
-        .and_then(|v| Vec::<String>::try_from(v).ok())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|p| p.strip_prefix("user:"))
-        .map(|rest| rest.split(':').next().unwrap_or_default().to_owned())
-        .collect()
+    else {
+        return Ok(None);
+    };
+    let entries = Vec::<String>::try_from(value.try_clone().map_err(|e| e.to_string())?)
+        .map_err(|e| format!("malformed connection.permissions: {e}"))?;
+    match entries.as_slice() {
+        [] => Ok(None),
+        [entry] => entry
+            .strip_prefix("user:")
+            .map(|rest| rest.strip_suffix(':').unwrap_or(rest))
+            .filter(|name| !name.is_empty() && !name.contains(':'))
+            .map(|name| Some(name.to_owned()))
+            .ok_or_else(|| format!("unsupported connection.permissions entry `{entry}`").into()),
+        _ => Err("a private connection must belong to exactly one user".into()),
+    }
+}
+
+/// A TUN device and its name.
+type Tun = (std::os::fd::OwnedFd, String);
+
+fn open_tun() -> Result<Tun, CliError> {
+    pqpn_tun::open_tun("pqpn%d").map_err(|e| {
+        format!("cannot create TUN device (is the service running as root?): {e}").into()
+    })
+}
+
+/// Continue as the user a private connection belongs to, for good.
+///
+/// Its settings are that user's own, unseen by an administrator: they name files
+/// to read and even the `kuipa` program to run. So this comes before any of them
+/// is used, and `nm-pqpn-service.name` promises it to `NetworkManager`
+/// (`supports-safe-private-file-access`). Only the TUN device needs root.
+async fn drop_to_private_user(name: &str) -> Result<(RunAs, Tun), CliError> {
+    let user = RunAs::for_user(name).await?;
+    let tun = open_tun()?;
+    user.become_permanently()?;
+    tracing::info!(user = name, "private connection: continuing as its user");
+    Ok((user, tun))
 }
 
 /// Parsed service command line.
@@ -1242,6 +1302,34 @@ mod tests {
         let parsed = ArgvParser::try_parse_from(argv).unwrap();
         assert_eq!(parsed.args.routes.len(), 2);
         assert!(parsed.args.mode.proxy);
+    }
+
+    #[test]
+    fn private_user_is_exactly_one_or_an_error() {
+        let with = |permissions: Value<'_>| {
+            let setting =
+                HashMap::from([("permissions".to_owned(), permissions.try_into().unwrap())]);
+            private_user(&HashMap::from([("connection".to_owned(), setting)]))
+        };
+        assert_eq!(private_user(&HashMap::new()).unwrap(), None);
+        assert_eq!(with(Value::from(Vec::<String>::new())).unwrap(), None);
+        for ok in ["user:anna", "user:anna:"] {
+            assert_eq!(
+                with(Value::from(vec![ok])).unwrap().as_deref(),
+                Some("anna")
+            );
+        }
+        // Never mistaken for a connection of all users, which runs as root.
+        for bad in [
+            vec!["user:anna", "user:ben"],
+            vec!["user:"],
+            vec!["group:x"],
+            vec!["user:a:b"],
+            vec![""],
+        ] {
+            assert!(with(Value::from(bad.clone())).is_err(), "{bad:?}");
+        }
+        assert!(with(Value::from("user:anna")).is_err());
     }
 
     fn routes() -> Vec<IpNet> {
