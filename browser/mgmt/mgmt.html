@@ -5,6 +5,15 @@
     <title>PQPN Gateway Management</title>
     <link rel="stylesheet" href="../ui.css" />
     <style>
+      body {
+        max-width: 1020px;
+        margin: 20px auto;
+        padding: 0 16px 40px;
+      }
+      .shell {
+        display: grid;
+        gap: 14px;
+      }
       .tabs {
         display: flex;
         gap: 6px;
@@ -27,9 +36,9 @@
         color: var(--text);
       }
       .tab-btn.active {
-        background: var(--primary-soft);
-        color: var(--primary);
-        border-color: rgba(37, 99, 235, 0.25);
+        background: var(--accent);
+        color: var(--accent-fg);
+        border-color: var(--accent);
         font-weight: 600;
       }
       .inline-form {
