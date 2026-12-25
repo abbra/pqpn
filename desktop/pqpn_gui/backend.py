@@ -942,6 +942,10 @@ class NmStatusPoller:
         self._requested_name: str | None = None
         self._running = False
         self._closed = False
+        # The last connected result, and what the slower lookups added to it.
+        self._connected: tuple[int, str, str, str, int | None, tuple[int, int] | None] | None = None
+        self._extras: tuple[str, str] | None = None  # (connection name, text)
+        self._extras_running = False
 
     def request(self, name: str) -> None:
         with self._lock:
@@ -989,29 +993,55 @@ class NmStatusPoller:
                     since = nm_active_since(name)
                     traffic = nm_tunnel_traffic(name)
 
-            if status == "active" or status.startswith("cli:"):
-                scope += "\n" + shared_services(name.removeprefix("pqpn-"))
-                found = tunnel_conflicts()
-                if found:
-                    more = f" (+{len(found) - 1} more; see `pqpn status`)" if len(found) > 1 else ""
-                    scope += "\n" + found[0] + more
-
-            def deliver(
-                generation: int = generation, name: str = name,
-                status: str = status, scope: str = scope, since: int | None = since,
-                traffic: tuple[int, int] | None = traffic,
-            ) -> None:
-                with self._lock:
-                    current = not self._closed and generation == self._generation
-                if current:
-                    self._update(name, status, scope, since, traffic)
-
+            connected = status == "active" or status.startswith("cli:")
             with self._lock:
-                if not self._closed:
-                    try:
-                        self._dispatch(deliver)
-                    except RuntimeError:
-                        return
+                result = (generation, name, status, scope, since, traffic)
+                self._connected = result if connected else None
+                if not connected or (self._extras and self._extras[0] != name):
+                    self._extras = None
+                if self._extras:
+                    scope += "\n" + self._extras[1]
+                if not self._deliver(generation, name, status, scope, since, traffic):
+                    return
+                # The gateway may take long to answer: never hold up the status for it.
+                if connected and not self._closed and not self._extras_running:
+                    self._extras_running = True
+                    threading.Thread(target=self._run_extras, args=(name,), daemon=True).start()
+
+    def _deliver(self, generation: int, *result: object) -> bool:
+        """Hand a result to the UI thread; False once that is gone. Call with the lock held."""
+
+        def deliver() -> None:
+            with self._lock:
+                current = not self._closed and generation == self._generation
+            if current:
+                self._update(*result)
+
+        if not self._closed:
+            try:
+                self._dispatch(deliver)
+            except RuntimeError:
+                return False
+        return True
+
+    def _run_extras(self, name: str) -> None:
+        """Look up shared services and conflicts, then add them to the current status."""
+        try:
+            text = shared_services(name.removeprefix("pqpn-"))
+            found = tunnel_conflicts()
+            if found:
+                more = f" (+{len(found) - 1} more; see `pqpn status`)" if len(found) > 1 else ""
+                text += "\n" + found[0] + more
+        finally:
+            with self._lock:
+                self._extras_running = False
+        with self._lock:
+            # The connection may have dropped, or another profile been selected, meanwhile.
+            if self._connected is None or self._connected[1] != name:
+                return
+            generation, _name, status, scope, since, traffic = self._connected
+            self._extras = (name, text)
+            self._deliver(generation, name, status, f"{scope}\n{text}", since, traffic)
 
 
 def status_text(status: str) -> str:
