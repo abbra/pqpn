@@ -345,6 +345,7 @@ class PqpnQtWindow(QMainWindow):
         self._status_poller = backend.NmStatusPoller(
             self._dispatch_status.emit, self._apply_nm_status
         )
+        self._tasks = backend.TaskRunner(self._dispatch_status.emit, self._on_busy_changed)
         self._reload_profiles()
         self._status_timer = QTimer(self)
         self._status_timer.timeout.connect(self._refresh_nm_status)
@@ -392,13 +393,16 @@ class PqpnQtWindow(QMainWindow):
         self._list.setCurrentRow(row)
         if self._current is None:
             return
-        ok, out = backend.nm_switch(old, self._current.nm_connection_name())
-        self._outage.reset()
-        self._refresh_nm_status()
-        if ok:
-            self._status(out)
-        else:
-            QMessageBox.warning(self, "NetworkManager Error", out)
+        new = self._current.nm_connection_name()
+
+        def done(ok: bool, out: str) -> None:
+            self._outage.reset()
+            if ok:
+                self._status(out)
+            else:
+                QMessageBox.warning(self, "NetworkManager Error", out)
+
+        self._tasks.run(f"Switching to {new}…", lambda: backend.nm_switch(old, new), done)
 
     def _on_toggle_autostart(self) -> None:
         ok, message = backend.set_autostart(not backend.autostart_enabled())
@@ -437,6 +441,20 @@ class PqpnQtWindow(QMainWindow):
         bar = self.statusBar()
         if bar is not None:
             bar.showMessage(msg, 5000)
+
+    def _on_busy_changed(self) -> None:
+        if self._tasks.busy:
+            for button in (self._nm_toggle_btn, self._overview_toggle):
+                button.setEnabled(False)
+            for label in (self._nm_status, self._overview_status):
+                label.setText(self._tasks.label)
+        else:
+            self._refresh_nm_status()
+
+    def _set_editable(self, editable: bool) -> None:
+        """Lock the form and profile list; the window itself stays responsive."""
+        self._tabs.setEnabled(editable)
+        self._list.setEnabled(editable)
 
     def _reload_profiles(self, select_name: str | None = None) -> None:
         self._profiles = backend.list_profiles()
@@ -582,6 +600,8 @@ class PqpnQtWindow(QMainWindow):
                 if event == "outage" else f"{con} is connected again."
             )
             self._tray.showMessage("PQPN NetworkManager connection", message)
+        if self._tasks.busy:
+            return  # the running task owns the status line and refreshes it when done
         self._nm_active = status == "active"
         self._cli_active = status.startswith("cli:")
         labels = {
@@ -638,7 +658,20 @@ class PqpnQtWindow(QMainWindow):
         ) != QMessageBox.StandardButton.Yes:
             return
         # The gateway now proves the invited identity and states its routes.
-        ok, scope, default, scope_id = backend.preview_scope(uri)
+        if not self._tasks.run(
+            "Asking the gateway to prove its identity…",
+            lambda: backend.preview_scope(uri),
+            lambda *result: self._confirm_scope(uri, name, nm_box.isChecked(), *result),
+        ):
+            QMessageBox.information(self, "Join", "Another operation is still running.")
+            return
+        self._set_editable(False)
+        self._status("Asking the gateway to prove its identity…")
+
+    def _confirm_scope(
+        self, uri: str, name: str, nm: bool, ok: bool, scope: str, default: bool, scope_id: str
+    ) -> None:
+        self._set_editable(True)
         if not ok:
             QMessageBox.critical(self, "Join Failed", scope)
             return
@@ -650,9 +683,20 @@ class PqpnQtWindow(QMainWindow):
             QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
             return
-        ok, out = backend.join_invite(
-            uri, name, nm=nm_box.isChecked(), approved=True, accept_default_route=default,
-            scope_id=scope_id)
+        if not self._tasks.run(
+            f"Joining {name}…",
+            lambda: backend.join_invite(
+                uri, name, nm=nm, approved=True, accept_default_route=default,
+                scope_id=scope_id),
+            lambda *result: self._on_joined(name, *result),
+        ):
+            QMessageBox.information(self, "Join", "Another operation is still running.")
+            return
+        self._set_editable(False)
+        self._status(f"Joining {name}…")
+
+    def _on_joined(self, name: str, ok: bool, out: str) -> None:
+        self._set_editable(True)
         if ok:
             self._reload_profiles(select_name=name)
             QMessageBox.information(self, "Joined", f"Joined profile '{name}'.")
@@ -752,21 +796,31 @@ class PqpnQtWindow(QMainWindow):
             return
         con = self._current.nm_connection_name()
         if self._cli_active:
-            ok, out = backend.cli_down(self._current.name)
-            self._refresh_nm_status()
-            if ok:
-                self._status(f"Stopped the `pqpn connect` session of {self._current.name}")
-            else:
-                QMessageBox.warning(self, "pqpn down failed", out)
+            name = self._current.name
+
+            def stopped(ok: bool, out: str) -> None:
+                if ok:
+                    self._status(f"Stopped the `pqpn connect` session of {name}")
+                else:
+                    QMessageBox.warning(self, "pqpn down failed", out)
+
+            self._tasks.run(f"{con} — Disconnecting…", lambda: backend.cli_down(name), stopped)
             return
-        ok, out = backend.nm_set_active(con, not self._nm_active)
-        if ok and self._nm_active:
-            self._outage.reset()
-        self._refresh_nm_status()
-        if ok:
-            self._status(f"Updated {con}")
-        else:
-            QMessageBox.warning(self, "NetworkManager Error", out)
+        active = not self._nm_active
+
+        def done(ok: bool, out: str) -> None:
+            if ok:
+                if not active:
+                    self._outage.reset()
+                self._status(f"{'Connected' if active else 'Disconnected'} {con}")
+            else:
+                QMessageBox.warning(self, "NetworkManager Error", out)
+
+        self._tasks.run(
+            f"{con} — {'Connecting' if active else 'Disconnecting'}…",
+            lambda: backend.nm_set_active(con, active),
+            done,
+        )
 
     def _on_nm_export(self) -> None:
         if not self._on_save():
@@ -796,6 +850,7 @@ class PqpnQtWindow(QMainWindow):
             return
         self._status_timer.stop()
         self._status_poller.close()
+        self._tasks.close()
         self._lan_poller.close()
         self._admin_pane.shutdown()
         super().closeEvent(event)  # type: ignore[arg-type]

@@ -319,6 +319,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._lan_poller = backend.LanPoller(GLib.idle_add, self._apply_local_lans)
         self._lan_poller.request()
         self._status_poller = backend.NmStatusPoller(GLib.idle_add, self._apply_nm_status)
+        self._tasks = backend.TaskRunner(GLib.idle_add, self._on_busy_changed)
         self._reload_profiles()
         self._status_timer = GLib.timeout_add_seconds(5, self._poll_nm_status)
 
@@ -332,12 +333,28 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
     def _on_close(self, *_args: object) -> bool:
         GLib.source_remove(self._status_timer)
         self._status_poller.close()
+        self._tasks.close()
         self._lan_poller.close()
         self._admin_pane.shutdown()
         return False
 
     def _toast(self, message: str) -> None:
         self._toast_overlay.add_toast(Adw.Toast.new(message))
+
+    def _on_busy_changed(self) -> None:
+        busy = self._tasks.busy
+        if busy:
+            for button in (self._nm_toggle_btn, self._overview_toggle):
+                button.set_sensitive(False)
+            for row in (self._overview_status, self._nm_status_row):
+                row.set_subtitle(self._tasks.label)
+        else:
+            self._refresh_nm_status()
+
+    def _set_editable(self, editable: bool) -> None:
+        """Lock the form and profile list; the window itself stays responsive."""
+        self._view_stack.set_sensitive(editable)
+        self._list_box.set_sensitive(editable)
 
     def _reload_profiles(self, select_name: str | None = None) -> None:
         self._profiles = backend.list_profiles()
@@ -490,6 +507,8 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
 
     def _apply_nm_status(self, con: str, status: str, scope: str, since: int | None = None,
                          traffic: tuple[int, int] | None = None) -> None:
+        if self._tasks.busy:
+            return  # the running task owns the status line and refreshes it when done
         self._nm_active = status == "active"
         self._cli_active = status.startswith("cli:")
         labels = {
@@ -571,7 +590,17 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
                 if response != "join":
                     return
                 # The gateway now proves the invited identity and states its routes.
-                s_ok, scope, default, scope_id = backend.preview_scope(uri)
+                if not self._tasks.run(
+                    "Asking the gateway to prove its identity…",
+                    lambda: backend.preview_scope(uri), on_scope_ready,
+                ):
+                    self._toast("Another operation is still running")
+                    return
+                self._set_editable(False)
+                self._toast("Asking the gateway to prove its identity…")
+
+            def on_scope_ready(s_ok: bool, scope: str, default: bool, scope_id: str) -> None:
+                self._set_editable(True)
                 if not s_ok:
                     self._toast(f"Join failed: {scope}")
                     return
@@ -586,9 +615,20 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
                 def on_scope(_d: Adw.AlertDialog, resp: str) -> None:
                     if resp != "join":
                         return
-                    joined, out = backend.join_invite(
-                        uri, name, nm=nm, approved=True, accept_default_route=default,
-                        scope_id=scope_id)
+                    if not self._tasks.run(
+                        f"Joining {name}…",
+                        lambda: backend.join_invite(
+                            uri, name, nm=nm, approved=True, accept_default_route=default,
+                            scope_id=scope_id),
+                        on_joined,
+                    ):
+                        self._toast("Another operation is still running")
+                        return
+                    self._set_editable(False)
+                    self._toast(f"Joining {name}…")
+
+                def on_joined(joined: bool, out: str) -> None:
+                    self._set_editable(True)
                     if joined:
                         self._reload_profiles(select_name=name)
                         self._toast(f"Joined {name}")
@@ -717,21 +757,26 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             return
         con = self._current.nm_connection_name()
         if self._cli_active:
-            ok, out = backend.cli_down(self._current.name)
-            self._refresh_nm_status()
-            self._toast(
-                f"Stopped the `pqpn connect` session of {self._current.name}"
-                if ok
-                else f"Failed: {out.splitlines()[-1] if out else 'error'}"
+            name = self._current.name
+            self._tasks.run(
+                f"{con} — Disconnecting…",
+                lambda: backend.cli_down(name),
+                lambda ok, out: self._toast(
+                    f"Stopped the `pqpn connect` session of {name}"
+                    if ok
+                    else f"Failed: {out.splitlines()[-1] if out else 'error'}"
+                ),
             )
             return
         active = not self._nm_active
-        ok, out = backend.nm_set_active(con, active)
-        self._refresh_nm_status()
-        self._toast(
-            f"{'Connected' if active else 'Disconnected'} {con}"
-            if ok
-            else f"Failed: {out.splitlines()[0] if out else 'error'}"
+        self._tasks.run(
+            f"{con} — {'Connecting' if active else 'Disconnecting'}…",
+            lambda: backend.nm_set_active(con, active),
+            lambda ok, out: self._toast(
+                f"{'Connected' if active else 'Disconnected'} {con}"
+                if ok
+                else f"Failed: {out.splitlines()[0] if out else 'error'}"
+            ),
         )
 
     def _on_nm_export(self, _btn: Gtk.Button) -> None:

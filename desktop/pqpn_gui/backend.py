@@ -381,7 +381,9 @@ def list_profiles(base_dir: Path | None = None) -> list[ClientProfile]:
     return profiles
 
 
-def _run(cmd: Iterable[str], *, input_text: str | None = None) -> tuple[bool, str]:
+def _run(
+    cmd: Iterable[str], *, input_text: str | None = None, timeout: float | None = None
+) -> tuple[bool, str]:
     args = list(cmd)
     try:
         res = subprocess.run(
@@ -391,9 +393,12 @@ def _run(cmd: Iterable[str], *, input_text: str | None = None) -> tuple[bool, st
             input=input_text,
             check=False,
             env={**os.environ, "LC_ALL": "C"} if args[0] == "nmcli" else None,
-            timeout=2 if args[0] == "nmcli" and "show" in args else None,
+            timeout=2 if args[0] == "nmcli" and "show" in args else timeout,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
+        # Not str(exc): it quotes the command line, which can hold an invite token.
+        return False, f"No answer within {exc.timeout:g} seconds."
+    except OSError as exc:
         return False, str(exc)
     output = (res.stdout + ("\n" + res.stderr if res.stderr else "")).strip()
     return res.returncode == 0, output
@@ -453,6 +458,58 @@ def detect_local_lans() -> tuple[list[str], str]:
         + (", ".join(lans) if lans else "none found")
         + ". Other interfaces and routes are not checked."
     )
+
+
+class TaskRunner:
+    """Run one slow command at a time off the UI thread.
+
+    ``dispatch`` hands a callback to the UI thread; ``busy_changed`` runs there.
+    """
+
+    def __init__(self, dispatch: Callable, busy_changed: Callable[[], None]) -> None:
+        self._dispatch = dispatch
+        self._busy_changed = busy_changed
+        self._lock = threading.RLock()
+        self._closed = False
+        self.label = ""
+
+    @property
+    def busy(self) -> bool:
+        return bool(self.label)
+
+    def run(self, label: str, work: Callable[[], tuple], done: Callable[..., None]) -> bool:
+        """Call ``done(*work())`` when finished; False if another task is running.
+
+        Call from the UI thread. ``work`` must return ``(ok, text, ...)``.
+        """
+        if self._closed or self.busy:
+            return False
+        self.label = label
+        self._busy_changed()
+
+        def deliver(result: tuple) -> None:
+            if self._closed:
+                return
+            self.label = ""
+            self._busy_changed()
+            done(*result)
+
+        def target() -> None:
+            result = work()
+            # Serialize with close so Qt cannot be destroyed before the signal is emitted.
+            with self._lock:
+                if not self._closed:
+                    try:
+                        self._dispatch(lambda: deliver(result))
+                    except RuntimeError:
+                        pass
+
+        threading.Thread(target=target, daemon=True).start()
+        return True
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
 
 
 class LanPoller:
@@ -1002,7 +1059,8 @@ def preview_scope(invite_url: str) -> tuple[bool, str, bool, str]:
     uri = invite_url.strip()
     if not is_invite_uri(uri) or any(ch.isspace() for ch in uri):
         return False, "Invite URL must start with pqpn:// and contain no whitespace.", False, ""
-    ok, output = _run([find_pqpn_bin(), "join", uri, "--scope"])
+    # Nothing is redeemed yet, so giving up on a silent gateway is safe.
+    ok, output = _run([find_pqpn_bin(), "join", uri, "--scope"], timeout=30)
     if not ok:
         return False, "Gateway could not prove its identity or routing scope.\n" + output.replace(uri, "[invite redacted]"), False, ""
     try:
