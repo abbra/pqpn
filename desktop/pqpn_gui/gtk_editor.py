@@ -107,7 +107,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         )
         self._admin_pane = GtkAdminPane(toast_cb=self._toast)
         self._view_stack.add_titled_with_icon(
-            self._admin_pane, "admin", "Gateway Admin", "utilities-system-monitor-symbolic"
+            self._admin_pane, "admin", "Gateway Admin", "network-server-symbolic"
         )
 
         view_switcher = Adw.ViewSwitcher()
