@@ -251,6 +251,19 @@
         return 'pastel';
     }
 
+    // ── Diagrams of a book built without mdbook-mermaid ──────────────────────
+    // The preprocessor turns them into <pre class="mermaid">. Distribution
+    // packages may lack it, which leaves plain code blocks.
+
+    for (const code of document.querySelectorAll('pre > code.language-mermaid')) {
+        const pre = document.createElement('pre');
+        pre.className = 'mermaid';
+        pre.textContent = code.textContent;
+        const block = code.parentElement;
+        // mdBook wraps code blocks in another <pre> with a copy button.
+        (block.parentElement.matches('pre') ? block.parentElement : block).replaceWith(pre);
+    }
+
     // ── Initialize Mermaid ────────────────────────────────────────────────────
 
     const currentTheme = detectTheme();
