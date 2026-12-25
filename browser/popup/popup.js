@@ -146,15 +146,15 @@ function render({ state, profile, gatewayPeerId, message, activeConnections }) {
       <div class="card stack">
         <div class="meta-row">
           <p class="profile-title">${esc(profile?.name ?? "Gateway")}</p>
-          <span class="pill pill-err">Error</span>
+          <span class="pill pill-err">Not connected</span>
         </div>
         ${containerBanner}
-        <div class="alert alert-err">${esc(message ?? "Connection failed")}</div>
-        ${advice ? `<div class="muted" style="font-size:12px">${esc(advice.advice)}</div>` : ""}
+        <div class="alert alert-err">${esc(advice?.advice ?? message ?? "Connection failed")}</div>
+        ${advice ? `<div class="muted" style="font-size:11px">Details: ${esc(message)}</div>` : ""}
         ${advice?.action === "profile" ? `<button id="edit-profile" class="btn btn-full" type="button">Open profile settings</button>` : ""}
         <div class="row">
           <button id="retry" class="btn btn-primary" style="flex:1" type="button">Retry</button>
-          <button id="disconnect" class="btn" style="flex:1" type="button">Disconnect</button>
+          <button id="disconnect" class="btn" style="flex:1" type="button">Cancel</button>
         </div>
       </div>`;
     const edit = ui.querySelector("#edit-profile");

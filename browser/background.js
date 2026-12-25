@@ -611,13 +611,13 @@ async function probePortsViaWs(targetHost, ports, ctxId = DEFAULT_CONTEXT) {
   if (!p) {
     throw new Error(
       normalizeContextId(ctxId) === DEFAULT_CONTEXT
-        ? "No active gateway profile"
+        ? "Not connected; open the PQPN popup and connect to a gateway"
         : "Not connected in this container; open the PQPN popup in this tab to connect",
     );
   }
   const serverPeerId = String(p.serverPeerId ?? "").trim().toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(serverPeerId)) {
-    throw new Error("Configure Gateway PeerId (64 hex chars) in Options to use PQPN WebSocket diagnostics");
+    throw new Error("This profile has no Gateway PeerId, which port checks need. Add it in Settings under Advanced security.");
   }
   const identity = await ensureIdentity(p);
   const { PqpnWsClient } = await loadPqpnWs();
@@ -644,13 +644,13 @@ async function ldapQueryViaWs(msg, ctxId = DEFAULT_CONTEXT) {
   if (!p) {
     throw new Error(
       normalizeContextId(ctxId) === DEFAULT_CONTEXT
-        ? "No active gateway profile"
+        ? "Not connected; open the PQPN popup and connect to a gateway"
         : "Not connected in this container; open the PQPN popup in this tab to connect",
     );
   }
   const serverPeerId = String(p.serverPeerId ?? "").trim().toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(serverPeerId)) {
-    throw new Error("Configure Gateway PeerId (64 hex chars) in Options to use LDAP over /pqpn/v1/ws");
+    throw new Error("This profile has no Gateway PeerId, which LDAP needs. Add it in Settings under Advanced security.");
   }
   const targetHost = bareHost(msg.host);
   const targetPort = Number(msg.port ?? 389);
@@ -690,13 +690,13 @@ async function mgmtRpcViaWs(msg, ctxId = DEFAULT_CONTEXT) {
   if (!p) {
     throw new Error(
       normalizeContextId(ctxId) === DEFAULT_CONTEXT
-        ? "No active gateway profile"
+        ? "Not connected; open the PQPN popup and connect to a gateway"
         : "Not connected in this container; open the PQPN popup in this tab to connect",
     );
   }
   const serverPeerId = String(p.serverPeerId ?? "").trim().toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(serverPeerId)) {
-    throw new Error("Configure Gateway PeerId (64 hex chars) in Options to manage the gateway");
+    throw new Error("This profile has no Gateway PeerId, which gateway management needs. Add it in Settings under Advanced security.");
   }
   const gateway = { id: p.id, host: bareHost(p.host), port: p.port, peerId: serverPeerId };
   if (msg.expectedGateway && (
@@ -1010,13 +1010,13 @@ if (ENABLED_APPS.ssh) {
         if (!p) {
           throw new Error(
             sshCtxId === DEFAULT_CONTEXT
-              ? "No active gateway profile"
+              ? "Not connected; open the PQPN popup and connect to a gateway"
               : "Not connected in this container; open the PQPN popup in this tab to connect",
           );
         }
         const serverPeerId = String(p.serverPeerId ?? "").trim().toLowerCase();
         if (!/^[0-9a-f]{64}$/.test(serverPeerId)) {
-          throw new Error("Configure Gateway PeerId (64 hex chars) in Options to use SSH over /pqpn/v1/ws");
+          throw new Error("This profile has no Gateway PeerId, which SSH needs. Add it in Settings under Advanced security.");
         }
         const targetHost = bareHost(msg.host);
         const targetPort = Number(msg.port ?? 22);

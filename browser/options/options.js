@@ -1,6 +1,7 @@
 // Options page: manage saved PQPN gateway profiles in local extension storage.
 
 import { get, list, remove, save, setActive } from "../lib/store.js";
+import { failureAdvice } from "../lib/notice.js";
 import { redeemBrowserInvite } from "../lib/invite.js";
 
 const api = globalThis.browser ?? globalThis.chrome;
@@ -301,7 +302,9 @@ if (testBtn) {
         };
       }
     } catch (err) {
-      setFeedback("err", esc(err instanceof Error ? err.message : String(err)));
+      const message = err instanceof Error ? err.message : String(err);
+      const advice = failureAdvice(message);
+      setFeedback("err", esc(advice ? `${advice.advice} Details: ${message}` : message));
     } finally {
       testBtn.disabled = false;
       testBtn.textContent = "Test connection";
