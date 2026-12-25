@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  approveQuestion, formatUptime, historyRows, peerRows, runMgmtRpc, suspendNotice, tokenMintParams, tokenRows,
+  approveQuestion, formatUptime, historyRows, peerRows, revokeNotice, runMgmtRpc, suspendNotice, tokenMintParams, tokenRows,
 } from '../lib/mgmt.js';
 import { encodeMatrix, toSvg } from '../lib/qrcode.js';
 
@@ -150,6 +150,20 @@ test('peer rows list suspended devices outside the allowlist, so they can be res
     'routes: 10.0.0.0/24 · access ends in 1m 0s',
     'suspended · not in the allowlist',
   ]);
+});
+
+test('a revoked device is listed once, last, with its old name', () => {
+  const [a, b] = ['aa', 'bb'].map((x) => x.repeat(32));
+  const rows = peerRows({
+    peers: [a, b],
+    suspended_peers: [a],
+    revoked_peers: [{ peer_id: a, revoked_unix: 940, label: 'phone' }],
+  }, 1000);
+  assert.deepEqual(rows.map((r) => [r.peerId, r.revoked, r.suspended]), [[b, false, false], [a, true, false]]);
+  assert.equal(rows[1].label, 'phone');
+  assert.equal(rows[1].detail, 'revoked 1m 0s ago');
+  assert.match(revokeNotice({ admission: { other_sources: true } }), /another device/);
+  assert.equal(revokeNotice({ admission: { other_sources: false } }), '');
 });
 
 test('a suspension that a restart lifts is pointed out', () => {
