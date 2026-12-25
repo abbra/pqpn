@@ -780,6 +780,11 @@ class PqpnQtWindow(QMainWindow):
         if self._current is None:
             return
         prof = self._current
+        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.Cancel
+        if QMessageBox.question(
+            self, f"Delete '{prof.name}'?", backend.delete_profile_text(prof), yes | no, no
+        ) != yes:
+            return
         if prof.path.exists():
             prof.path.unlink()
             self._status(f"Deleted {prof.path.name}")
