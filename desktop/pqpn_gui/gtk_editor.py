@@ -349,6 +349,11 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
     def _toast(self, message: str) -> None:
         self._toast_overlay.add_toast(Adw.Toast.new(message))
 
+    def _show_failure(self, heading: str, output: str) -> None:
+        dlg = Adw.AlertDialog(heading=heading, body=backend.failure_text(output))
+        dlg.add_response("ok", "Close")
+        dlg.present(self)
+
     def _is_dirty(self) -> bool:
         if self._clean is None or self._current is None:
             return False
@@ -638,7 +643,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             nm = nm_check.get_active()
             ok, preview = backend.preview_invite(uri)
             if not ok:
-                self._toast(f"Invite preview failed: {preview}")
+                self._show_failure("Invite Not Usable", preview)
                 return
             confirm = Adw.AlertDialog(heading="Confirm Gateway", body=preview)
             confirm.add_response("cancel", "Cancel")
@@ -662,7 +667,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             def on_scope_ready(s_ok: bool, scope: str, default: bool, scope_id: str) -> None:
                 self._set_editable(True)
                 if not s_ok:
-                    self._toast(f"Join failed: {scope}")
+                    self._show_failure("Could Not Join", scope)
                     return
                 scope_dlg = Adw.AlertDialog(heading="Confirm Routing Scope", body=scope)
                 scope_dlg.add_response("cancel", "Cancel")
@@ -693,7 +698,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
                         self._reload_profiles(select_name=name)
                         self._toast(f"Joined {name}")
                     else:
-                        self._toast(f"Join failed: {out}")
+                        self._show_failure("Could Not Join", out)
 
                 scope_dlg.connect("response", on_scope)
                 scope_dlg.present(self)
@@ -839,10 +844,10 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             self._tasks.run(
                 "Disconnecting…",
                 lambda: backend.cli_down(name),
-                lambda ok, out: self._toast(
-                    f"Stopped the `pqpn connect` session of {name}"
+                lambda ok, out: (
+                    self._toast(f"Stopped the `pqpn connect` session of {name}")
                     if ok
-                    else f"Failed: {out.splitlines()[-1] if out else 'error'}"
+                    else self._show_failure("Could Not Disconnect", out)
                 ),
             )
             return
@@ -850,10 +855,10 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._tasks.run(
             "Connecting…" if active else "Disconnecting…",
             lambda: backend.nm_set_active(con, active),
-            lambda ok, out: self._toast(
-                f"{'Connected' if active else 'Disconnected'} {con}"
+            lambda ok, out: (
+                self._toast("Connected" if active else "Disconnected")
                 if ok
-                else f"Failed: {out.splitlines()[0] if out else 'error'}"
+                else self._show_failure(f"Could Not {'Connect' if active else 'Disconnect'}", out)
             ),
         )
 
