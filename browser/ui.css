@@ -1,13 +1,14 @@
+/* Neutrals and accent follow the Android app (Ui.kt). */
 :root {
   color-scheme: light dark;
-  --bg: #f4f6f9;
+  --bg: #f5f9fa;
   --surface: #ffffff;
-  --surface-subtle: #f8fafc;
-  --text: #0f172a;
-  --text-muted: #475569;
-  --border: #e2e8f0;
-  --accent: #2563eb;
-  --accent-hover: #1d4ed8;
+  --surface-subtle: #f0f5f7;
+  --text: #0e1a1f;
+  --text-muted: #52646d;
+  --border: #dce6ea;
+  --accent: #0f766e;
+  --accent-hover: #115e59;
   --accent-fg: #ffffff;
   --ok-bg: #dcfce7;
   --ok-fg: #166534;
@@ -15,31 +16,31 @@
   --warn-fg: #92400e;
   --err-bg: #fee2e2;
   --err-fg: #991b1b;
-  --muted-bg: #e2e8f0;
-  --muted-fg: #334155;
+  --muted-bg: #e3ecf0;
+  --muted-fg: #14262e;
   --shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
   --radius: 10px;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0b1120;
-    --surface: #111827;
-    --surface-subtle: #1e293b;
-    --text: #f1f5f9;
-    --text-muted: #94a3b8;
-    --border: #1f2937;
-    --accent: #3b82f6;
-    --accent-hover: #60a5fa;
-    --accent-fg: #0b1120;
+    --bg: #0a1014;
+    --surface: #141e25;
+    --surface-subtle: #1a262e;
+    --text: #e6eef2;
+    --text-muted: #9db0ba;
+    --border: #2b3d48;
+    --accent: #5eead4;
+    --accent-hover: #99f6e4;
+    --accent-fg: #00201b;
     --ok-bg: rgba(22, 163, 74, 0.2);
     --ok-fg: #86efac;
     --warn-bg: rgba(217, 119, 6, 0.2);
     --warn-fg: #fcd34d;
     --err-bg: rgba(220, 38, 38, 0.2);
     --err-fg: #fca5a5;
-    --muted-bg: #1f2937;
-    --muted-fg: #cbd5e1;
+    --muted-bg: #1b2b34;
+    --muted-fg: #d5e4eb;
     --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
   }
 }
