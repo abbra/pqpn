@@ -136,7 +136,12 @@ enum MgmtCommand {
         params: Vec<String>,
     },
     /// Bridge newline-delimited JSON-RPC requests over stdin/stdout on one persistent stream.
-    Stdio,
+    Stdio {
+        /// Ask for the passphrase or PIN of a sealed key with `{"prompt": TEXT}` on stdout
+        /// and read `{"answer": SECRET}` from stdin, before the first response.
+        #[arg(long)]
+        prompt: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -549,14 +554,19 @@ async fn run_directory(args: DirectoryArgs, command: MgmtCommand) -> Result<(), 
 }
 
 pub(crate) async fn run_mgmt(args: MgmtArgs) -> Result<(), CliError> {
-    let settings = resolve_mgmt_settings(&args)?;
+    let mut settings = resolve_mgmt_settings(&args)?;
     let timeout = Duration::from_secs(args.timeout);
-    let mux = open_mgmt_mux(&settings).await?;
-    if matches!(args.command, MgmtCommand::Stdio) {
-        let res = run_stdio_bridge(&mux, timeout).await;
-        drop(mux);
-        return res;
+    if let MgmtCommand::Stdio { prompt } = args.command {
+        let lines = std::sync::Arc::new(StdinLines::spawn()?);
+        if prompt {
+            settings.kuipa.prompter = Some(std::sync::Arc::new(StdioPrompter(
+                std::sync::Arc::clone(&lines),
+            )));
+        }
+        let mux = open_mgmt_mux(&settings).await?;
+        return run_stdio_bridge(&mux, &lines, timeout).await;
     }
+    let mux = open_mgmt_mux(&settings).await?;
     let res = dispatch_command(&mux, &args.command, Some(&settings), args.json, timeout).await;
     drop(mux);
     let output = res?;
@@ -945,7 +955,7 @@ async fn dispatch_command(
             return Ok(serde_json::to_string_pretty(&val)
                 .map_err(|e| format!("JSON formatting error: {e}"))?);
         }
-        MgmtCommand::Stdio => {
+        MgmtCommand::Stdio { .. } => {
             return Err("stdio bridge must be started via `pqpn manage stdio`".into());
         }
     };
@@ -1094,11 +1104,84 @@ pub(crate) async fn mgmt_rpc_call(
     Ok(resp.get("result").cloned().unwrap_or(Value::Null))
 }
 
-async fn run_stdio_bridge(mux: &TunnelMux, timeout: Duration) -> Result<(), CliError> {
-    use std::io::{BufRead as _, Write as _};
+/// Lines of stdin. Requests that come before the answer to a prompt wait.
+struct StdinLines(tokio::sync::Mutex<StdinQueue>);
 
-    let (sid, mut rx) = mux.open_tcp_stream(MGMT_TARGET).await?;
-    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<Result<String, String>>();
+struct StdinQueue {
+    rx: tokio::sync::mpsc::UnboundedReceiver<Result<String, String>>,
+    waiting: std::collections::VecDeque<String>,
+}
+
+impl StdinLines {
+    fn new(rx: tokio::sync::mpsc::UnboundedReceiver<Result<String, String>>) -> Self {
+        Self(tokio::sync::Mutex::new(StdinQueue {
+            rx,
+            waiting: std::collections::VecDeque::new(),
+        }))
+    }
+
+    fn spawn() -> Result<Self, CliError> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        spawn_stdin_reader(tx)?;
+        Ok(Self::new(rx))
+    }
+
+    /// The next request, or `None` at the end of stdin.
+    async fn next(&self) -> Option<Result<String, String>> {
+        let mut queue = self.0.lock().await;
+        match queue.waiting.pop_front() {
+            Some(line) => Some(Ok(line)),
+            None => queue.rx.recv().await,
+        }
+    }
+
+    /// The next `{"answer": SECRET}`.
+    async fn answer(&self) -> Result<String, CliError> {
+        let mut queue = self.0.lock().await;
+        loop {
+            let line = queue
+                .rx
+                .recv()
+                .await
+                .ok_or("cancelled: the key was not opened")?
+                .map_err(|e| format!("stdin read failed: {e}"))?;
+            match serde_json::from_str::<StdinAnswer>(&line) {
+                Ok(StdinAnswer { answer }) => {
+                    line.into_bytes().fill(0);
+                    return Ok(answer);
+                }
+                Err(_) => queue.waiting.push_back(line),
+            }
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct StdinAnswer {
+    answer: String,
+}
+
+/// Has whoever drives `pqpn manage stdio` ask the user.
+struct StdioPrompter(std::sync::Arc<StdinLines>);
+
+impl kuipa_shim::KuipaPrompter for StdioPrompter {
+    fn prompt_secret<'a>(
+        &'a self,
+        message: &'a str,
+        _secret_key: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, CliError>> + Send + 'a>> {
+        Box::pin(async move {
+            println!("{}", serde_json::json!({ "prompt": message }));
+            self.0.answer().await
+        })
+    }
+}
+
+fn spawn_stdin_reader(
+    line_tx: tokio::sync::mpsc::UnboundedSender<Result<String, String>>,
+) -> Result<(), CliError> {
+    use std::io::BufRead as _;
+
     std::thread::Builder::new()
         .name("pqpn-mgmt-stdin".to_owned())
         .spawn(move || {
@@ -1122,7 +1205,17 @@ async fn run_stdio_bridge(mux: &TunnelMux, timeout: Duration) -> Result<(), CliE
             }
         })
         .map_err(|e| format!("failed to spawn stdin reader thread: {e}"))?;
+    Ok(())
+}
 
+async fn run_stdio_bridge(
+    mux: &TunnelMux,
+    lines: &StdinLines,
+    timeout: Duration,
+) -> Result<(), CliError> {
+    use std::io::Write as _;
+
+    let (sid, mut rx) = mux.open_tcp_stream(MGMT_TARGET).await?;
     let mut recv_buf: Vec<u8> = Vec::new();
     let write_stdout = |bytes: &[u8]| -> Result<(), CliError> {
         let mut out = std::io::stdout().lock();
@@ -1134,7 +1227,7 @@ async fn run_stdio_bridge(mux: &TunnelMux, timeout: Duration) -> Result<(), CliE
     };
 
     loop {
-        let Some(raw_res) = line_rx.recv().await else {
+        let Some(raw_res) = lines.next().await else {
             mux.close_tcp_stream(sid).await;
             return Ok(());
         };
@@ -2259,6 +2352,30 @@ mod tests {
             admin: admin_mux,
             servers: vec![plain_srv, obs_srv, admin_srv],
         }
+    }
+
+    #[tokio::test]
+    async fn requests_sent_before_the_answer_to_a_prompt_are_kept() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let lines = StdinLines::new(rx);
+        for line in [
+            "{\"id\":1,\"method\":\"gateway.info\"}\n",
+            "{\"answer\":\"s3cret\"}\n",
+        ] {
+            tx.send(Ok(line.to_owned())).unwrap();
+        }
+        assert_eq!(lines.answer().await.unwrap(), "s3cret");
+        assert!(
+            lines
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .contains("gateway.info")
+        );
+        drop(tx);
+        assert!(lines.answer().await.is_err(), "closing stdin cancels");
+        assert!(lines.next().await.is_none());
     }
 
     #[tokio::test]

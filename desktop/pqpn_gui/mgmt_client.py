@@ -12,7 +12,7 @@ import time
 from collections import deque
 from io import BytesIO
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import qrcode
 import qrcode.image.svg
@@ -22,6 +22,10 @@ from .backend import ClientProfile, find_pqpn_bin
 
 class MgmtError(RuntimeError):
     """Raised when a gateway management RPC or bridge session fails."""
+
+
+class MgmtCancelled(MgmtError):
+    """The user did not give the passphrase or PIN of a protected key."""
 
 
 def format_bytes(n: int | float) -> str:
@@ -308,8 +312,14 @@ class MgmtBridge:
         pqpn_bin: str | None = None,
         timeout: float = 10.0,
         command_override: list[str] | None = None,
+        prompter: Callable[[str], str | None] | None = None,
     ) -> None:
+        """``prompter`` asks the user what opens a protected key; None cancels.
+
+        It is called in the thread of the first ``rpc``.
+        """
         self.profile = profile
+        self._prompter = prompter
         self._pqpn_bin = pqpn_bin or find_pqpn_bin()
         self._timeout = max(1.0, float(timeout))
         self._command_override = command_override
@@ -334,6 +344,7 @@ class MgmtBridge:
             "--timeout",
             str(int(self._timeout)),
             "stdio",
+            *(["--prompt"] if self._prompter else []),
         ]
 
     def _drain_stderr(self, pipe: Any) -> None:
@@ -394,6 +405,14 @@ class MgmtBridge:
                 self._proc.stdin.write(payload + "\n")
                 self._proc.stdin.flush()
                 raw_reply = self._proc.stdout.readline()
+                while self._prompter and raw_reply.startswith('{"prompt":'):
+                    answer = self._prompter(str(json.loads(raw_reply)["prompt"]))
+                    if answer is None:
+                        self._close_locked()
+                        raise MgmtCancelled("Cancelled")
+                    self._proc.stdin.write(json.dumps({"answer": answer}) + "\n")
+                    self._proc.stdin.flush()
+                    raw_reply = self._proc.stdout.readline()
             except OSError as exc:
                 self._close_locked()
                 raise MgmtError(self._format_disconnect_error(f"Bridge I/O error: {exc}")) from exc

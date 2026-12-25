@@ -1175,9 +1175,12 @@ _FAILURES = [
      "an administrator's password."),
     (r"support private connections",
      "NetworkManager still uses an older PQPN plugin. Restart the computer to finish the update."),
-    # nmcli adds this whenever the desktop had to ask the user for something.
-    (r"cannot ask without '--ask'",
+    (r"kuipa seal open failed",
      "This device's protected key was not opened. Try again and check the passphrase or PIN."),
+    # nmcli adds the first line whenever the desktop had to ask the user for something.
+    (r"cannot ask without '--ask'[\s\S]*Unknown reason",
+     "This device's protected key was not opened, or the gateway refused this device. Try again "
+     "and check the passphrase or PIN."),
     (r"connection activation failed",
      "NetworkManager could not start the VPN. Check that the gateway is reachable and that this "
      "device is authorized."),

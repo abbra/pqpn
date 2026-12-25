@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import queue
 import threading
 from typing import Any, Callable
 
@@ -11,13 +12,14 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
 
-from .backend import ClientProfile  # noqa: E402
+from .backend import ClientProfile, failure_advice  # noqa: E402
 from .mgmt_client import (  # noqa: E402
     CONFIRM_KICK,
     CONFIRM_REMOVE_PEER,
     CONFIRM_REVOKE_INVITE,
     CONFIRM_REVOKE_TOKEN,
     MgmtBridge,
+    MgmtCancelled,
     MgmtError,
     StatsHistory,
     build_invite_uri,
@@ -528,17 +530,44 @@ class GtkAdminPane(Gtk.Box):
         profile = self._profile
 
         def worker() -> None:
-            bridge = MgmtBridge(profile)
+            bridge = MgmtBridge(profile, prompter=self._ask_secret)
             try:
                 bridge.connect()
                 snap = bridge.poll_snapshot()
             except Exception as exc:
                 bridge.close()
-                GLib.idle_add(self._on_connect_failed, gen, str(exc))
+                err = "" if isinstance(exc, MgmtCancelled) else failure_advice(str(exc)) or str(exc)
+                GLib.idle_add(self._on_connect_failed, gen, err)
                 return
             GLib.idle_add(self._on_connected, gen, bridge, snap)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _ask_secret(self, prompt: str) -> str | None:
+        """Ask for what opens a protected key; called in a worker thread."""
+        answer: queue.Queue[str | None] = queue.Queue()
+        GLib.idle_add(self._show_secret_dialog, prompt, answer)
+        return answer.get()
+
+    def _show_secret_dialog(self, prompt: str, answer: queue.Queue[str | None]) -> bool:
+        name = self._profile.name if self._profile else "This connection"
+        dlg = Adw.AlertDialog(
+            heading="Open the Key", body=f"\u201c{name}\u201d uses a protected key. Enter what opens it."
+        )
+        entry = Gtk.PasswordEntry(show_peek_icon=True, activates_default=True)
+        entry.set_property("placeholder-text", prompt)
+        dlg.set_extra_child(entry)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("open", "Open")
+        dlg.set_response_appearance("open", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_response_enabled("open", False)
+        dlg.set_default_response("open")
+        dlg.set_close_response("cancel")
+        dlg.set_focus(entry)
+        entry.connect("changed", lambda e: dlg.set_response_enabled("open", bool(e.get_text())))
+        dlg.connect("response", lambda _d, resp: answer.put(entry.get_text() if resp == "open" else None))
+        dlg.present(self.get_root())
+        return False
 
     def _on_connect_failed(self, gen: int, err: str) -> bool:
         if gen != self._conn_gen:

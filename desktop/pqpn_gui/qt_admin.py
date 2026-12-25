@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import queue
 import threading
 from typing import Any, Callable
 
@@ -16,6 +17,7 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -29,13 +31,14 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from .backend import ClientProfile
+from .backend import ClientProfile, failure_advice
 from .mgmt_client import (
     CONFIRM_KICK,
     CONFIRM_REMOVE_PEER,
     CONFIRM_REVOKE_INVITE,
     CONFIRM_REVOKE_TOKEN,
     MgmtBridge,
+    MgmtCancelled,
     StatsHistory,
     build_invite_uri,
     format_bytes,
@@ -158,6 +161,7 @@ class QtAdminPane(QWidget):
     _poll_err_sig = pyqtSignal(int, str)
     _admin_ok_sig = pyqtSignal(int, dict, object, object)
     _admin_err_sig = pyqtSignal(int, str)
+    _secret_sig = pyqtSignal(str, object)
 
     def __init__(
         self,
@@ -184,6 +188,7 @@ class QtAdminPane(QWidget):
         self._poll_err_sig.connect(self._on_poll_error)
         self._admin_ok_sig.connect(self._on_admin_ok)
         self._admin_err_sig.connect(self._on_admin_err)
+        self._secret_sig.connect(self._show_secret_dialog)
 
         root = QVBoxLayout(self)
 
@@ -502,17 +507,32 @@ class QtAdminPane(QWidget):
         profile = self._profile
 
         def worker() -> None:
-            bridge = MgmtBridge(profile)
+            bridge = MgmtBridge(profile, prompter=self._ask_secret)
             try:
                 bridge.connect()
                 snap = bridge.poll_snapshot()
             except Exception as exc:
                 bridge.close()
-                self._connect_failed_sig.emit(gen, str(exc))
+                err = "" if isinstance(exc, MgmtCancelled) else failure_advice(str(exc)) or str(exc)
+                self._connect_failed_sig.emit(gen, err)
                 return
             self._connected_sig.emit(gen, bridge, snap)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _ask_secret(self, prompt: str) -> str | None:
+        """Ask for what opens a protected key; called in a worker thread."""
+        answer: queue.Queue[str | None] = queue.Queue()
+        self._secret_sig.emit(prompt, answer)
+        return answer.get()
+
+    def _show_secret_dialog(self, prompt: str, answer: queue.Queue[str | None]) -> None:
+        name = self._profile.name if self._profile else "This connection"
+        secret, accepted = QInputDialog.getText(
+            self, "Open the Key", f"\u201c{name}\u201d uses a protected key.\n\n{prompt}:",
+            QLineEdit.EchoMode.Password,
+        )
+        answer.put(secret if accepted and secret else None)
 
     def _on_connect_failed(self, gen: int, err: str) -> None:
         if gen != self._conn_gen:

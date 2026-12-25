@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / "desktop"))
 
 from pqpn_gui import backend, mgmt_client  # noqa: E402
 from pqpn_gui.backend import ClientProfile  # noqa: E402
-from pqpn_gui.mgmt_client import MgmtBridge, MgmtError, StatsHistory  # noqa: E402
+from pqpn_gui.mgmt_client import MgmtBridge, MgmtCancelled, MgmtError, StatsHistory  # noqa: E402
 
 
 def pump_qt(app, ready, timeout: float = 5.0) -> None:
@@ -1420,6 +1420,32 @@ class BackendTests(unittest.TestCase):
         finally:
             bridge.close()
         self.assertFalse(bridge.is_connected)
+
+    def test_mgmt_bridge_asks_for_what_opens_a_protected_key(self) -> None:
+        mock_script = (
+            "import json, sys\n"
+            "first = sys.stdin.readline()\n"
+            "print(json.dumps({'prompt': 'Passphrase'}), flush=True)\n"
+            "answer = json.loads(sys.stdin.readline() or 'null')\n"
+            "print(json.dumps({'id': 1, 'ok': True, 'result': answer}), flush=True)\n"
+        )
+        prof = ClientProfile.new_default("mock", self.cfg_dir)
+        asked = []
+        for secret in ("opensesame", None):
+            bridge = MgmtBridge(prof, command_override=[sys.executable, "-c", mock_script],
+                                prompter=lambda text, secret=secret: asked.append(text) or secret)
+            bridge.connect()
+            try:
+                if secret:
+                    self.assertEqual(bridge.rpc("gateway.info"), {"answer": secret})
+                else:
+                    with self.assertRaises(MgmtCancelled):
+                        bridge.rpc("gateway.info")
+                    self.assertFalse(bridge.is_connected)
+            finally:
+                bridge.close()
+        self.assertEqual(asked, ["Passphrase", "Passphrase"])
+        self.assertIn("--prompt", MgmtBridge(prof, prompter=lambda _t: None)._build_cmd())
 
     def test_member_snapshot_requests_only_gateway_info(self) -> None:
         mock_script = (
