@@ -57,6 +57,8 @@ data class Connection(
     /** Parallel data connections to the gateway; more can raise throughput at some battery cost. */
     val shards: Int = 1,
     val ipv4Exit: Ipv4ExitMode = Ipv4ExitMode.GATEWAY,
+    /** This device's peer ID while an administrator still has to approve it, else null. */
+    val unapprovedId: String? = null,
 ) {
     val split get() = splits.firstOrNull { it.id == activeSplit } ?: splits.first()
 }
@@ -83,13 +85,14 @@ class ConnectionStore(private val context: Context) {
         get() = prefs.getString(KEY_LAST, null)
         set(v) = prefs.edit().putString(KEY_LAST, v).apply()
 
-    fun add(profile: Profile): Connection {
+    fun add(profile: Profile, unapprovedId: String?): Connection {
         val conn = Connection(
             id = UUID.randomUUID().toString(),
             name = profile.gateways.firstOrNull()?.addr ?: "Gateway",
             address = profile.gateways.firstOrNull()?.addr.orEmpty(),
             splits = listOf(SplitProfile(name = "All apps")),
             activeSplit = "",
+            unapprovedId = unapprovedId,
         ).let { it.copy(activeSplit = it.splits.first().id) }
         prefs.edit().putString(blobKey(conn.id), seal(profile)).apply()
         write(list() + conn)
@@ -145,6 +148,7 @@ class ConnectionStore(private val context: Context) {
     private fun connToJson(c: Connection) = JSONObject()
         .put("id", c.id).put("name", c.name).put("address", c.address).put("active", c.activeSplit).put("shards", c.shards)
         .put("ipv4Exit", c.ipv4Exit.name)
+        .put("unapproved", c.unapprovedId) // null leaves it out
         .put(
             "splits",
             JSONArray(
@@ -174,6 +178,7 @@ class ConnectionStore(private val context: Context) {
             activeSplit = j.getString("active"),
             shards = j.optInt("shards", 1),
             ipv4Exit = runCatching { Ipv4ExitMode.valueOf(j.optString("ipv4Exit")) }.getOrDefault(Ipv4ExitMode.GATEWAY),
+            unapprovedId = if (j.has("unapproved")) j.getString("unapproved") else null,
         )
     }
 

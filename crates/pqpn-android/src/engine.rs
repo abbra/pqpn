@@ -27,7 +27,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::{Host, JoinScopeInfo, Profile, RouteInfo, State, Stats, VpnError};
+use crate::{Enrollment, Host, JoinScopeInfo, Profile, RouteInfo, State, Stats, VpnError};
 
 /// Suite for new identities and invite-derived profiles.
 const DEFAULT_SUITE: CipherSuite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
@@ -251,7 +251,7 @@ pub fn join(
     invite: &str,
     identity: Vec<u8>,
     approved: &JoinScopeInfo,
-) -> std::result::Result<Profile, VpnError> {
+) -> std::result::Result<Enrollment, VpnError> {
     let invite: Invite = invite
         .parse()
         .map_err(|e: pqpn_client::InviteError| VpnError::InvalidProfile(e.to_string()))?;
@@ -280,15 +280,14 @@ pub fn join(
         .map_err(|e| VpnError::Connect(e.to_string()))?;
     // A pending approval still yields a profile: the tunnel is refused until
     // an administrator approves this device.
-    let ca = match joined {
-        pqpn_client::Joined::Admitted { ca, .. } | pqpn_client::Joined::Pending { ca } => ca,
+    let (ca, pending) = match joined {
+        pqpn_client::Joined::Admitted { ca, .. } => (ca, false),
+        pqpn_client::Joined::Pending { ca } => (ca, true),
     };
-    Ok(profile_from_invite(
-        &invite,
-        identity,
-        ca,
-        approved.default_route,
-    ))
+    Ok(Enrollment {
+        profile: profile_from_invite(&invite, identity, ca, approved.default_route),
+        pending,
+    })
 }
 
 /// The routing scope `invite`'s gateway proves and signs, without sending the token.

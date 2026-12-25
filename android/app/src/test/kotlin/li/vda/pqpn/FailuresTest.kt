@@ -1,6 +1,7 @@
 package li.vda.pqpn
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -18,6 +19,13 @@ class FailuresTest {
         )) {
             assertTrue(error, failureAdvice(error)!!.contains(advice))
         }
+    }
+
+    @Test
+    fun onlyARefusalCanMeanWaitingForApproval() {
+        assertTrue(isRefusal("connect: http/2 error: stream error received: stream no longer needed"))
+        assertFalse(isRefusal("connect: timed out"))
+        assertFalse(isRefusal("connect: io error: Connection refused (os error 111)"))
     }
 
     @Test

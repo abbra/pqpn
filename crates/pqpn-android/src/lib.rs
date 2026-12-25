@@ -5,7 +5,7 @@
 //!
 //! First launch: [`new_identity`] (store it wrapped by the Keystore), then
 //! [`Vpn::join`] with the scanned invite, which returns the [`Profile`] to
-//! keep and connect with.
+//! keep and connect with, and whether an administrator must approve it first.
 //!
 //! 1. [`Vpn::connect`]: handshake with the gateway, returns the [`RouteInfo`]
 //!    to build the `VpnService.Builder` from;
@@ -91,6 +91,15 @@ impl fmt::Debug for Profile {
             .field("identity", &"<redacted>")
             .finish_non_exhaustive()
     }
+}
+
+/// What [`Vpn::join`] achieved.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Enrollment {
+    /// To keep and connect with.
+    pub profile: Profile,
+    /// The gateway refuses this device until an administrator approves it.
+    pub pending: bool,
 }
 
 /// A freshly generated device identity.
@@ -283,8 +292,8 @@ impl Vpn {
     }
 
     /// Redeem a `pqpn://join?...` invite (blocks, at most 30 s) so the
-    /// gateway authorizes `identity`, and return the [`Profile`] to
-    /// [`Vpn::connect`] with. Works in any state; the request goes through
+    /// gateway authorizes `identity`, now or once an administrator approves it,
+    /// and return the [`Profile`] to [`Vpn::connect`] with. Works in any state; the request goes through
     /// [`Host::protect`] like the tunnel itself.
     ///
     /// # Errors
@@ -297,7 +306,7 @@ impl Vpn {
         invite: &str,
         identity: Vec<u8>,
         approved: &JoinScopeInfo,
-    ) -> Result<Profile, VpnError> {
+    ) -> Result<Enrollment, VpnError> {
         engine::join(&self.host, invite, identity, approved)
     }
 
