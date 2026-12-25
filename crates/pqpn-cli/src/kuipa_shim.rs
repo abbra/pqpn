@@ -440,13 +440,17 @@ fn private_dir(path: &Path) -> Result<(), CliError> {
 /// given, the directory and the file are handed to that user through their open
 /// descriptors (`fchown`), so the dropped-privilege child can still traverse
 /// the directory and read the secret.
-struct TempSecretFile {
+pub(crate) struct TempSecretFile {
     dir: PathBuf,
     path: PathBuf,
 }
 
 impl TempSecretFile {
-    fn create(secret: &str, owner: Option<&RunAs>) -> Result<Self, CliError> {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn create(secret: &str, owner: Option<&RunAs>) -> Result<Self, CliError> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let base = std::env::var_os("XDG_RUNTIME_DIR")
@@ -683,7 +687,7 @@ pub async fn unlock_sealed_identity(
     Ok(parsed?)
 }
 
-async fn resolve_enroll_servers(
+pub(crate) async fn resolve_enroll_servers(
     h2: &H2Connection,
     explicit: Option<&str>,
 ) -> Result<Vec<String>, CliError> {

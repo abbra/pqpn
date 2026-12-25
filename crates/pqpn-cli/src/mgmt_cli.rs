@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
-use pqpn_crypto::{CipherSuite, IdentityKeyPair, PeerId, pem_certs_to_der};
+use pqpn_crypto::{IdentityKeyPair, PeerId, pem_certs_to_der};
 use pqpn_transport::{Liveness, MGMT_TARGET, TunnelMux};
 use serde_json::{Map, Value};
 
@@ -285,15 +285,15 @@ enum EnrollmentsCommand {
     },
 }
 
-struct MgmtSettings {
+pub(crate) struct MgmtSettings {
     server: String,
     sni: String,
     server_peer_id: PeerId,
-    identity: PathBuf,
+    pub(crate) identity: PathBuf,
     client_cert: Option<PathBuf>,
     ca_cert: Option<PathBuf>,
     suite: SuiteArg,
-    kuipa: KuipaClientOptions,
+    pub(crate) kuipa: KuipaClientOptions,
 }
 
 struct MgmtIdentity<'a> {
@@ -645,12 +645,40 @@ fn resolve_mgmt_settings(args: &MgmtArgs) -> Result<MgmtSettings, CliError> {
     })
 }
 
+/// The settings in the profile at `path`.
+pub(crate) fn settings_of_profile(path: &Path) -> Result<MgmtSettings, CliError> {
+    resolve_mgmt_settings(&MgmtArgs {
+        profile: None,
+        config: Some(path.to_owned()),
+        server: None,
+        sni: None,
+        server_peer_id: None,
+        identity: None,
+        client_cert: None,
+        ca_cert: None,
+        suite: None,
+        timeout: 10,
+        json: false,
+        command: MgmtCommand::Info,
+    })
+}
+
 async fn open_mgmt_mux(settings: &MgmtSettings) -> Result<TunnelMux, CliError> {
-    let suite: CipherSuite = settings.suite.into();
-    let params = pqpn_client::SessionParams {
+    open_mgmt_mux_as(
+        settings,
+        &MgmtIdentity {
+            identity: &settings.identity,
+            kuipa: &settings.kuipa,
+        },
+    )
+    .await
+}
+
+fn session_params(settings: &MgmtSettings) -> Result<pqpn_client::SessionParams, CliError> {
+    Ok(pqpn_client::SessionParams {
         gateways: vec![(settings.server.clone(), settings.sni.clone())],
         server_peer_id: settings.server_peer_id,
-        suite,
+        suite: settings.suite.into(),
         ca_pem: settings.ca_cert.as_ref().map(fs::read).transpose()?,
         client_cert_chain: match &settings.client_cert {
             Some(path) => {
@@ -664,16 +692,26 @@ async fn open_mgmt_mux(settings: &MgmtSettings) -> Result<TunnelMux, CliError> {
         socket_hook: None,
         liveness: Liveness::DEFAULT,
         allow_default_route: None,
-    };
-    let est = pqpn_client::open_session(
-        &params,
-        &MgmtIdentity {
-            identity: &settings.identity,
-            kuipa: &settings.kuipa,
-        },
-    )
-    .await?
-    .into_state();
+    })
+}
+
+/// Connect to the gateway without showing it an identity.
+pub(crate) async fn connect_only(
+    settings: &MgmtSettings,
+) -> Result<pqpn_client::Session<pqpn_client::Connected>, CliError> {
+    Ok(pqpn_client::Session::new(session_params(settings)?)
+        .connect(&settings.server, &settings.sni)
+        .await?)
+}
+
+/// Open a session with the identity from `source` instead of the one in `settings`.
+pub(crate) async fn open_mgmt_mux_as(
+    settings: &MgmtSettings,
+    source: &impl pqpn_client::IdentitySource,
+) -> Result<TunnelMux, CliError> {
+    let est = pqpn_client::open_session(&session_params(settings)?, source)
+        .await?
+        .into_state();
     tracing::debug!(
         gateway = %est.peer_id,
         session = %est.session_id,
@@ -1991,7 +2029,7 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::{Arc, RwLock};
 
-    use pqpn_crypto::{CipherSuite, IdentityKeyPair, KemKeyPair};
+    use pqpn_crypto::{IdentityKeyPair, KemKeyPair};
     use pqpn_transport::{
         BrowserProxyConfig, Gateway, GatewayConfig, MgmtConfig, PeerAllowlist, Tunnel,
     };
@@ -2127,7 +2165,7 @@ mod tests {
         assert!(format_invite_revoke(&rev_val).contains("Revoked invite sha256:"));
     }
 
-    const SUITE: CipherSuite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+    const SUITE: pqpn_crypto::CipherSuite = pqpn_crypto::CipherSuite::MlKem768MlDsa65Aes256Gcm;
 
     async fn run(mux: &TunnelMux, command: MgmtCommand, json: bool) -> Result<String, CliError> {
         dispatch_command(mux, &command, None, json, Duration::from_secs(5)).await
