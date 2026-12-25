@@ -152,7 +152,8 @@ unsaved form values, not the active routes.
 single-use `pqpn://` invite. Review and approve them before joining. The gateway then
 proves that identity and the editor shows its routes in a second confirmation; a
 default route (all traffic) is named in that dialog and used only if you confirm it.
-Join can also register the result in NetworkManager.
+Join also registers the result in NetworkManager if the plugin is installed;
+untick **Register in NetworkManager** to skip that.
 
 ![Join dialog](images/join-dialog.png)
 

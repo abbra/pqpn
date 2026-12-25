@@ -1212,4 +1212,27 @@ def join_invite(
     if scope_id is not None:
         cmd += ["--expect-scope", scope_id]
     ok, output = _run(cmd, input_text="yes\n")
-    return ok, output.replace(uri, "[invite redacted]")
+    output = output.replace(uri, "[invite redacted]")
+    # `pqpn join --nm` registers last: if only that fails, the invite is spent and the device joined.
+    if not ok and nm and "Client profile written to" in output:
+        return True, f"{_NOT_REGISTERED}\n\nDetails: {output.splitlines()[-1]}"
+    return ok, output
+
+
+_NOT_REGISTERED = (
+    "This device joined the gateway, but the connection was not added to NetworkManager. "
+    "To add it, open Configure and sync the profile to NetworkManager."
+)
+
+
+def join_warning(output: str) -> str | None:
+    """What a successful ``join_invite`` left undone, if anything."""
+    return output if output.startswith(_NOT_REGISTERED) else None
+
+
+def nm_plugin_installed() -> bool:
+    """Whether NetworkManager can run PQPN connections on this machine."""
+    return shutil.which("nmcli") is not None and any(
+        Path(d, "nm-pqpn-service.name").exists()
+        for d in ("/usr/lib/NetworkManager/VPN", "/etc/NetworkManager/VPN")
+    )

@@ -353,7 +353,10 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._toast_overlay.add_toast(Adw.Toast.new(message))
 
     def _show_failure(self, heading: str, output: str) -> None:
-        dlg = Adw.AlertDialog(heading=heading, body=backend.failure_text(output))
+        self._show_message(heading, backend.failure_text(output))
+
+    def _show_message(self, heading: str, body: str) -> None:
+        dlg = Adw.AlertDialog(heading=heading, body=body)
         dlg.add_response("ok", "Close")
         dlg.present(self)
 
@@ -636,7 +639,9 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         uri_entry = Gtk.Entry(placeholder_text="pqpn://join?...")
         if prefill_uri:
             uri_entry.set_text(prefill_uri)
-        nm_check = Gtk.CheckButton(label="Register in NetworkManager")
+        nm_check = Gtk.CheckButton(
+            label="Register in NetworkManager", active=backend.nm_plugin_installed()
+        )
         box.append(name_entry)
         box.append(uri_entry)
         box.append(nm_check)
@@ -706,7 +711,11 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
                     self._set_editable(True)
                     if joined:
                         self._reload_profiles(select_name=name)
-                        self._toast(f"Joined {name}")
+                        warning = backend.join_warning(out)
+                        if warning:
+                            self._show_message("Joined, Not Yet Set Up", warning)
+                        else:
+                            self._toast(f"Joined {name}")
                     else:
                         self._show_failure("Could Not Join", out)
 
