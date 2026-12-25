@@ -857,6 +857,44 @@ def nm_dns_text(con_name: str) -> str:
     return f"DNS: {value}"
 
 
+# (pattern, explanation), first match wins. Patterns match the text of pqpn and nmcli errors;
+# android/…/Failures.kt has the same list for the errors the app can see.
+_FAILURES = [
+    (r"invite is invalid, expired or already used",
+     "This invite has expired or was already used. Ask the gateway administrator for a new one."),
+    (r"does not accept invites",
+     "This gateway does not accept invites. Ask its administrator how to connect."),
+    # Older pqpn versions report a gateway with the wrong identity as an "unauthorized peer".
+    (r"identity does not match|unauthorized peer|SHA-256 mismatch",
+     "This is not the gateway you expected: its identity does not match. Do not continue until "
+     "the gateway administrator confirms the change."),
+    (r"certificate|tls error",
+     "The gateway's certificate is not trusted. Ask the gateway administrator for its CA "
+     "certificate or a new invite."),
+    (r"failed to lookup address|name or service not known",
+     "The gateway's name could not be found. Check the address and your internet connection."),
+    (r"connection refused",
+     "The gateway is not accepting connections. It may be down, or the port may be wrong."),
+    (r"timed out|no answer within|unreachable",
+     "The gateway did not answer. Check your internet connection and the gateway address."),
+    (r"stream no longer needed|EOF waiting|rejected tunnel|tunnel closed",
+     "The gateway closed the connection. This device may not be authorized, or its access may "
+     "have ended. Ask the gateway administrator."),
+    (r"connection activation failed",
+     "NetworkManager could not start the VPN. Check that the gateway is reachable and that this "
+     "device is authorized."),
+]
+
+
+def failure_text(output: str) -> str:
+    """Explain a failed command and what to do next, keeping its output as details."""
+    output = output.strip()
+    for pattern, text in _FAILURES:
+        if re.search(pattern, output, re.IGNORECASE):
+            return f"{text}\n\nDetails: {output}"
+    return output or "The command failed without an error message."
+
+
 class NmOutageTracker:
     """Report a sustained loss and subsequent recovery of an observed connection."""
 

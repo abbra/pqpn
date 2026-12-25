@@ -640,6 +640,23 @@ class BackendTests(unittest.TestCase):
                 self.assertEqual(rpc.call_count, 4 if confirmed else 0)
         win.close()
 
+    def test_failures_explain_what_to_do_and_keep_the_original_error(self) -> None:
+        for error, advice in (
+            ("error: transport protocol error: invite is invalid, expired or already used", "already used"),
+            ("error: transport protocol error: gateway identity does not match the invite", "not the gateway"),
+            ("error: protocol error: unauthorized peer: af3e", "not the gateway"),
+            ("error: protocol error: gateway identity does not match the pinned peer ID: the gateway is af3e", "not the gateway"),
+            ("error: http/2 error: stream error received: stream no longer needed", "may not be authorized"),
+            ("error: io error: Connection refused (os error 111)", "not accepting"),
+            ("error: io error: unexpected error: upstream certificate rejected", "not trusted"),
+            ("No answer within 30 seconds.", "did not answer"),
+        ):
+            text = backend.failure_text(error)
+            self.assertIn(advice, text)
+            self.assertTrue(text.endswith(f"Details: {error}"))
+        self.assertEqual(backend.failure_text("something odd"), "something odd")
+        self.assertIn("without an error", backend.failure_text(""))
+
     def test_timeout_error_does_not_quote_the_invite(self) -> None:
         exc = backend.subprocess.TimeoutExpired(["pqpn", "join", "pqpn://join?token=secret"], 30)
         with patch.object(backend.subprocess, "run", side_effect=exc):

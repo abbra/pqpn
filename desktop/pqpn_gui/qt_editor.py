@@ -414,7 +414,7 @@ class PqpnQtWindow(QMainWindow):
             if ok:
                 self._status(out)
             else:
-                QMessageBox.warning(self, "NetworkManager Error", out)
+                QMessageBox.warning(self, "Could Not Switch", backend.failure_text(out))
 
         self._tasks.run(f"Switching to {new}…", lambda: backend.nm_switch(old, new), done)
 
@@ -711,7 +711,7 @@ class PqpnQtWindow(QMainWindow):
         uri = uri_edit.text().strip()
         ok, preview = backend.preview_invite(uri)
         if not ok:
-            QMessageBox.warning(self, "Invite Preview Failed", preview)
+            QMessageBox.warning(self, "Invite Not Usable", backend.failure_text(preview))
             return
         if QMessageBox.question(
             self, "Confirm Gateway", preview + "\n\nJoin this gateway?",
@@ -735,7 +735,7 @@ class PqpnQtWindow(QMainWindow):
     ) -> None:
         self._set_editable(True)
         if not ok:
-            QMessageBox.critical(self, "Join Failed", scope)
+            QMessageBox.critical(self, "Could Not Join", backend.failure_text(scope))
             return
         if QMessageBox.question(
             self, "Confirm Routing Scope",
@@ -763,7 +763,7 @@ class PqpnQtWindow(QMainWindow):
             self._reload_profiles(select_name=name)
             QMessageBox.information(self, "Joined", f"Joined profile '{name}'.")
         else:
-            QMessageBox.critical(self, "Join Failed", out)
+            QMessageBox.critical(self, "Could Not Join", backend.failure_text(out))
 
     def _on_new_profile(self) -> None:
         if not self._resolve_unsaved():
@@ -871,7 +871,7 @@ class PqpnQtWindow(QMainWindow):
                 if ok:
                     self._status(f"Stopped the `pqpn connect` session of {name}")
                 else:
-                    QMessageBox.warning(self, "pqpn down failed", out)
+                    QMessageBox.warning(self, "Could Not Disconnect", backend.failure_text(out))
 
             self._tasks.run("Disconnecting…", lambda: backend.cli_down(name), stopped)
             return
@@ -881,9 +881,10 @@ class PqpnQtWindow(QMainWindow):
             if ok:
                 if not active:
                     self._outage.reset()
-                self._status(f"{'Connected' if active else 'Disconnected'} {con}")
+                self._status("Connected" if active else "Disconnected")
             else:
-                QMessageBox.warning(self, "NetworkManager Error", out)
+                title = "Could Not Connect" if active else "Could Not Disconnect"
+                QMessageBox.warning(self, title, backend.failure_text(out))
 
         self._tasks.run(
             "Connecting…" if active else "Disconnecting…",

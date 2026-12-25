@@ -94,6 +94,9 @@ routes are left out. Overview hides what it does not know: connection time and
 traffic appear only while connected, and latency only for a `pqpn connect`
 session, because NetworkManager does not report it.
 
+When connecting or joining fails, the editor says what to do next and keeps the
+original error under **Details**.
+
 On Qt desktops with a system tray, the PQPN icon offers profile selection,
 connection controls and reopening the editor. Selecting a profile changes
 which profile is displayed and monitored; it does not switch or disconnect
