@@ -805,7 +805,7 @@ class GtkAdminPane(Gtk.Box):
                 f"↑ {format_rate(tx_bps)} ({format_bytes(int(s.get('tx_bytes', 0) or 0))})"
             )
             title = f"{label} ({short_hex(pid, 12, 6)})" if label else short_hex(pid, 16, 8)
-            row = Adw.ActionRow(title=title, subtitle=sub)
+            row = Adw.ActionRow(title=GLib.markup_escape_text(title), subtitle=GLib.markup_escape_text(sub))
             row.set_subtitle_selectable(True)
             if is_admin:
                 row.add_suffix(self._suspend_button(pid, suspended=False))
@@ -862,7 +862,9 @@ class GtkAdminPane(Gtk.Box):
             return
         for tok in rows:
             digest = tok["digest"]
-            row = Adw.ActionRow(title=tok["title"], subtitle=tok["detail"])
+            row = Adw.ActionRow(
+                title=GLib.markup_escape_text(tok["title"]), subtitle=GLib.markup_escape_text(tok["detail"])
+            )
             row.set_subtitle_selectable(True)
             if self._role == "admin":
                 rev_btn = Gtk.Button(label="Revoke", valign=Gtk.Align.CENTER)
@@ -1087,7 +1089,9 @@ class GtkAdminPane(Gtk.Box):
         for inv in items:
             inv_hash = str(inv.get("hash", ""))
             label = str(inv.get("label", "-"))
-            row = Adw.ActionRow(title=label, subtitle=invite_detail(inv))
+            row = Adw.ActionRow(
+                title=GLib.markup_escape_text(label), subtitle=GLib.markup_escape_text(invite_detail(inv))
+            )
             row.set_subtitle_selectable(True)
             if self._role == "admin":
                 rev_btn = Gtk.Button(label="Revoke", valign=Gtk.Align.CENTER)
