@@ -443,7 +443,7 @@ init_ui(PqpnEditor *self, NMConnection *connection)
     add_row(GTK_GRID(grid), row++, "Parallel Shards:", self->shards_spin);
     add_row(GTK_GRID(grid), row++, "Extra Routes:", self->routes_entry);
     add_row(GTK_GRID(grid), row++, "IPv4 exit node:", self->exit_combo);
-    add_section_header(GTK_GRID(grid), row++, "IPv6: not routed by this NetworkManager plugin");
+    add_section_header(GTK_GRID(grid), row++, "IPv6: uses the routes the gateway sends");
 
     add_section_header(GTK_GRID(grid), row++, "FreeIPA & kuipa");
     add_row(GTK_GRID(grid), row++, "kuipa Binary:", self->kuipa_bin_entry);

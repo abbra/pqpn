@@ -304,7 +304,7 @@ class BackendTests(unittest.TestCase):
         self.assertIn("CLI IPv4 exit node requested", ipv4)
         self.assertIn("fd00::/8", ipv6)
         self.assertIn("fd12::/16", ipv6)
-        self.assertIn("does not configure IPv6", ipv6)
+        self.assertIn("unknown (connect to see them)", ipv6)
         self.assertIn("Gateway-pushed routes", ipv4)
         self.assertIn("10.0.0.0/8 overlaps LANs: 10.2.0.0/16", overlaps)
         self.assertIn("fd00::/8 overlaps LANs: fd34::/16", overlaps)

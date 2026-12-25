@@ -68,8 +68,7 @@ you, with their owner and the time left.
 
 - The routes are those NetworkManager reports for the VPN. Other routes on the
   computer can still take precedence.
-- The NetworkManager plugin does not set up IPv6 routes. "No routes reported" means
-  the information is missing.
+- "No routes reported" means the information is missing.
 - Latency is shown only for a `pqpn connect` session, because NetworkManager does
   not report it.
 
