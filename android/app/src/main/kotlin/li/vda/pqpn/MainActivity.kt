@@ -159,6 +159,8 @@ class MainActivity : ComponentActivity() {
                     reload()
                     if (invite.trim() == approvedInvite) {
                         invite = ""
+                        // Or a recreated activity (theme change, rotation) offers the used link again.
+                        setIntent(Intent(this, MainActivity::class.java))
                         route = Route.Home
                     }
                 }

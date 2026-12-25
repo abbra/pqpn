@@ -182,5 +182,10 @@ log "switched to the second connection"
 tap 'Disconnect'
 wait_for 'Not connected' 15 >/dev/null
 adb shell input swipe 540 600 540 1800
-adb shell cmd uimode night yes; sleep 3; shot 11-dark; adb shell cmd uimode night no
+adb shell cmd uimode night yes; sleep 3; shot 11-dark
+tap 'Always-on VPN and lockdown'
+wait_for 'Open VPN settings' 15 >/dev/null
+shot 11b-dark-dialog
+tap 'Close'
+adb shell cmd uimode night no
 log "PASS"
