@@ -70,3 +70,4 @@
 - [Browser engine adapter](development/browser-adapter.md)
 - [Platform integration](development/platforms.md)
 - [Direct paths and federation (evaluation)](development/direct-paths-and-federation.md)
+- [Access rules by group (proposal)](development/access-rules.md)
