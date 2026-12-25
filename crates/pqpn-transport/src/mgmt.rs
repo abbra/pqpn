@@ -588,7 +588,10 @@ async fn visible_devices<R: MgmtRole>(_role: R, ctx: &MgmtContext) -> Vec<Device
         }
     }
     let mut live: HashMap<PeerId, (String, Option<String>, u64)> = HashMap::new();
-    for (_, info) in ctx.sessions.snapshot().await {
+    let mut sessions = ctx.sessions.snapshot().await;
+    // A device's VPN is usually its oldest session; `pqpn manage` opens others beside it.
+    sessions.sort_by_key(|(_, info)| info.connected_at);
+    for (_, info) in sessions {
         ids.insert(info.peer_id);
         live.entry(info.peer_id).or_insert((
             info.assigned_ipv4.to_string(),
