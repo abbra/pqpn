@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -11,17 +12,27 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from . import backend  # noqa: E402
 from .backend import ClientProfile  # noqa: E402
 from .gtk_admin import GtkAdminPane  # noqa: E402
+from .gtk_overview import OverviewPage  # noqa: E402
+from .gtk_util import copy_text, install_css, pill_button  # noqa: E402
+
+_PAGE_TITLES = {
+    "config": "Edit Connection",
+    "routing-preview": "Routing Preview",
+    "admin": "Manage Gateway",
+}
 
 
 class PqpnGtkWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application) -> None:
-        super().__init__(application=app, title="PQPN VPN Editor")
-        self.set_default_size(920, 680)
+        super().__init__(application=app, title="PQPN")
+        self.set_default_size(960, 690)
+        self.set_size_request(340, 400)
+        install_css()
 
         self._profiles: list[ClientProfile] = []
         self._current: ClientProfile | None = None
@@ -29,43 +40,66 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._loading = False
         self._nm_active = False
         self._cli_active = False
+        # The last poller result for the current connection: status, scope, start time, traffic.
+        self._state: tuple = ("checking", backend.NOT_CONNECTED, None, None)
+        self._failures: dict[str, str] = {}  # connection name: output of its failed connect
+        self._connecting = ""  # name of the connection a running task connects or disconnects
+        self._active_names: set[str] = set()
+        self._row_marks: dict[str, tuple[Gtk.Widget, Gtk.Label]] = {}
+        self._device_id = ""
+        self._add_actions()
 
         self._toast_overlay = Adw.ToastOverlay()
         self.set_content(self._toast_overlay)
 
-        self._split = Adw.NavigationSplitView()
-        self._toast_overlay.set_child(self._split)
+        self._split = Adw.NavigationSplitView(min_sidebar_width=210, max_sidebar_width=250, show_content=True)
+        self._root_stack = Gtk.Stack()
+        self._root_stack.add_named(self._build_welcome(), "welcome")
+        self._root_stack.add_named(self._split, "connections")
+        self._toast_overlay.set_child(self._root_stack)
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 560sp"))
+        narrow.add_setter(self._split, "collapsed", True)
+        self.add_breakpoint(narrow)
 
-        # ── Sidebar: profile list ────────────────────────────────────────
+        # ── Sidebar: connections ─────────────────────────────────────────
         sidebar_toolbar = Adw.ToolbarView()
         sidebar_header = Adw.HeaderBar()
-        add_btn = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="New profile")
-        add_btn.connect("clicked", self._on_new_profile)
-        sidebar_header.pack_start(add_btn)
-
-        join_btn = Gtk.Button(label="Join…", tooltip_text="Join via pqpn:// invite")
-        join_btn.connect("clicked", lambda *_: self._on_join_invite())
-        sidebar_header.pack_start(join_btn)
-
-        del_btn = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Delete profile")
-        del_btn.connect("clicked", self._on_delete_profile)
-        sidebar_header.pack_end(del_btn)
+        add_menu = Gio.Menu()
+        add_menu.append("Join with an Invite…", "win.join")
+        add_menu.append("New Blank Connection…", "win.new")
+        sidebar_header.pack_start(
+            Gtk.MenuButton(icon_name="list-add-symbolic", tooltip_text="Add a connection", menu_model=add_menu)
+        )
+        main_menu = Gio.Menu()
+        main_menu.append("About PQPN", "win.about")
+        sidebar_header.pack_end(
+            Gtk.MenuButton(icon_name="open-menu-symbolic", tooltip_text="Main menu", menu_model=main_menu)
+        )
         sidebar_toolbar.add_top_bar(sidebar_header)
 
         self._list_box = Gtk.ListBox()
         self._list_box.add_css_class("navigation-sidebar")
         self._list_box.set_selection_mode(Gtk.SelectionMode.SINGLE)
         self._list_box.connect("row-selected", self._on_row_selected)
+        self._list_box.connect("row-activated", lambda *_: self._split.set_show_content(True))
 
         list_scroll = Gtk.ScrolledWindow(vexpand=True)
         list_scroll.set_child(self._list_box)
         sidebar_toolbar.set_content(list_scroll)
 
-        self._split.set_sidebar(Adw.NavigationPage.new(sidebar_toolbar, "Profiles"))
+        self._split.set_sidebar(Adw.NavigationPage.new(sidebar_toolbar, "PQPN"))
 
         # ── Content: preferences form ────────────────────────────────────
         content_toolbar = Adw.ToolbarView()
-        content_header = Adw.HeaderBar()
+        self._content_header = content_header = Adw.HeaderBar()
+        self._back_btn = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="Back")
+        self._back_btn.connect("clicked", lambda *_: self._go_back())
+        content_header.pack_start(self._back_btn)
+        self._menu_btn = Gtk.MenuButton(
+            icon_name="view-more-symbolic", tooltip_text="Connection menu",
+            menu_model=self._connection_menu(),
+        )
+        content_header.pack_end(self._menu_btn)
 
         self._save_btn = Gtk.Button(label="Save")
         self._save_btn.add_css_class("suggested-action")
@@ -80,43 +114,17 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
 
         content_toolbar.add_top_bar(content_header)
 
-        self._view_stack = Adw.ViewStack()
-        overview = Adw.PreferencesPage()
-        overview_group = Adw.PreferencesGroup(
-            title="Connection",
-            description="Uses the saved profile; unsaved changes do not apply.",
-        )
-        self._overview_status = Adw.ActionRow(title="Status", subtitle="Checking…")
-        self._overview_toggle = Gtk.Button(label="Connect", valign=Gtk.Align.CENTER)
-        self._overview_toggle.connect("clicked", self._on_nm_toggle)
-        self._overview_status.add_suffix(self._overview_toggle)
-        overview_group.add(self._overview_status)
-        self._overview_scope = Adw.ActionRow(title="Routes and DNS", visible=False)
-        overview_group.add(self._overview_scope)
-        self._overview_elapsed = Adw.ActionRow(title="Connected for", visible=False)
-        overview_group.add(self._overview_elapsed)
-        self._overview_traffic = Adw.ActionRow(title="Traffic", visible=False)
-        overview_group.add(self._overview_traffic)
-        overview.add(overview_group)
-        self._view_stack.add_titled_with_icon(
-            overview, "overview", "Overview", "network-vpn-symbolic"
-        )
+        self._view_stack = Adw.ViewStack(hhomogeneous=False)
+        self._overview = OverviewPage(self._on_overview_action, lambda: self._show_page("admin"), self._toast)
+        self._view_stack.add_named(self._overview, "overview")
         prefs = Adw.PreferencesPage()
-        self._view_stack.add_titled_with_icon(
-            prefs, "config", "Configure", "preferences-system-symbolic"
-        )
+        self._view_stack.add_named(prefs, "config")
         self._admin_pane = GtkAdminPane(toast_cb=self._toast)
-        self._view_stack.add_titled_with_icon(
-            self._admin_pane, "admin", "Gateway Admin", "network-server-symbolic"
-        )
-
-        view_switcher = Adw.ViewSwitcher()
-        view_switcher.set_stack(self._view_stack)
-        view_switcher.set_policy(Adw.ViewSwitcherPolicy.WIDE)
-        content_header.set_title_widget(view_switcher)
-
+        # Its tables are wider than a narrow window.
+        admin_scroll = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER, child=self._admin_pane)
+        self._view_stack.add_named(admin_scroll, "admin")
         content_toolbar.set_content(self._view_stack)
-        self._view_stack.connect("notify::visible-child-name", lambda *_: self._update_edit_buttons())
+        self._view_stack.connect("notify::visible-child-name", lambda *_: self._on_page_changed())
         self.connect("close-request", self._on_close)
 
         # Group 1: Gateway
@@ -249,9 +257,13 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         for row in (self._preview_lans, self._preview_ipv4, self._preview_ipv6, self._preview_overlaps):
             preview_group.add(row)
         preview.add(preview_group)
-        self._view_stack.add_titled_with_icon(
-            preview, "routing-preview", "Routing Preview", "network-workgroup-symbolic"
+        self._view_stack.add_named(preview, "routing-preview")
+        preview_row = Adw.ActionRow(
+            title="Routing Preview", subtitle="Check these routes against your local networks", activatable=True
         )
+        preview_row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+        preview_row.connect("activated", lambda *_: self._show_page("routing-preview"))
+        route_group.add(preview_row)
         for row in (self._routes_row, self._exclude_row, self._preview_lans):
             row.connect("changed", self._refresh_routing_preview)
         self._exit_node_row.connect("notify::active", self._refresh_routing_preview)
@@ -292,9 +304,6 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             description="Manage this profile as a native Linux desktop VPN connection.",
         )
         self._nm_status_row = Adw.ActionRow(title="Connection Status", subtitle="Checking…")
-        self._nm_toggle_btn = Gtk.Button(label="Connect", valign=Gtk.Align.CENTER)
-        self._nm_toggle_btn.connect("clicked", self._on_nm_toggle)
-        self._nm_status_row.add_suffix(self._nm_toggle_btn)
 
         self._nm_inline_row = Adw.SwitchRow(
             title="Store settings inline in NetworkManager",
@@ -323,15 +332,143 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._lan_poller = backend.LanPoller(GLib.idle_add, self._apply_local_lans)
         self._lan_poller.request()
         self._status_poller = backend.NmStatusPoller(GLib.idle_add, self._apply_nm_status)
+        self._active_poller = backend.LanPoller(
+            GLib.idle_add, self._apply_active_names, backend.nm_active_connections
+        )
         self._tasks = backend.TaskRunner(GLib.idle_add, self._on_busy_changed)
+        self._on_page_changed()
         self._reload_profiles()
         self._status_timer = GLib.timeout_add_seconds(5, self._poll_nm_status)
+
+    # ── Pages and menus ──────────────────────────────────────────────────
+
+    def _add_actions(self) -> None:
+        for name, run in (
+            ("join", self._on_join_invite),
+            ("new", self._on_new_profile),
+            ("about", self._on_about),
+            ("edit", lambda: self._show_page("config")),
+            ("manage", lambda: self._show_page("admin")),
+            ("copy-command", self._on_copy_command),
+            ("open-file", self._on_open_file),
+            ("export", self._on_nm_export),
+            ("delete", self._on_delete_profile),
+        ):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda _a, _v, run=run: run())
+            self.add_action(action)
+
+    @staticmethod
+    def _connection_menu() -> Gio.Menu:
+        menu = Gio.Menu()
+        for section in (
+            (("Edit Connection…", "win.edit"), ("Manage Gateway…", "win.manage")),
+            (("Copy pqpn Command", "win.copy-command"), ("Open Profile File", "win.open-file"),
+             ("Export Keyfile…", "win.export")),
+            (("Delete Connection…", "win.delete"),),
+        ):
+            part = Gio.Menu()
+            for label, action in section:
+                part.append(label, action)
+            menu.append_section(None, part)
+        return menu
+
+    def _build_welcome(self) -> Gtk.Widget:
+        buttons = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER)
+        buttons.append(pill_button("Join with an Invite", self._on_join_invite, "suggested-action"))
+        buttons.append(pill_button("Set Up by Hand", self._on_new_profile))
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        view.set_content(Adw.StatusPage(
+            icon_name="org.pqpn.Editor", title="Connect to a Private Network",
+            description="Ask your administrator for an invite link or QR code.", child=buttons,
+        ))
+        return view
+
+    def _show_page(self, name: str) -> None:
+        self._view_stack.set_visible_child_name(name)
+
+    def _go_back(self) -> None:
+        page = self._view_stack.get_visible_child_name()
+        if page == "routing-preview":  # still editing
+            self._show_page("config")
+        else:
+            self._resolve_unsaved(lambda: self._show_page("overview"))
+
+    def _on_page_changed(self) -> None:
+        page = self._view_stack.get_visible_child_name()
+        main = page == "overview"
+        name = self._current.name if self._current else "PQPN"
+        self._content_header.set_title_widget(
+            None if main else Adw.WindowTitle(title=_PAGE_TITLES[page], subtitle=name)
+        )
+        self._content_header.set_show_back_button(main)
+        self._back_btn.set_visible(not main)
+        self._menu_btn.set_visible(main)
+        self._update_edit_buttons()
+
+    def _on_overview_action(self, action: str) -> None:
+        if action == "edit":
+            self._show_page("config")
+        elif action:
+            self._on_nm_toggle()
+
+    def _refresh_overview(self) -> None:
+        prof = self._current
+        if prof is None:
+            return
+        status, scope, since, traffic = self._state
+        failure = self._failures.get(prof.name)
+        view = backend.overview(
+            prof, status, since=since, traffic=traffic, failure=failure,
+            busy=self._tasks.label if self._connecting == prof.name else "",
+        )
+        self._overview.show_state(view)
+        self._overview.button.set_sensitive(not self._tasks.busy)
+        self._overview.show_details(
+            prof, self._device_id, scope if view.kind == "on" else None,
+            failure if view.kind == "error" else "",
+        )
+
+    def _apply_active_names(self, names: set[str]) -> None:
+        self._active_names = names
+        self._refresh_marks()
+
+    def _refresh_marks(self) -> None:
+        """Show in the sidebar which connections are up."""
+        for prof in self._profiles:
+            mark = self._row_marks.get(prof.name)
+            if mark is None:
+                continue
+            if prof is self._current and self._state[0] != "checking":
+                on = self._nm_active or self._cli_active
+            else:
+                on = prof.nm_connection_name() in self._active_names
+            dot, label = mark
+            (dot.add_css_class if on else dot.remove_css_class)("on")
+            label.set_label("Connected" if on else "Not connected")
+
+    def _on_about(self) -> None:
+        Adw.AboutDialog(
+            application_name="PQPN", application_icon="org.pqpn.Editor",
+            comments="Post-quantum private network", license_type=Gtk.License.GPL_3_0,
+        ).present(self)
+
+    def _on_copy_command(self) -> None:
+        if self._current is not None:
+            copy_text(f"pqpn connect {shlex.quote(self._current.name)}")
+            self._toast("Copied the `pqpn connect` command")
+
+    def _on_open_file(self) -> None:
+        if self._current is not None:
+            Gtk.FileLauncher.new(Gio.File.new_for_path(str(self._current.path))).launch(self, None, None)
 
     def _poll_nm_status(self) -> bool:
         self._detected_lans = ([], "LAN detection refreshing (NetworkManager).")
         self._refresh_routing_preview()
         self._lan_poller.request()
         self._refresh_nm_status()
+        self._active_poller.request()
         return GLib.SOURCE_CONTINUE
 
     def _on_close(self, *_args: object) -> bool:
@@ -347,6 +484,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._status_poller.close()
         self._tasks.close()
         self._lan_poller.close()
+        self._active_poller.close()
         self._admin_pane.shutdown()
 
     def _toast(self, message: str) -> None:
@@ -366,7 +504,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         return self._read_from_form(replace(self._current)) != self._clean
 
     def _update_edit_buttons(self) -> None:
-        """Offer Save and Check while editing: on Configure, or with edits left unsaved."""
+        """Offer Save and Check while editing, or with edits left unsaved."""
         editing = self._view_stack.get_visible_child_name() == "config" or self._is_dirty()
         self._save_btn.set_visible(editing)
         self._check_btn.set_visible(editing)
@@ -379,7 +517,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         assert self._current is not None
         dlg = Adw.AlertDialog(
             heading="Save Changes?",
-            body=f"Profile \u201c{self._current.name}\u201d has unsaved changes.",
+            body=f"\u201c{self._current.name}\u201d has unsaved changes.",
         )
         dlg.add_response("cancel", "Cancel")
         dlg.add_response("discard", "Discard")
@@ -406,25 +544,27 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._load_into_form(self._current)
 
     def _on_busy_changed(self) -> None:
-        busy = self._tasks.busy
-        if busy:
-            for button in (self._nm_toggle_btn, self._overview_toggle):
-                button.set_sensitive(False)
-            for row in (self._overview_status, self._nm_status_row):
-                row.set_subtitle(self._tasks.label)
-        else:
+        if not self._tasks.busy:
+            if self._connecting:
+                self._connecting = ""
+                self._state = ("checking", backend.NOT_CONNECTED, None, None)
             self._refresh_nm_status()
+            self._active_poller.request()
+        self._refresh_overview()
 
     def _set_editable(self, editable: bool) -> None:
         """Lock the form and profile list; the window itself stays responsive."""
         self._view_stack.set_sensitive(editable)
+        self._menu_btn.set_sensitive(editable)
         self._list_box.set_sensitive(editable)
 
     def _reload_profiles(self, select_name: str | None = None) -> None:
         self._clean = self._current = None
         self._profiles = backend.list_profiles()
+        self._root_stack.set_visible_child_name("connections" if self._profiles else "welcome")
+        self._row_marks.clear()
         if not self._profiles:
-            self._profiles = [ClientProfile.new_default("client")]
+            self._admin_pane.set_profile(None)
 
         while (child := self._list_box.get_first_child()) is not None:
             self._list_box.remove(child)
@@ -432,19 +572,20 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         target_row = None
         for prof in self._profiles:
             row = Gtk.ListBoxRow()
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            box.set_margin_top(8)
-            box.set_margin_bottom(8)
-            box.set_margin_start(8)
-            box.set_margin_end(8)
-            title = Gtk.Label(label=prof.name, xalign=0)
-            title.add_css_class("heading")
-            sub = Gtk.Label(label=prof.server or "(unconfigured)", xalign=0)
+            box = Gtk.Box(spacing=12, margin_top=8, margin_bottom=8, margin_start=6, margin_end=6)
+            dot = Gtk.Box(valign=Gtk.Align.CENTER)
+            dot.add_css_class("pqpn-dot")
+            texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            title = Gtk.Label(label=prof.name, xalign=0, ellipsize=Pango.EllipsizeMode.END)
+            sub = Gtk.Label(xalign=0)
             sub.add_css_class("dim-label")
             sub.add_css_class("caption")
-            box.append(title)
-            box.append(sub)
+            texts.append(title)
+            texts.append(sub)
+            box.append(dot)
+            box.append(texts)
             row.set_child(box)
+            self._row_marks[prof.name] = (dot, sub)
             self._list_box.append(row)
             if select_name is None or prof.name == select_name:
                 if target_row is None:
@@ -454,6 +595,8 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             target_row = self._list_box.get_row_at_index(0)
         if target_row is not None:
             self._list_box.select_row(target_row)
+        self._refresh_marks()
+        self._active_poller.request()
 
     def _on_row_selected(self, _box: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
         if row is None:
@@ -465,7 +608,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         if prof is self._current:
             return
         if self._is_dirty():
-            self._select_profile(self._current.name)
+            self._select_profile(self._current.name)  # until the prompt is answered
             self._resolve_unsaved(lambda: self._select_profile(prof.name))
             return
         self._load_into_form(prof)
@@ -478,7 +621,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
     def _load_into_form(self, prof: ClientProfile) -> None:
         self._loading = True
         self._current = prof
-        self._content_page.set_title(f"Profile: {prof.name}")
+        self._content_page.set_title(prof.name)
         self._server_row.set_text(prof.server)
         self._peer_id_row.set_text(prof.server_peer_id)
         self._sni_row.set_text(prof.sni)
@@ -504,7 +647,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._kuipa_voucher_row.set_text(prof.kuipa_voucher_file)
         self._loading = False
         self._clean = self._read_from_form(replace(prof))
-        self._update_edit_buttons()
+        self._on_page_changed()
         self._refresh_client_peer_id()
         self._refresh_nm_status()
         self._refresh_routing_preview()
@@ -565,9 +708,11 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._current.identity = self._identity_row.get_text().strip()
         resolved = self._current.resolved_identity()
         if resolved is None:
+            self._device_id = ""
             self._client_peer_row.set_subtitle("No identity key configured")
             return
         ok, out = backend.read_peer_id(resolved)
+        self._device_id = out.strip() if ok else ""
         self._client_peer_row.set_subtitle(out if ok else f"Unavailable ({out})")
 
     def _refresh_nm_status(self) -> None:
@@ -576,34 +721,29 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         con = self._current.nm_connection_name()
         if con != self._status_name:
             self._status_name = con
-            self._nm_active = False
+            self._nm_active = self._cli_active = False
+            self._state = ("checking", backend.NOT_CONNECTED, None, None)
             self._nm_status_row.set_subtitle(f"{con}: Checking…")
-            self._overview_status.set_subtitle("Checking…")
-            for row in (self._overview_scope, self._overview_elapsed, self._overview_traffic):
-                row.set_visible(False)
-            for button in (self._nm_toggle_btn, self._overview_toggle):
-                button.set_sensitive(False)
+        self._refresh_overview()
         self._status_poller.request(con)
 
-    def _apply_nm_status(self, con: str, status: str, scope: str, since: int | None = None,
+    def _apply_nm_status(self, con: str, status: str, scope: backend.Scope, since: int | None = None,
                          traffic: tuple[int, int] | None = None) -> None:
-        if self._tasks.busy:
-            return  # the running task owns the status line and refreshes it when done
+        if self._current is None or con != self._current.nm_connection_name():
+            return
+        if self._connecting == self._current.name:
+            return  # the running task owns the state and refreshes it when done
+        self._state = (status, scope, since, traffic)
         self._nm_active = status == "active"
         self._cli_active = status.startswith("cli:")
-        label = backend.status_text(status)
-        self._nm_status_row.set_subtitle(f"{con}: {label}")
-        self._overview_status.set_subtitle(label)
-        self._overview_scope.set_subtitle(scope)
-        self._overview_elapsed.set_subtitle(backend.elapsed_text(since))
-        self._overview_traffic.set_subtitle(backend.traffic_text(traffic))
-        connected = self._nm_active or self._cli_active
-        self._overview_scope.set_visible(connected)
-        self._overview_elapsed.set_visible(connected and since is not None)
-        self._overview_traffic.set_visible(connected and traffic is not None)
-        for button in (self._nm_toggle_btn, self._overview_toggle):
-            button.set_label("Disconnect" if self._nm_active or self._cli_active else "Connect")
-            button.set_sensitive(status in ("active", "inactive") or self._cli_active)
+        if self._nm_active or self._cli_active:
+            self._failures.pop(self._current.name, None)
+        label = "Not added yet. Sync it below, or press Connect on the main page."
+        self._nm_status_row.set_subtitle(
+            f"{con}: {label if status == 'not-registered' else backend.status_text(status)}"
+        )
+        self._refresh_overview()
+        self._refresh_marks()
 
     def _add_browse(self, row: Adw.EntryRow, title: str) -> None:
         btn = Gtk.Button(icon_name="document-open-symbolic", valign=Gtk.Align.CENTER)
@@ -728,13 +868,13 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         dlg.connect("response", on_resp)
         dlg.present(self)
 
-    def _on_new_profile(self, _btn: Gtk.Button) -> None:
+    def _on_new_profile(self) -> None:
         self._resolve_unsaved(self._show_new_profile_dialog)
 
     def _show_new_profile_dialog(self) -> None:
         dlg = Adw.AlertDialog(
-            heading="New Client Profile",
-            body="Enter a short name (saved under ~/.config/pqpn/<name>.toml):",
+            heading="New Connection",
+            body="Enter a short name for it.",
         )
         entry = Gtk.Entry(placeholder_text="work")
         dlg.set_extra_child(entry)
@@ -748,18 +888,21 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
                 return
             name = entry.get_text().strip()
             if not name or "/" in name:
-                self._toast("Invalid profile name")
+                self._toast("This name cannot be used")
                 return
             prof = ClientProfile.new_default(name)
-            if not prof.path.exists():
-                prof.save()
+            if prof.path.exists():
+                self._toast(f"You already have a connection called \u201c{name}\u201d")
+                return
+            prof.save()
             self._reload_profiles(select_name=name)
-            self._toast(f"Created profile `{name}`")
+            self._split.set_show_content(True)
+            self._show_page("config")
 
         dlg.connect("response", on_resp)
         dlg.present(self)
 
-    def _on_delete_profile(self, _btn: Gtk.Button) -> None:
+    def _on_delete_profile(self) -> None:
         if self._current is None:
             return
         prof = self._current
@@ -778,6 +921,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             if prof.path.exists():
                 prof.path.unlink()
                 self._toast(f"Deleted {prof.path.name}")
+            self._failures.pop(prof.name, None)
             self._reload_profiles()
 
         dlg.connect("response", on_resp)
@@ -792,7 +936,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             self._toast(errs[0])
             return False
         prof.save()
-        self._admin_pane.set_profile(prof)
+        self._failures.pop(prof.name, None)
         self._reload_profiles(select_name=prof.name)
         self._toast(f"Saved {prof.path}")
         return True
@@ -836,10 +980,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         if not ok:
             self._toast(pid)
             return
-        cmd = f"pqpn authorize {pid.strip()} --name {self._current.name}"
-        display = Gdk.Display.get_default()
-        if display is not None:
-            display.get_clipboard().set(cmd)
+        copy_text(f"pqpn authorize {pid.strip()} --name {self._current.name}")
         self._toast("Copied `pqpn authorize` command to clipboard")
 
     def _on_nm_sync(self, _btn: Gtk.Button) -> None:
@@ -854,34 +995,42 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             else f"NetworkManager sync failed: {out.splitlines()[0] if out else 'error'}"
         )
 
-    def _on_nm_toggle(self, _btn: Gtk.Button) -> None:
-        if self._current is None:
+    def _connect(self) -> None:
+        prof = self._current
+        assert prof is not None
+
+        def done(ok: bool, output: str) -> None:
+            if ok:
+                self._failures.pop(prof.name, None)
+            else:
+                self._failures[prof.name] = output
+            self._refresh_overview()
+
+        self._run_for(prof.name, "Connecting…", lambda: backend.nm_connect(prof), done)
+
+    def _on_nm_toggle(self) -> None:
+        prof = self._current
+        if prof is None:
             return
-        con = self._current.nm_connection_name()
-        if self._cli_active:
-            name = self._current.name
-            self._tasks.run(
-                "Disconnecting…",
-                lambda: backend.cli_down(name),
-                lambda ok, out: (
-                    self._toast(f"Stopped the `pqpn connect` session of {name}")
-                    if ok
-                    else self._show_failure("Could Not Disconnect", out)
-                ),
-            )
+        if not (self._nm_active or self._cli_active):
+            self._connect()
             return
-        active = not self._nm_active
-        self._tasks.run(
-            "Connecting…" if active else "Disconnecting…",
-            lambda: backend.nm_set_active(con, active),
-            lambda ok, out: (
-                self._toast("Connected" if active else "Disconnected")
-                if ok
-                else self._show_failure(f"Could Not {'Connect' if active else 'Disconnect'}", out)
-            ),
+        con, cli = prof.nm_connection_name(), self._cli_active
+        self._run_for(
+            prof.name, "Disconnecting…",
+            lambda: backend.cli_down(prof.name) if cli else backend.nm_set_active(con, False),
+            lambda ok, out: None if ok else self._show_failure("Could Not Disconnect", out),
         )
 
-    def _on_nm_export(self, _btn: Gtk.Button) -> None:
+    def _run_for(self, name: str, label: str, work: Callable[[], tuple], done: Callable[..., None]) -> None:
+        """Run a task that changes the state of connection ``name``."""
+        if self._tasks.busy:
+            self._toast("Another operation is still running")
+            return
+        self._connecting = name
+        self._tasks.run(label, work, done)
+
+    def _on_nm_export(self, _btn: Gtk.Button | None = None) -> None:
         if not self._on_save(_btn):
             return
         assert self._current is not None
