@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from pathlib import Path
+from typing import Callable
 
 import gi
 
@@ -23,6 +25,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
 
         self._profiles: list[ClientProfile] = []
         self._current: ClientProfile | None = None
+        self._clean: ClientProfile | None = None  # form values as loaded; None: nothing to lose
         self._loading = False
         self._nm_active = False
         self._cli_active = False
@@ -331,15 +334,61 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         return GLib.SOURCE_CONTINUE
 
     def _on_close(self, *_args: object) -> bool:
+        if self._is_dirty():
+            # close() is ignored while the prompt is still on screen, so destroy instead.
+            self._resolve_unsaved(lambda: (self._shutdown(), self.destroy()))
+            return True
+        self._shutdown()
+        return False
+
+    def _shutdown(self) -> None:
         GLib.source_remove(self._status_timer)
         self._status_poller.close()
         self._tasks.close()
         self._lan_poller.close()
         self._admin_pane.shutdown()
-        return False
 
     def _toast(self, message: str) -> None:
         self._toast_overlay.add_toast(Adw.Toast.new(message))
+
+    def _is_dirty(self) -> bool:
+        if self._clean is None or self._current is None:
+            return False
+        return self._read_from_form(replace(self._current)) != self._clean
+
+    def _resolve_unsaved(self, then: Callable[[], object]) -> None:
+        """Run ``then`` once unsaved edits are saved or discarded; never if cancelled."""
+        if not self._is_dirty():
+            then()
+            return
+        assert self._current is not None
+        dlg = Adw.AlertDialog(
+            heading="Save Changes?",
+            body=f"Profile \u201c{self._current.name}\u201d has unsaved changes.",
+        )
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("discard", "Discard")
+        dlg.add_response("save", "Save")
+        dlg.set_response_appearance("discard", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("save")
+        dlg.set_close_response("cancel")
+
+        def on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp == "discard":
+                self._revert_form()
+                then()
+            elif resp == "save" and self._on_save(None):
+                then()
+
+        dlg.connect("response", on_resp)
+        dlg.present(self)
+
+    def _revert_form(self) -> None:
+        """Drop unsaved edits, including those already copied into the profile object."""
+        assert self._current is not None and self._clean is not None
+        vars(self._current).update(vars(self._clean))
+        self._load_into_form(self._current)
 
     def _on_busy_changed(self) -> None:
         busy = self._tasks.busy
@@ -357,6 +406,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._list_box.set_sensitive(editable)
 
     def _reload_profiles(self, select_name: str | None = None) -> None:
+        self._clean = self._current = None
         self._profiles = backend.list_profiles()
         if not self._profiles:
             self._profiles = [ClientProfile.new_default("client")]
@@ -394,8 +444,21 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         if row is None:
             return
         idx = row.get_index()
-        if 0 <= idx < len(self._profiles):
-            self._load_into_form(self._profiles[idx])
+        if not 0 <= idx < len(self._profiles):
+            return
+        prof = self._profiles[idx]
+        if prof is self._current:
+            return
+        if self._is_dirty():
+            self._select_profile(self._current.name)
+            self._resolve_unsaved(lambda: self._select_profile(prof.name))
+            return
+        self._load_into_form(prof)
+
+    def _select_profile(self, name: str) -> None:
+        for idx, prof in enumerate(self._profiles):
+            if prof.name == name:
+                self._list_box.select_row(self._list_box.get_row_at_index(idx))
 
     def _load_into_form(self, prof: ClientProfile) -> None:
         self._loading = True
@@ -425,6 +488,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._kuipa_enroll_host_row.set_text(prof.kuipa_enroll_hostname)
         self._kuipa_voucher_row.set_text(prof.kuipa_voucher_file)
         self._loading = False
+        self._clean = self._read_from_form(replace(prof))
         self._refresh_client_peer_id()
         self._refresh_nm_status()
         self._refresh_routing_preview()
@@ -449,10 +513,11 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._preview_ipv6.set_subtitle(ipv6)
         self._preview_overlaps.set_subtitle(overlaps)
 
-    def _read_from_form(self) -> ClientProfile | None:
-        if self._current is None:
+    def _read_from_form(self, prof: ClientProfile | None = None) -> ClientProfile | None:
+        """Write the form values into ``prof`` (default: the current profile)."""
+        prof = prof or self._current
+        if prof is None:
             return None
-        prof = self._current
         prof.server = self._server_row.get_text().strip()
         prof.server_peer_id = self._peer_id_row.get_text().strip()
         prof.sni = self._sni_row.get_text().strip()
@@ -551,6 +616,9 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         dialog.open(self, None, on_done)
 
     def _on_join_invite(self, prefill_uri: str = "") -> None:
+        self._resolve_unsaved(lambda: self._show_join_dialog(prefill_uri))
+
+    def _show_join_dialog(self, prefill_uri: str) -> None:
         dlg = Adw.AlertDialog(
             heading="Join PQPN Gateway",
             body="Redeem a single-use pqpn:// invite URL:",
@@ -645,6 +713,9 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         dlg.present(self)
 
     def _on_new_profile(self, _btn: Gtk.Button) -> None:
+        self._resolve_unsaved(self._show_new_profile_dialog)
+
+    def _show_new_profile_dialog(self) -> None:
         dlg = Adw.AlertDialog(
             heading="New Client Profile",
             body="Enter a short name (saved under ~/.config/pqpn/<name>.toml):",
@@ -681,7 +752,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             self._toast(f"Deleted {prof.path.name}")
         self._reload_profiles()
 
-    def _on_save(self, _btn: Gtk.Button) -> bool:
+    def _on_save(self, _btn: Gtk.Button | None) -> bool:
         prof = self._read_from_form()
         if prof is None:
             return False
