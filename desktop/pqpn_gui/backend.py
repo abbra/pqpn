@@ -964,6 +964,14 @@ class NmStatusPoller:
                         return
 
 
+def delete_profile_text(prof: ClientProfile) -> str:
+    """What deleting a profile in the editor removes, and what it leaves behind."""
+    return (
+        f"The settings file {prof.path} will be deleted. This cannot be undone.\n\n"
+        "Identity keys and any NetworkManager connection made from this profile are kept."
+    )
+
+
 def nm_set_active(con_name: str, active: bool) -> tuple[bool, str]:
     """Activate or deactivate a NetworkManager VPN connection."""
     verb = "up" if active else "down"

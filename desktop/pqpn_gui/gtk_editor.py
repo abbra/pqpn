@@ -747,10 +747,25 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         if self._current is None:
             return
         prof = self._current
-        if prof.path.exists():
-            prof.path.unlink()
-            self._toast(f"Deleted {prof.path.name}")
-        self._reload_profiles()
+        dlg = Adw.AlertDialog(
+            heading=f"Delete \u201c{prof.name}\u201d?", body=backend.delete_profile_text(prof)
+        )
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("delete", "Delete")
+        dlg.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+        dlg.set_close_response("cancel")
+
+        def on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp != "delete":
+                return
+            if prof.path.exists():
+                prof.path.unlink()
+                self._toast(f"Deleted {prof.path.name}")
+            self._reload_profiles()
+
+        dlg.connect("response", on_resp)
+        dlg.present(self)
 
     def _on_save(self, _btn: Gtk.Button | None) -> bool:
         prof = self._read_from_form()

@@ -594,6 +594,19 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(ClientProfile.load(self.cfg_dir / "a.toml").server, "new.example:443")
             self.assertTrue(win.close())
 
+    def test_qt_delete_needs_confirmation(self) -> None:
+        app, win = self._qt_window("a", "b")
+        from PyQt6.QtWidgets import QMessageBox
+
+        buttons = QMessageBox.StandardButton
+        with patch.object(QMessageBox, "question", return_value=buttons.Cancel) as question:
+            win._on_delete_profile()
+            self.assertTrue((self.cfg_dir / "a.toml").exists())
+            question.return_value = buttons.Yes
+            win._on_delete_profile()
+            self.assertFalse((self.cfg_dir / "a.toml").exists())
+        win.close()
+
     def test_qt_connect_does_not_block_the_window(self) -> None:
         app, win = self._qt_window("a")
         release = threading.Event()
