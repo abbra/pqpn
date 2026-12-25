@@ -930,7 +930,7 @@ pub fn invite(args: &InviteArgs) -> Result<(), CliError> {
         let _ = qr.wait();
     }
     eprintln!(
-        "Valid for {} min, single use. On the device: `pqpn join '<link>'`, or scan the code in the Android app.",
+        "Valid for {} min, single use. On the device: run `pqpn join` and paste the link, or scan the code in the Android app.",
         args.ttl
     );
     if args.ca_cert.is_none() {

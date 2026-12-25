@@ -106,10 +106,10 @@ In another gateway terminal, create a single-use invite and share it securely:
 pqpn invite --server vpn.example.com:8444 --ca-cert ~/.config/pqpn/cert.pem --name laptop
 ```
 
-On the client, redeem the link and connect:
+On the client, paste the link when `pqpn join` asks for it, then connect:
 
 ```sh
-pqpn join '<pqpn://...>'   # add --nm to register with NetworkManager
+pqpn join                  # add --nm to register with NetworkManager
 pqpn connect
 ```
 

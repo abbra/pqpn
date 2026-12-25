@@ -6,6 +6,7 @@ mod doctor;
 mod fleet;
 mod gwconfig;
 mod init;
+mod invite_input;
 mod join;
 mod kuipa_shim;
 mod mgmt_cli;

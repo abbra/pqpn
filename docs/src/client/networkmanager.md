@@ -18,7 +18,7 @@ installing it. To install from source instead, see
 ## 2. Add and manage connections
 
 ```sh
-pqpn join '<pqpn://...>' --nm     # redeem invite and register in NetworkManager
+pqpn join --nm                    # asks for the invite link, registers in NetworkManager
 # or manually from an existing profile:
 pqpn init client --server vpn.example.com:8444 --server-peer-id <GW_ID> --name work
 pqpn nm add work                  # references ~/.config/pqpn/work.toml

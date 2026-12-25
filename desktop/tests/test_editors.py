@@ -525,18 +525,41 @@ class BackendTests(unittest.TestCase):
             self.assertIn("a" * 64, preview)
             self.assertIn("after it proves", preview)
             self.assertNotIn("secret", preview)
-            self.assertEqual(run.call_args.args[0][-2:], [uri, "--preview"])
+            self.assertEqual(run.call_args.args[0][-2:], ["join", "--preview"])
+            self.assertEqual(run.call_args.kwargs["input_text"], f"{uri}\n")
             run.reset_mock()
             self.assertFalse(backend.join_invite(uri, "home")[0])
             run.assert_not_called()
             backend.join_invite(uri, "home", approved=True)
-            self.assertIn(uri, run.call_args.args[0])
-            self.assertEqual(run.call_args.kwargs["input_text"], "yes\n")
+            self.assertNotIn(uri, run.call_args.args[0])
+            self.assertEqual(run.call_args.kwargs["input_text"], f"{uri}\nyes\n")
             run.return_value = (True, '{"server":"x","server_peer_id":"bad","routing_scope":null}')
             self.assertFalse(backend.preview_invite(uri)[0])
             run.return_value = (False, uri)
             self.assertNotIn("secret", backend.preview_invite(uri)[1])
             self.assertNotIn("secret", backend.join_invite(uri, "home", approved=True)[1])
+
+    def test_launcher_moves_the_invite_out_of_the_arguments(self) -> None:
+        import runpy
+
+        launcher = str(Path(__file__).resolve().parents[1] / "pqpn-editor")
+        uri = "pqpn://join?token=secret"
+        path = list(sys.path)
+        try:
+            main = runpy.run_path(launcher)["main"]
+            with patch.object(sys, "argv", [launcher, "--gtk", uri]), \
+                 patch.object(sys, "orig_argv", ["python3", launcher, "--gtk", uri]), \
+                 patch("os.execve", side_effect=SystemExit) as again:
+                self.assertRaises(SystemExit, main)
+            _program, args, env = again.call_args.args
+            self.assertEqual(args, ["python3", launcher, "--gtk"])
+            with patch.object(sys, "argv", args[1:]), patch.dict(os.environ, env), \
+                 patch("pqpn_gui.gtk_editor.main", return_value=0) as editor:
+                self.assertEqual(main(), 0)
+                self.assertNotIn(uri, os.environ.values())
+            self.assertEqual(editor.call_args.args[0][1:], ["--join-uri", uri])
+        finally:
+            sys.path[:] = path
 
     def test_scope_preview_and_default_route_flag(self) -> None:
         uri = "pqpn://join?server=vpn.example:443&peer=" + "a" * 64 + "&token=secret"
@@ -546,7 +569,8 @@ class BackendTests(unittest.TestCase):
             self.assertEqual((ok, default, sid), (True, True, "0.0.0.0/0|10.0.0.1"))
             self.assertIn("0.0.0.0/0", text)
             self.assertIn("ALL traffic", text)
-            self.assertEqual(run.call_args.args[0][-2:], [uri, "--scope"])
+            self.assertEqual(run.call_args.args[0][-2:], ["join", "--scope"])
+            self.assertEqual(run.call_args.kwargs["input_text"], f"{uri}\n")
             backend.join_invite(uri, "home", approved=True)
             self.assertNotIn("--accept-default-route", run.call_args.args[0])
             backend.join_invite(uri, "home", approved=True, accept_default_route=True)

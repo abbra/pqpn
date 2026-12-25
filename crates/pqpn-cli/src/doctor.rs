@@ -368,7 +368,7 @@ async fn doctor_client(
             checks.push(CheckReport::fail(
                 "client_config",
                 format!("profile not found: {}", candidate.display()),
-                "run `pqpn join <pqpn://...>` or `pqpn init client`",
+                "run `pqpn join` with an invite link or `pqpn init client`",
             ));
             return;
         }
