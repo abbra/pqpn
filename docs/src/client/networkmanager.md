@@ -202,7 +202,9 @@ the same profile list, invite joining, NetworkManager sync and Gateway Admin.
 | `kuipa-bin`, `kuipa-passphrase-file`, `kuipa-passkey-pin-file`, `kuipa-request`, `kuipa-host-keytab` | `kuipa seal open` options. |
 | `kuipa-ask-passphrase`, `kuipa-ask-passkey-pin` | Set `yes` to pre-request `kuipa-passphrase` / `kuipa-passkey-pin` via `NetworkManager` `NeedSecrets`. |
 
-## Connections for one user
+## Whose files a connection uses
+
+### Connections for one user
 
 `pqpn nm add --only-me` (and the desktop editor) limit a connection to you, through
 `connection.permissions`. The plugin starts as root, creates the TUN device, then
@@ -212,7 +214,23 @@ runs `kuipa`. So such a connection reaches only files you can read yourself, and
 connections only with a plugin that declares this; after updating from an older
 `NetworkManager-pqpn`, restart NetworkManager or the computer.
 
-A connection for all users, which an administrator has to add, runs as root.
+### Connections for all users
+
+An administrator adds a connection for all users. The tunnel is the system's and stays up
+when the user logs out, but the profile, keys and `kuipa` seal can still be a user's,
+for example a seal bound to the TPM or to their FIDO2 token.
+
+If a user controls the profile or another file the connection names, the plugin
+becomes that user after creating the TUN device, exactly as above. That is so if they own
+the file, a directory above it or a symbolic link on the way. The user's profile
+can therefore not make root read a file or run a program, and all files it names must be
+readable by that user.
+
+The plugin stays root only if root controls all of them, as with a profile in `/etc/pqpn`.
+It refuses files of root that others can write to.
+
+Any user of the computer may be able to activate such a connection. The factors of the
+seal still apply, and prompts go to whoever activates it.
 
 ## Interactive `kuipa` prompts on the desktop
 
