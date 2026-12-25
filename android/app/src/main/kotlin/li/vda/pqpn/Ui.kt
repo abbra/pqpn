@@ -110,6 +110,9 @@ fun duration(ms: Long): String {
     return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60) else "%d:%02d".format(s / 60, s % 60)
 }
 
+/** 61 -> "2 minutes left", rounded up as in the desktop editors. */
+fun timeLeft(secs: Long): String = ((secs + 59) / 60).let { if (it == 1L) "1 minute left" else "$it minutes left" }
+
 fun rate(bytesPerSec: Long): String = bytes(bytesPerSec) + "/s"
 
 /**

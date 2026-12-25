@@ -102,6 +102,21 @@ pub struct Enrollment {
     pub pending: bool,
 }
 
+/// A service that another device shares with this one.
+///
+/// The names come from other devices: show them as plain text.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SharedService {
+    /// What its owner calls it.
+    pub name: String,
+    /// The owner's name, or the start of its peer ID if the gateway knows none.
+    pub owner: String,
+    /// `address:port` inside the VPN.
+    pub host: String,
+    /// Seconds until the share ends.
+    pub expires_in_secs: u64,
+}
+
 /// A freshly generated device identity.
 #[derive(Clone, uniffi::Record)]
 pub struct NewIdentity {
@@ -408,6 +423,15 @@ impl Vpn {
     pub fn stats(&self) -> Option<Stats> {
         match &*self.slot() {
             Slot::Running(e) => Some(e.stats()),
+            _ => None,
+        }
+    }
+
+    /// Services shared with this device, as the gateway last told. `None` unless
+    /// running, or if the gateway is too old to tell.
+    pub fn shares(&self) -> Option<Vec<SharedService>> {
+        match &*self.slot() {
+            Slot::Running(e) => e.shares(),
             _ => None,
         }
     }

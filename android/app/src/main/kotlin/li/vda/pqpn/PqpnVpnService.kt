@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import uniffi.pqpn_android.Host
 import uniffi.pqpn_android.RouteInfo
+import uniffi.pqpn_android.SharedService
 import uniffi.pqpn_android.State
 import uniffi.pqpn_android.Vpn
 
@@ -77,8 +78,10 @@ class PqpnVpnService : VpnService() {
         override fun run() {
             if (!watching || !wanted) {
                 traffic.value = null
+                shared.value = null
                 return
             }
+            shared.value = vpn?.shares()
             vpn?.stats()?.let { s ->
                 val rx = baseRx + s.rxBytes.toLong()
                 val tx = baseTx + s.txBytes.toLong()
@@ -325,6 +328,7 @@ class PqpnVpnService : VpnService() {
         callback = null
         active.value = null
         traffic.value = null
+        shared.value = null
         stopEngine()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -366,6 +370,11 @@ class PqpnVpnService : VpnService() {
 
         /** Live throughput and totals; null unless connected and [watch]ed. */
         val stats: StateFlow<Traffic?> = traffic
+
+        private val shared = MutableStateFlow<List<SharedService>?>(null)
+
+        /** Services other devices share with this one; null as for [stats], or if the gateway does not tell. */
+        val shares: StateFlow<List<SharedService>?> = shared
 
         @Volatile private var watching = false
         @Volatile private var self: PqpnVpnService? = null

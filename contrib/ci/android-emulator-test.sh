@@ -18,7 +18,7 @@ IMAGE=pqpn-android-emulator
 
 VARIANT="${VARIANT:-debug}"
 tmp=$(mktemp -d)
-trap 'kill "${gw:-}" "${gw2:-}" "${admin:-}" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+trap 'kill "${gw:-}" "${gw2:-}" "${laptop:-}" "${admin:-}" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 
 if [[ "$VARIANT" == release ]]; then
     "$PODMAN" run --rm --security-opt label=disable -v "$tmp:/k" pqpn-android-build \
@@ -65,13 +65,22 @@ invite2=$("$pqpn" invite --config "$tmp/srv2/server.toml" --server "10.0.2.2:$((
 rm -rf target/emulator-artifacts
 mkdir -p target/emulator-artifacts
 
-# Once the app has shown that it waits, approve it.
+# The laptop serves a page inside the VPN.
+echo "hello from the laptop" >"$tmp/run/index.html"
+# shellcheck disable=SC2016 # expands inside the namespace
+host connect "$tmp/laptop/laptop.toml" --netns -- sh -c \
+    'ip -4 -o addr show scope global | grep -oE "10\.100\.[0-9.]+" | head -1 >"$1/address"; exec python3 -I -m http.server 8000 -d "$1"' \
+    sh "$tmp/run" >"$tmp/laptop.log" 2>&1 &
+laptop=$!
+
+# Once the app has shown that it waits, approve it and share the page with it.
 manage() { host manage --profile "$tmp/laptop/laptop.toml" "$@"; }
 (
     until [[ -e target/emulator-artifacts/approve ]]; do sleep 1; done
     phone=$(manage --json enrollments list | grep -oE '[0-9a-f]{64}' | head -1)
     manage enrollments approve "$phone"
-    echo yes >target/emulator-artifacts/approved
+    manage raw shares.publish name=wiki port=8000 "address=$(cat "$tmp/run/address")" expires_secs=1800 "to=$phone"
+    cp "$tmp/run/address" target/emulator-artifacts/approved
 ) >"$tmp/admin.log" 2>&1 &
 admin=$!
 
@@ -83,7 +92,7 @@ echo "--- gateway log"
 cat "$tmp/gateway.log"
 cp "$tmp/gateway.log" target/emulator-artifacts/gateway.log
 cp "$tmp/gateway2.log" target/emulator-artifacts/gateway2.log
-cat "$tmp/admin.log"
+cat "$tmp/admin.log" "$tmp/laptop.log"
 echo "artifacts: target/emulator-artifacts"
 grep -q "device joined with an invite" "$tmp/gateway.log" || { echo "gateway never saw the join"; rc=1; }
 grep -q "client disconnected" "$tmp/gateway.log" || { echo "gateway never saw the disconnect"; rc=1; }

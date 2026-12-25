@@ -12,7 +12,7 @@
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, Read, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -21,13 +21,17 @@ use std::time::Duration;
 use pqpn_client::{BoxError, IdentitySource, Invite, SessionParams, open_session};
 use pqpn_crypto::{CipherSuite, IdentityKeyPair, PeerId};
 use pqpn_proto::RouteConfig;
-use pqpn_transport::{Error, H2Connection, Liveness, PacketDevice, Result, SocketHook, TunnelMux};
+use pqpn_transport::{
+    Error, H2Connection, Liveness, PacketDevice, PushedShares, Result, SocketHook, TunnelMux,
+};
 use tokio::io::unix::AsyncFd;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::{Enrollment, Host, JoinScopeInfo, Profile, RouteInfo, State, Stats, VpnError};
+use crate::{
+    Enrollment, Host, JoinScopeInfo, Profile, RouteInfo, SharedService, State, Stats, VpnError,
+};
 
 /// Suite for new identities and invite-derived profiles.
 const DEFAULT_SUITE: CipherSuite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
@@ -52,6 +56,7 @@ pub struct Connected {
 /// Packets flowing between the TUN fd and the gateway.
 pub struct Running {
     counters: Arc<Counters>,
+    shares: PushedShares,
     supervisor: JoinHandle<()>,
 }
 
@@ -219,6 +224,36 @@ fn profile_from_invite(
         dead_after_secs: 90,
         allow_default_route: Some(allow_default_route),
     }
+}
+
+/// The parts of a `shares.list` row that the app shows.
+#[derive(serde::Deserialize)]
+struct ShareRow {
+    name: String,
+    owner_peer_id: String,
+    owner: Option<String>,
+    address: IpAddr,
+    port: u16,
+    expires_in_secs: u64,
+}
+
+/// The rows of `json`, received `age` ago, that have not expired since.
+/// Rows this version does not understand are left out.
+fn shared_services(json: &str, age: Duration) -> Option<Vec<SharedService>> {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
+    let shown = rows.into_iter().filter_map(|row| {
+        let row: ShareRow = serde_json::from_value(row).ok()?;
+        let left = row.expires_in_secs.saturating_sub(age.as_secs());
+        (left > 0).then(|| SharedService {
+            name: row.name,
+            owner: row
+                .owner
+                .unwrap_or_else(|| row.owner_peer_id.chars().take(12).collect()),
+            host: SocketAddr::new(row.address, row.port).to_string(),
+            expires_in_secs: left,
+        })
+    });
+    Some(shown.collect())
 }
 
 /// Generate a fresh device identity.
@@ -465,6 +500,7 @@ impl Engine<Connected> {
             host,
             state: Running {
                 counters,
+                shares: mux.shares(),
                 supervisor,
             },
         })
@@ -482,6 +518,13 @@ impl Engine<Running> {
             rx_packets: c.rx_packets.load(Relaxed),
             tx_packets: c.tx_packets.load(Relaxed),
         }
+    }
+
+    /// Services shared with this device, if the gateway said so.
+    #[must_use]
+    pub fn shares(&self) -> Option<Vec<SharedService>> {
+        let (json, age) = self.state.shares.latest()?;
+        shared_services(&json, age)
     }
 
     /// Tear everything down. The supervisor is aborted first, so a
@@ -583,6 +626,38 @@ mod tests {
             join(&host, &uri, b"junk".to_vec(), &approved),
             Err(VpnError::Identity(_))
         ));
+    }
+
+    #[test]
+    fn shared_services_expire_and_unknown_rows_are_skipped() {
+        let row = |name: &str, owner: &str, left: u32| {
+            format!(
+                r#"{{"name":"{name}","owner_peer_id":"{}","owner":{owner},"address":"10.0.0.3","port":80,"expires_in_secs":{left}}}"#,
+                "ab".repeat(32)
+            )
+        };
+        let json = format!(
+            r#"[{},{},{},{{"name":"later version"}}]"#,
+            row("wiki", r#""laptop""#, 100),
+            row("gone", "null", 40),
+            row("files", "null", 41)
+        );
+        let found = shared_services(&json, Duration::from_secs(40)).unwrap();
+        let service = |name: &str, owner: &str, left| SharedService {
+            name: name.into(),
+            owner: owner.into(),
+            host: "10.0.0.3:80".into(),
+            expires_in_secs: left,
+        };
+        assert_eq!(
+            found,
+            [
+                service("wiki", "laptop", 60),
+                service("files", "abababababab", 1)
+            ]
+        );
+        assert_eq!(shared_services("[]", Duration::ZERO), Some(Vec::new()));
+        assert_eq!(shared_services("{}", Duration::ZERO), None);
     }
 
     #[test]
