@@ -32,6 +32,17 @@ browser_proxy_tokens = ["sha256:<digest>"]
 # browser_proxy_tokens_file = "/etc/pqpn/browser-tokens"
 ```
 
+If the gateway has [access rules](../reference/configuration.md#access-rules-by-group), a
+token without groups gets `access.default`, which is normally to reach nothing. Put it into
+groups:
+
+```toml
+browser_proxy_tokens = ["sha256:<digest> groups=web"]
+```
+
+Lines of the tokens file take `groups=` too, and so does
+`pqpn manage tokens create --group web`, until the gateway restarts.
+
 ## Invite a browser
 
 With `join_dir` and the browser proxy enabled, users can join without being
@@ -44,7 +55,8 @@ pqpn invite --browser --server vpn.example.com:8444 --name laptop
 Send the invite privately. The user pastes it into **Options → Join with a
 browser invite**. It works once and expires after 60 minutes (`--ttl` changes
 this). The extension creates the access token itself, and the gateway stores only
-its digest, in `join_dir/browser-tokens`. If joining fails after the invite was
+its digest, in `join_dir/browser-tokens`. Do not edit that file: to put the token into access
+groups, add `sha256:<digest> groups=web` to `browser_proxy_tokens_file`. If joining fails after the invite was
 used, issue a new one. A browser invite cannot install a CA, so the browser must
 already trust the gateway's certificate.
 

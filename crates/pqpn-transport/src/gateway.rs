@@ -973,9 +973,14 @@ impl Gateway {
     }
 
     /// Replace the accepted browser-proxy token digests in place (e.g. on `SIGHUP`).
-    pub fn reload_browser_proxy_tokens(&self, hashes: Vec<[u8; 32]>) {
+    /// Tokens without an entry in `groups` are in no group.
+    pub fn reload_browser_proxy_tokens(
+        &self,
+        hashes: Vec<[u8; 32]>,
+        groups: HashMap<[u8; 32], Vec<String>>,
+    ) {
         if let Some(bp) = &self.browser_proxy {
-            bp.reload_hashes(hashes);
+            bp.reload(hashes, groups);
         }
     }
 

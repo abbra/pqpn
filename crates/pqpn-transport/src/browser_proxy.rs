@@ -10,6 +10,7 @@
 //!   Basic` or `Bearer`), enforcing [`L3Router::global_dest_allowed`] before
 //!   dialing and relaying bytes bidirectionally over the HTTP/2 stream.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::future::poll_fn;
 use std::sync::{Arc, RwLock};
@@ -28,6 +29,7 @@ use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
+use crate::access::Limits;
 use crate::error::{Error, Result};
 use crate::router::L3Router;
 
@@ -121,6 +123,8 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 pub struct BrowserProxyConfig {
     /// Accepted SHA-256 token digests (`sha256("pqpn-browser-proxy/v1" || token)`).
     pub tokens: Arc<RwLock<Vec<[u8; 32]>>>,
+    /// Groups of `[access]` that a token is in, by digest.
+    pub groups: Arc<RwLock<HashMap<[u8; 32], Vec<String>>>>,
     /// Maximum concurrent `CONNECT` streams across all browser proxy clients.
     pub max_streams: usize,
     /// Optional leaf TLS certificate SHA-256 fingerprint advertised by
@@ -135,6 +139,7 @@ impl BrowserProxyConfig {
     pub fn from_hashes(hashes: Vec<[u8; 32]>) -> Self {
         Self {
             tokens: Arc::new(RwLock::new(hashes)),
+            groups: Arc::default(),
             max_streams: DEFAULT_MAX_BROWSER_PROXY_STREAMS,
             tls_cert_sha256: None,
         }
@@ -151,6 +156,13 @@ impl BrowserProxyConfig {
             .map(|t| hash_browser_proxy_token(t))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self::from_hashes(hashes))
+    }
+
+    /// Put tokens into groups of `[access]`.
+    #[must_use]
+    pub fn with_groups(mut self, groups: HashMap<[u8; 32], Vec<String>>) -> Self {
+        self.groups = Arc::new(RwLock::new(groups));
+        self
     }
 
     /// Replace the accepted token digests in place (e.g. on `SIGHUP`).
@@ -244,8 +256,28 @@ impl BrowserProxyState {
         }
     }
 
-    pub(crate) fn reload_hashes(&self, hashes: Vec<[u8; 32]>) {
+    pub(crate) fn reload(&self, hashes: Vec<[u8; 32]>, groups: HashMap<[u8; 32], Vec<String>>) {
+        // A token must never be seen without its groups. So they are set before new
+        // tokens are accepted, and removed tokens, which may be in use, keep theirs.
+        if let Ok(mut guard) = self.config.groups.write() {
+            guard.retain(|digest, _| !hashes.contains(digest));
+            guard.extend(groups);
+        }
         self.config.reload_hashes(hashes);
+    }
+
+    pub(crate) fn set_groups(&self, digest: [u8; 32], groups: Vec<String>) {
+        if let Ok(mut guard) = self.config.groups.write() {
+            guard.insert(digest, groups);
+        }
+    }
+
+    pub(crate) fn groups_of(&self, digest: &[u8; 32]) -> Vec<String> {
+        let groups = self.config.groups.read();
+        groups
+            .ok()
+            .and_then(|g| g.get(digest).cloned())
+            .unwrap_or_default()
     }
 
     /// The stored digest equal to `candidate` (constant-time compare).
@@ -311,26 +343,19 @@ impl BrowserProxyState {
         removed
     }
 
-    fn verify_header(&self, headers: &HeaderMap, name: &HeaderName) -> bool {
-        let Some(token) = extract_auth_token(headers, name) else {
-            return false;
-        };
-        let Ok(candidate) = hash_browser_proxy_token(&token) else {
-            return false;
-        };
-        let Some(digest) = self.matching_digest(&candidate) else {
-            return false;
-        };
+    /// The digest of the valid token in `headers`.
+    fn verify_header(&self, headers: &HeaderMap, name: &HeaderName) -> Option<[u8; 32]> {
+        let token = extract_auth_token(headers, name)?;
+        let candidate = hash_browser_proxy_token(&token).ok()?;
+        let digest = self.matching_digest(&candidate)?;
         let now = now_unix();
-        let Ok(mut meta) = self.meta.lock() else {
-            return false;
-        };
+        let mut meta = self.meta.lock().ok()?;
         let entry = meta.entry(digest).or_default();
         if entry.expires_at.is_some_and(|t| t <= now) {
-            return false;
+            return None;
         }
         entry.last_used = Some(now);
-        true
+        Some(digest)
     }
 
     fn tls_cert_sha256(&self) -> Option<[u8; 32]> {
@@ -414,7 +439,7 @@ pub(crate) async fn handle_status(
     req: Request<h2::RecvStream>,
     mut respond: SendResponse<Bytes>,
 ) {
-    if !state.verify_header(req.headers(), &AUTHORIZATION) {
+    if state.verify_header(req.headers(), &AUTHORIZATION).is_none() {
         if let Ok(resp) = Response::builder()
             .status(StatusCode::UNAUTHORIZED)
             .header(WWW_AUTHENTICATE, "Bearer realm=\"PQPN\"")
@@ -452,7 +477,7 @@ pub(crate) async fn handle_connect(
     req: Request<h2::RecvStream>,
     mut respond: SendResponse<Bytes>,
 ) {
-    if !state.verify_header(req.headers(), &PROXY_AUTHORIZATION) {
+    let Some(token) = state.verify_header(req.headers(), &PROXY_AUTHORIZATION) else {
         if let Ok(resp) = Response::builder()
             .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
             .header(PROXY_AUTHENTICATE, "Basic realm=\"PQPN\"")
@@ -461,7 +486,7 @@ pub(crate) async fn handle_connect(
             let _ = respond.send_response(resp, true);
         }
         return;
-    }
+    };
 
     let Ok(permit) = Arc::clone(&state.streams).try_acquire_owned() else {
         send_empty(respond, StatusCode::SERVICE_UNAVAILABLE);
@@ -477,7 +502,8 @@ pub(crate) async fn handle_connect(
         return;
     }
 
-    let dial = dial_allowed_target(&authority, &router).await;
+    let limits = router.access_rules().group_limits(state.groups_of(&token));
+    let dial = dial_allowed_target(&authority, &router, &limits).await;
     let stream = match dial {
         Ok(s) => s,
         Err(status) => {
@@ -510,6 +536,7 @@ fn has_explicit_port(authority: &str) -> bool {
 async fn dial_allowed_target(
     authority: &str,
     router: &L3Router,
+    limits: &Limits,
 ) -> std::result::Result<TcpStream, StatusCode> {
     let resolved = timeout(CONNECT_DIAL_TIMEOUT, lookup_host(authority))
         .await
@@ -519,11 +546,11 @@ async fn dial_allowed_target(
     if addrs.is_empty() {
         return Err(StatusCode::BAD_GATEWAY);
     }
-    let Some(target) = addrs
-        .into_iter()
-        .find(|addr| router.global_dest_allowed(addr.ip(), Some(addr.port())))
-    else {
-        tracing::warn!(%authority, "browser proxy CONNECT blocked by gateway ACL");
+    let Some(target) = addrs.into_iter().find(|addr| {
+        router.global_dest_allowed(addr.ip(), Some(addr.port()))
+            && limits.check(addr.ip()).allowed()
+    }) else {
+        tracing::warn!(%authority, "browser proxy CONNECT blocked by gateway ACL or access rules");
         return Err(StatusCode::FORBIDDEN);
     };
     let stream = timeout(CONNECT_DIAL_TIMEOUT, TcpStream::connect(target))
@@ -629,11 +656,18 @@ mod tests {
             h
         };
         assert!(state.meta_of(&live).last_used.is_none());
-        assert!(state.verify_header(&hdr("live"), &AUTHORIZATION));
+        assert!(state.verify_header(&hdr("live"), &AUTHORIZATION).is_some());
         assert!(state.meta_of(&live).last_used.is_some());
-        assert!(!state.verify_header(&hdr("old"), &AUTHORIZATION), "expired");
+        assert!(
+            state.verify_header(&hdr("old"), &AUTHORIZATION).is_none(),
+            "expired"
+        );
         assert!(state.meta_of(&old).last_used.is_none());
-        assert!(!state.verify_header(&hdr("unknown"), &AUTHORIZATION));
+        assert!(
+            state
+                .verify_header(&hdr("unknown"), &AUTHORIZATION)
+                .is_none()
+        );
     }
 
     #[test]

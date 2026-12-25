@@ -1843,6 +1843,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_browser_token_reaches_what_its_groups_may_reach() {
+        let echo = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let target = echo.local_addr().expect("addr").to_string();
+        let mut rules = only("nobody");
+        let lab = rules.groups.get_mut("group").unwrap();
+        lab.allow = vec![("echo".to_owned(), "127.0.0.1/32".parse().unwrap())];
+        let digest = hash_browser_proxy_token("member").unwrap();
+        let bp = BrowserProxyConfig::from_tokens(&["member", "stranger"])
+            .expect("bp")
+            .with_groups([(digest, vec!["group".to_owned()])].into());
+        let suite = CipherSuite::default();
+        let gw = Arc::new(Gateway::with_config(
+            IdentityKeyPair::generate(suite.sig()).expect("id"),
+            KemKeyPair::generate(suite.kem()).expect("kem"),
+            PeerAllowlist::AllowAny,
+            GatewayConfig {
+                acl: DestinationAcl::allow_all(),
+                browser_proxy: Some(bp),
+                access: rules,
+                ..GatewayConfig::default()
+            },
+        ));
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(Arc::clone(&gw).serve_h2_io(server_io));
+        let (mut send_req, conn) = h2::client::handshake(client_io).await.expect("h2");
+        let h2_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        for (token, expected) in [
+            ("member", http::StatusCode::OK),
+            ("stranger", http::StatusCode::FORBIDDEN),
+        ] {
+            let request = http::Request::builder()
+                .method(http::Method::CONNECT)
+                .uri(target.as_str())
+                .header(http::header::PROXY_AUTHORIZATION, format!("Bearer {token}"))
+                .body(())
+                .unwrap();
+            let (resp, _) = send_req.send_request(request, true).unwrap();
+            assert_eq!(resp.await.unwrap().status(), expected, "{token}");
+        }
+        srv.abort();
+        h2_task.abort();
+    }
+
+    #[tokio::test]
     async fn browser_proxy_connect_enforces_default_acl() {
         let gw_id = IdentityKeyPair::generate(pqpn_crypto::SigAlg::MlDsa65).expect("id");
         let gw_kem = KemKeyPair::generate(pqpn_crypto::KemAlg::MlKem768).expect("kem");

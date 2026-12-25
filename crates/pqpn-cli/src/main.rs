@@ -567,9 +567,47 @@ enum DataplaneMode {
 
 struct BrowserProxySettings {
     enabled: bool,
-    static_tokens: Vec<[u8; 32]>,
-    tokens: Vec<[u8; 32]>,
+    static_tokens: BrowserTokens,
+    tokens: BrowserTokens,
     tokens_file: Option<PathBuf>,
+}
+
+/// Digests of browser tokens, and the access groups of those that are in one.
+#[derive(Debug, Clone, Default)]
+struct BrowserTokens {
+    digests: Vec<[u8; 32]>,
+    groups: HashMap<[u8; 32], Vec<String>>,
+}
+
+impl BrowserTokens {
+    /// Add `TOKEN [groups=NAME,...]`.
+    fn add(&mut self, entry: &str) -> Result<(), CliError> {
+        let entry = entry.trim();
+        let (token, groups) = match entry.rsplit_once(char::is_whitespace) {
+            Some((token, last)) if last.starts_with("groups=") => (token, &last["groups=".len()..]),
+            _ => (entry, ""),
+        };
+        let digest = pqpn_transport::parse_token_or_hash(token)?;
+        self.digests.push(digest);
+        let groups: Vec<String> = groups
+            .split(',')
+            .filter(|g| !g.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !groups.is_empty() {
+            self.groups.insert(digest, groups);
+        }
+        Ok(())
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.digests.extend(other.digests);
+        self.groups.extend(other.groups);
+    }
+
+    fn proxy_config(self) -> pqpn_transport::BrowserProxyConfig {
+        pqpn_transport::BrowserProxyConfig::from_hashes(self.digests).with_groups(self.groups)
+    }
 }
 
 /// Fully resolved gateway settings.
@@ -1331,29 +1369,28 @@ fn resolve_mgmt_config(
     })
 }
 
-fn read_browser_proxy_tokens_file(path: &Path) -> Result<Vec<[u8; 32]>, CliError> {
+fn read_browser_proxy_tokens_file(path: &Path) -> Result<BrowserTokens, CliError> {
     let text = fs::read_to_string(path).map_err(|e| {
         format!(
             "cannot read browser_proxy_tokens_file {}: {e}",
             path.display()
         )
     })?;
-    let mut hashes = Vec::new();
+    let mut tokens = BrowserTokens::default();
     for (idx, line) in text.lines().enumerate() {
         let trimmed = line.split('#').next().unwrap_or("").trim();
         if trimmed.is_empty() {
             continue;
         }
-        let hash = pqpn_transport::parse_token_or_hash(trimmed).map_err(|e| {
+        tokens.add(trimmed).map_err(|e| {
             format!(
                 "{}:{}: invalid browser proxy token: {e}",
                 path.display(),
                 idx + 1
             )
         })?;
-        hashes.push(hash);
     }
-    Ok(hashes)
+    Ok(tokens)
 }
 
 fn resolve_browser_proxy_tokens(
@@ -1361,25 +1398,24 @@ fn resolve_browser_proxy_tokens(
     file: &config::ServerFile,
     report: &mut Report,
 ) -> Result<BrowserProxySettings, CliError> {
-    let mut static_hashes = Vec::new();
+    let mut static_tokens = BrowserTokens::default();
     for entry in config::merge_lists(&file.browser_proxy_tokens, &args.browser_proxy_tokens) {
         let trimmed = entry.trim();
         if trimmed.is_empty() {
             continue;
         }
-        static_hashes.push(
-            pqpn_transport::parse_token_or_hash(trimmed)
-                .map_err(|e| format!("invalid browser_proxy_token: {e}"))?,
-        );
+        static_tokens
+            .add(trimmed)
+            .map_err(|e| format!("invalid browser_proxy_token: {e}"))?;
     }
     let tokens_file = args
         .browser_proxy_tokens_file
         .clone()
         .or_else(|| file.browser_proxy_tokens_file.clone());
-    let mut all_hashes = static_hashes.clone();
+    let mut tokens = static_tokens.clone();
     if let Some(ref path) = tokens_file {
         require_file("browser_proxy_tokens_file", path)?;
-        all_hashes.extend(read_browser_proxy_tokens_file(path)?);
+        tokens.extend(read_browser_proxy_tokens_file(path)?);
         report.line(
             "browser_proxy_tokens_file",
             path.display(),
@@ -1390,18 +1426,27 @@ fn resolve_browser_proxy_tokens(
             },
         );
     }
-    let enabled = !all_hashes.is_empty() || tokens_file.is_some();
+    let known = &file.access.groups;
+    if let Some(unknown) = tokens
+        .groups
+        .values()
+        .flatten()
+        .find(|g| !known.contains_key(*g))
+    {
+        return Err(format!("browser proxy token: unknown access group `{unknown}`").into());
+    }
+    let enabled = !tokens.digests.is_empty() || tokens_file.is_some();
     if enabled {
         report.line(
             "browser_proxy",
-            format!("{} token(s)", all_hashes.len()),
+            format!("{} token(s)", tokens.digests.len()),
             "config+flag",
         );
     }
     Ok(BrowserProxySettings {
         enabled,
-        static_tokens: static_hashes,
-        tokens: all_hashes,
+        static_tokens,
+        tokens,
         tokens_file,
     })
 }
@@ -1990,7 +2035,7 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
     let browser_proxy = args
         .browser_proxy
         .enabled
-        .then(|| pqpn_transport::BrowserProxyConfig::from_hashes(args.browser_proxy.tokens));
+        .then(|| args.browser_proxy.tokens.proxy_config());
     let gw_cfg = GatewayConfig {
         subnet: args.subnet,
         ipv6_subnet: args.ipv6_subnet,
@@ -2110,7 +2155,7 @@ struct ServerReloadConfig<'a> {
     tls_cert: PathBuf,
     tls_key: PathBuf,
     browser_tokens_file: Option<PathBuf>,
-    static_browser_tokens: Vec<[u8; 32]>,
+    static_browser_tokens: BrowserTokens,
 }
 
 fn spawn_server_reloaders(gateway: &Arc<Gateway>, cfg: ServerReloadConfig<'_>) {
@@ -2296,7 +2341,7 @@ fn spawn_tls_cert_reloader(gateway: Arc<Gateway>, tls_cert: PathBuf, tls_key: Pa
 fn spawn_browser_tokens_reloader(
     gateway: Arc<Gateway>,
     tokens_file: PathBuf,
-    static_tokens: Vec<[u8; 32]>,
+    static_tokens: BrowserTokens,
 ) {
     tokio::spawn(async move {
         let mut last_mtime = fs::metadata(&tokens_file).and_then(|m| m.modified()).ok();
@@ -2332,11 +2377,11 @@ fn spawn_browser_tokens_reloader(
             }
             last_mtime = current_mtime;
             match read_browser_proxy_tokens_file(&tokens_file) {
-                Ok(file_hashes) => {
+                Ok(file_tokens) => {
                     let mut all = static_tokens.clone();
-                    all.extend(file_hashes);
-                    let count = all.len();
-                    gateway.reload_browser_proxy_tokens(all);
+                    all.extend(file_tokens);
+                    let count = all.digests.len();
+                    gateway.reload_browser_proxy_tokens(all.digests, all.groups);
                     tracing::info!(
                         file = %tokens_file.display(),
                         tokens = count,
@@ -3281,7 +3326,23 @@ mod tests {
 
     use pqpn_transport::PacketDevice;
 
-    use super::{Replay, resolver_nameservers};
+    use super::{BrowserTokens, Replay, resolver_nameservers};
+
+    #[test]
+    fn browser_token_entries_may_name_groups() {
+        let mut tokens = BrowserTokens::default();
+        tokens.add("first-token groups=web,db").unwrap();
+        tokens.add("second-token").unwrap();
+        let [first, second] = tokens.digests[..] else {
+            panic!("two tokens");
+        };
+        assert_eq!(
+            first,
+            pqpn_transport::parse_token_or_hash("first-token").unwrap()
+        );
+        assert_eq!(tokens.groups[&first], ["web", "db"]);
+        assert!(!tokens.groups.contains_key(&second));
+    }
 
     #[test]
     fn reads_nameservers_from_namespace_resolver_configuration() {

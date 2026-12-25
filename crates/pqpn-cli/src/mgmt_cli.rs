@@ -216,6 +216,9 @@ enum TokensCommand {
         /// Refuse the token after this many minutes.
         #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u64).range(1..=525_600))]
         ttl: Option<u64>,
+        /// Access group of `server.toml` that decides what the token may reach. Repeat for several.
+        #[arg(long, value_name = "NAME")]
+        group: Vec<String>,
     },
     /// Revoke a browser-proxy token by its SHA-256 digest.
     Revoke {
@@ -822,13 +825,16 @@ fn enrollments_request(command: &EnrollmentsCommand) -> Request {
 fn tokens_request(command: &TokensCommand) -> Result<Request, CliError> {
     Ok(match command {
         TokensCommand::List => ("browser_tokens.list", Map::new(), format_tokens_list),
-        TokensCommand::Create { label, ttl } => {
+        TokensCommand::Create { label, ttl, group } => {
             let mut p = Map::new();
             if let Some(label) = label {
                 p.insert("label".into(), Value::String(label.clone()));
             }
             if let Some(ttl) = ttl {
                 p.insert("ttl_secs".into(), Value::String((ttl * 60).to_string()));
+            }
+            if !group.is_empty() {
+                p.insert("groups".into(), Value::String(group.join(",")));
             }
             ("browser_tokens.create", p, format_token_create)
         }
@@ -1999,9 +2005,21 @@ fn format_tokens_list(v: &Value) -> String {
             || "never used".to_owned(),
             |at| format!("used {}", age_text(at)),
         );
+        let groups: Vec<&str> = t
+            .get("groups")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let groups = if groups.is_empty() {
+            String::new()
+        } else {
+            format!(", groups: {}", groups.join(", "))
+        };
         let _ = write!(
             out,
-            "\n  {label}  {expiry}, {used}\n    sha256:{}",
+            "\n  {label}  {expiry}, {used}{groups}\n    sha256:{}",
             str_field(t, "digest")
         );
     }
@@ -2371,6 +2389,10 @@ mod tests {
                         observer_peers: [observer_peer].into(),
                         ..MgmtConfig::default()
                     },
+                    access: pqpn_transport::AccessRules {
+                        groups: [("web".to_owned(), pqpn_transport::AccessGroup::default())].into(),
+                        default_allow: false,
+                    },
                     ..GatewayConfig::default()
                 },
             )
@@ -2474,6 +2496,7 @@ mod tests {
                 command: TokensCommand::Create {
                     label: Some("ci".into()),
                     ttl: Some(5),
+                    group: vec!["web".into()],
                 },
             },
             true,
@@ -2493,6 +2516,7 @@ mod tests {
         .await
         .expect("tokens list");
         assert!(listed.contains(&format!("sha256:{digest}")), "{listed}");
+        assert!(listed.contains("groups: web"), "{listed}");
 
         let revoked = run(
             admin_mux,
