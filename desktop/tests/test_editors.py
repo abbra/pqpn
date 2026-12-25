@@ -797,28 +797,34 @@ class BackendTests(unittest.TestCase):
 
     def test_join_that_only_fails_to_register_is_reported_as_joined(self) -> None:
         uri = "pqpn://join?server=vpn.example:443&token=secret"
-        written = "Client profile written to ~/x.toml\nerror: nmcli failed"
-        with patch.object(backend, "_run", return_value=(False, written)):
-            ok, out = backend.join_invite(uri, "x", nm=True, approved=True)
+        ClientProfile.new_default("x", self.cfg_dir).save()
+        with patch.object(backend, "_run", return_value=(True, "Client profile written to ~/x.toml")), \
+             patch.object(backend, "nm_sync_profile", return_value=(False, "nmcli failed")) as sync:
+            ok, out = backend.join_invite(uri, "x", nm=True, approved=True, base_dir=self.cfg_dir)
             self.assertTrue(ok)
             self.assertIn("not added to NetworkManager", backend.join_warning(out) or "")
-            self.assertTrue(out.endswith("Details: error: nmcli failed"))
-            self.assertFalse(backend.join_invite(uri, "x", approved=True)[0])
-        with patch.object(backend, "_run", return_value=(False, "error: invite is invalid")):
+            self.assertTrue(out.endswith("Details: nmcli failed"))
+            sync.return_value = (True, "")
+            ok, out = backend.join_invite(uri, "x", nm=True, approved=True, base_dir=self.cfg_dir)
+            self.assertEqual((ok, backend.join_warning(out)), (True, None))
+        with patch.object(backend, "_run", return_value=(False, "error: invite is invalid")), \
+             patch.object(backend, "nm_sync_profile") as sync:
             self.assertFalse(backend.join_invite(uri, "x", nm=True, approved=True)[0])
-        self.assertIsNone(backend.join_warning("Client profile written to ~/x.toml"))
+            sync.assert_not_called()
 
-    def test_sync_never_leaves_two_connections_of_one_name(self) -> None:
+    def test_sync_adds_for_the_user_but_keeps_connections_of_all_users(self) -> None:
         prof = ClientProfile.new_default("x", self.cfg_dir)
-        for results, verbs in (
-            ([(False, "no such connection"), (True, "")], ["show", "add"]),
-            ([(True, "pqpn-x"), (True, ""), (True, "")], ["show", "delete", "add"]),
-            ([(True, "pqpn-x"), (False, "denied")], ["show", "delete"]),
+        for results, verbs, only_me in (
+            ([(False, "no such connection"), (True, "")], ["show", "add"], True),
+            ([(True, "user:me"), (True, ""), (True, "")], ["show", "delete", "add"], True),
+            ([(True, ""), (True, ""), (True, "")], ["show", "delete", "add"], False),
+            ([(True, ""), (False, "denied")], ["show", "delete"], False),  # not two of one name
         ):
             with patch.object(backend, "_run", side_effect=results) as run:
                 self.assertEqual(backend.nm_sync_profile(prof), results[-1])
             cmds = [call.args[0] for call in run.call_args_list]
             self.assertEqual([next(v for v in ("show", "delete", "add") if v in c) for c in cmds], verbs)
+            self.assertEqual("--only-me" in cmds[-1], only_me)
 
     def test_nm_switch_never_connects_after_failed_disconnect(self) -> None:
         with patch.object(backend, "nm_set_active", side_effect=[(False, "busy")]) as act:
@@ -1011,6 +1017,8 @@ class BackendTests(unittest.TestCase):
         self.assertIn("not accepting connections", view.text)
         view = backend.overview(prof, "not-registered", failure="Failed to add: Insufficient privileges")
         self.assertIn("administrator's password", view.text)
+        private = "Error: Connection activation failed: The 'pqpn' plugin doesn't support private connections."
+        self.assertIn("Restart", backend.overview(prof, "inactive", failure=private).text)
         # A connection made elsewhere after a failure counts; so does a running task.
         self.assertEqual(backend.overview(prof, "active", failure="x").kind, "on")
         self.assertEqual(backend.overview(prof, "active", busy="Disconnecting…").title, "Disconnecting…")

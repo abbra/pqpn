@@ -588,10 +588,14 @@ def check_profile(profile: ClientProfile) -> tuple[bool, str]:
 def nm_sync_profile(profile: ClientProfile, *, inline: bool = False) -> tuple[bool, str]:
     """Create or replace the NetworkManager VPN connection for `profile`."""
     con_name = profile.nm_connection_name()
-    # Not for one user only: NetworkManager starts those only for plugins that read files
-    # with that user's permissions, which the PQPN plugin does not do.
     cmd = [find_pqpn_bin(), "nm", "add", str(profile.path), "--name", con_name]
-    if _run(["nmcli", "-g", "connection.id", "connection", "show", "id", con_name])[0]:
+    exists, permissions = _run(
+        ["nmcli", "-g", "connection.permissions", "connection", "show", "id", con_name]
+    )
+    # A connection of one user needs no administrator password. Keep an older one for all users.
+    if not exists or permissions.strip():
+        cmd.append("--only-me")
+    if exists:
         ok, out = _run(["nmcli", "connection", "delete", con_name])
         if not ok:  # adding now would leave two connections with this name
             return ok, out
@@ -984,6 +988,8 @@ _FAILURES = [
     (r"insufficient privileges|not authorized to",
      "An administrator has to allow this change to the network settings. Try again and enter "
      "an administrator's password."),
+    (r"support private connections",
+     "NetworkManager still uses an older PQPN plugin. Restart the computer to finish the update."),
     (r"connection activation failed",
      "NetworkManager could not start the VPN. Check that the gateway is reachable and that this "
      "device is authorized."),
@@ -1434,17 +1440,20 @@ def join_invite(
     cmd = [find_pqpn_bin(), "join", uri, "--name", clean_name, "--dir", str(target_dir)]
     if force:
         cmd.append("--force")
-    if nm:
-        cmd.append("--nm")
     if accept_default_route:
         cmd.append("--accept-default-route")
     if scope_id is not None:
         cmd += ["--expect-scope", scope_id]
     ok, output = _run(cmd, input_text="yes\n")
     output = output.replace(uri, "[invite redacted]")
-    # `pqpn join --nm` registers last: if only that fails, the invite is spent and the device joined.
-    if not ok and nm and "Client profile written to" in output:
-        return True, f"{_NOT_REGISTERED}\n\nDetails: {output.splitlines()[-1]}"
+    if ok and nm:
+        # The invite is spent and the device has joined, even if this fails.
+        try:
+            added, error = nm_sync_profile(ClientProfile.load(target_dir / f"{clean_name}.toml"))
+        except (OSError, ValueError) as exc:
+            added, error = False, str(exc)
+        if not added:
+            return True, f"{_NOT_REGISTERED}\n\nDetails: {error}"
     return ok, output
 
 
