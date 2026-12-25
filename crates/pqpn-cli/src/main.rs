@@ -711,7 +711,7 @@ fn resolve_server_peers(
     let mut peer_principals: HashMap<PeerId, String> = HashMap::new();
     let mut peer_routes: HashMap<PeerId, Vec<IpNet>> = HashMap::new();
     let mut peer_labels: HashMap<PeerId, String> = HashMap::new();
-    let mut peer_policies: HashMap<PeerId, PeerPolicy> = HashMap::new();
+    let mut entries = Vec::new();
     for text in &file.allow_peers {
         static_peers.push(config::parse_peer(text, "allow_peers")?);
     }
@@ -727,24 +727,22 @@ fn resolve_server_peers(
         .map(join::peers_file)
         .filter(|p| p.exists());
     for path in peers_file.iter().chain(join_peers.iter()) {
-        for entry in config::read_peers_file_entries(path)? {
-            allow_peers.push(entry.peer_id);
-            if let Some(label) = entry.label {
-                peer_labels.entry(entry.peer_id).or_insert(label);
-            }
-            if let Some(principal) = entry.principal {
-                peer_principals.insert(entry.peer_id, principal);
-            }
-            if !entry.routes.is_empty() {
-                peer_routes.insert(entry.peer_id, entry.routes);
-            }
-            if entry.policy != PeerPolicy::default() {
-                peer_policies.insert(entry.peer_id, entry.policy);
-            }
+        entries.extend(config::read_peers_file_entries(path)?);
+    }
+    let peer_policies = config::merge_policies(&entries);
+    for entry in entries {
+        allow_peers.push(entry.peer_id);
+        if let Some(label) = entry.label {
+            peer_labels.entry(entry.peer_id).or_insert(label);
+        }
+        if let Some(principal) = entry.principal {
+            peer_principals.insert(entry.peer_id, principal);
+        }
+        if !entry.routes.is_empty() {
+            peer_routes.insert(entry.peer_id, entry.routes);
         }
     }
     file.access.validate()?;
-    file.access.apply(&peer_principals, &mut peer_policies);
     let allow_peers = config::merge_lists(&allow_peers, &[]);
     let allow_any = args.allow_any || file.allow_any;
     report.line(
@@ -2005,6 +2003,7 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         client_cert: args.client_cert,
         peer_routes: args.peer_routes.clone(),
         peer_policies: args.peer_policies.clone(),
+        access: args.access.rules(),
         proxy_protocol: args.proxy_protocol,
         proxy_protocol_from: args.proxy_protocol_from,
         forwarded_from: args.forwarded_from,
@@ -2035,7 +2034,6 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
             static_allow_peers: args.static_allow_peers,
             peer_labels: args.peer_labels,
             peer_owners: args.peer_owners,
-            access: args.access,
             tun_ifname: args.tun_ifname,
             tls_cert: args.tls_cert.clone(),
             tls_key: args.tls_key.clone(),
@@ -2108,7 +2106,6 @@ struct ServerReloadConfig<'a> {
     static_allow_peers: Vec<PeerId>,
     peer_labels: HashMap<PeerId, String>,
     peer_owners: HashMap<PeerId, String>,
-    access: access::AccessFile,
     tun_ifname: Option<String>,
     tls_cert: PathBuf,
     tls_key: PathBuf,
@@ -2129,7 +2126,6 @@ fn spawn_server_reloaders(gateway: &Arc<Gateway>, cfg: ServerReloadConfig<'_>) {
             Arc::clone(gateway),
             peers_files,
             cfg.static_allow_peers,
-            cfg.access,
             cfg.tun_ifname,
         );
     }
@@ -2145,7 +2141,6 @@ fn spawn_peers_reloader(
     gateway: Arc<Gateway>,
     peers_files: Vec<PathBuf>,
     static_peers: Vec<PeerId>,
-    access: access::AccessFile,
     tun_ifname: Option<String>,
 ) {
     tokio::spawn(async move {
@@ -2197,11 +2192,8 @@ fn spawn_peers_reloader(
                     let mut principals = HashMap::new();
                     let mut routes = HashMap::new();
                     let mut labels = HashMap::new();
-                    let mut policies = HashMap::new();
+                    let policies = config::merge_policies(&entries);
                     for e in entries {
-                        if e.policy != PeerPolicy::default() {
-                            policies.insert(e.peer_id, e.policy);
-                        }
                         peers.insert(e.peer_id);
                         if let Some(label) = e.label {
                             labels.entry(e.peer_id).or_insert(label);
@@ -2213,7 +2205,6 @@ fn spawn_peers_reloader(
                             routes.insert(e.peer_id, e.routes);
                         }
                     }
-                    access.apply(&principals, &mut policies);
                     let count = peers.len();
                     let bound = principals.len();
                     let subnet_peers = routes.len();

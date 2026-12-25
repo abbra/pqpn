@@ -1,25 +1,34 @@
 //! Named resources and group-based access rules (`[access]` in `server.toml`),
-//! compiled into the per-peer destination limits the gateway already enforces,
-//! plus the offline `pqpn access check` decision preview.
+//! and the offline `pqpn access check` decision preview.
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::path::PathBuf;
 
 use pqpn_crypto::PeerId;
-use pqpn_proto::IpNet;
-use pqpn_transport::PeerPolicy;
+use pqpn_proto::{DestinationAcl, IpNet, RouteAction};
+use pqpn_transport::{AccessGroup, AccessRules, Identity, Limits, PeerPolicy, Verdict};
 use serde::Deserialize;
 
-use crate::config::{self, CliError};
+use crate::config::{self, AuthorizedPeerEntry, CliError};
+
+/// What a device in no group may reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DefaultAccess {
+    Allow,
+    Deny,
+}
 
 /// `[access]`: which groups of people may reach which named resources.
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AccessFile {
+    /// For devices in no group; `deny` if unset and there are rules.
+    pub default: Option<DefaultAccess>,
     /// Resource name -> destination CIDRs, e.g. `db = ["10.0.5.0/24"]`.
     pub resources: HashMap<String, Vec<IpNet>>,
-    /// Group name -> member principals (`alice@CORP.EXAMPLE`).
+    /// Group name -> members: principals (`alice@CORP.EXAMPLE`) or names in client certificates.
     pub groups: HashMap<String, Vec<String>>,
     /// Group name -> resources its members may reach.
     pub allow: HashMap<String, Vec<String>>,
@@ -47,49 +56,47 @@ impl AccessFile {
         Ok(())
     }
 
-    /// `(group, resource)` grants for `principal`, sorted.
-    fn grants(&self, principal: &str) -> BTreeSet<(&str, &str)> {
-        let mut out = BTreeSet::new();
-        for (group, members) in &self.groups {
-            if members.iter().any(|m| m == principal) {
-                for r in self.allow.get(group).into_iter().flatten() {
-                    out.insert((group.as_str(), r.as_str()));
-                }
-            }
-        }
-        out
-    }
-
-    /// Restrict every device whose principal is granted something to the
-    /// union of its resources. A device with its own `allow_cidrs`, or whose
-    /// principal no rule mentions, is left as it is.
-    pub fn apply(
-        &self,
-        principals: &HashMap<PeerId, String>,
-        policies: &mut HashMap<PeerId, PeerPolicy>,
-    ) {
-        for (peer, principal) in principals {
-            let cidrs = self.cidrs_for(principal);
-            if cidrs.is_empty() {
-                continue;
-            }
-            let p = policies.entry(*peer).or_default();
-            if p.allow_cidrs.is_empty() {
-                p.allow_cidrs = cidrs;
-            }
+    /// Whether a device in no group may reach everything. Rules without
+    /// `default` deny, so that a forgotten device is noticed.
+    pub fn default_allow(&self) -> bool {
+        match self.default {
+            Some(default) => default == DefaultAccess::Allow,
+            None => self.groups.is_empty() && self.allow.is_empty(),
         }
     }
 
-    fn cidrs_for(&self, principal: &str) -> Vec<IpNet> {
-        let mut out: Vec<IpNet> = Vec::new();
-        for (_, r) in self.grants(principal) {
-            for n in &self.resources[r] {
-                if !out.contains(n) {
-                    out.push(*n);
-                }
-            }
+    /// The rules in the form the gateway uses. Call [`validate`](Self::validate) first.
+    pub fn rules(&self) -> AccessRules {
+        let group = |(name, members): (&String, &Vec<String>)| {
+            let mut resources: Vec<&String> = self.allow.get(name).into_iter().flatten().collect();
+            resources.sort();
+            let nets = |r: &String| {
+                let nets = self.resources.get(r).cloned().unwrap_or_default();
+                let name = r.clone();
+                nets.into_iter().map(move |net| (name.clone(), net))
+            };
+            let group = AccessGroup {
+                members: members.clone(),
+                allow: resources.into_iter().flat_map(nets).collect(),
+            };
+            (name.clone(), group)
+        };
+        AccessRules {
+            groups: self.groups.iter().map(group).collect(),
+            default_allow: self.default_allow(),
         }
-        out
+    }
+
+    /// Groups whose members reach nothing.
+    pub fn groups_without_rules(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .groups
+            .keys()
+            .filter(|g| self.allow.get(*g).is_none_or(Vec::is_empty))
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        names
     }
 }
 
@@ -108,16 +115,19 @@ enum AccessCommand {
 
 #[derive(Debug, clap::Args)]
 struct CheckArgs {
-    /// Device peer ID (looked up in `allow_peers_file`).
+    /// Device: its name, peer ID or the start of its peer ID.
+    #[arg(long, value_name = "DEVICE")]
+    peer: Option<String>,
+    /// Person or host, e.g. `alice@CORP.EXAMPLE`, or the common name of a certificate.
     #[arg(
         long,
-        conflicts_with = "principal",
-        required_unless_present = "principal"
+        conflicts_with = "peer",
+        required_unless_present_any = ["peer", "group"]
     )]
-    peer: Option<PeerId>,
-    /// Principal to evaluate, e.g. `alice@CORP.EXAMPLE`.
-    #[arg(long)]
     principal: Option<String>,
+    /// Group, e.g. of a browser token. Repeat for several.
+    #[arg(long, conflicts_with_all = ["peer", "principal"])]
+    group: Vec<String>,
     /// Destination address to test.
     #[arg(long)]
     dest: IpAddr,
@@ -136,142 +146,202 @@ pub fn run(args: &AccessArgs) -> Result<(), CliError> {
     };
     let cfg: config::ServerFile = config::load(&cfg_path)?;
     cfg.access.validate()?;
-    let mut principal = a.principal.clone();
-    let mut policy = PeerPolicy::default();
-    if let Some(peer) = a.peer {
-        let file = cfg
-            .allow_peers_file
-            .as_ref()
-            .ok_or("server config has no allow_peers_file")?;
-        let entry = config::read_peers_file_entries(file)?
-            .into_iter()
-            .find(|e| e.peer_id == peer)
-            .ok_or_else(|| format!("{peer} is not in {}", file.display()))?;
-        principal = entry.principal;
-        policy = entry.policy;
-    }
-    print!(
-        "{}",
-        explain(&cfg.access, principal.as_deref(), &policy, a.dest)
-    );
+    let rules = cfg.access.rules();
+    let (who, limits) = if let Some(device) = &a.peer {
+        let (name, policy) = find_device(&cfg, device)?;
+        let identity = Identity {
+            principals: policy.principal.iter().cloned().collect(),
+            cert: None,
+        };
+        (name, rules.device_limits(&policy, &identity))
+    } else if let Some(principal) = &a.principal {
+        // The bare name of a certificate matches as a principal would.
+        let identity = Identity::principal(principal.clone());
+        let limits = rules.device_limits(&PeerPolicy::default(), &identity);
+        (principal.clone(), limits)
+    } else {
+        if let Some(unknown) = a.group.iter().find(|g| !rules.groups.contains_key(*g)) {
+            return Err(format!("unknown group `{unknown}`").into());
+        }
+        (a.group.join(", "), rules.group_limits(a.group.clone()))
+    };
+    let acl = crate::build_destination_acl(cfg.deny_cidrs, cfg.allow_cidrs);
+    println!("{}", explain(&who, &acl, &limits, a.dest));
     Ok(())
 }
 
-/// Human-readable decision for `dest`. The gateway-wide ACL is not evaluated.
-fn explain(access: &AccessFile, principal: Option<&str>, own: &PeerPolicy, dest: IpAddr) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    let mut policy = own.clone();
-    let grants = principal.map(|p| access.grants(p)).unwrap_or_default();
-    if let Some(p) = principal {
-        if grants.is_empty() {
-            let _ = writeln!(out, "{p}: no access rule applies");
+/// The one device that `wanted` names, and its policy.
+fn find_device(cfg: &config::ServerFile, wanted: &str) -> Result<(String, PeerPolicy), CliError> {
+    let mut entries: Vec<AuthorizedPeerEntry> = Vec::new();
+    let joined = cfg.join_dir.as_deref().map(crate::join::peers_file);
+    for file in cfg.allow_peers_file.iter().chain(joined.iter()) {
+        if file.exists() {
+            entries.extend(config::read_peers_file_entries(file)?);
         }
-        for (g, r) in &grants {
-            let _ = writeln!(out, "{p}: group {g} may reach {r}");
-        }
-        let mut one = HashMap::new();
-        let mut pol = HashMap::new();
-        let id: PeerId = "00".repeat(32).parse().unwrap();
-        one.insert(id, p.to_owned());
-        pol.insert(id, policy);
-        access.apply(&one, &mut pol);
-        policy = pol.remove(&id).unwrap_or_default();
     }
-    let verdict = if let Some(n) = policy.deny_cidrs.iter().find(|n| n.contains(dest)) {
-        format!("DENIED: {dest} is in deny_cidrs {n}")
-    } else if policy.allow_cidrs.is_empty() {
-        format!("ALLOWED: {dest} (nothing restricts this device)")
-    } else if let Some(n) = policy.allow_cidrs.iter().find(|n| n.contains(dest)) {
-        let via = access
-            .resources
+    // The gateway labels devices that used an invite "joined NAME".
+    let names = |label: &str| label == wanted || label.strip_prefix("joined ") == Some(wanted);
+    let mut found: BTreeSet<PeerId> = entries
+        .iter()
+        .filter(|e| e.label.as_deref().is_some_and(names))
+        .map(|e| e.peer_id)
+        .collect();
+    if found.is_empty() {
+        let id = wanted.to_ascii_lowercase();
+        let listed = cfg.allow_peers.iter().filter_map(|p| p.parse().ok());
+        found = entries
             .iter()
-            .filter(|(name, nets)| nets.contains(n) && grants.iter().any(|(_, r)| r == name))
-            .map(|(name, _)| name.as_str())
-            .collect::<BTreeSet<_>>();
-        if via.is_empty() {
-            format!("ALLOWED: {dest} is in the device's allow_cidrs {n}")
-        } else {
+            .map(|e| e.peer_id)
+            .chain(listed)
+            .filter(|p| p.to_string().starts_with(&id))
+            .collect();
+    }
+    let peer = match (found.pop_first(), found.len()) {
+        (Some(peer), 0) => peer,
+        (Some(_), more) => {
+            return Err(format!("`{wanted}` names {} devices; use the peer ID", more + 1).into());
+        }
+        (None, _) => return Err(format!("the gateway lists no device `{wanted}`").into()),
+    };
+    let policy = config::merge_policies(&entries).remove(&peer);
+    Ok((wanted.to_owned(), policy.unwrap_or_default()))
+}
+
+/// The decision for `dest` and the rule behind it.
+fn explain(who: &str, acl: &DestinationAcl, limits: &Limits, dest: IpAddr) -> String {
+    if acl.check(dest, None) == RouteAction::Deny {
+        return format!("DENIED: the gateway lets no device reach {dest}");
+    }
+    let verdict = limits.check(dest);
+    let word = if verdict.allowed() {
+        "ALLOWED"
+    } else {
+        "DENIED"
+    };
+    let why = match verdict {
+        Verdict::Unlimited => format!("no rule limits {who}"),
+        Verdict::DeviceAllows(net) => format!("{dest} is in the allow_cidrs {net} of {who}"),
+        Verdict::Granted(g) => format!("group {} may reach {} ({})", g.group, g.resource, g.net),
+        Verdict::DeviceDenies(net) => format!("{dest} is in the deny_cidrs {net} of {who}"),
+        Verdict::OutsideDevice => format!("{dest} is outside the allow_cidrs of {who}"),
+        Verdict::NotGranted([]) => {
+            format!("{who} is in no group, and by default nothing may be reached")
+        }
+        Verdict::NotGranted(groups) => {
             format!(
-                "ALLOWED: {dest} is in {n} (resource {})",
-                via.into_iter().collect::<Vec<_>>().join(", ")
+                "{who} is in {}, which may not reach {dest}",
+                groups.join(", ")
             )
         }
-    } else {
-        format!("DENIED: {dest} is outside every allowed network")
     };
-    out + &verdict + "\n"
+    format!("{word}: {why}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn pid(n: u8) -> PeerId {
-        format!("{n:02x}").repeat(32).parse().unwrap()
-    }
-
-    fn rules() -> AccessFile {
-        toml::from_str(
+    fn rules(default: &str) -> AccessFile {
+        let text = format!(
             r#"
+            {default}
             [resources]
             db = ["10.0.5.0/24"]
-            web = ["10.0.6.0/24"]
             [groups]
             dba = ["alice@X"]
+            empty = ["dave@X"]
             [allow]
             dba = ["db"]
-            "#,
-        )
-        .unwrap()
+            "#
+        );
+        let file: AccessFile = toml::from_str(&text).unwrap();
+        file.validate().unwrap();
+        file
+    }
+
+    fn preview(file: &AccessFile, who: &str, dest: &str) -> String {
+        let limits = file
+            .rules()
+            .device_limits(&PeerPolicy::default(), &Identity::principal(who));
+        let acl = DestinationAcl::default_secure();
+        explain(who, &acl, &limits, dest.parse().unwrap())
     }
 
     #[test]
-    fn group_members_are_limited_to_their_resources() {
-        let a = rules();
-        a.validate().unwrap();
-        let peer = pid(1);
-        let other = pid(2);
-        let principals = HashMap::from([(peer, "alice@X".to_owned()), (other, "bob@X".to_owned())]);
-        let mut policies = HashMap::new();
-        a.apply(&principals, &mut policies);
-        assert_eq!(
-            policies[&peer].allow_cidrs,
-            vec!["10.0.5.0/24".parse().unwrap()]
-        );
-        assert!(!policies.contains_key(&other));
+    fn rules_deny_by_default_unless_told_otherwise() {
+        assert!(AccessFile::default().default_allow());
+        assert!(!rules("").default_allow());
+        assert!(rules("default = \"allow\"").default_allow());
+        let deny: AccessFile = toml::from_str("default = \"deny\"").unwrap();
+        assert!(!deny.default_allow());
+        assert!(toml::from_str::<AccessFile>("default = \"maybe\"").is_err());
     }
 
     #[test]
-    fn explicit_allow_cidrs_win_and_typos_are_rejected() {
-        let a = rules();
-        let peer = pid(1);
-        let own = PeerPolicy {
-            allow_cidrs: vec!["10.9.0.0/16".parse().unwrap()],
-            ..Default::default()
-        };
-        let mut policies = HashMap::from([(peer, own.clone())]);
-        a.apply(
-            &HashMap::from([(peer, "alice@X".to_owned())]),
-            &mut policies,
-        );
-        assert_eq!(policies[&peer], own);
-
+    fn typos_are_rejected_and_empty_groups_are_named() {
         let bad: AccessFile = toml::from_str("[groups]\ng=[]\n[allow]\ng=[\"nope\"]").unwrap();
         assert!(bad.validate().is_err());
+        assert_eq!(rules("").groups_without_rules(), ["empty"]);
     }
 
     #[test]
-    fn preview_names_the_deciding_rule() {
-        let a = rules();
-        let p = PeerPolicy::default();
-        let yes = explain(&a, Some("alice@X"), &p, "10.0.5.7".parse().unwrap());
-        assert!(
-            yes.contains("ALLOWED") && yes.contains("resource db"),
-            "{yes}"
+    fn a_device_is_found_by_name_or_id_and_its_lines_are_combined() {
+        let dir = std::env::temp_dir().join(format!("pqpn-acc-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("join")).unwrap();
+        let (a, b, c) = ("aa".repeat(32), "ab".repeat(32), "cc".repeat(32));
+        let peers = format!("{a} principal=alice@X # desk\n{b} # desk\n");
+        std::fs::write(dir.join("peers"), peers).unwrap();
+        let joined = format!("{a} deny_cidrs=10.0.5.9/32 # joined laptop\n");
+        std::fs::write(crate::join::peers_file(&dir.join("join")), joined).unwrap();
+        let cfg = config::ServerFile {
+            allow_peers: vec![c.clone()],
+            allow_peers_file: Some(dir.join("peers")),
+            join_dir: Some(dir.join("join")),
+            ..Default::default()
+        };
+        for wanted in ["laptop", "joined laptop", "aaa", a.as_str()] {
+            let (_, policy) = find_device(&cfg, wanted).unwrap();
+            assert_eq!(policy.principal.as_deref(), Some("alice@X"), "{wanted}");
+            assert_eq!(policy.deny_cidrs.len(), 1, "{wanted}");
+        }
+        assert_eq!(find_device(&cfg, "cc").unwrap().1, PeerPolicy::default());
+        for wanted in ["desk", "a", "nobody"] {
+            assert!(find_device(&cfg, wanted).is_err(), "{wanted}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_preview_names_the_deciding_rule() {
+        let file = rules("default = \"allow\"");
+        for (who, dest, expected) in [
+            (
+                "alice@X",
+                "10.0.5.7",
+                "ALLOWED: group dba may reach db (10.0.5.0/24)",
+            ),
+            (
+                "alice@X",
+                "10.0.6.7",
+                "DENIED: alice@X is in dba, which may not reach 10.0.6.7",
+            ),
+            (
+                "alice@X",
+                "127.0.0.1",
+                "DENIED: the gateway lets no device reach 127.0.0.1",
+            ),
+            (
+                "dave@X",
+                "10.0.5.7",
+                "DENIED: dave@X is in empty, which may not reach 10.0.5.7",
+            ),
+            ("eve@X", "10.0.5.7", "ALLOWED: no rule limits eve@X"),
+        ] {
+            assert_eq!(preview(&file, who, dest), expected);
+        }
+        assert_eq!(
+            preview(&rules(""), "eve@X", "10.0.5.7"),
+            "DENIED: eve@X is in no group, and by default nothing may be reached"
         );
-        let no = explain(&a, Some("alice@X"), &p, "10.0.6.7".parse().unwrap());
-        assert!(no.contains("DENIED"), "{no}");
-        assert!(explain(&a, Some("bob@X"), &p, "10.0.6.7".parse().unwrap()).contains("ALLOWED"));
     }
 }

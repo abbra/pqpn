@@ -23,7 +23,7 @@ or in `/usr/share/doc/pqpn-doc/examples/admin-access/` with the `pqpn-doc` packa
 |---|---|
 | Admission | A dedicated kuipa seal `pqpn-bastion`, shared with the IPA user group `bastion-admins`; `allow_seals` names only that seal and `min_ipeq_version = 3` demands a passkey assertion. `authorized_peers` stays empty. |
 | Workstation | No root, no TPM, no host keytab: `pqpn connect --netns` (or the local proxy) and a security key. |
-| Gateway | A separate admin gateway: `deny_cidrs`, `allow_cidrs` and `push_routes` are gateway-wide, so another seal on the fleet gateway could not get a tighter ACL. |
+| Gateway | A separate admin gateway: `deny_cidrs`, `allow_cidrs` and `push_routes` are gateway-wide, so another seal on the fleet gateway could not get a tighter ACL. [access rules](../reference/configuration.md#access-rules-by-group) can limit principals, but not seals. |
 | Reachability | `push_routes` and `allow_cidrs` list only `10.20.9.0/28`; the ACL also blocks admin-to-admin traffic. |
 | Port limit | nftables allows `tcp/22` to the bastions, for netns clients (`forward`) and proxy clients (`output`, user `pqpn`). |
 | Return path | `masquerade` on `pqpn-adm0`; the bastions need no route to the VPN pool. |

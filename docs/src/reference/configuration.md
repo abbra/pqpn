@@ -60,9 +60,9 @@ forwarded_from = []        # CIDRs whose X-Forwarded-For is trusted as the clien
 # events_file = "/var/lib/pqpn/events"         # keeps the admin event log across restarts
 # events_keep = 1000                            # newest N admin events are retained (memory and file)
 # metrics_listen = "127.0.0.1:9464"             # Prometheus GET /metrics; plain HTTP, loopback only
-# Named resources and group rules (restrict a device to what its person's groups allow).
-# A device whose `principal=` is in a group is limited to that group's resources, unless
-# its authorized_peers line has its own allow_cidrs. Devices no rule mentions are unrestricted.
+# Who may reach what; see "Access rules by group" below.
+# [access]
+# default = "deny"           # for devices in no group; "deny" if unset and there are rules
 # [access.resources]
 # db = ["10.0.5.0/24"]
 # [access.groups]
@@ -110,6 +110,52 @@ management stream (`pqpn-mgmt/v1`); see
 [Gateway API and management](gateway-api.md) for the protocol and method list.
 `--allow-any-admin` and `--allow-any-observer` are CLI-only flags on
 `pqpn server` for lab and demo use.
+
+### Access rules by group
+
+```toml
+[access]
+default = "deny"
+
+[access.resources]
+db = ["10.0.5.0/24"]
+web = ["10.0.6.0/24"]
+
+[access.groups]
+dba = ["alice@CORP.EXAMPLE"]
+staff = ["alice@CORP.EXAMPLE", "bob@CORP.EXAMPLE", "host/kiosk.corp.example@CORP.EXAMPLE"]
+
+[access.allow]
+dba = ["db"]
+staff = ["web"]
+```
+
+1. The gateway-wide `deny_cidrs`/`allow_cidrs` and the device's own `deny_cidrs` always apply.
+2. A device with its own `allow_cidrs` is limited to those, whatever its groups.
+3. Otherwise a device reaches what any of its groups may reach. If its groups grant nothing,
+   it reaches nothing.
+4. A device in no group gets `default`: `"deny"` is nothing, `"allow"` is everything. Without
+   `default`, it is `"deny"` as soon as there is a group or an `allow` entry.
+
+With `"deny"`, a device that was admitted only by its peer ID, for example through an invite,
+reaches nothing until its `authorized_peers` (or `join_dir/peers`) line has `principal=` or
+`allow_cidrs=`. `principal=` makes the gateway ask for a `kuipa` unlock.
+
+Groups are decided by how the device was admitted:
+
+| Admitted by | A member is |
+|---|---|
+| Peers file | the `principal=` of the line |
+| `kuipa` unlock | the principal that unlocked |
+| `kuipa` host enrollment | `host/NAME@REALM` |
+| Client certificate | an email address in it, `host/NAME@REALM` for a DNS name in it, or its common name without a realm (`alice`); also the principal of the unlock if one is required |
+
+A common name does not say which realm it belongs to, so `CN=alice` is not a member that is
+written as `alice@CORP.EXAMPLE`. Any realm matches for a DNS name.
+
+Access is checked in the direction in which a packet travels, so a device can answer another
+device only if its own rules allow that address. Changing `[access]` needs a restart; changes
+in a peers file apply to connected devices at once. `pqpn access check` previews a decision.
 
 ## Client profile (`client.toml`, `<name>.toml`)
 

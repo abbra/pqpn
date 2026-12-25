@@ -290,11 +290,20 @@ pqpn manage [OPTIONS] <SUBCOMMAND>
 
 ## `pqpn access check`
 
-`pqpn access check (--peer PEER_ID | --principal USER@REALM) --dest IP [--config server.toml]`
-previews the `[access]` rules (see the configuration reference) for one device or
-person and one destination, and names the group, resource or `deny_cidrs` entry that
-decides. It reads the config and `allow_peers_file` offline; it does not look at live
-sessions, ports, or the gateway-wide ACL.
+`pqpn access check (--peer DEVICE | --principal USER@REALM | --group NAME) --dest IP [--config server.toml]`
+says whether a device, a person, or a browser token in a group may reach an address, and
+which rule decides:
+
+```console
+$ pqpn access check --principal alice@CORP.EXAMPLE --dest 10.0.5.10
+ALLOWED: group dba may reach db (10.0.5.0/24)
+```
+
+It covers the gateway-wide ACL, the device's own limits and the
+[group rules](configuration.md#access-rules-by-group), and decides with the same code as the
+gateway. `DEVICE` is a name, a peer ID or the start of one, from `allow_peers_file` or
+`join_dir`. The command reads files only: it does not check whether the device may connect,
+and does not see live sessions.
 
 ### Topology, usage and events
 

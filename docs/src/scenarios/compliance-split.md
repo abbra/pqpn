@@ -69,9 +69,10 @@ What this gives you, and what it does not:
 | Port filter | nftables, per service | nftables, IPA ports + ssh/https |
 | Client mode | Host-wide TUN | Host-wide TUN |
 
-The ACL (`deny_cidrs`/`allow_cidrs`) is gateway-wide and cannot differ per
-group, and gateways cannot share a pool or fail over for each other, so the
-split is by gateway: different ACLs, different pools, separate logs. A virtual
+The ACL (`deny_cidrs`/`allow_cidrs`) is gateway-wide.
+[access rules](../reference/configuration.md#access-rules-by-group) can differ
+per principal, but one gateway would still hold the traffic and logs of both
+sides, so the split is by gateway: different ACLs, different pools, separate logs. A virtual
 address in a log tells you which gateway, hence which suite.
 
 ## 1. IPA: host groups, issuance policy, seal

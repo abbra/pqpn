@@ -527,6 +527,27 @@ pub fn read_peers_file_entries(path: &Path) -> Result<Vec<AuthorizedPeerEntry>, 
     Ok(out)
 }
 
+/// Combine the lines of all peers files. If a device has several, its last limits
+/// and its last principal apply, even if they are on different lines.
+pub fn merge_policies<'a>(
+    entries: impl IntoIterator<Item = &'a AuthorizedPeerEntry>,
+) -> HashMap<PeerId, PeerPolicy> {
+    let mut policies: HashMap<PeerId, PeerPolicy> = HashMap::new();
+    for entry in entries {
+        let limited = entry.policy != PeerPolicy::default();
+        if !limited && entry.principal.is_none() {
+            continue;
+        }
+        let policy = policies.entry(entry.peer_id).or_default();
+        let principal = entry.principal.clone().or_else(|| policy.principal.take());
+        if limited {
+            policy.clone_from(&entry.policy);
+        }
+        policy.principal = principal;
+    }
+    policies
+}
+
 /// Read an authorized-peers file returning just the peer IDs.
 pub fn read_peers_file(path: &Path) -> Result<Vec<PeerId>, CliError> {
     Ok(read_peers_file_entries(path)?

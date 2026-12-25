@@ -253,8 +253,9 @@ nft list table inet pqpn_ci                             # counters on the drop r
   is gone from IPA. Use a short-lived certificate profile if your CA has one and
   the cloud firewall allow-list above.
 - Per-runner ACLs exist only for peers listed in `authorized_peers`
-  (`allow_cidrs=`/`deny_cidrs=`); certificate-admitted runners get the
-  gateway-wide `allow_cidrs`, `deny_cidrs` and `push_routes`. Pools are per gateway unless `shared_pool_dir` is set (see the
+  (`allow_cidrs=`/`deny_cidrs=`). Certificate-admitted runners get the
+  gateway-wide `allow_cidrs`, `deny_cidrs` and `push_routes`, and can be limited by
+  the names in their certificates with [access rules](../reference/configuration.md#access-rules-by-group). Pools are per gateway unless `shared_pool_dir` is set (see the
   gateway-pool page), and nothing else is shared, so each trust level needs its
   own gateway. Rate limits are
   per client address, so runners behind one cloud NAT share them.

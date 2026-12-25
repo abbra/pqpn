@@ -21,6 +21,7 @@ use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
+use crate::access::{AccessRules, Identity};
 use crate::blocklist::BlockList;
 use crate::browser_proxy::{self, BrowserProxyConfig, BrowserProxyState, PROXY_STATUS_PATH};
 use crate::dataplane::PacketDevice;
@@ -250,7 +251,8 @@ struct TunnelSessionCtx {
     connected_at: Instant,
     kick: Arc<tokio::sync::Notify>,
     counters: Arc<SessionCounters>,
-    shard_of: Option<Ipv4Addr>,
+    /// The primary session, on a data shard. Its address and limits apply here.
+    shard_of: Option<SessionId>,
     l3_tx: mpsc::Sender<Bytes>,
     session: SharedServerSession,
     out_tx: mpsc::Sender<Vec<u8>>,
@@ -258,6 +260,13 @@ struct TunnelSessionCtx {
     tcp_budget: Arc<AtomicUsize>,
     /// Pushes the share list; none on a data shard.
     shares_push: Option<AbortOnDrop>,
+}
+
+impl TunnelSessionCtx {
+    /// The session that holds the address and the limits.
+    fn sender(&self) -> SessionId {
+        self.shard_of.unwrap_or(self.session_id)
+    }
 }
 
 /// Peer authorization policy for the gateway.
@@ -464,6 +473,8 @@ pub struct GatewayConfig {
     pub peer_routes: HashMap<PeerId, Vec<IpNet>>,
     /// Optional per-peer destination limits and pinned virtual IPs.
     pub peer_policies: HashMap<PeerId, PeerPolicy>,
+    /// The group rules of `[access]`.
+    pub access: AccessRules,
     /// Expect a `HAProxy` PROXY protocol v1/v2 header on every accepted TCP
     /// connection and use its address as the client address (rate limiting).
     /// Enable only when the listener is reachable solely through the proxy.
@@ -522,6 +533,7 @@ impl Default for GatewayConfig {
             client_cert: None,
             peer_routes: HashMap::new(),
             peer_policies: HashMap::new(),
+            access: AccessRules::default(),
             proxy_protocol: false,
             proxy_protocol_from: Vec::new(),
             forwarded_from: Vec::new(),
@@ -625,8 +637,8 @@ struct ConnectionAuthorizer<'a> {
     kuipa_relay: Option<&'a KuipaRelay>,
     client_cert: Option<&'a ActiveClientCertPolicy>,
     unlocked: &'a UnlockedPrincipals,
-    /// Set when the allowlist (not a certificate or kuipa admission) admitted the peer.
-    admitted_by_allowlist: std::cell::Cell<bool>,
+    /// Who was admitted, unless by the allowlist.
+    identity: std::cell::RefCell<Option<Identity>>,
 }
 
 impl PeerAuthorizer for ConnectionAuthorizer<'_> {
@@ -675,7 +687,6 @@ impl PeerAuthorizer for ConnectionAuthorizer<'_> {
                 );
                 return false;
             }
-            self.admitted_by_allowlist.set(true);
             return true;
         }
 
@@ -698,6 +709,8 @@ impl PeerAuthorizer for ConnectionAuthorizer<'_> {
                 has_device = rec.device_id.is_some(),
                 "client authorized dynamically via kuipa seal unlock"
             );
+            self.identity
+                .replace(Some(Identity::principal(rec.principal)));
             return true;
         }
 
@@ -714,6 +727,10 @@ impl PeerAuthorizer for ConnectionAuthorizer<'_> {
                 auth_type = rec.auth_type.as_str(),
                 "client authorized dynamically via kuipa host enrollment"
             );
+            self.identity.replace(Some(Identity::principal(format!(
+                "host/{}@{}",
+                rec.fqdn, rec.realm
+            ))));
             return true;
         }
 
@@ -767,16 +784,21 @@ impl ConnectionAuthorizer<'_> {
             );
             return false;
         }
+        let mut identity = Identity::default();
         if let Some(relay) = self.kuipa_relay
             && (relay.requires_fresh_unlock() || policy.require_kuipa_match)
-            && !relay.check_cert_fresh_unlock(self.unlocked, &verified, policy.require_kuipa_match)
         {
-            tracing::warn!(
-                %peer_id,
-                cn = ?verified.subject_cn,
-                "rejected client certificate: matching fresh kuipa unlock required"
-            );
-            return false;
+            let Some(principal) =
+                relay.check_cert_fresh_unlock(self.unlocked, &verified, policy.require_kuipa_match)
+            else {
+                tracing::warn!(
+                    %peer_id,
+                    cn = ?verified.subject_cn,
+                    "rejected client certificate: matching fresh kuipa unlock required"
+                );
+                return false;
+            };
+            identity.principals.push(principal);
         }
         tracing::info!(
             %peer_id,
@@ -784,6 +806,8 @@ impl ConnectionAuthorizer<'_> {
             dns = ?verified.dns_names,
             "client authorized via CA-signed ML-DSA certificate"
         );
+        identity.cert = Some(verified);
+        self.identity.replace(Some(identity));
         true
     }
 }
@@ -859,7 +883,7 @@ impl Gateway {
             .transpose()?;
         let suspended = Self::load_blocked(config.suspended_file)?;
         let revoked = Self::load_blocked(config.revoked_file)?;
-        let mut router = L3Router::new(config.subnet, config.acl);
+        let mut router = L3Router::new(config.subnet, config.acl).with_access_rules(config.access);
         if let Some(prefix) = config.ipv6_subnet {
             router = router.with_ipv6_prefix(prefix).map_err(Error::Protocol)?;
         }
@@ -1724,7 +1748,10 @@ impl Gateway {
         reader: &mut H2FrameReader,
         writer: &mut H2FrameWriter,
         unlocked: &UnlockedPrincipals,
-    ) -> Result<(Session<pqpn_proto::Server, pqpn_proto::Established>, bool)> {
+    ) -> Result<(
+        Session<pqpn_proto::Server, pqpn_proto::Established>,
+        Option<Identity>,
+    )> {
         let hello_bytes = reader
             .read_message()
             .await?
@@ -1741,7 +1768,7 @@ impl Gateway {
             kuipa_relay: self.kuipa_relay.as_deref(),
             client_cert: self.client_cert.as_deref(),
             unlocked,
-            admitted_by_allowlist: std::cell::Cell::new(false),
+            identity: std::cell::RefCell::default(),
         };
         let (awaiting, server_hello) = Session::new_server().accept_client_hello(
             &self.identity,
@@ -1749,7 +1776,7 @@ impl Gateway {
             &authorizer,
             &client_hello,
         )?;
-        let admitted_by_allowlist = authorizer.admitted_by_allowlist.get();
+        let identity = authorizer.identity.take();
         writer.write_message(&server_hello.to_bytes()?).await?;
 
         let finish_bytes = reader
@@ -1759,7 +1786,7 @@ impl Gateway {
         let client_finish = ClientFinish::from_bytes(&finish_bytes, suite)?;
         Ok((
             awaiting.handle_client_finish(&self.kem, &client_finish)?,
-            admitted_by_allowlist,
+            identity,
         ))
     }
 
@@ -1786,7 +1813,7 @@ impl Gateway {
         unlocked: Arc<UnlockedPrincipals>,
         client_ip: IpAddr,
     ) -> Result<()> {
-        let (established, admitted_by_allowlist) = timeout(
+        let (established, identity) = timeout(
             PQ_HANDSHAKE_TIMEOUT,
             self.handshake_tunnel(&mut reader, &mut writer, &unlocked),
         )
@@ -1805,6 +1832,7 @@ impl Gateway {
         let peer_id = established.peer_id();
         // Certificate- or kuipa-admitted peers are not in the allowlist and
         // must not be closed by an allowlist reload.
+        let admitted_by_allowlist = identity.is_none();
         let (l3_tx, l3_rx) = mpsc::channel::<Bytes>(1024);
         let routed_subnets = self
             .peer_routes
@@ -1828,6 +1856,9 @@ impl Gateway {
                 }
             })?;
 
+        if let Some(identity) = identity {
+            self.router.identify(session_id, identity);
+        }
         let assigned_ipv6 = self.router.v6_of(assigned_ip);
         let connected_at = Instant::now();
         let kick = Arc::new(tokio::sync::Notify::new());
@@ -2025,54 +2056,47 @@ impl Gateway {
         // This connection no longer needs its own address.
         self.router.unregister_peer(ctx.assigned_ip).await;
         ctx.assigned_ip = ip;
-        ctx.shard_of = Some(ip);
+        ctx.shard_of = Some(primary);
         ctx.shares_push = None; // the primary connection carries it
         tracing::info!(session_id = %ctx.session_id, %primary, %ip, "connection joined as data shard");
         Ok(())
     }
 
-    async fn route_ip(
-        &self,
-        peer: PeerId,
-        assigned_ip: Ipv4Addr,
-        session_id: SessionId,
-        packet: Bytes,
-    ) {
-        if self.serve_dns_stub(peer, assigned_ip, &packet) {
+    async fn route_ip(&self, ctx: &TunnelSessionCtx, packet: Bytes) {
+        if self.serve_dns_stub(ctx.peer_id, ctx.assigned_ip, &packet) {
             return;
         }
         let noise = is_link_noise(&packet, self.router.ipv6_prefix().is_some());
-        let outcome = self.router.route_packet(assigned_ip, packet).await;
-        self.log_route_outcome(assigned_ip, session_id, outcome, noise);
+        let outcome = self
+            .router
+            .route_packet(ctx.sender(), ctx.assigned_ip, packet)
+            .await;
+        self.log_route_outcome(ctx.assigned_ip, ctx.session_id, outcome, noise);
     }
 
-    async fn route_ip_batch(
-        &self,
-        peer: PeerId,
-        assigned_ip: Ipv4Addr,
-        session_id: SessionId,
-        backing: &Bytes,
-        packets: &[&[u8]],
-    ) {
+    async fn route_ip_batch(&self, ctx: &TunnelSessionCtx, backing: &Bytes, packets: &[&[u8]]) {
         if self.dns.stub_addr().is_some() {
             // Rare path: answer DNS queries, route the rest one by one.
             let rest: Vec<&[u8]> = packets
                 .iter()
                 .copied()
-                .filter(|pkt| !self.serve_dns_stub(peer, assigned_ip, pkt))
+                .filter(|pkt| !self.serve_dns_stub(ctx.peer_id, ctx.assigned_ip, pkt))
                 .collect();
             if rest.len() != packets.len() {
                 for pkt in rest {
-                    let pkt = Bytes::copy_from_slice(pkt);
-                    self.route_ip(peer, assigned_ip, session_id, pkt).await;
+                    self.route_ip(ctx, Bytes::copy_from_slice(pkt)).await;
                 }
                 return;
             }
         }
         let ipv6_enabled = self.router.ipv6_prefix().is_some();
-        for (idx, outcome) in self.router.route_batch(assigned_ip, backing, packets).await {
+        for (idx, outcome) in self
+            .router
+            .route_batch(ctx.sender(), ctx.assigned_ip, backing, packets)
+            .await
+        {
             let noise = is_link_noise(packets[idx], ipv6_enabled);
-            self.log_route_outcome(assigned_ip, session_id, outcome, noise);
+            self.log_route_outcome(ctx.assigned_ip, ctx.session_id, outcome, noise);
         }
     }
 
@@ -2259,7 +2283,7 @@ impl Gateway {
                 stream_id,
                 target,
                 rx,
-                peer_id: ctx.peer_id,
+                sender: ctx.sender(),
                 router: Arc::clone(&self.router),
                 session: Arc::clone(&ctx.session),
                 out_tx: ctx.out_tx.clone(),
@@ -2359,13 +2383,8 @@ impl Gateway {
         match hdr.kind {
             FrameKind::IpPacket => {
                 self.record_rx(ctx, 1, pt_len as u64);
-                self.route_ip(
-                    ctx.peer_id,
-                    ctx.assigned_ip,
-                    ctx.session_id,
-                    wire.slice(FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len),
-                )
-                .await;
+                self.route_ip(ctx, wire.slice(FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len))
+                    .await;
             }
             FrameKind::IpPacketBatch => {
                 let mut pkts = Vec::with_capacity(64);
@@ -2374,8 +2393,7 @@ impl Gateway {
                 }
                 let byte_count: u64 = pkts.iter().map(|p| p.len() as u64).sum();
                 self.record_rx(ctx, pkts.len() as u64, byte_count);
-                self.route_ip_batch(ctx.peer_id, ctx.assigned_ip, ctx.session_id, wire, &pkts)
-                    .await;
+                self.route_ip_batch(ctx, wire, &pkts).await;
             }
             FrameKind::TcpOpen => {
                 let target = String::from_utf8(payload.to_vec())
@@ -2591,7 +2609,8 @@ struct OutboundTcp {
     stream_id: u32,
     target: String,
     rx: mpsc::Receiver<Vec<u8>>,
-    peer_id: PeerId,
+    /// The session whose limits apply.
+    sender: SessionId,
     router: Arc<L3Router>,
     session: SharedServerSession,
     out_tx: mpsc::Sender<Vec<u8>>,
@@ -2612,7 +2631,7 @@ async fn run_outbound_tcp(job: OutboundTcp) {
         stream_id,
         target,
         mut rx,
-        peer_id,
+        sender,
         router,
         session,
         out_tx,
@@ -2632,10 +2651,10 @@ async fn run_outbound_tcp(job: OutboundTcp) {
             }
             let allowed: Vec<_> = addrs
                 .into_iter()
-                .filter(|addr| router.dest_allowed(peer_id, addr.ip(), Some(addr.port())))
+                .filter(|addr| router.dest_allowed(sender, addr.ip(), Some(addr.port())))
                 .collect();
             if allowed.is_empty() {
-                tracing::warn!(%target, "outbound TcpOpen blocked by gateway ACL");
+                tracing::warn!(%target, "outbound TcpOpen blocked by gateway ACL or access rules");
                 return Err(OpenFailure::Denied);
             }
             // A dual-stack name may list an address family the target does not

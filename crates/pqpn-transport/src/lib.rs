@@ -1,6 +1,7 @@
 //! Async HTTPS/2 transport, typestate [`Tunnel`], scalable [`Gateway`], and
 //! unprivileged SOCKS5 / HTTP `CONNECT` proxy for PQPN.
 
+mod access;
 mod blocklist;
 mod browser_proxy;
 mod dataplane;
@@ -21,6 +22,7 @@ pub mod tls;
 mod tunnel;
 mod ws;
 
+pub use access::{AccessGroup, AccessRules, Grant, Identity, Limits, Verdict};
 pub use browser_proxy::{
     BrowserProxyConfig, DEFAULT_MAX_BROWSER_PROXY_STREAMS, PROXY_STATUS_PATH, cert_der_sha256,
     hash_browser_proxy_token, parse_token_or_hash,
@@ -1371,6 +1373,7 @@ mod tests {
                         require_device: true,
                         ..KuipaRelayConfig::default()
                     }),
+                    access: only("alice@IPA.TEST"),
                     ..GatewayConfig::default()
                 },
             )
@@ -1431,6 +1434,32 @@ mod tests {
         t2.abort();
     }
 
+    /// Only `member` may reach anything, and only `192.0.2.0/24`.
+    fn only(member: &str) -> AccessRules {
+        let group = AccessGroup {
+            members: vec![member.to_owned()],
+            allow: vec![("lab".to_owned(), "192.0.2.0/24".parse().unwrap())],
+        };
+        AccessRules {
+            groups: [("group".to_owned(), group)].into(),
+            default_allow: false,
+        }
+    }
+
+    /// The rules of [`only`] recognised `peer`.
+    async fn assert_in_group(gw: &Gateway, peer: PeerId) {
+        let reach = |ip: &str| gw.router().peer_dest_allowed(peer, ip.parse().unwrap());
+        // The gateway registers the session just after the handshake.
+        for _ in 0..200 {
+            if reach("192.0.2.1") {
+                assert!(!reach("198.51.100.1"));
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the peer was not recognised as a member");
+    }
+
     async fn assert_kuipa_seal_admission(
         gw: &Arc<Gateway>,
         suite: CipherSuite,
@@ -1480,6 +1509,7 @@ mod tests {
             .await
             .expect("admitted via matching kuipa seal + realm + device");
         assert_eq!(dyn_active.peer_id(), gw.peer_id());
+        assert_in_group(gw, dynamic_client_id.peer_id()).await;
         server.abort();
     }
 
@@ -1487,7 +1517,7 @@ mod tests {
     async fn kuipa_enrollment_bootstrap_admission() {
         use http::{Method, StatusCode};
         use pqpn_proto::{JoinAuthType, encode_test_join_request};
-        use std::collections::{HashMap, HashSet};
+        use std::collections::HashMap;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let suite = CipherSuite::default();
@@ -1501,10 +1531,7 @@ mod tests {
             .expect("bind");
         let kuipad_addr = kuipad_listener.local_addr().expect("addr");
         let kuipad_task = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = kuipad_listener.accept().await else {
-                    break;
-                };
+            while let Ok((mut sock, _)) = kuipad_listener.accept().await {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let _ = sock.read(&mut buf).await;
@@ -1531,6 +1558,7 @@ mod tests {
                         allow_enrollment_suffixes: vec![".ipa.test".to_owned()],
                         ..KuipaRelayConfig::default()
                     }),
+                    access: only("host/client3.ipa.test@IPA.TEST"),
                     ..GatewayConfig::default()
                 },
             )
@@ -1594,6 +1622,7 @@ mod tests {
             .handshake(suite, &unenrolled_id, gw_peer_id)
             .await
             .expect("admitted via kuipa enrollment");
+        assert_in_group(&gw, unenrolled_id.peer_id()).await;
         assert_eq!(active.peer_id(), gw_peer_id);
 
         srv.abort();

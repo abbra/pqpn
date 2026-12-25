@@ -517,20 +517,22 @@ impl KuipaRelay {
     }
 
     /// Check whether a fresh unlock on this connection satisfies relay policy
-    /// (and optionally matches `cert` when `require_match` is `true`).
+    /// (and optionally matches `cert` when `require_match` is `true`), and
+    /// return the unlocked principal.
     pub(crate) fn check_cert_fresh_unlock(
         &self,
         unlocked: &UnlockedPrincipals,
         cert: &VerifiedClientCert,
         require_match: bool,
-    ) -> bool {
+    ) -> Option<String> {
         unlocked
             .fresh_records(self.fresh_unlock_ttl)
-            .iter()
-            .any(|rec| {
+            .into_iter()
+            .find(|rec| {
                 self.record_matches_policy(rec)
                     && (!require_match || cert.matches_principal(&rec.principal))
             })
+            .map(|rec| rec.principal)
     }
 
     /// Handle one HTTP/2 stream targeting `/pqpn/v1/kuipa/...`.
