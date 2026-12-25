@@ -1,6 +1,7 @@
 //! Async HTTPS/2 transport, typestate [`Tunnel`], scalable [`Gateway`], and
 //! unprivileged SOCKS5 / HTTP `CONNECT` proxy for PQPN.
 
+mod blocklist;
 mod browser_proxy;
 mod dataplane;
 mod directory;
@@ -16,7 +17,6 @@ mod options;
 mod proxy_protocol;
 mod router;
 mod shares;
-mod suspend;
 pub mod tls;
 mod tunnel;
 mod ws;
@@ -2157,6 +2157,97 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         mgmt_rpc_call(&friend_mux, ask).await.expect("traffic");
         pushed_shares(&friend_mux, |l| l == "[]").await;
+    }
+
+    #[tokio::test]
+    async fn revocation_beats_the_allowlist_and_outlives_a_restart() {
+        let file = std::env::temp_dir().join(format!("pqpn-revoked-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let admin_id = IdentityKeyPair::generate(SUITE.sig()).expect("admin id");
+        let lost_id = IdentityKeyPair::generate(SUITE.sig()).expect("lost id");
+        let (admin_peer, lost_peer) = (admin_id.peer_id(), lost_id.peer_id());
+        let start = |revoked_file| {
+            let gw_id = IdentityKeyPair::generate(SUITE.sig()).expect("gw id");
+            let gw_peer = gw_id.peer_id();
+            let allow = Arc::new(std::sync::RwLock::new(HashSet::from([
+                admin_peer, lost_peer,
+            ])));
+            let config = GatewayConfig {
+                mgmt: MgmtConfig {
+                    admin_peers: [admin_peer].into(),
+                    ..MgmtConfig::default()
+                },
+                revoked_file,
+                ..GatewayConfig::default()
+            };
+            let kem = KemKeyPair::generate(SUITE.kem()).expect("gw kem");
+            Gateway::try_with_config(gw_id, kem, PeerAllowlist::Dynamic(allow), config)
+                .map(|g| (Arc::new(g), gw_peer))
+        };
+        let connects = |gateway: Arc<Gateway>, gw_peer| {
+            let lost_id = &lost_id;
+            async move {
+                let (c_stream, s_stream) = tokio::io::duplex(65_536);
+                let srv = tokio::spawn(gateway.serve_h2_io(s_stream));
+                let res = Tunnel::new()
+                    .connect_over_io(c_stream, "gw.test")
+                    .await
+                    .expect("h2")
+                    .handshake(SUITE, lost_id, gw_peer)
+                    .await;
+                srv.abort();
+                res.is_ok()
+            }
+        };
+        let call = |method: &str, peer: PeerId| {
+            format!("{{\"id\":5,\"method\":\"{method}\",\"params\":{{\"peer_id\":\"{peer}\"}}}}\n")
+        };
+
+        // Without a file a restart would undo it, so it is refused.
+        let (gateway, gw_peer) = start(None).expect("gateway");
+        let (mux, srv) = connect_mux(&gateway, gw_peer, &admin_id).await;
+        let res = mgmt_rpc_call(&mux, &call("peers.revoke", lost_peer)).await;
+        assert!(res.expect("rpc").contains("revoked_file"));
+        assert!(connects(Arc::clone(&gateway), gw_peer).await);
+        srv.abort();
+
+        let (gateway, gw_peer) = start(Some(file.clone())).expect("gateway");
+        let (mux, srv) = connect_mux(&gateway, gw_peer, &admin_id).await;
+        let (lost_mux, lost_srv) = connect_mux(&gateway, gw_peer, &lost_id).await;
+        let own = mgmt_rpc_call(&mux, &call("peers.revoke", admin_peer)).await;
+        assert!(own.expect("rpc").contains("\"ok\":false"));
+        let res = mgmt_rpc_call(&mux, &call("peers.revoke", lost_peer))
+            .await
+            .expect("rpc");
+        assert!(
+            res.contains("\"revoked\":true")
+                && res.contains("\"sessions_closed\":1")
+                && res.contains("\"state\":\"revoked\"")
+                && res.contains("\"may_reconnect\":false"),
+            "{res}"
+        );
+        for method in ["peers.add", "peers.resume", "peers.suspend"] {
+            let res = mgmt_rpc_call(&mux, &call(method, lost_peer)).await;
+            assert!(res.expect("rpc").contains("was revoked"), "{method}");
+        }
+        // As when `authorized_peers` still lists it.
+        gateway.reload_peers([admin_peer, lost_peer].into(), HashMap::new());
+        assert!(!connects(Arc::clone(&gateway), gw_peer).await);
+        let listed = mgmt_rpc_call(&mux, "{\"id\":6,\"method\":\"peers.list\"}\n").await;
+        assert!(
+            listed
+                .expect("rpc")
+                .contains(&format!("\"revoked_peers\":[{{\"peer_id\":\"{lost_peer}\""))
+        );
+        drop(lost_mux);
+        lost_srv.abort();
+        srv.abort();
+
+        let (gateway, gw_peer) = start(Some(file.clone())).expect("gateway");
+        assert!(!connects(gateway, gw_peer).await, "still revoked");
+        std::fs::write(&file, "garbage\n").expect("write");
+        assert!(start(Some(file.clone())).is_err(), "must not start open");
+        std::fs::remove_file(&file).expect("remove");
     }
 
     #[tokio::test]

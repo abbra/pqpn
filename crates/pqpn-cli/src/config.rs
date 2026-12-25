@@ -167,6 +167,8 @@ pub struct ServerFile {
     pub directory_file: Option<PathBuf>,
     /// File keeping suspended devices across restarts (`peers suspend`).
     pub suspended_file: Option<PathBuf>,
+    /// File keeping revoked devices (`peers revoke`); default `revoked` in `join_dir`.
+    pub revoked_file: Option<PathBuf>,
     /// File keeping the administrative event log (`pqpn manage events`).
     pub events_file: Option<PathBuf>,
     /// Administrative events to keep, newest win (default 1000).
@@ -339,6 +341,7 @@ impl Rebase for ServerFile {
             &mut self.shared_pool_dir,
             &mut self.directory_file,
             &mut self.suspended_file,
+            &mut self.revoked_file,
             &mut self.events_file,
             &mut self.browser_proxy_tokens_file,
         ] {

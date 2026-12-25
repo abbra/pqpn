@@ -179,7 +179,7 @@ enum PeersCommand {
     },
     /// Remove a peer ID from the running gateway's allowlist. Live only: a reload
     /// of `authorized_peers` or the join store brings it back, and certificate or
-    /// kuipa admission is unaffected. Delete the file entry to revoke for good.
+    /// kuipa admission is unaffected. Use `revoke` to keep a device out for good.
     Remove {
         /// Peer ID to remove.
         peer_id: PeerId,
@@ -188,6 +188,13 @@ enum PeersCommand {
     /// source until `resume`. Persists across restarts with `suspended_file`.
     Suspend {
         /// Peer ID to suspend.
+        peer_id: PeerId,
+    },
+    /// Revoke a device for good: close its sessions, refuse it at every admission
+    /// source, drop its join entry and cancel the invites it created. It needs a
+    /// new identity and invite to join again.
+    Revoke {
+        /// Peer ID to revoke.
         peer_id: PeerId,
     },
     /// Lift a suspension; the device reconnects under its normal admission.
@@ -772,6 +779,11 @@ fn peers_request(command: &PeersCommand) -> Request {
             "peers.suspend",
             one_param("peer_id", peer_id.to_string()),
             format_peer_suspend,
+        ),
+        PeersCommand::Revoke { peer_id } => (
+            "peers.revoke",
+            one_param("peer_id", peer_id.to_string()),
+            format_peer_revoke,
         ),
         PeersCommand::Resume { peer_id } => (
             "peers.resume",
@@ -1474,6 +1486,10 @@ fn admission_text(v: &Value) -> String {
         ""
     };
     match str_field(a, "state") {
+        "revoked" if other => "\nReconnect: refused (revoked). Its user may still enroll \
+            another device through kuipa or a new certificate; revoke that access there."
+            .to_owned(),
+        "revoked" => "\nReconnect: refused (revoked).".to_owned(),
         "suspended" => "\nReconnect: refused (suspended; `peers resume` lifts it).".to_owned(),
         "allowlist" => format!("\nReconnect: allowed (on the allowlist).{tail}"),
         _ if other => "\nReconnect: only through certificate or kuipa admission.".to_owned(),
@@ -1509,6 +1525,28 @@ fn format_peer_suspend(v: &Value) -> String {
         format!("{peer} was not suspended.")
     };
     format!("{head}{}", admission_text(v))
+}
+
+fn format_peer_revoke(v: &Value) -> String {
+    let count = |key| v.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let mut out = format!(
+        "{} {}; closed {} session(s).",
+        if v.get("revoked").and_then(Value::as_bool) == Some(true) {
+            "Revoked"
+        } else {
+            "Already revoked:"
+        },
+        str_field(v, "peer_id"),
+        count("sessions_closed"),
+    );
+    if count("invites_revoked") > 0 {
+        let _ = write!(
+            out,
+            " Cancelled {} pending invite(s) that it created or that were to replace it.",
+            count("invites_revoked")
+        );
+    }
+    out + &admission_text(v)
 }
 
 fn device_name(d: &Value) -> String {
@@ -1675,9 +1713,16 @@ fn format_peers(v: &Value) -> String {
     let peers = str_array(v, "peers");
     let unverifiable = str_array(v, "unverifiable_peers");
     let suspended = str_array(v, "suspended_peers");
+    let revoked: Vec<&Value> = v
+        .get("revoked_peers")
+        .and_then(Value::as_array)
+        .map_or_else(Vec::new, |a| a.iter().collect());
+    let is_revoked = |peer: &str| revoked.iter().any(|r| str_field(r, "peer_id") == peer);
     let mut out = format!("Allowlist mode: {mode} ({} peer(s))", peers.len());
     for peer in &peers {
-        let mark = if suspended.contains(peer) {
+        let mark = if is_revoked(peer) {
+            "  [revoked]"
+        } else if suspended.contains(peer) {
             "  [suspended]"
         } else {
             ""
@@ -1693,6 +1738,13 @@ fn format_peers(v: &Value) -> String {
         );
         for peer in unlisted {
             let _ = write!(out, "\n  {peer}");
+        }
+    }
+    if !revoked.is_empty() {
+        let _ = write!(out, "\nRevoked ({}):", revoked.len());
+        for r in &revoked {
+            let line = format!("  {}  {}", str_field(r, "peer_id"), str_field(r, "label"));
+            let _ = write!(out, "\n{}", line.trim_end());
         }
     }
     if !unverifiable.is_empty() {

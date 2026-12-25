@@ -21,6 +21,7 @@ use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
+use crate::blocklist::BlockList;
 use crate::browser_proxy::{self, BrowserProxyConfig, BrowserProxyState, PROXY_STATUS_PATH};
 use crate::dataplane::PacketDevice;
 use crate::error::{Error, Result};
@@ -492,6 +493,9 @@ pub struct GatewayConfig {
     /// File persisting suspended devices across restarts (suspensions last only
     /// until the gateway restarts when unset).
     pub suspended_file: Option<std::path::PathBuf>,
+    /// File keeping revoked devices. Without it no device can be revoked, as a
+    /// restart would undo that.
+    pub revoked_file: Option<std::path::PathBuf>,
     /// File keeping the administrative event log across restarts.
     pub events_file: Option<std::path::PathBuf>,
     /// How many administrative events to keep (newest win); 0 means 1000.
@@ -526,6 +530,7 @@ impl Default for GatewayConfig {
             mgmt: MgmtConfig::default(),
             directory_file: None,
             suspended_file: None,
+            revoked_file: None,
             events_file: None,
             events_keep: 0,
             names: crate::directory::NameConfig::default(),
@@ -597,7 +602,8 @@ pub struct Gateway {
     /// Peers whose `principal=` binding arrived by reload on a gateway that
     /// has no kuipa relay to verify it; they are refused (fail closed).
     unverifiable_peers: Arc<std::sync::RwLock<HashSet<PeerId>>>,
-    suspended: Arc<crate::suspend::Suspensions>,
+    suspended: Arc<BlockList>,
+    revoked: Arc<BlockList>,
     shares: Arc<crate::shares::ShareRegistry>,
     events: Arc<crate::events::EventLog>,
     /// `notAfter` of the gateway's TLS certificate (Unix seconds); 0 if unknown.
@@ -613,7 +619,8 @@ pub struct Gateway {
 struct ConnectionAuthorizer<'a> {
     allowlist: &'a PeerAllowlist,
     unverifiable: &'a std::sync::RwLock<HashSet<PeerId>>,
-    suspended: &'a crate::suspend::Suspensions,
+    suspended: &'a BlockList,
+    revoked: &'a BlockList,
     router: &'a L3Router,
     kuipa_relay: Option<&'a KuipaRelay>,
     client_cert: Option<&'a ActiveClientCertPolicy>,
@@ -624,7 +631,8 @@ struct ConnectionAuthorizer<'a> {
 
 impl PeerAuthorizer for ConnectionAuthorizer<'_> {
     fn is_authorized(&self, peer_id: PeerId) -> bool {
-        if self.suspended.contains(peer_id)
+        if self.revoked.contains(peer_id)
+            || self.suspended.contains(peer_id)
             || self.router.peer_expired(peer_id)
             || !self.allowlist_admits(peer_id)
         {
@@ -643,6 +651,10 @@ impl PeerAuthorizer for ConnectionAuthorizer<'_> {
     }
 
     fn authorize_hello(&self, hello: &ClientHello, peer_id: PeerId) -> bool {
+        if self.revoked.contains(peer_id) {
+            tracing::warn!(%peer_id, "rejected revoked peer");
+            return false;
+        }
         if self.suspended.contains(peer_id) {
             tracing::warn!(%peer_id, "rejected suspended peer");
             return false;
@@ -801,6 +813,13 @@ impl Gateway {
         Self::try_with_config(identity, kem, allowlist, config).expect("valid gateway config")
     }
 
+    fn load_blocked(file: Option<std::path::PathBuf>) -> Result<Arc<BlockList>> {
+        BlockList::load(file).map(Arc::new).map_err(|e| {
+            tracing::error!(error = %e, "cannot load blocked devices");
+            Error::Protocol("invalid or unreadable suspended_file or revoked_file")
+        })
+    }
+
     fn client_cert_policy(c: ClientCertPolicy) -> Result<Arc<ActiveClientCertPolicy>> {
         let policy = ActiveClientCertPolicy {
             verifier: ClientCertVerifier::from_ca_pem(&c.ca_pem)
@@ -838,6 +857,8 @@ impl Gateway {
             .client_cert
             .map(Self::client_cert_policy)
             .transpose()?;
+        let suspended = Self::load_blocked(config.suspended_file)?;
+        let revoked = Self::load_blocked(config.revoked_file)?;
         let mut router = L3Router::new(config.subnet, config.acl);
         if let Some(prefix) = config.ipv6_subnet {
             router = router.with_ipv6_prefix(prefix).map_err(Error::Protocol)?;
@@ -906,7 +927,8 @@ impl Gateway {
             dead_peer_timeout: config.dead_peer_timeout,
             peers_generation: tokio::sync::watch::channel(0).0,
             unverifiable_peers: Arc::default(),
-            suspended: Arc::new(crate::suspend::Suspensions::load(config.suspended_file)),
+            suspended,
+            revoked,
             shares: Arc::default(),
             events: Arc::new(crate::events::EventLog::load(
                 config.events_file,
@@ -1174,6 +1196,17 @@ impl Gateway {
                         std::future::pending::<()>().await;
                     }
                 }
+            }
+        }
+    }
+
+    /// Resolves once `peer_id` is suspended or revoked. Also catches a session that
+    /// was admitted just before and registered just after its device was cut off.
+    async fn wait_blocked(&self, peer_id: PeerId) {
+        let mut rx = self.peers_generation.subscribe();
+        while !self.revoked.contains(peer_id) && !self.suspended.contains(peer_id) {
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
             }
         }
     }
@@ -1513,9 +1546,10 @@ impl Gateway {
             let authority = Arc::clone(authority);
             let sessions = Arc::clone(&self.sessions);
             let guard = StreamGuard::new(activity);
+            let revoked = Arc::clone(&self.revoked);
             tokio::spawn(async move {
                 let _guard = guard;
-                join::handle(authority, sessions, req, respond).await;
+                join::handle(authority, sessions, revoked, req, respond).await;
             });
             return None;
         }
@@ -1702,6 +1736,7 @@ impl Gateway {
             allowlist: self.allowlist.as_ref(),
             unverifiable: &self.unverifiable_peers,
             suspended: &self.suspended,
+            revoked: &self.revoked,
             router: &self.router,
             kuipa_relay: self.kuipa_relay.as_deref(),
             client_cert: self.client_cert.as_deref(),
@@ -1896,6 +1931,9 @@ impl Gateway {
                             std::future::pending::<()>().await;
                         }
                     } => {}
+                    () = self.wait_blocked(init.peer_id) => {
+                        tracing::info!(peer_id = %init.peer_id, "device suspended or revoked");
+                    }
                     () = self.wait_expired(init.peer_id) => {
                         tracing::info!(peer_id = %init.peer_id, "time-limited access ended");
                     }
@@ -2121,6 +2159,7 @@ impl Gateway {
             allowlist: Arc::clone(&self.allowlist),
             unverifiable_peers: Arc::clone(&self.unverifiable_peers),
             suspended: Arc::clone(&self.suspended),
+            revoked: Arc::clone(&self.revoked),
             shares: Arc::clone(&self.shares),
             events: Arc::clone(&self.events),
             tls_not_after: Arc::clone(&self.tls_not_after),

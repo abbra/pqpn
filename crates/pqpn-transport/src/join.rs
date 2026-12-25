@@ -463,6 +463,17 @@ pub trait JoinAuthority: Send + Sync + fmt::Debug {
     fn deny_enrollment(&self, _peer: PeerId, _actor: &str) -> Result<bool, JoinRefusal> {
         Err(JoinRefusal::Unavailable)
     }
+
+    /// Drop everything stored about a revoked device: its entry, its request to
+    /// join, and the pending invites it created or was to be replaced by.
+    /// Returns how many invites that cancelled.
+    ///
+    /// # Errors
+    ///
+    /// [`JoinRefusal::Unavailable`] if the store cannot be updated.
+    fn forget_device(&self, _peer: PeerId, _actor: &str) -> Result<usize, JoinRefusal> {
+        Ok(0)
+    }
 }
 
 fn parse_body(body: &[u8]) -> Option<(&str, PeerId)> {
@@ -474,10 +485,11 @@ fn parse_body(body: &[u8]) -> Option<(&str, PeerId)> {
 pub(crate) async fn handle(
     authority: Arc<dyn JoinAuthority>,
     sessions: Arc<crate::gateway::SessionTable>,
+    revoked: Arc<crate::blocklist::BlockList>,
     req: Request<h2::RecvStream>,
     mut respond: SendResponse<Bytes>,
 ) {
-    let status = match timeout(JOIN_TIMEOUT, redeem(authority, &sessions, req)).await {
+    let status = match timeout(JOIN_TIMEOUT, redeem(authority, &sessions, &revoked, req)).await {
         Ok(status) => status,
         Err(_) => StatusCode::REQUEST_TIMEOUT,
     };
@@ -489,6 +501,7 @@ pub(crate) async fn handle(
 async fn redeem(
     authority: Arc<dyn JoinAuthority>,
     sessions: &crate::gateway::SessionTable,
+    revoked: &crate::blocklist::BlockList,
     req: Request<h2::RecvStream>,
 ) -> StatusCode {
     let mut recv = req.into_body();
@@ -506,6 +519,11 @@ async fn redeem(
     let Some((token, peer)) = parse_body(&body) else {
         return StatusCode::BAD_REQUEST;
     };
+    if revoked.contains(peer) {
+        // The invite stays valid for a device that may use it.
+        tracing::warn!(%peer, "a revoked device tried to join");
+        return StatusCode::FORBIDDEN;
+    }
     let token = token.to_owned();
     let Ok(slot) = JOIN_SLOTS.try_acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE;
