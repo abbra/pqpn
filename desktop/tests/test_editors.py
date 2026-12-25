@@ -764,6 +764,7 @@ class BackendTests(unittest.TestCase):
              patch.object(backend, "nm_tunnel_traffic", return_value=None), \
              patch.object(backend, "cli_session_for", return_value=None), \
              patch.object(backend, "tunnel_conflicts", return_value=[]), \
+             patch.object(backend, "nm_pushed_shares", return_value=None), \
              patch.object(backend, "shared_services", side_effect=shares) as lookup:
             try:
                 poller.request("pqpn-work")
@@ -781,6 +782,7 @@ class BackendTests(unittest.TestCase):
 
                 # A lookup that ends after the connection dropped changes nothing.
                 release.clear()
+                poller._asked = None  # as after a minute
                 poller.request("pqpn-work")
                 wait_for(lambda: len(updates) == 4 and not poller._running)
                 self.assertIn("demo", str(updates[3][2]))  # the last answer stays on screen
@@ -794,6 +796,29 @@ class BackendTests(unittest.TestCase):
             finally:
                 release.set()
                 poller.close()
+
+    def test_pushed_shares_spare_the_gateway_a_question(self) -> None:
+        row = {"name": "demo", "address": "10.0.0.3", "port": 80, "owner": "pub", "expires_in_secs": 60}
+        for pushed, asked in ([row], 0), ([], 0), (None, 1):
+            updates: list[tuple] = []
+            poller = backend.NmStatusPoller(lambda cb: cb(), lambda *a, u=updates: u.append(a))
+            with patch.object(backend, "nm_connection_status", return_value="active"), \
+                 patch.object(backend, "_nm_active_path", return_value="/a"), \
+                 patch.object(backend, "_run", return_value=(False, "")), \
+                 patch.object(backend, "tunnel_conflicts", return_value=["overlap"]), \
+                 patch.object(backend, "nm_pushed_shares", return_value=pushed), \
+                 patch.object(backend, "shared_services", return_value=[row]) as gateway:
+                for seen in (2, 4):  # an older gateway is not asked again at each poll
+                    poller.request("pqpn-work")
+                    deadline = time.monotonic() + 2
+                    while (len(updates) < seen or poller._running or poller._extras_running) \
+                            and time.monotonic() < deadline:
+                        time.sleep(0.005)
+                poller.close()
+            self.assertEqual(gateway.call_count, asked, pushed)
+            self.assertEqual(updates[0][2].shares, pushed)
+            self.assertEqual(updates[-1][2].shares, [row] if pushed is None else pushed)
+            self.assertEqual(updates[-1][2].conflicts, ["overlap"])
 
     def test_join_that_only_fails_to_register_is_reported_as_joined(self) -> None:
         uri = "pqpn://join?server=vpn.example:443&token=secret"

@@ -28,6 +28,11 @@ interface and, when other devices published services to you,
 `Shared with you: NAME at ADDR:PORT from OWNER (N m left)`.
 Latency is shown only for a `pqpn connect` session.
 
+The gateway keeps the connected device informed about these services: a change
+arrives with the next traffic to the device, on an idle connection within about
+30 seconds. The desktop editor and `pqpn nm shares CONNECTION` show that list without
+asking the gateway. With a gateway too old for this, the editor asks once a minute.
+
 ## Routing preview
 
 ![Qt editor Routing Preview with live gateway routes](images/qt-routing.png)

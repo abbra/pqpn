@@ -663,7 +663,7 @@ class Scope:
     address: str = ""
     mode: str = ""  # "tun", "netns" or "proxy" for a `pqpn connect` session, "" for NetworkManager
     latency_ms: int | None = None
-    shares: list[dict] | None = None  # `shares.list` rows; None: the gateway did not answer
+    shares: list[dict] | None = None  # `shares.list` rows; None: unknown
     looked_up: bool = False  # shares and conflicts were asked for
     conflicts: list[str] = field(default_factory=list)
     note: str = ""  # shown instead of the rest
@@ -885,6 +885,22 @@ def share_rows(rows: object) -> list[dict]:
     return found
 
 
+def nm_pushed_shares(con_name: str) -> list[dict] | None:
+    """Services shared with this device, as the gateway keeps the running connection informed.
+
+    None if the gateway or the running plugin does not support that.
+    """
+    try:
+        res = subprocess.run(
+            [find_pqpn_bin(), "nm", "shares", con_name],
+            capture_output=True, text=True, check=False, timeout=10,
+        )
+        rows = json.loads(res.stdout) if res.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    return rows if isinstance(rows, list) else None
+
+
 def shared_services(profile: str) -> list[dict] | None:
     """Ask the gateway (a short separate session) which services are shared with this profile."""
     try:
@@ -926,6 +942,7 @@ def cli_session_summary(st: dict) -> tuple[str, Scope, int | None, tuple[int, in
         dns=[str(d) for d in st.get("dns_servers") or []],
         mode=str(st.get("mode") or "unknown"),
         latency_ms=st.get("latency_ms"),
+        shares=shares if isinstance(shares := st.get("shares"), list) else None,
     )
     rx, tx = st.get("rx_bytes"), st.get("tx_bytes")
     traffic = (int(rx), int(tx)) if rx is not None and tx is not None else None
@@ -1061,6 +1078,8 @@ class NmStatusPoller:
         self._connected: tuple[int, str, str, Scope, int | None, tuple[int, int] | None] | None = None
         self._extras: tuple[str, dict] | None = None  # (connection name, Scope fields)
         self._extras_running = False
+        # When an older gateway, which pushes no share list, was last asked for it.
+        self._asked: tuple[str, float, list[dict] | None] | None = None
 
     def request(self, name: str) -> None:
         with self._lock:
@@ -1104,18 +1123,21 @@ class NmStatusPoller:
                 elif path and _nm_active_path(name) != path:
                     scope = _NM_SCOPE_UNKNOWN
                 else:
-                    scope = replace(scope, dns=nm_dns_servers(name), address=nm_address(name))
+                    scope = replace(scope, dns=nm_dns_servers(name), address=nm_address(name),
+                                    shares=nm_pushed_shares(name))
                     since = nm_active_since(name)
                     traffic = nm_tunnel_traffic(name)
 
             connected = status == "active" or status.startswith("cli:")
+            if scope.shares is not None:
+                scope = replace(scope, looked_up=True)
             with self._lock:
                 result = (generation, name, status, scope, since, traffic)
                 self._connected = result if connected else None
                 if not connected or (self._extras and self._extras[0] != name):
-                    self._extras = None
+                    self._extras = self._asked = None
                 if self._extras:
-                    scope = replace(scope, **self._extras[1])
+                    scope = self._with_extras(scope, self._extras[1])
                 if not self._deliver(generation, name, status, scope, since, traffic):
                     return
                 # The gateway may take long to answer: never hold up the status for it.
@@ -1139,12 +1161,28 @@ class NmStatusPoller:
                 return False
         return True
 
+    @staticmethod
+    def _with_extras(scope: Scope, extras: dict) -> Scope:
+        shares = extras["shares"] if scope.shares is None else scope.shares
+        return replace(scope, **{**extras, "shares": shares})
+
+    def _ask_shares(self, name: str) -> list[dict] | None:
+        """Ask a gateway that does not push the share list, at most once a minute."""
+        asked = self._asked
+        if asked and asked[0] == name and time.monotonic() - asked[1] < 60:
+            return asked[2]
+        rows = shared_services(name.removeprefix("pqpn-"))
+        self._asked = (name, time.monotonic(), rows)
+        return rows
+
     def _run_extras(self, name: str) -> None:
-        """Look up shared services and conflicts, then add them to the current status."""
+        """Look up conflicts, and shared services if not known yet, then add them to the status."""
         try:
+            with self._lock:
+                pushed = self._connected is not None and self._connected[3].shares is not None
             extras = {
                 "looked_up": True,
-                "shares": shared_services(name.removeprefix("pqpn-")),
+                "shares": None if pushed else self._ask_shares(name),
                 "conflicts": tunnel_conflicts(),
             }
         finally:
@@ -1156,7 +1194,7 @@ class NmStatusPoller:
                 return
             generation, _name, status, scope, since, traffic = self._connected
             self._extras = (name, extras)
-            self._deliver(generation, name, status, replace(scope, **extras), since, traffic)
+            self._deliver(generation, name, status, self._with_extras(scope, extras), since, traffic)
 
 
 def status_text(status: str) -> str:
