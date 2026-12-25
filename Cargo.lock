@@ -837,6 +837,8 @@ dependencies = [
  "pqpn-crypto",
  "pqpn-proto",
  "pqpn-transport",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "uniffi",

@@ -198,7 +198,7 @@ wait_for 'Not approved yet' 60 >/dev/null
 shot 10a-not-approved
 log "a device that is not approved yet is told so"
 
-# The caller approves this device.
+# The caller approves this device and shares a web page with it.
 touch "$OUT/approve"
 for _ in $(seq 60); do [[ -s "$OUT/approved" ]] && break; sleep 1; done
 [[ -s "$OUT/approved" ]] || fail "the device was not approved"
@@ -206,11 +206,21 @@ adb shell input swipe 540 1800 540 600
 PICK=-1 tap 'Connect'
 adb shell input swipe 540 600 540 1800
 wait_for 'Connected \(.*\)' 60 >/dev/null
+wait_for 'wiki' 15 >/dev/null
+wait_for 'From joined laptop .* minutes left' 15 >/dev/null
 shot 10b-second-connection
+page=$(adb shell "(printf 'GET / HTTP/1.0\r\n\r\n'; sleep 3) | nc -w 10 $(cat "$OUT/approved") 8000" || true)
+[[ "$page" == *"hello from the laptop"* ]] || fail "the shared page cannot be opened: $page"
+tap 'Open'
+sleep 4
+shot 10c-open
+adb shell dumpsys activity activities | grep -m1 -i ResumedActivity | grep -q "$PKG" && fail "Open did not leave the app"
+adb shell am start "$PKG/.MainActivity" >/dev/null
+wait_for 'Connected \(.*\)' 15 >/dev/null
 adb shell input swipe 540 1800 540 600
 sleep 2
 find_node 'Waiting for approval' >/dev/null && fail "still marked as waiting after the approval"
-log "switched to the second connection once approved"
+log "switched to the second connection, approved, and saw what is shared"
 tap 'Disconnect'
 adb shell input swipe 540 600 540 1800
 wait_for 'Not connected' 15 >/dev/null

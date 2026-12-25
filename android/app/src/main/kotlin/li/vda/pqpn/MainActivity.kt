@@ -1,8 +1,10 @@
 package li.vda.pqpn
 
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.net.Uri
 import android.net.VpnService
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -32,6 +34,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.core.graphics.drawable.toBitmap
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -79,6 +82,7 @@ import uniffi.pqpn_android.State
 import uniffi.pqpn_android.Vpn
 import uniffi.pqpn_android.newIdentity
 import uniffi.pqpn_android.JoinScopeInfo
+import uniffi.pqpn_android.SharedService
 import uniffi.pqpn_android.previewInvite
 import kotlin.concurrent.thread
 
@@ -247,6 +251,7 @@ class MainActivity : ComponentActivity() {
         val cs = MaterialTheme.colorScheme
         val activeConn = conns.firstOrNull { it.id == activeId }
         val traffic by PqpnVpnService.stats.collectAsState()
+        val shares by PqpnVpnService.shares.collectAsState()
         var guidance by remember { mutableStateOf(false) }
         Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -298,9 +303,11 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                item {
-                    Text("CONNECTIONS", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp, start = 4.dp))
+                shares?.takeIf { ui is VpnUi.Connected && it.isNotEmpty() }?.let { found ->
+                    item { Heading("SHARED WITH YOU") }
+                    items(found) { ShareCard(it) }
                 }
+                item { Heading("CONNECTIONS") }
                 items(conns, key = { it.id }) { c -> ConnectionCard(c, activeId, ui) }
             }
             FilledTonalButton(
@@ -330,6 +337,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    @Composable
+    private fun Heading(text: String) {
+        Text(text, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp, start = 4.dp))
+    }
+
     private fun copy(label: String, text: String) {
         getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(label, text))
         // Newer versions of Android show what was copied themselves.
@@ -337,6 +349,37 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun toast(text: String) = android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_SHORT).show()
+
+    /** A service another device shares. Its names come from that device. */
+    @Composable
+    private fun ShareCard(s: SharedService) {
+        val cs = MaterialTheme.colorScheme
+        Card(
+            Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = cs.surfaceVariant),
+            border = BorderStroke(1.dp, cs.outlineVariant),
+        ) {
+            Column(Modifier.padding(start = 20.dp, end = 8.dp, top = 14.dp, bottom = 4.dp)) {
+                Text(s.name, style = MaterialTheme.typography.titleMedium, color = cs.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(
+                    "From ${s.owner}  \u00b7  ${timeLeft(s.expiresInSecs.toLong())}",
+                    style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(s.host, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                    TextButton(onClick = { copy("Address", s.host) }) { Text("Copy") }
+                    TextButton(onClick = {
+                        try {
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("http://${s.host}/")))
+                        } catch (_: ActivityNotFoundException) {
+                            toast("There is no browser to open this with")
+                        }
+                    }) { Text("Open") }
+                }
+            }
+        }
+    }
 
     @Composable
     private fun ConnectionCard(c: Connection, activeId: String?, ui: VpnUi) {
