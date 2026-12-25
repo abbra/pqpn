@@ -121,7 +121,16 @@ Administrators can also:
 
 See [Managing a gateway](../gateway/managing.md) for the roles.
 
-## Shortcuts (GTK)
+## Notifications and shortcuts (GTK)
+
+While the GTK editor is open, it tells you when a connection has been lost for 30 seconds
+and offers **Reconnect**. It says nothing if you disconnect yourself, here or
+in Quick Settings.
+
+To get these notifications with the window closed, choose **Notify When Closed** in the
+main menu. The editor then keeps running when you close the window and starts hidden when
+you log in. **Ctrl+Q** stops it until the next login. The setting is the file
+`~/.config/autostart/org.pqpn.Editor.desktop`.
 
 **Ctrl+Enter** connects or disconnects, **Ctrl+N** joins a gateway. Press **Ctrl+?** for
 the other shortcuts.
@@ -131,7 +140,7 @@ the other shortcuts.
 ![Tray menu: Open PQPN, Select profile, Disconnect, Switch to, Start at login](images/qt-tray-menu.png)
 
 GNOME needs the AppIndicator extension to show the icon. The GTK editor has no
-tray icon or notifications.
+tray icon.
 
 The icon can connect, disconnect, choose a profile and reopen the editor. Choosing
 a profile changes only which one is shown and watched; it does not connect or

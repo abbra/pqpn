@@ -199,7 +199,9 @@ class AutostartTests(unittest.TestCase):
             self.assertFalse(backend.autostart_enabled())
             self.assertTrue(backend.set_autostart(True)[0])
             self.assertTrue(backend.autostart_enabled())
-            self.assertIn("--background", backend.autostart_path().read_text())
+            self.assertIn("--qt --background", backend.autostart_path().read_text())
+            self.assertTrue(backend.set_autostart(True, "gtk")[0])
+            self.assertIn("--gtk --background", backend.autostart_path().read_text())
             self.assertTrue(backend.set_autostart(False)[0])
             self.assertFalse(backend.autostart_path().exists())
             foreign = backend.autostart_path()
@@ -784,6 +786,48 @@ class BackendTests(unittest.TestCase):
         exc = backend.subprocess.TimeoutExpired(["pqpn", "join", "pqpn://join?token=secret"], 30)
         with patch.object(backend.subprocess, "run", side_effect=exc):
             self.assertEqual(backend._run(["pqpn"]), (False, "No answer within 30 seconds."))
+
+    def test_gtk_reports_only_connections_lost_against_the_users_will(self) -> None:
+        from pqpn_gui import gtk_outage
+
+        timers: dict[int, tuple] = {}
+        notes: list[tuple] = []
+        bus = Mock()
+        with patch.object(gtk_outage.OutageWatch, "_get", autospec=True) as get, \
+             patch.object(gtk_outage.GLib, "timeout_add_seconds",
+                          side_effect=lambda _s, run, name: timers.update({len(timers) + 1: (run, name)}) or len(timers)), \
+             patch.object(gtk_outage.GLib, "source_remove", side_effect=lambda t: timers.pop(t)):
+            get.side_effect = lambda _w, path, _i, prop, then: then(
+                {"ActiveConnections": ["/old"], "VpnState": 5, "Id": f"pqpn-{path[1:]}"}[prop])
+            profiles = {"pqpn-old": "old", "pqpn-new": "new"}
+            watch = gtk_outage.OutageWatch(profiles.get, lambda *a: notes.append(a), bus)
+
+            watch._on_state("/old", 7, 2)  # switched off by the user
+            self.assertEqual(timers, {})
+
+            watch._on_state("/new", 5, 1)
+            watch._on_state("/new", 6, 4)
+            self.assertEqual(len(timers), 1)
+            watch._on_state("/new", 5, 1)  # back in time
+            self.assertEqual((timers, notes), ({}, []))
+
+            watch._on_state("/new", 6, 4)
+            run, name = timers[1]
+            self.assertFalse(run(name))
+            self.assertEqual(notes, [("new", "The connection to the gateway was lost.", True)])
+            timers.clear()
+            watch._on_state("/new", 5, 1)
+            self.assertEqual(notes[1:], [("new", "Connected again.", False)])
+
+            watch._on_state("/never-up", 6, 9)
+            watch._on_state("/other", 5, 1)  # not one of our connections
+            watch._on_state("/other", 6, 4)
+            for run, name in list(timers.values()):
+                run(name)
+            self.assertEqual(len(notes), 2)
+            timers.clear()
+            watch.close()
+        bus.signal_unsubscribe.assert_called_once()
 
     def test_outage_notifications_require_sustained_observed_disconnect(self) -> None:
         tracker = backend.NmOutageTracker()
