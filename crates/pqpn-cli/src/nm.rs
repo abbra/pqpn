@@ -15,7 +15,9 @@
 //!    tunnel,
 //! 4. reports `tundev`, the assigned IPv4 address, routes, DNS and MTU back via
 //!    the `Config` and `Ip4Config` signals so `NetworkManager` owns addressing,
-//!    routing, DNS and desktop UI status.
+//!    routing, DNS and desktop UI status,
+//! 5. opens a new tunnel for the same TUN device when the gateway goes away,
+//!    for example because it restarts.
 //!
 //! Root (or `CAP_NET_ADMIN`) is required for the host TUN device; this path
 //! complements the unprivileged `--netns` mode.
@@ -29,11 +31,12 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::Parser;
 use pqpn_proto::{IpNet, RouteConfig};
-use pqpn_transport::SocketHook;
+use pqpn_transport::{PacketDevice, SocketHook};
 use tokio::sync::{Mutex, oneshot};
 use zbus::fdo;
 use zbus::object_server::SignalEmitter;
@@ -41,7 +44,10 @@ use zbus::zvariant::{OwnedValue, Value};
 
 use crate::config::SuiteArg;
 use crate::kuipa_shim::{KuipaPrompter, RunAs};
-use crate::{CliError, ConnectArgs, ConnectSettings, Established, open_session, resolve_connect};
+use crate::{
+    CliError, ConnectArgs, ConnectError, ConnectFailure, ConnectSettings, Established,
+    open_session, resolve_connect,
+};
 
 /// Object path every `NetworkManager` VPN plugin exports.
 const PLUGIN_PATH: &str = "/org/freedesktop/NetworkManager/VPN/Plugin";
@@ -86,6 +92,8 @@ struct Inner {
     /// Who may ask about it, besides root: the user it runs as.
     viewer: Option<u32>,
     shares: Option<pqpn_transport::PushedShares>,
+    /// The gateway went away and [`reconnect`] is trying to get it back.
+    reconnecting: bool,
 }
 
 /// What a running connection tells its user (`pqpn nm shares`), on the same
@@ -98,7 +106,8 @@ struct ClientInfo {
 #[zbus::interface(name = "org.pqpn.Client1")]
 impl ClientInfo {
     /// UUID and name of the connection, and a JSON array of the services shared
-    /// with this device (`null` if the gateway does not push them).
+    /// with this device (`null` if the gateway does not push them), or the JSON
+    /// string `"reconnecting"` while there is no tunnel to the gateway.
     async fn shares(
         &self,
         #[zbus(header)] header: zbus::message::Header<'_>,
@@ -117,11 +126,13 @@ impl ClientInfo {
                 "this connection belongs to another user".into(),
             ));
         }
-        let rows = inner
-            .shares
-            .as_ref()
-            .and_then(crate::status::current_shares);
-        let json = serde_json::to_string(&rows).map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        let answer = if inner.reconnecting {
+            "reconnecting".into()
+        } else {
+            let shares = inner.shares.as_ref();
+            serde_json::json!(shares.and_then(crate::status::current_shares))
+        };
+        let json = serde_json::to_string(&answer).map_err(|e| fdo::Error::Failed(e.to_string()))?;
         let (uuid, name) = inner.connection.clone();
         Ok((uuid, name, json))
     }
@@ -212,6 +223,7 @@ impl Plugin {
         let task = {
             let mut inner = self.inner.lock().await;
             inner.shares = None;
+            inner.reconnecting = false;
             inner.task.take()
         };
         if let Some(task) = task {
@@ -391,6 +403,10 @@ impl Plugin {
             vpn_string_map(vpn, "data").map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
         let exit_node =
             exit_node_override(&data).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))?;
+        // NetworkManager's `vpn.persistent`: stay connected until told otherwise.
+        let persistent = vpn
+            .get("persistent")
+            .is_some_and(|v| v.downcast_ref::<bool>().unwrap_or(false));
         let (mut settings, tun) = match prepare(&connection, &data).await {
             Ok(prepared) => prepared,
             // Perhaps no longer root, so of no use to another connection.
@@ -400,6 +416,7 @@ impl Plugin {
         inner.interactive = interactive;
         inner.pending_secret = None;
         inner.shares = None;
+        inner.reconnecting = false;
         inner.connection = (
             connection_field(&connection, "uuid"),
             connection_field(&connection, "id"),
@@ -428,11 +445,16 @@ impl Plugin {
                 }
             };
             let _ = Plugin::emit_state_changed(&emitter, state::STARTING).await;
-            if let Err(err) = run_tunnel(&emitter, &shared, settings, exit_node, tun).await {
+            let options = TunnelOptions {
+                exit_node,
+                persistent,
+            };
+            if let Err(err) = run_tunnel(&emitter, &shared, settings, options, tun).await {
                 tracing::error!(error = %err, "tunnel failed");
                 {
                     let mut guard = shared.lock().await;
                     guard.state = state::STOPPED;
+                    guard.reconnecting = false;
                     guard.task = None;
                 }
                 let _ = Plugin::failure(&emitter, failure::CONNECT_FAILED).await;
@@ -493,13 +515,170 @@ fn default_route_probe(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// How long to try to get a lost gateway back: enough for it to reboot. The
+/// routes stay meanwhile, so traffic meant for the VPN waits rather than going
+/// around it, but the user should learn at some point that it is gone.
+const RECONNECT_FOR: Duration = Duration::from_secs(5 * 60);
+/// For one attempt. A gateway that is down may not answer at all.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(45);
+/// A tunnel that lasted less is a continuation of the outage before it.
+const STABLE_AFTER: Duration = Duration::from_secs(30);
+/// How often a gateway may refuse us before we believe it. One that is
+/// shutting down can look the same.
+const MAX_REFUSALS: u32 = 3;
+
+/// How long to wait before attempt `n` (from 0): 1, 2, 4, 8 and then 15 seconds.
+fn reconnect_delay(n: u32) -> Duration {
+    Duration::from_secs(1 << n.min(4)).min(Duration::from_secs(15))
+}
+
+/// A loss of the gateway, which may take several attempts, and even tunnels, to end.
+struct Outage {
+    since: tokio::time::Instant,
+    attempts: u32,
+    refusals: u32,
+}
+
+impl Outage {
+    fn new() -> Self {
+        Self {
+            since: tokio::time::Instant::now(),
+            attempts: 0,
+            refusals: 0,
+        }
+    }
+
+    /// Whether to try again after an attempt that ended with `failure`.
+    fn goes_on(&mut self, failure: ConnectFailure, persistent: bool) -> bool {
+        match failure {
+            ConnectFailure::Final => return false,
+            ConnectFailure::Refused => {
+                self.refusals += 1;
+                if self.refusals >= MAX_REFUSALS {
+                    return false;
+                }
+            }
+            ConnectFailure::Unreachable => self.refusals = 0,
+        }
+        persistent || self.since.elapsed() < RECONNECT_FOR
+    }
+}
+
+/// Stands in for the user while reconnecting: nobody waits for a prompt then.
+struct Unattended {
+    inner: Arc<dyn KuipaPrompter>,
+    /// `kuipa` wanted something from the user.
+    asked: Arc<AtomicBool>,
+}
+
+impl KuipaPrompter for Unattended {
+    fn prompt_secret<'a>(
+        &'a self,
+        _message: &'a str,
+        _secret_key: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, CliError>> + Send + 'a>> {
+        self.asked.store(true, Ordering::Relaxed);
+        Box::pin(async { Err("the key must be opened by the user; connect again".into()) })
+    }
+
+    fn notify(&self, message: &str) {
+        self.asked.store(true, Ordering::Relaxed);
+        self.inner.notify(message);
+    }
+}
+
+/// Settings to reconnect with. The DNS server may be behind the lost tunnel, so
+/// use the address the gateway had, and its name only in every other attempt.
+fn reconnect_settings(
+    settings: &ConnectSettings,
+    gateway_ip: IpAddr,
+    attempt: u32,
+) -> ConnectSettings {
+    let mut settings = settings.clone();
+    if attempt.is_multiple_of(2)
+        && let Some(port) = settings
+            .server
+            .rsplit_once(':')
+            .and_then(|(_, port)| port.parse().ok())
+    {
+        settings.server = std::net::SocketAddr::new(gateway_ip, port).to_string();
+    }
+    settings
+}
+
+/// Open a new session after the last one was lost.
+async fn reconnect(
+    settings: &ConnectSettings,
+    gateway_ip: IpAddr,
+    hook: Option<&SocketHook>,
+    persistent: bool,
+    outage: &mut Outage,
+) -> Result<Established, CliError> {
+    let asked = Arc::new(AtomicBool::new(false));
+    loop {
+        // All clients of a restarted gateway come back at once: spread them a little.
+        let jitter = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |t| t.subsec_millis());
+        tokio::time::sleep(
+            reconnect_delay(outage.attempts) + Duration::from_millis(u64::from(jitter)),
+        )
+        .await;
+        let mut settings = reconnect_settings(settings, gateway_ip, outage.attempts);
+        if let Some(inner) = settings.kuipa.prompter.take() {
+            let unattended: Arc<dyn KuipaPrompter> = Arc::new(Unattended {
+                inner,
+                asked: Arc::clone(&asked),
+            });
+            if let Some(enroll) = settings.kuipa_enroll.as_mut() {
+                enroll.prompter = Some(Arc::clone(&unattended));
+            }
+            settings.kuipa.prompter = Some(unattended);
+        }
+        outage.attempts += 1;
+        let session = open_session(&settings, settings.shards, hook.cloned());
+        let (error, failure): (CliError, _) =
+            match tokio::time::timeout(ATTEMPT_TIMEOUT, session).await {
+                Ok(Ok(established)) => return Ok(established),
+                Ok(Err(e)) => {
+                    let failure = e
+                        .downcast_ref::<ConnectError>()
+                        .map_or(ConnectFailure::Final, |e| e.failure);
+                    (e, failure)
+                }
+                Err(_) => (
+                    "the gateway does not answer".into(),
+                    ConnectFailure::Unreachable,
+                ),
+            };
+        // Do not make a security key blink again and again.
+        let failure = if asked.load(Ordering::Relaxed) {
+            ConnectFailure::Final
+        } else {
+            failure
+        };
+        if !outage.goes_on(failure, persistent) {
+            return Err(error);
+        }
+        tracing::warn!(%error, attempt = outage.attempts, "cannot reconnect yet");
+    }
+}
+
+/// What the connection says about the tunnel, besides the session settings.
+#[derive(Clone, Copy)]
+struct TunnelOptions {
+    exit_node: Option<bool>,
+    persistent: bool,
+}
+
 /// The body of an activation: connect, create the TUN (unless given), report, then pump
-/// packets until the tunnel dies or `Disconnect()` aborts this task.
+/// packets, over a new tunnel if one is lost, until that fails or `Disconnect()` aborts
+/// this task.
 async fn run_tunnel(
     emitter: &SignalEmitter<'_>,
     shared: &Arc<Mutex<Inner>>,
     settings: ConnectSettings,
-    exit_node: Option<bool>,
+    options: TunnelOptions,
     tun: Option<Tun>,
 ) -> Result<(), CliError> {
     let gateway_ip = resolve_gateway(&settings.server).await?;
@@ -515,20 +694,89 @@ async fn run_tunnel(
     let pin_gateway = default_dev.is_none() || gateway_dev.is_none() || gateway_dev == default_dev;
     let socket_hook = gateway_dev
         .map(|ifname| SocketHook::new(move |sock| sock.bind_device(Some(ifname.as_bytes()))));
-    let Established { mux, route } = open_session(&settings, settings.shards, socket_hook).await?;
-    let address = route
-        .assigned_ipv4
-        .ok_or("gateway did not assign an IPv4 address")?;
+    let mut established = open_session(&settings, settings.shards, socket_hook.clone()).await?;
 
     let (fd, tundev) = match tun {
         Some(tun) => tun,
         None => open_tun()?,
     };
-    let device = pqpn_tun::TunDevice::new(fd)?;
-    let mut bridge = AbortOnDrop(mux.bridge_packet_device(Arc::new(device)).await?);
+    let device = Arc::new(pqpn_tun::TunDevice::new(fd)?);
+    let mut reported: Option<RouteConfig> = None;
+    let mut outage: Option<Outage> = None;
+    loop {
+        let Established { mux, route } = established;
+        let opened = tokio::time::Instant::now();
+        drop_queued_packets(&*device);
+        let mut bridge = AbortOnDrop(mux.bridge_packet_device(Arc::clone(&device)).await?);
+        if reported.as_ref() != Some(&route) {
+            let pinned = pin_gateway.then_some(gateway_ip);
+            report_config(emitter, &tundev, &route, &settings.routes, options, pinned).await?;
+        }
+        let first = reported.replace(route).is_none();
+        {
+            let mut inner = shared.lock().await;
+            inner.state = state::STARTED;
+            inner.reconnecting = false;
+            inner.shares = Some(mux.shares());
+        }
+        if first {
+            Plugin::emit_state_changed(emitter, state::STARTED).await?;
+            tracing::info!(%tundev, "VPN started");
+        } else {
+            tracing::info!(%tundev, "VPN reconnected");
+        }
 
+        // Runs until the tunnel or TUN device fails (a disconnect aborts this task
+        // and drops `bridge`, immediately closing the TUN fd).
+        let _ = (&mut bridge.0).await;
+        let reason = mux.termination().map_or("unknown", |(reason, _)| reason);
+        if reason.starts_with("packet_device") {
+            return Err(format!("the network device failed ({reason})").into());
+        }
+        {
+            let mut inner = shared.lock().await;
+            inner.reconnecting = true;
+            inner.shares = None;
+        }
+        tracing::warn!(reason, "tunnel to the gateway closed; reconnecting");
+        let outage = match &mut outage {
+            Some(outage) if opened.elapsed() < STABLE_AFTER => outage,
+            other => other.insert(Outage::new()),
+        };
+        established = reconnect(
+            &settings,
+            gateway_ip,
+            socket_hook.as_ref(),
+            options.persistent,
+            outage,
+        )
+        .await
+        .map_err(|e| format!("tunnel to the gateway closed ({reason}); cannot reconnect: {e}"))?;
+    }
+}
+
+/// Forget what programs sent while there was no tunnel: they have given up or
+/// sent it again.
+fn drop_queued_packets(device: &impl PacketDevice) {
+    let mut buf = vec![0u8; 65_536];
+    while let Some(Ok(1..)) = device.try_read_packet(&mut buf) {}
+}
+
+/// Tell `NetworkManager` which addresses, routes and DNS servers to use with
+/// `tundev`. `gateway` is the address to keep outside the tunnel, if it should.
+async fn report_config(
+    emitter: &SignalEmitter<'_>,
+    tundev: &str,
+    route: &RouteConfig,
+    extra_routes: &[IpNet],
+    options: TunnelOptions,
+    gateway: Option<IpAddr>,
+) -> Result<(), CliError> {
+    let address = route
+        .assigned_ipv4
+        .ok_or("gateway did not assign an IPv4 address")?;
     let (v4_routes, default_route) =
-        nm_ipv4_routes(route.routes.iter().chain(&settings.routes), exit_node);
+        nm_ipv4_routes(route.routes.iter().chain(extra_routes), options.exit_node);
     let dns: Vec<u32> = route
         .dns_servers
         .iter()
@@ -537,20 +785,15 @@ async fn run_tunnel(
             IpAddr::V6(_) => None,
         })
         .collect();
-    let ip6 = nm_ip6_config(&route, &settings.routes);
+    let ip6 = nm_ip6_config(route, extra_routes);
     // `~` makes these routing-only domains: just these names use the pushed
     // resolvers; the rest keep the host's own.
     let domains: Vec<String> = route.dns_domains.iter().map(|d| format!("~{d}")).collect();
 
     let mut config: HashMap<&str, Value<'_>> = HashMap::new();
-    config.insert("tundev", Value::from(tundev.clone()));
+    config.insert("tundev", Value::from(tundev));
     // NetworkManager requires an address. A route to our own is harmless.
-    let pinned = if pin_gateway {
-        gateway_ip
-    } else {
-        address.into()
-    };
-    config.insert("gateway", nm_address(pinned));
+    config.insert("gateway", nm_address(gateway.unwrap_or(address.into())));
     config.insert("mtu", Value::from(u32::from(route.mtu)));
     config.insert("has-ip4", Value::from(true));
     config.insert("has-ip6", Value::from(ip6.is_some()));
@@ -577,21 +820,8 @@ async fn run_tunnel(
         }
         Plugin::ip6_config(emitter, ip6).await?;
     }
-    {
-        let mut inner = shared.lock().await;
-        inner.state = state::STARTED;
-        inner.shares = Some(mux.shares());
-    }
-    Plugin::emit_state_changed(emitter, state::STARTED).await?;
-    tracing::info!(%tundev, %address, "VPN started");
-
-    // Runs until the tunnel or TUN device fails (a disconnect aborts this task
-    // and drops `bridge`, immediately closing the TUN fd).
-    let _ = (&mut bridge.0).await;
-    Err(match mux.termination() {
-        Some((reason, _)) => format!("tunnel to the gateway closed ({reason})").into(),
-        None => "tunnel to the gateway closed".into(),
-    })
+    tracing::info!(%address, "reported the addresses and routes to NetworkManager");
+    Ok(())
 }
 
 fn nm_ipv4_routes<'a>(
@@ -1190,7 +1420,8 @@ pub enum NmCommand {
     /// Print the services shared with you over an active connection, as JSON.
     ///
     /// Asks the running connection, not the gateway, which keeps it up to date.
-    /// Prints `null` if the gateway or the running plugin is too old for that.
+    /// Prints `null` if the gateway or the running plugin is too old for that, and
+    /// `"reconnecting"` while the gateway cannot be reached.
     Shares {
         /// Connection name or UUID.
         connection: String,
@@ -1653,6 +1884,81 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn an_outage_ends_when_trying_again_is_no_use() {
+        use ConnectFailure::{Final, Refused, Unreachable};
+        assert_eq!(
+            [0, 1, 3, 4, 40].map(|n| reconnect_delay(n).as_secs()),
+            [1, 2, 8, 15, 15]
+        );
+        let mut outage = Outage::new();
+        assert!(!outage.goes_on(Final, true));
+        // Refusals count only in a row.
+        for failure in [Refused, Refused, Unreachable, Refused, Refused] {
+            assert!(outage.goes_on(failure, false));
+        }
+        assert!(!outage.goes_on(Refused, true));
+
+        let mut outage = Outage::new();
+        outage.since -= RECONNECT_FOR.checked_sub(Duration::from_secs(9)).unwrap();
+        assert!(outage.goes_on(Unreachable, false));
+        outage.since -= Duration::from_secs(9);
+        assert!(!outage.goes_on(Unreachable, false));
+        assert!(outage.goes_on(Unreachable, true), "vpn.persistent");
+    }
+
+    #[test]
+    fn reconnecting_does_not_depend_on_dns() {
+        let argv = connect_argv(&data(&[
+            ("gateway", "gw.example:8444"),
+            ("server-peer-id", &"ab".repeat(32)),
+            (
+                "identity",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+            ),
+        ]))
+        .unwrap();
+        let parsed = ArgvParser::try_parse_from(argv).unwrap();
+        let (settings, _) = resolve_connect(parsed.args).unwrap();
+        for (ip, server) in [
+            ("192.0.2.7", "192.0.2.7:8444"),
+            ("2001:db8::7", "[2001:db8::7]:8444"),
+        ] {
+            let first = reconnect_settings(&settings, ip.parse().unwrap(), 0);
+            assert_eq!((first.server.as_str(), &first.sni), (server, &settings.sni));
+            let second = reconnect_settings(&settings, ip.parse().unwrap(), 1);
+            assert_eq!(second.server, "gw.example:8444");
+        }
+    }
+
+    #[tokio::test]
+    async fn nobody_is_asked_for_a_secret_while_reconnecting() {
+        struct Notices(std::sync::Mutex<Vec<String>>);
+        impl KuipaPrompter for Notices {
+            fn prompt_secret<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<String, CliError>> + Send + 'a>> {
+                panic!("asked the user")
+            }
+            fn notify(&self, message: &str) {
+                self.0.lock().unwrap().push(message.into());
+            }
+        }
+        let notices = Arc::new(Notices(std::sync::Mutex::default()));
+        let asked = Arc::new(AtomicBool::new(false));
+        let unattended = Unattended {
+            inner: notices.clone(),
+            asked: Arc::clone(&asked),
+        };
+        assert!(unattended.prompt_secret("PIN:", "x").await.is_err());
+        assert!(asked.swap(false, Ordering::Relaxed));
+        unattended.notify("Touch your security key");
+        assert!(asked.load(Ordering::Relaxed));
+        assert_eq!(notices.0.lock().unwrap().len(), 1);
     }
 
     #[test]
