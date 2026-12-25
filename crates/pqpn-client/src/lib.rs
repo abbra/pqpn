@@ -237,6 +237,14 @@ impl Session<Configured> {
     }
 }
 
+impl Connected {
+    /// The connection to the gateway, for requests that need no identity.
+    #[must_use]
+    pub fn connection(&self) -> &H2Connection {
+        &self.h2
+    }
+}
+
 impl Session<Connected> {
     /// Obtain the identity from `source`, which gets the primary connection
     /// so kuipa enrollment or unlock over the pre-auth relay can reuse it.

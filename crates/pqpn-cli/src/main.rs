@@ -15,6 +15,7 @@ mod nm;
 mod nm_auth;
 mod open;
 mod profiles;
+mod protect;
 mod route;
 mod share;
 mod snippets;
@@ -96,6 +97,8 @@ enum Command {
         #[arg(long, visible_alias = "fingerprint")]
         short: bool,
     },
+    /// Protect a profile's identity key with a `kuipa` seal, then delete the plain key.
+    Protect(protect::ProtectArgs),
     /// Generate a bearer token and `sha256:` digest for the PQPN browser extension.
     BrowserToken,
     /// Run the scalable HTTPS/2 post-quantum VPN gateway.
@@ -3075,15 +3078,14 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             init::keygen(&dir, suite.into())?;
         }
         Command::PeerId { identity, short } => {
-            let bytes = fs::read(&identity)
-                .map_err(|e| format!("cannot read {}: {e}", identity.display()))?;
-            let id = IdentityKeyPair::from_key_bytes(&bytes)?;
+            let id = protect::peer_id_of(&identity)?;
             if short {
-                println!("{}", id.peer_id().short_fingerprint());
+                println!("{}", id.short_fingerprint());
             } else {
-                println!("{}", id.peer_id());
+                println!("{id}");
             }
         }
+        Command::Protect(args) => protect::run(args).await?,
         Command::BrowserToken => {
             let secret = pqpn_crypto::kdf::random_secret(32)?;
             let token = hex::encode(secret.as_ref());
