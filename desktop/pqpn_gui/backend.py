@@ -648,20 +648,33 @@ def nm_routing_scope(con_name: str) -> str:
     """Describe routes reported for the active VPN, not system route selection."""
     scopes = []
     for version in (4, 6):
-        ok, routes = _run(
+        ok, out = _run(
             ["nmcli", "--escape", "no", "-g", f"IP{version}.ROUTE",
              "connection", "show", "--active", "id", con_name]
         )
-        # nmcli separates several routes with " | " (on one line).
-        items = [r.strip() for line in routes.splitlines() for r in line.split(" | ")
-                 if r.strip() and r.strip() != "--"] if ok else []
-        if not items:
-            scopes.append(f"IPv{version} reported routes: Unavailable from NetworkManager")
-        elif len(items) == 1:
-            scopes.append(f"IPv{version} reported routes: {items[0]}")
-        else:
-            scopes.append(f"IPv{version} reported routes:\n" + "\n".join("  " + r for r in items))
+        routes = _route_destinations(out) if ok else []
+        scopes.append(f"IPv{version}: " + (", ".join(routes) or "no routes reported by NetworkManager"))
     return "\n".join(scopes)
+
+
+def _route_destinations(nmcli_routes: str) -> list[str]:
+    """Readable destinations from nmcli's ``dst = …, nh = …, mt = …`` route list."""
+    found: list[str] = []
+    for dst in re.findall(r"dst = ([^,|\s]+)", nmcli_routes):
+        try:
+            net = ipaddress.ip_network(dst, strict=False)
+        except ValueError:
+            text = dst
+        else:
+            if net.is_link_local:  # the kernel's own, not pushed by the gateway
+                continue
+            if net.prefixlen == 0:
+                text = "all traffic"
+            else:
+                text = str(net.network_address) if net.num_addresses == 1 else str(net)
+        if text not in found:
+            found.append(text)
+    return found
 
 
 def nm_active_since(con_name: str) -> int | None:
@@ -722,7 +735,7 @@ def traffic_text(traffic: tuple[int, int] | None) -> str:
         return "Unavailable unless connected"
     from .mgmt_client import format_bytes
 
-    return f"Received {format_bytes(traffic[0])}, sent {format_bytes(traffic[1])} (tunnel interface)"
+    return f"{format_bytes(traffic[0])} received, {format_bytes(traffic[1])} sent"
 
 
 def format_elapsed(seconds: float) -> str:
@@ -735,11 +748,10 @@ def format_elapsed(seconds: float) -> str:
     return f"{hours}h {minutes}m" if hours else f"{minutes}m"
 
 
-def elapsed_text(since: int | None, now: float | None = None, cli: bool = False) -> str:
+def elapsed_text(since: int | None, now: float | None = None) -> str:
     if since is None:
         return "Unavailable unless connected"
-    source = "the `pqpn connect` session started" if cli else "NetworkManager last activated it"
-    return f"Connected for {format_elapsed((time.time() if now is None else now) - since)} (since {source})"
+    return format_elapsed((time.time() if now is None else now) - since)
 
 
 _ROUTING_MODES = {
@@ -842,7 +854,7 @@ def nm_dns_text(con_name: str) -> str:
         if ok:
             servers += [t for t in re.split(r"[\s|]+", out) if re.fullmatch(r"[0-9a-fA-F:.]+", t)]
     value = ", ".join(servers) if servers else "none reported"
-    return f"DNS reported by NetworkManager: {value}"
+    return f"DNS: {value}"
 
 
 class NmOutageTracker:
@@ -962,6 +974,19 @@ class NmStatusPoller:
                         self._dispatch(deliver)
                     except RuntimeError:
                         return
+
+
+def status_text(status: str) -> str:
+    """The connection state in words, for a ``NmStatusPoller`` status."""
+    if status.startswith("cli:"):
+        return f"Connected by {status[4:]}"
+    return {
+        "active": "Connected",
+        "inactive": "Not connected",
+        "not-registered": "Not set up yet. Open Configure and sync this profile to NetworkManager.",
+        "unavailable": "NetworkManager is not available",
+        "transitioning": "Connecting or disconnecting…",
+    }.get(status, status)
 
 
 def delete_profile_text(prof: ClientProfile) -> str:
