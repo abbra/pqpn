@@ -78,11 +78,11 @@ Auto-selects **Qt6 (PyQt6)** on KDE Plasma and **GTK4 / Libadwaita** on GNOME
 invite joining (registered via `x-scheme-handler/pqpn`), `--exit-node` toggle,
 `pqpn authorize` commands, `--check` validation, and `NetworkManager` sync.
 
-Both desktop clients open on **Overview**. Select a profile in the sidebar to
-see its NetworkManager connection state and connect or disconnect it. The
-connection must first be saved and registered using **Sync to NM** in
-**Configure** (GTK) or **Sync to NetworkManager** under Configure → NetworkManager
-(Qt). Overview operates on the saved NetworkManager connection; unsaved form
+Both desktop clients open on the overview of a connection. Select one in the
+sidebar to see its NetworkManager state and connect or disconnect it. In the GTK
+editor, **Connect** adds the connection to NetworkManager if it is missing. In
+the Qt editor, first register it with **Sync to NetworkManager** under
+Configure → NetworkManager. Overview operates on the saved NetworkManager connection; unsaved form
 edits do not change it. Status refreshes periodically. When connected, Overview
 shows IPv4 and IPv6 routes reported for the active VPN by NetworkManager when
 available. These are reported VPN routes, not proof of the effective system
@@ -95,7 +95,7 @@ traffic appear only while connected, and latency only for a `pqpn connect`
 session, because NetworkManager does not report it.
 
 When connecting or joining fails, the editor says what to do next and keeps the
-original error under **Details**.
+original error under **Details** or **Error Details**.
 
 On Qt desktops with a system tray, the PQPN icon offers profile selection,
 connection controls and reopening the editor. Selecting a profile changes
@@ -136,17 +136,16 @@ active default route. Exclusions apply to proxy mode, not the NetworkManager
 VPN, and the NetworkManager plugin does not configure IPv6 routes. Use
 Overview for the active NetworkManager routing scope when available.
 
-The GTK4 editor: profile list on the left, the selected profile on the right.
+In the GTK4 editor, connections are listed on the left. The page on the right says
+whether the selected one is connected, what you can reach through it, and which
+services other devices share with you. **Connection Details** holds the gateway and
+device IDs, DNS and encryption. The ⋮ menu has the rest:
 
-![GTK4 editor, Configure tab](images/editor-gtk-config.png)
-
-**Overview** shows the connection while it is active: the routes and DNS NetworkManager
-reports, time since NetworkManager last activated it, and tunnel-interface traffic. **Routing Preview** shows the
-unsaved form values, not the active routes.
-
-| | |
-|---|---|
-| ![GTK4 Overview, connected](images/editor-gtk-overview.png) | ![GTK4 Routing Preview](images/editor-gtk-routing.png) |
+- **Edit Connection…** opens all profile settings, key generation, NetworkManager
+  sync and **Routing Preview**, which shows the unsaved form values, not the active routes.
+- **Manage Gateway…** opens the gateway administration page.
+- **Copy pqpn Command**, **Open Profile File** and **Export Keyfile…** help when you
+  prefer a terminal.
 
 **Join…** previews the gateway address and full peer ID before redeeming a
 single-use `pqpn://` invite. Review and approve them before joining. The gateway then
@@ -163,7 +162,7 @@ untick **Register in NetworkManager** to skip that.
 
 In the GTK4 editor, opening a `pqpn://` link while it is running fills the Join dialog in that window.
 
-The **Gateway Admin** tab talks to a gateway over `@pqpn-mgmt` using the
+**Manage Gateway** (**Gateway Admin** in Qt) talks to a gateway over `@pqpn-mgmt` using the
 selected profile, which must be listed in `admin_peers` (or `observer_peers`
 for read-only access). It shows live stats, sessions, the peer allowlist and
 one-time invites.

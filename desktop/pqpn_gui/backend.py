@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -513,9 +513,10 @@ class TaskRunner:
 
 
 class LanPoller:
-    """Refresh LAN candidates off the UI thread, discarding results after close."""
+    """Refresh LAN candidates (or another ``query``) off the UI thread, discarding results after close."""
 
-    def __init__(self, dispatch: Callable, update: Callable) -> None:
+    def __init__(self, dispatch: Callable, update: Callable, query: Callable | None = None) -> None:
+        self._query = query
         self._dispatch = dispatch
         self._update = update
         self._lock = threading.RLock()
@@ -544,7 +545,7 @@ class LanPoller:
                     self._running = False
                     return
                 generation = self._generation
-            result = detect_local_lans()
+            result = (self._query or detect_local_lans)()
             def deliver(generation=generation, result=result) -> None:
                 with self._lock:
                     current = not self._closed and generation == self._generation
@@ -648,17 +649,72 @@ def _nm_active_path(con_name: str) -> str | None:
     return None
 
 
-def nm_routing_scope(con_name: str) -> str:
-    """Describe routes reported for the active VPN, not system route selection."""
-    scopes = []
+@dataclass(frozen=True)
+class Scope:
+    """What a connection reaches. ``str()`` is the plain-text form."""
+
+    routes4: list[str] = field(default_factory=list)
+    routes6: list[str] = field(default_factory=list)
+    dns: list[str] | None = None  # None: not asked
+    address: str = ""
+    mode: str = ""  # "tun", "netns" or "proxy" for a `pqpn connect` session, "" for NetworkManager
+    latency_ms: int | None = None
+    shares: list[dict] | None = None  # `shares.list` rows; None: the gateway did not answer
+    looked_up: bool = False  # shares and conflicts were asked for
+    conflicts: list[str] = field(default_factory=list)
+    note: str = ""  # shown instead of the rest
+
+    def __str__(self) -> str:
+        if self.note:
+            lines = [self.note]
+        elif self.mode:
+            lines = [
+                f"Routing: {_ROUTING_MODES.get(self.mode, 'unknown routing')}",
+                "Routes: " + (", ".join(self.routes4 + self.routes6) or "none"),
+                "Latency: not yet measured" if self.latency_ms is None else f"Latency: {self.latency_ms} ms",
+            ]
+            if self.dns:
+                lines.append("DNS: " + ", ".join(self.dns))
+        else:
+            none = "no routes reported by NetworkManager"
+            lines = ["IPv4: " + (", ".join(self.routes4) or none), "IPv6: " + (", ".join(self.routes6) or none)]
+            if self.dns is not None:
+                lines.append("DNS: " + (", ".join(self.dns) or "none reported"))
+        if self.looked_up:
+            lines.append(shares_text(self.shares))
+        if self.conflicts:
+            more = len(self.conflicts) - 1
+            lines.append(self.conflicts[0] + (f" (+{more} more; see `pqpn status`)" if more else ""))
+        return "\n".join(lines)
+
+
+def is_default_route(routes: list[str]) -> bool:
+    """Whether ``routes`` of one IP version cover every address, also as two halves."""
+    nets = []
+    for route in routes:
+        if route == "all traffic":
+            return True
+        try:
+            nets.append(ipaddress.ip_network(route, strict=False))
+        except ValueError:
+            continue
+    return bool(nets) and any(net.prefixlen == 0 for net in ipaddress.collapse_addresses(nets))
+
+
+NOT_CONNECTED = Scope(note="Unavailable unless connected")
+_NM_SCOPE_UNKNOWN = Scope(note="Unavailable from NetworkManager")
+
+
+def nm_routing_scope(con_name: str) -> Scope:
+    """Routes reported for the active VPN, not system route selection."""
+    routes = []
     for version in (4, 6):
         ok, out = _run(
             ["nmcli", "--escape", "no", "-g", f"IP{version}.ROUTE",
              "connection", "show", "--active", "id", con_name]
         )
-        routes = _route_destinations(out) if ok else []
-        scopes.append(f"IPv{version}: " + (", ".join(routes) or "no routes reported by NetworkManager"))
-    return "\n".join(scopes)
+        routes.append(_route_destinations(out) if ok else [])
+    return Scope(routes4=routes[0], routes6=routes[1])
 
 
 def _route_destinations(nmcli_routes: str) -> list[str]:
@@ -786,6 +842,8 @@ def cli_session_for(name: str, sessions: list[dict] | None = None) -> dict | Non
 
 def shares_text(rows: object) -> str:
     """One line for the services other devices share with you (`shares.list` rows)."""
+    if rows is None:
+        return "Shared with you: unavailable"
     if not isinstance(rows, list) or not rows:
         return "Shared with you: nothing"
     items = []
@@ -801,7 +859,29 @@ def shares_text(rows: object) -> str:
     return "Shared with you: " + items[0] if len(items) == 1 else "Shared with you:\n  " + "\n  ".join(items)
 
 
-def shared_services(profile: str) -> str:
+def share_rows(rows: object) -> list[dict]:
+    """The usable ``shares.list`` rows: ``name``, ``owner``, ``host`` (``ADDR:PORT``) and ``minutes`` left.
+
+    The text comes from other devices, so show it without markup.
+    """
+    found = []
+    for r in rows if isinstance(rows, list) else []:
+        try:
+            address = ipaddress.ip_address(str(r["address"]))
+            port, left = int(r["port"]), int(r.get("expires_in_secs") or 0)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+        if 0 < port < 65536:
+            found.append({
+                "name": str(r.get("name") or "Service"),
+                "owner": str(r.get("owner") or str(r.get("owner_peer_id", ""))[:12]),
+                "host": f"[{address}]:{port}" if address.version == 6 else f"{address}:{port}",
+                "minutes": -(-left // 60),
+            })
+    return found
+
+
+def shared_services(profile: str) -> list[dict] | None:
     """Ask the gateway (a short separate session) which services are shared with this profile."""
     try:
         # stdout only: the client logs warnings to stderr.
@@ -809,9 +889,10 @@ def shared_services(profile: str) -> str:
             [find_pqpn_bin(), "manage", "--json", "--profile", profile, "shares"],
             capture_output=True, text=True, check=False, timeout=20,
         )
-        return shares_text(json.loads(res.stdout)) if res.returncode == 0 else "Shared with you: unavailable"
+        rows = json.loads(res.stdout) if res.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
-        return "Shared with you: unavailable"
+        return None
+    return rows if isinstance(rows, list) else None
 
 
 def tunnel_conflicts() -> list[str]:
@@ -832,33 +913,49 @@ def cli_down(profile: str) -> tuple[bool, str]:
     return _run([find_pqpn_bin(), "down", profile])
 
 
-def cli_session_summary(st: dict) -> tuple[str, str, int | None, tuple[int, int] | None]:
-    """(status label, scope text, start time, (rx, tx)) for a `pqpn status --json` record."""
-    mode = _ROUTING_MODES.get(str(st.get("mode")), "unknown routing")
-    latency = st.get("latency_ms")
-    parts = [
-        f"Routing: {mode}",
-        "Routes: " + (", ".join(st.get("gateway_routes") or st.get("routes") or []) or "none"),
-        f"Latency: {latency} ms" if latency is not None else "Latency: not yet measured",
-    ]
-    dns = st.get("dns_servers")
-    if dns:
-        parts.append("DNS: " + ", ".join(dns))
+def cli_session_summary(st: dict) -> tuple[str, Scope, int | None, tuple[int, int] | None]:
+    """(status label, scope, start time, (rx, tx)) for a `pqpn status --json` record."""
+    routes = [str(r) for r in st.get("gateway_routes") or st.get("routes") or []]
+    scope = Scope(
+        routes4=[r for r in routes if ":" not in r],
+        routes6=[r for r in routes if ":" in r],
+        dns=[str(d) for d in st.get("dns_servers") or []],
+        mode=str(st.get("mode") or "unknown"),
+        latency_ms=st.get("latency_ms"),
+    )
     rx, tx = st.get("rx_bytes"), st.get("tx_bytes")
     traffic = (int(rx), int(tx)) if rx is not None and tx is not None else None
-    return f"pqpn connect (PID {st.get('pid')})", "\n".join(parts), st.get("started_at_unix"), traffic
+    return f"pqpn connect (PID {st.get('pid')})", scope, st.get("started_at_unix"), traffic
 
 
-def nm_dns_text(con_name: str) -> str:
+def nm_dns_servers(con_name: str) -> list[str]:
     """DNS servers NetworkManager reports for the active VPN (not what apps use)."""
     servers: list[str] = []
-    for field in ("IP4.DNS", "IP6.DNS"):
-        ok, out = _run(["nmcli", "--escape", "no", "-g", field,
+    for field_name in ("IP4.DNS", "IP6.DNS"):
+        ok, out = _run(["nmcli", "--escape", "no", "-g", field_name,
                         "connection", "show", "--active", "id", con_name])
         if ok:
             servers += [t for t in re.split(r"[\s|]+", out) if re.fullmatch(r"[0-9a-fA-F:.]+", t)]
-    value = ", ".join(servers) if servers else "none reported"
-    return f"DNS: {value}"
+    return servers
+
+
+def nm_address(con_name: str) -> str:
+    """This device's address in the active VPN, or "" if unknown."""
+    ok, out = _run(["nmcli", "-g", "IP4.ADDRESS", "connection", "show", "--active", "id", con_name])
+    match = re.match(r"[0-9.]+", out.strip()) if ok else None
+    return match.group(0) if match else ""
+
+
+def nm_active_connections() -> set[str]:
+    """Names of the active NetworkManager VPN connections."""
+    ok, out = _run(["nmcli", "-t", "-f", "TYPE,STATE,NAME", "connection", "show", "--active"])
+    names = set()
+    for line in out.splitlines() if ok else []:
+        kind, _, rest = line.partition(":")
+        state, _, name = rest.partition(":")
+        if kind == "vpn" and state == "activated":
+            names.add(name.replace("\\:", ":").replace("\\\\", "\\"))
+    return names
 
 
 # (pattern, explanation), first match wins. Patterns match the text of pqpn and nmcli errors;
@@ -884,18 +981,26 @@ _FAILURES = [
     (r"stream no longer needed|EOF waiting|rejected tunnel|tunnel closed",
      "The gateway closed the connection. This device may not be authorized, or its access may "
      "have ended. Ask the gateway administrator."),
+    (r"insufficient privileges|not authorized to",
+     "An administrator has to allow this change to the network settings. Try again and enter "
+     "an administrator's password."),
     (r"connection activation failed",
      "NetworkManager could not start the VPN. Check that the gateway is reachable and that this "
      "device is authorized."),
 ]
 
 
+def failure_advice(output: str) -> str | None:
+    """Explain a failed command and what to do next, or None for an unknown error."""
+    return next((text for pattern, text in _FAILURES if re.search(pattern, output, re.IGNORECASE)), None)
+
+
 def failure_text(output: str) -> str:
-    """Explain a failed command and what to do next, keeping its output as details."""
+    """``failure_advice`` with the command's output kept as details."""
     output = output.strip()
-    for pattern, text in _FAILURES:
-        if re.search(pattern, output, re.IGNORECASE):
-            return f"{text}\n\nDetails: {output}"
+    advice = failure_advice(output)
+    if advice:
+        return f"{advice}\n\nDetails: {output}"
     return output or "The command failed without an error message."
 
 
@@ -936,7 +1041,7 @@ class NmStatusPoller:
     def __init__(
         self,
         dispatch: Callable[[Callable[[], None]], object],
-        update: Callable[[str, str, str, int | None, tuple[int, int] | None], None],
+        update: Callable[[str, str, Scope, int | None, tuple[int, int] | None], None],
     ) -> None:
         self._dispatch = dispatch
         self._update = update
@@ -947,8 +1052,8 @@ class NmStatusPoller:
         self._running = False
         self._closed = False
         # The last connected result, and what the slower lookups added to it.
-        self._connected: tuple[int, str, str, str, int | None, tuple[int, int] | None] | None = None
-        self._extras: tuple[str, str] | None = None  # (connection name, text)
+        self._connected: tuple[int, str, str, Scope, int | None, tuple[int, int] | None] | None = None
+        self._extras: tuple[str, dict] | None = None  # (connection name, Scope fields)
         self._extras_running = False
 
     def request(self, name: str) -> None:
@@ -976,7 +1081,7 @@ class NmStatusPoller:
                 generation, name = self._pending
                 self._pending = None
             status = nm_connection_status(name)
-            scope = "Unavailable unless connected"
+            scope = NOT_CONNECTED
             since = None
             traffic = None
             if status in ("inactive", "not-registered"):
@@ -986,14 +1091,14 @@ class NmStatusPoller:
                     status = f"cli:{label}"
             if status == "active":
                 path = _nm_active_path(name)
-                scope = nm_routing_scope(name) if path else "Unavailable from NetworkManager"
+                scope = nm_routing_scope(name) if path else _NM_SCOPE_UNKNOWN
                 status = nm_connection_status(name)
                 if status != "active":
-                    scope = "Unavailable unless connected"
+                    scope = NOT_CONNECTED
                 elif path and _nm_active_path(name) != path:
-                    scope = "Unavailable from NetworkManager"
+                    scope = _NM_SCOPE_UNKNOWN
                 else:
-                    scope += "\n" + nm_dns_text(name)
+                    scope = replace(scope, dns=nm_dns_servers(name), address=nm_address(name))
                     since = nm_active_since(name)
                     traffic = nm_tunnel_traffic(name)
 
@@ -1004,7 +1109,7 @@ class NmStatusPoller:
                 if not connected or (self._extras and self._extras[0] != name):
                     self._extras = None
                 if self._extras:
-                    scope += "\n" + self._extras[1]
+                    scope = replace(scope, **self._extras[1])
                 if not self._deliver(generation, name, status, scope, since, traffic):
                     return
                 # The gateway may take long to answer: never hold up the status for it.
@@ -1031,11 +1136,11 @@ class NmStatusPoller:
     def _run_extras(self, name: str) -> None:
         """Look up shared services and conflicts, then add them to the current status."""
         try:
-            text = shared_services(name.removeprefix("pqpn-"))
-            found = tunnel_conflicts()
-            if found:
-                more = f" (+{len(found) - 1} more; see `pqpn status`)" if len(found) > 1 else ""
-                text += "\n" + found[0] + more
+            extras = {
+                "looked_up": True,
+                "shares": shared_services(name.removeprefix("pqpn-")),
+                "conflicts": tunnel_conflicts(),
+            }
         finally:
             with self._lock:
                 self._extras_running = False
@@ -1044,8 +1149,8 @@ class NmStatusPoller:
             if self._connected is None or self._connected[1] != name:
                 return
             generation, _name, status, scope, since, traffic = self._connected
-            self._extras = (name, text)
-            self._deliver(generation, name, status, f"{scope}\n{text}", since, traffic)
+            self._extras = (name, extras)
+            self._deliver(generation, name, status, replace(scope, **extras), since, traffic)
 
 
 def status_text(status: str) -> str:
@@ -1059,6 +1164,66 @@ def status_text(status: str) -> str:
         "unavailable": "NetworkManager is not available",
         "transitioning": "Connecting or disconnecting…",
     }.get(status, status)
+
+
+@dataclass(frozen=True)
+class Overview:
+    """The headline of a connection's page. ``action`` is what its button does, "" for none."""
+
+    kind: str  # "on", "off", "busy" or "error"
+    title: str
+    text: str
+    button: str = ""
+    action: str = ""  # "connect", "disconnect" or "edit"
+
+
+def overview(
+    prof: ClientProfile, status: str, *, since: int | None = None,
+    traffic: tuple[int, int] | None = None, failure: str | None = None, busy: str = "",
+) -> Overview:
+    """Headline for a ``NmStatusPoller`` status, the last connect error or a running task."""
+    if busy:
+        return Overview("busy", busy, "")
+    if status == "active" or status.startswith("cli:"):
+        parts = [] if since is None else ["Just now" if time.time() - since < 60 else elapsed_text(since)]
+        parts += [] if traffic is None else traffic_text(traffic).split(", ")
+        if status != "active":
+            parts.insert(0, f"Started by {status[4:]}")
+        return Overview("on", "Connected", "  \u00b7  ".join(parts), "Disconnect", "disconnect")
+    if status == "transitioning":
+        return Overview("busy", "Connecting or Disconnecting…", "")
+    if status == "checking":
+        return Overview("busy", "Checking…", "")
+    if not prof.server or not prof.server_peer_id:
+        return Overview("off", "Not Set Up", "Add the gateway address and ID first.", "Edit Connection", "edit")
+    if status == "unavailable":
+        return Overview("off", "Not Connected", "NetworkManager is not available. "
+                        f"Use `pqpn connect {prof.name}` in a terminal instead.")
+    if failure is not None:
+        text = failure_advice(failure) or "NetworkManager could not start this connection."
+        return Overview("error", "Could Not Connect", text, "Try Again", "connect")
+    return Overview("off", "Not Connected", prof.server, "Connect", "connect")
+
+
+def peer_fingerprint(peer_id: str) -> str:
+    """The short form of a peer ID, as `pqpn` prints it (``PeerId::short_fingerprint``); "" if invalid."""
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", peer_id):
+        return ""
+    top, alphabet = int(peer_id[:15], 16), "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    chars = "".join(alphabet[(top >> (55 - 5 * i)) & 31] for i in range(12))
+    return "-".join((chars[:4], chars[4:8], chars[8:]))
+
+
+def nm_connect(prof: ClientProfile) -> tuple[bool, str]:
+    """Activate the profile's NetworkManager connection, adding it first if it is missing."""
+    con = prof.nm_connection_name()
+    if nm_connection_status(con) == "not-registered":
+        if not nm_plugin_installed():
+            return False, "The PQPN plugin for NetworkManager is not installed."
+        ok, out = nm_sync_profile(prof)
+        if not ok:
+            return ok, out
+    return nm_set_active(con, True)
 
 
 def delete_profile_text(prof: ClientProfile) -> str:

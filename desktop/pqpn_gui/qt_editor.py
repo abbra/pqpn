@@ -665,7 +665,7 @@ class PqpnQtWindow(QMainWindow):
                 button.setEnabled(False)
         self._status_poller.request(con)
 
-    def _apply_nm_status(self, con: str, status: str, scope: str, since: int | None = None,
+    def _apply_nm_status(self, con: str, status: str, scope: backend.Scope, since: int | None = None,
                          traffic: tuple[int, int] | None = None) -> None:
         event = self._outage.observe(status)
         if event and self._tray is not None and QSystemTrayIcon.supportsMessages():
@@ -681,7 +681,7 @@ class PqpnQtWindow(QMainWindow):
         label = backend.status_text(status)
         self._nm_status.setText(f"{con}: {label}")
         self._overview_status.setText(label)
-        self._overview_scope.setText(scope)
+        self._overview_scope.setText(str(scope))
         self._overview_elapsed.setText(backend.elapsed_text(since))
         self._overview_traffic.setText(backend.traffic_text(traffic))
         connected = self._nm_active or self._cli_active

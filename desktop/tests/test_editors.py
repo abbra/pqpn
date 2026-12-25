@@ -81,7 +81,8 @@ class CliSessionOverviewTests(unittest.TestCase):
         other = {"pid": 1, "profile": "/x/home.toml", "mode": "proxy"}
         self.assertIs(backend.cli_session_for("work", [other, st]), st)
         self.assertIsNone(backend.cli_session_for("missing", [other, st]))
-        label, scope, since, traffic = backend.cli_session_summary(st)
+        label, summary, since, traffic = backend.cli_session_summary(st)
+        scope = str(summary)
         self.assertEqual(label, "pqpn connect (PID 42)")
         self.assertIn("device-wide routes", scope)
         self.assertIn("Routes: 10.0.0.0/8", scope)
@@ -89,7 +90,7 @@ class CliSessionOverviewTests(unittest.TestCase):
         self.assertIn("DNS: 10.0.0.1", scope)
         self.assertEqual((since, traffic), (1000, (5, 7)))
         fresh = backend.cli_session_summary({"pid": 2, "mode": "proxy"})
-        self.assertIn("Latency: not yet measured", fresh[1])
+        self.assertIn("Latency: not yet measured", str(fresh[1]))
         self.assertIsNone(fresh[3])
         self.assertEqual(backend.status_text("cli:" + label), "Connected by pqpn connect (PID 42)")
 
@@ -112,6 +113,12 @@ class SharesTextTests(unittest.TestCase):
              "  wiki at 10.100.0.2:80 from alice (2m left)"],
         )
         self.assertEqual(backend.shares_text({"error": 1}), "Shared with you: nothing")
+        self.assertEqual(backend.shares_text(None), "Shared with you: unavailable")
+        self.assertEqual(
+            backend.share_rows(rows + [dict(rows[0], address="fd00::1"), dict(rows[0], address="x/../"), "bad"]),
+            [{"name": "demo", "owner": "alice", "host": "10.100.0.2:8080", "minutes": 2},
+             {"name": "demo", "owner": "alice", "host": "[fd00::1]:8080", "minutes": 2}],
+        )
 
 
 class InviteQrTests(unittest.TestCase):
@@ -438,16 +445,16 @@ class BackendTests(unittest.TestCase):
             run.return_value = (True, "unknown state")
             self.assertEqual(backend.nm_connection_status("pqpn-work"), "unavailable")
             run.side_effect = [(True, "dst = 0.0.0.0/0"), (True, "dst = fd00::/8")]
-            scope = backend.nm_routing_scope("pqpn-work")
+            scope = str(backend.nm_routing_scope("pqpn-work"))
             self.assertIn("IPv4: all traffic", scope)
             self.assertIn("IPv6: fd00::/8", scope)
             self.assertIn("IP6.ROUTE", run.call_args_list[-1].args[0])
             self.assertIn("--escape", run.call_args_list[-1].args[0])
             run.side_effect = [(True, "dst = 10.0.0.0/24, nh = 0.0.0.0 | dst = 192.0.2.1/32"), (True, "dst = fe80::/64, nh = ::")]
-            self.assertEqual(backend.nm_routing_scope("pqpn-work"),
+            self.assertEqual(str(backend.nm_routing_scope("pqpn-work")),
                              "IPv4: 10.0.0.0/24, 192.0.2.1\nIPv6: no routes reported by NetworkManager")
             run.side_effect = [(True, "--"), (False, "no active connection")]
-            scope = backend.nm_routing_scope("pqpn-work")
+            scope = str(backend.nm_routing_scope("pqpn-work"))
             self.assertEqual(scope.count("no routes reported"), 2)
             self.assertNotIn("no active connection", scope)
 
@@ -710,11 +717,11 @@ class BackendTests(unittest.TestCase):
         with patch.object(backend.threading, "Thread"), \
              patch.object(backend, "nm_connection_status", side_effect=["active", "inactive"]), \
              patch.object(backend, "_nm_active_path", return_value="/old"), \
-             patch.object(backend, "nm_routing_scope", return_value="old routes"):
+             patch.object(backend, "nm_routing_scope", return_value=backend.Scope(routes4=["old"])):
             poller.request("pqpn-work")
             poller._run()
         callbacks[0]()
-        update.assert_called_once_with("pqpn-work", "inactive", "Unavailable unless connected", None, None)
+        update.assert_called_once_with("pqpn-work", "inactive", backend.NOT_CONNECTED, None, None)
         poller.close()
 
     def test_nm_poller_discards_routes_if_active_instance_changes(self) -> None:
@@ -724,12 +731,12 @@ class BackendTests(unittest.TestCase):
         with patch.object(backend.threading, "Thread"), \
              patch.object(backend, "nm_connection_status", return_value="active"), \
              patch.object(backend, "_nm_active_path", side_effect=["/old", "/new"]), \
-             patch.object(backend, "nm_routing_scope", return_value="old routes"):
+             patch.object(backend, "nm_routing_scope", return_value=backend.Scope(routes4=["old"])):
             poller.request("pqpn-work")
             poller._run()
         callbacks[0]()
         update.assert_called_once_with(
-            "pqpn-work", "active", "Unavailable from NetworkManager", None, None
+            "pqpn-work", "active", backend.Scope(note="Unavailable from NetworkManager"), None, None
         )
         poller.close()
 
@@ -739,7 +746,7 @@ class BackendTests(unittest.TestCase):
 
         def shares(_profile: str) -> str:
             release.wait(5)
-            return "Shared with you: demo"
+            return [{"name": "demo", "address": "10.0.0.3", "port": 80, "owner": "pub", "expires_in_secs": 60}]
 
         def wait_for(cond) -> None:
             deadline = time.monotonic() + 2
@@ -750,8 +757,9 @@ class BackendTests(unittest.TestCase):
         poller = backend.NmStatusPoller(lambda cb: cb(), lambda *a: updates.append(a))
         with patch.object(backend, "nm_connection_status", side_effect=lambda _n: status[0]), \
              patch.object(backend, "_nm_active_path", return_value="/a"), \
-             patch.object(backend, "nm_routing_scope", return_value="routes"), \
-             patch.object(backend, "nm_dns_text", return_value="DNS: x"), \
+             patch.object(backend, "nm_routing_scope", return_value=backend.Scope(routes4=["10.0.0.0/8"])), \
+             patch.object(backend, "nm_dns_servers", return_value=["10.0.0.1"]), \
+             patch.object(backend, "nm_address", return_value="10.0.0.2"), \
              patch.object(backend, "nm_active_since", return_value=None), \
              patch.object(backend, "nm_tunnel_traffic", return_value=None), \
              patch.object(backend, "cli_session_for", return_value=None), \
@@ -760,20 +768,22 @@ class BackendTests(unittest.TestCase):
             try:
                 poller.request("pqpn-work")
                 wait_for(lambda: updates)
-                self.assertEqual(updates[0][1:3], ("active", "routes\nDNS: x"))
+                self.assertEqual(updates[0][1], "active")
+                self.assertEqual((updates[0][2].dns, updates[0][2].looked_up), (["10.0.0.1"], False))
                 wait_for(lambda: not poller._running)
                 poller.request("pqpn-work")  # a second poll does not start a second lookup
                 wait_for(lambda: len(updates) == 2 and not poller._running)
                 self.assertEqual(lookup.call_count, 1)
                 release.set()
                 wait_for(lambda: len(updates) == 3 and not poller._extras_running)
-                self.assertEqual(updates[2][2], "routes\nDNS: x\nShared with you: demo")
+                self.assertIn("Shared with you: demo at 10.0.0.3:80", str(updates[2][2]))
+                self.assertEqual(updates[2][2].address, "10.0.0.2")
 
                 # A lookup that ends after the connection dropped changes nothing.
                 release.clear()
                 poller.request("pqpn-work")
                 wait_for(lambda: len(updates) == 4 and not poller._running)
-                self.assertIn("demo", updates[3][2])  # the last answer stays on screen
+                self.assertIn("demo", str(updates[3][2]))  # the last answer stays on screen
                 status[0] = "inactive"
                 poller.request("pqpn-work")
                 wait_for(lambda: len(updates) == 5 and not poller._running)
@@ -872,11 +882,12 @@ class BackendTests(unittest.TestCase):
         with patch.object(backend, "_run", side_effect=[(True, "[]"), (True, "--")]):
             self.assertIsNone(backend.active_gateway_routes(Path("/x/work.toml")))
 
-    def test_nm_dns_text_lists_reported_servers_only(self) -> None:
+    def test_nm_dns_lists_reported_servers_only(self) -> None:
         with patch.object(backend, "_run", side_effect=[(True, "10.0.0.1 | 10.0.0.2\n"), (True, "--")]):
-            self.assertEqual(backend.nm_dns_text("c"), "DNS: 10.0.0.1, 10.0.0.2")
+            self.assertEqual(backend.nm_dns_servers("c"), ["10.0.0.1", "10.0.0.2"])
         with patch.object(backend, "_run", side_effect=[(True, "--"), (False, "error")]):
-            self.assertEqual(backend.nm_dns_text("c"), "DNS: none reported")
+            self.assertEqual(backend.nm_dns_servers("c"), [])
+            self.assertIn("DNS: none reported", str(backend.Scope(dns=[])))
 
     def test_nm_active_since_and_elapsed_text(self) -> None:
         with patch.object(backend, "_run") as run:
@@ -914,7 +925,7 @@ class BackendTests(unittest.TestCase):
             poller.request("pqpn-work")
             poller._run()
         callbacks[0]()
-        update.assert_called_once_with("pqpn-work", "inactive", "Unavailable unless connected", None, None)
+        update.assert_called_once_with("pqpn-work", "inactive", backend.NOT_CONNECTED, None, None)
         poller.close()
 
     def test_nm_poller_discards_old_and_closed_results(self) -> None:
@@ -947,7 +958,7 @@ class BackendTests(unittest.TestCase):
                 callbacks[0]()
                 update.assert_not_called()
                 callbacks[1]()
-                update.assert_called_once_with("home", "inactive", "Unavailable unless connected", None, None)
+                update.assert_called_once_with("home", "inactive", backend.NOT_CONNECTED, None, None)
                 poller.close()
                 callbacks[1]()
                 update.assert_called_once()
@@ -955,25 +966,83 @@ class BackendTests(unittest.TestCase):
                 release.set()
                 poller.close()
 
-    def test_gtk_overview_tracks_connection_state(self) -> None:
+    def test_gtk_status_ignores_other_connections_and_clears_old_errors(self) -> None:
         from pqpn_gui.gtk_editor import PqpnGtkWindow
 
         window = SimpleNamespace(
-            _current=ClientProfile.new_default("work", self.cfg_dir),
-            _nm_status_row=Mock(),
-            _overview_status=Mock(),
-            _overview_scope=Mock(),
-            _overview_elapsed=Mock(),
-            _overview_traffic=Mock(),
-            _tasks=Mock(busy=False),
-            _nm_toggle_btn=Mock(),
-            _overview_toggle=Mock(),
+            _current=ClientProfile.new_default("home", self.cfg_dir), _connecting="", _state=("checking",),
+            _failures={"home": "refused"}, _nm_status_row=Mock(),
+            _refresh_overview=Mock(), _refresh_marks=Mock(),
         )
-        PqpnGtkWindow._apply_nm_status(window, "pqpn-work", "active", "IPv4 routes: 10.0.0.0/8")
+        scope = backend.Scope(routes4=["10.0.0.0/8"])
+        PqpnGtkWindow._apply_nm_status(window, "pqpn-work", "active", scope)
+        self.assertEqual(window._state, ("checking",))
+        PqpnGtkWindow._apply_nm_status(window, "pqpn-home", "inactive", backend.NOT_CONNECTED)
+        self.assertIn("home", window._failures)  # still why it is not connected
+        PqpnGtkWindow._apply_nm_status(window, "pqpn-home", "active", scope, 5, (1, 2))
+        self.assertEqual(window._state, ("active", scope, 5, (1, 2)))
+        self.assertEqual((window._failures, window._nm_active), ({}, True))
+        window._connecting = "home"  # the running task owns the state
+        PqpnGtkWindow._apply_nm_status(window, "pqpn-home", "inactive", backend.NOT_CONNECTED)
         self.assertTrue(window._nm_active)
-        window._overview_status.set_subtitle.assert_called_once_with("Connected")
-        window._overview_scope.set_subtitle.assert_called_once_with("IPv4 routes: 10.0.0.0/8")
-        window._overview_toggle.set_label.assert_called_once_with("Disconnect")
+
+    def test_default_route_is_recognised_whole_or_in_halves(self) -> None:
+        for routes, expected in (
+            (["all traffic"], True), (["0.0.0.0/0"], True), (["0.0.0.0/1", "128.0.0.0/1"], True),
+            (["::/0"], True), (["10.0.0.0/8"], False), (["0.0.0.0/1"], False), ([], False), (["x"], False),
+        ):
+            self.assertEqual(backend.is_default_route(routes), expected, routes)
+
+    def test_overview_headline_and_action(self) -> None:
+        prof = ClientProfile.new_default("work", self.cfg_dir)
+        self.assertEqual(backend.overview(prof, "inactive").action, "edit")  # no gateway yet
+        prof.server, prof.server_peer_id = "vpn.example:8444", "a" * 64
+        for status, kind, action in (
+            ("inactive", "off", "connect"), ("not-registered", "off", "connect"),
+            ("active", "on", "disconnect"), ("cli:pqpn connect (PID 4)", "on", "disconnect"),
+            ("transitioning", "busy", ""), ("checking", "busy", ""), ("unavailable", "off", ""),
+        ):
+            view = backend.overview(prof, status)
+            self.assertEqual((view.kind, view.action, bool(view.button)), (kind, action, bool(action)), status)
+        view = backend.overview(prof, "active", since=int(time.time()) - 900, traffic=(2048, 10))
+        self.assertEqual(view.text, "15m  \u00b7  2.0 KiB received  \u00b7  10 B sent")
+        view = backend.overview(prof, "not-registered", failure="Connection refused (os error 111)")
+        self.assertEqual((view.kind, view.action), ("error", "connect"))
+        self.assertIn("not accepting connections", view.text)
+        view = backend.overview(prof, "not-registered", failure="Failed to add: Insufficient privileges")
+        self.assertIn("administrator's password", view.text)
+        # A connection made elsewhere after a failure counts; so does a running task.
+        self.assertEqual(backend.overview(prof, "active", failure="x").kind, "on")
+        self.assertEqual(backend.overview(prof, "active", busy="Disconnecting…").title, "Disconnecting…")
+
+    def test_peer_fingerprint_matches_the_cli(self) -> None:
+        for peer, short in (
+            ("ea5a04a32b9f49d733eafe02a69d8c2423ff38d0b0b4eaf5dddf2103717aa572", "X9D0-98SB-KX4X"),
+            ("94b672b5ced9431d6ad94ba6cad1fb3843b849fc32ea52b7d9d1afa5cd399756", "JJV7-5DEE-V51H"),
+        ):
+            self.assertEqual(backend.peer_fingerprint(peer), short)
+        self.assertEqual(backend.peer_fingerprint("ea5a"), "")
+
+    def test_connect_registers_only_when_missing_and_stops_on_failure(self) -> None:
+        prof = ClientProfile.new_default("work", self.cfg_dir)
+        with patch.object(backend, "nm_sync_profile", return_value=(False, "denied")) as sync, \
+             patch.object(backend, "nm_connection_status", return_value="not-registered") as status, \
+             patch.object(backend, "nm_plugin_installed", return_value=False) as plugin, \
+             patch.object(backend, "nm_set_active", return_value=(True, "")) as up:
+            self.assertIn("not installed", backend.nm_connect(prof)[1])
+            sync.assert_not_called()
+            plugin.return_value = True
+            self.assertEqual(backend.nm_connect(prof), (False, "denied"))
+            up.assert_not_called()
+            status.return_value = "inactive"
+            self.assertTrue(backend.nm_connect(prof)[0])
+            sync.assert_called_once()
+            up.assert_called_once_with("pqpn-work", True)
+
+    def test_active_connections_are_vpns_with_unescaped_names(self) -> None:
+        out = "vpn:activated:pqpn-work\nvpn:activating:pqpn-b\n802-3-ethernet:activated:eth\nvpn:activated:a\\:b"
+        with patch.object(backend, "_run", return_value=(True, out)):
+            self.assertEqual(backend.nm_active_connections(), {"pqpn-work", "a:b"})
 
     def test_qt_overview_tracks_selected_connection(self) -> None:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -1071,11 +1140,12 @@ class BackendTests(unittest.TestCase):
         app.processEvents()
 
     def test_gtk4_module_imports_cleanly(self) -> None:
-        from pqpn_gui import gtk_admin, gtk_editor
+        from pqpn_gui import gtk_admin, gtk_editor, gtk_overview
 
         self.assertTrue(hasattr(gtk_editor, "PqpnGtkWindow"))
         self.assertTrue(hasattr(gtk_editor, "PqpnGtkApp"))
         self.assertTrue(hasattr(gtk_admin, "GtkAdminPane"))
+        self.assertTrue(hasattr(gtk_overview, "OverviewPage"))
         self.assertTrue(hasattr(gtk_admin, "GtkTrafficChart"))
 
     def test_mgmt_client_stats_history_and_formatters(self) -> None:
