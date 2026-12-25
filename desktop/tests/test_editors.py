@@ -1044,6 +1044,30 @@ class BackendTests(unittest.TestCase):
         with patch.object(backend, "_run", return_value=(True, out)):
             self.assertEqual(backend.nm_active_connections(), {"pqpn-work", "a:b"})
 
+    def test_check_invite_reports_gateway_and_scope_without_the_token(self) -> None:
+        uri = "pqpn://join?server=vpn.example:443&token=secret"
+        preview = '{"server":"vpn.example:443","server_peer_id":"' + "a" * 64 + '","routing_scope":null}'
+        scope = '{"routes":["10.0.0.0/8"],"dns_servers":[],"default_route":false,"scope_id":"s"}'
+        with patch.object(backend, "_run", side_effect=[(True, preview), (True, scope)]):
+            ok, _, check = backend.check_invite(uri)
+            self.assertTrue(ok)
+            self.assertEqual((check.server, check.routes, check.scope_id), ("vpn.example:443", ["10.0.0.0/8"], "s"))
+        with patch.object(backend, "_run", side_effect=[(True, preview), (False, f"refused {uri}")]):
+            ok, error, check = backend.check_invite(uri)
+            self.assertEqual((ok, check), (False, None))
+            self.assertNotIn("secret", error)
+
+    def test_invite_from_image_and_free_name(self) -> None:
+        with patch.object(backend, "_run", return_value=(True, "https://x\npqpn://join?a=1\n")):
+            self.assertEqual(backend.invite_from_image(Path("/x.png")), (True, "pqpn://join?a=1"))
+        for result in ((True, "https://x"), (False, "pqpn://no")):
+            with patch.object(backend, "_run", return_value=result):
+                self.assertFalse(backend.invite_from_image(Path("/x.png"))[0])
+        self.assertEqual(backend.free_profile_name(self.cfg_dir / "new"), "client")
+        for name in ("client", "client-2"):
+            ClientProfile.new_default(name, self.cfg_dir / "new").save()
+        self.assertEqual(backend.free_profile_name(self.cfg_dir / "new"), "client-3")
+
     def test_qt_overview_tracks_selected_connection(self) -> None:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         from PyQt6.QtWidgets import QApplication
@@ -1140,11 +1164,12 @@ class BackendTests(unittest.TestCase):
         app.processEvents()
 
     def test_gtk4_module_imports_cleanly(self) -> None:
-        from pqpn_gui import gtk_admin, gtk_editor, gtk_overview
+        from pqpn_gui import gtk_admin, gtk_editor, gtk_join, gtk_overview
 
         self.assertTrue(hasattr(gtk_editor, "PqpnGtkWindow"))
         self.assertTrue(hasattr(gtk_editor, "PqpnGtkApp"))
         self.assertTrue(hasattr(gtk_admin, "GtkAdminPane"))
+        self.assertTrue(hasattr(gtk_join, "JoinDialog"))
         self.assertTrue(hasattr(gtk_overview, "OverviewPage"))
         self.assertTrue(hasattr(gtk_admin, "GtkTrafficChart"))
 

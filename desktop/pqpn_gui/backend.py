@@ -1214,6 +1214,14 @@ def peer_fingerprint(peer_id: str) -> str:
     return "-".join((chars[:4], chars[4:8], chars[8:]))
 
 
+def free_profile_name(base_dir: Path | None = None) -> str:
+    """The first unused profile name of ``client``, ``client-2``, …"""
+    folder, n = base_dir or config_dir(), 1
+    while (folder / ((name := "client" if n == 1 else f"client-{n}") + ".toml")).exists():
+        n += 1
+    return name
+
+
 def nm_connect(prof: ClientProfile) -> tuple[bool, str]:
     """Activate the profile's NetworkManager connection, adding it first if it is missing."""
     con = prof.nm_connection_name()
@@ -1296,14 +1304,34 @@ def is_invite_uri(value: str) -> bool:
     return value.strip().startswith("pqpn://")
 
 
-def preview_invite(invite_url: str) -> tuple[bool, str]:
-    """Get the CLI's validated, token-free gateway preview."""
+class InviteError(Exception):
+    """Why an invite cannot be used, without its token."""
+
+
+@dataclass(frozen=True)
+class InviteCheck:
+    """What an invite leads to; the gateway has proved ``peer_id`` and states the rest."""
+
+    server: str
+    peer_id: str
+    routes: list[str]
+    dns: list[str]
+    default_route: bool
+    scope_id: str  # for ``join_invite``, so that a changed scope is refused
+
+
+def _invite_uri(invite_url: str) -> str:
     uri = invite_url.strip()
     if not is_invite_uri(uri) or any(ch.isspace() for ch in uri):
-        return False, "Invite URL must start with pqpn:// and contain no whitespace."
-    ok, output = _run([find_pqpn_bin(), "join", uri, "--preview"])
+        raise InviteError("Invite URL must start with pqpn:// and contain no whitespace.")
+    return uri
+
+
+def _invite_gateway(invite_url: str) -> tuple[str, str]:
+    """The invited gateway's address and peer ID, validated by the CLI. Works offline."""
+    ok, output = _run([find_pqpn_bin(), "join", _invite_uri(invite_url), "--preview"])
     if not ok:
-        return False, "Unable to preview invite. Check the URL and pqpn version."
+        raise InviteError("Unable to preview invite. Check the URL and pqpn version.")
     try:
         preview = json.loads(output)
         server = preview["server"]
@@ -1313,7 +1341,44 @@ def preview_invite(invite_url: str) -> tuple[bool, str]:
                 or preview["routing_scope"] is not None):
             raise ValueError("invalid preview")
     except (ValueError, KeyError, TypeError):
-        return False, "Unable to read the gateway preview."
+        raise InviteError("Unable to read the gateway preview.") from None
+    return server, peer
+
+
+def _invite_scope(invite_url: str) -> tuple[list[str], list[str], bool, str]:
+    """The gateway-signed (routes, DNS servers, default route, scope ID). Sends no token."""
+    uri = _invite_uri(invite_url)
+    # Nothing is redeemed yet, so giving up on a silent gateway is safe.
+    ok, output = _run([find_pqpn_bin(), "join", uri, "--scope"], timeout=30)
+    if not ok:
+        raise InviteError("Gateway could not prove its identity or routing scope.\n"
+                          + output.replace(uri, "[invite redacted]"))
+    try:
+        scope = json.loads(output)
+        routes, dns, default = scope["routes"], scope["dns_servers"], scope["default_route"]
+        scope_id = scope["scope_id"]
+        if (not isinstance(default, bool) or not isinstance(scope_id, str)
+                or not all(isinstance(x, str) and re.fullmatch(r"[0-9a-fA-F:.\/]+", x) for x in routes + dns)):
+            raise ValueError("invalid scope")
+    except (ValueError, KeyError, TypeError):
+        raise InviteError("Unable to read the gateway's routing scope.") from None
+    return routes, dns, default, scope_id
+
+
+def check_invite(invite_url: str) -> tuple[bool, str, InviteCheck | None]:
+    """Ask the invited gateway to prove its identity and state its scope. Sends no token."""
+    try:
+        return True, "", InviteCheck(*_invite_gateway(invite_url), *_invite_scope(invite_url))
+    except InviteError as exc:
+        return False, str(exc), None
+
+
+def preview_invite(invite_url: str) -> tuple[bool, str]:
+    """Get the CLI's validated, token-free gateway preview."""
+    try:
+        server, peer = _invite_gateway(invite_url)
+    except InviteError as exc:
+        return False, str(exc)
     return True, (
         f"Gateway: {server}\nGateway peer ID: {peer}\n"
         "The gateway's routing scope is shown after it proves this identity, before the invite is sent."
@@ -1326,28 +1391,23 @@ def preview_scope(invite_url: str) -> tuple[bool, str, bool, str]:
     Returns ``(ok, text, default_route, scope_id)``; ``text`` is the error when
     not ok. Pass ``scope_id`` to ``join_invite`` so a changed scope is refused.
     """
-    uri = invite_url.strip()
-    if not is_invite_uri(uri) or any(ch.isspace() for ch in uri):
-        return False, "Invite URL must start with pqpn:// and contain no whitespace.", False, ""
-    # Nothing is redeemed yet, so giving up on a silent gateway is safe.
-    ok, output = _run([find_pqpn_bin(), "join", uri, "--scope"], timeout=30)
-    if not ok:
-        return False, "Gateway could not prove its identity or routing scope.\n" + output.replace(uri, "[invite redacted]"), False, ""
     try:
-        scope = json.loads(output)
-        routes, dns, default = scope["routes"], scope["dns_servers"], scope["default_route"]
-        scope_id = scope["scope_id"]
-        if (not isinstance(default, bool) or not isinstance(scope_id, str)
-                or not all(isinstance(x, str) and re.fullmatch(r"[0-9a-fA-F:.\/]+", x) for x in routes + dns)):
-            raise ValueError("invalid scope")
-    except (ValueError, KeyError, TypeError):
-        return False, "Unable to read the gateway's routing scope.", False, ""
+        routes, dns, default, scope_id = _invite_scope(invite_url)
+    except InviteError as exc:
+        return False, str(exc), False, ""
     lines = ["Gateway identity verified.", "Routes the gateway pushes to clients:"]
     lines += [f"  {r}" for r in routes] or ["  (none)"]
     lines += [f"DNS server: {d}" for d in dns]
     if default:
         lines.append("\nWARNING: this gateway routes ALL traffic through itself.")
     return True, "\n".join(lines), default, scope_id
+
+
+def invite_from_image(path: Path) -> tuple[bool, str]:
+    """Read a ``pqpn://`` invite from a picture of its QR code (needs ``zbarimg``)."""
+    ok, output = _run(["zbarimg", "--quiet", "--raw", str(path)], timeout=15)
+    uri = next((line.strip() for line in output.splitlines() if is_invite_uri(line)), "") if ok else ""
+    return (True, uri) if uri else (False, "No PQPN invite was found in this picture.")
 
 
 def join_invite(

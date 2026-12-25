@@ -147,18 +147,16 @@ device IDs, DNS and encryption. The ⋮ menu has the rest:
 - **Copy pqpn Command**, **Open Profile File** and **Export Keyfile…** help when you
   prefer a terminal.
 
-**Join…** previews the gateway address and full peer ID before redeeming a
-single-use `pqpn://` invite. Review and approve them before joining. The gateway then
-proves that identity and the editor shows its routes in a second confirmation; a
-default route (all traffic) is named in that dialog and used only if you confirm it.
-Join also registers the result in NetworkManager if the plugin is installed;
-untick **Register in NetworkManager** to skip that.
+To join a gateway, choose **+ → Join with an Invite…** and paste the `pqpn://` link
+(or open a picture of its QR code, if `zbarimg` is installed). The gateway first proves
+the identity named in the invite. The dialog then shows its short ID, which matches what
+`pqpn` prints, together with the routes and DNS it will set. The invite is
+sent only when you press **Join**. A gateway that routes all your traffic is
+marked with a warning. The connection is also added to NetworkManager if the plugin is installed.
+NetworkManager asks for an administrator password for that.
 
-![Join dialog](images/join-dialog.png)
-
-| | |
-|---|---|
-| ![Confirm Gateway](images/join-confirm-gateway.png) | ![Confirm Routing Scope](images/join-confirm-scope.png) |
+The Qt editor asks the same in two steps: it shows the gateway address and full peer ID,
+then the routes. Untick **Register in NetworkManager** there to skip that part.
 
 In the GTK4 editor, opening a `pqpn://` link while it is running fills the Join dialog in that window.
 
