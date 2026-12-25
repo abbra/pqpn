@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +18,16 @@ sys.path.insert(0, str(ROOT / "desktop"))
 from pqpn_gui import backend, mgmt_client  # noqa: E402
 from pqpn_gui.backend import ClientProfile  # noqa: E402
 from pqpn_gui.mgmt_client import MgmtBridge, MgmtError, StatsHistory  # noqa: E402
+
+
+def pump_qt(app, ready, timeout: float = 5.0) -> None:
+    """Process Qt events until ``ready()``, so background tasks can deliver."""
+    deadline = time.monotonic() + timeout
+    while not ready():
+        if time.monotonic() > deadline:
+            raise AssertionError("timed out waiting for the Qt window")
+        app.processEvents()
+        time.sleep(0.005)
 
 
 class TokenRowTests(unittest.TestCase):
@@ -520,15 +531,62 @@ class BackendTests(unittest.TestCase):
              patch.object(backend, "preview_scope", return_value=(True, "0.0.0.0/0", True, "0.0.0.0/0|")), \
              patch.object(QMessageBox, "question", side_effect=[yes, no, yes, yes]) as question, \
              patch.object(backend, "join_invite", return_value=(False, "x")) as join, \
-             patch.object(QMessageBox, "critical"):
+             patch.object(QMessageBox, "critical") as critical:
             win = PqpnQtWindow()
             win._on_join_invite(uri)
+            self.assertFalse(win._tabs.isEnabled())
+            pump_qt(app, lambda: not win._tasks.busy)
+            self.assertTrue(win._tabs.isEnabled())
             join.assert_not_called()
             win._on_join_invite(uri)
+            pump_qt(app, lambda: critical.called)
             self.assertIn("ALL traffic", question.call_args_list[-1].args[2])
             self.assertTrue(join.call_args.kwargs["accept_default_route"])
             win.close()
             app.processEvents()
+
+    def _qt_window(self, *names: str):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PyQt6.QtWidgets import QApplication, QSystemTrayIcon
+        from pqpn_gui.qt_editor import PqpnQtWindow
+
+        app = QApplication.instance() or QApplication([])
+        for name in names:
+            prof = ClientProfile.new_default(name, self.cfg_dir)
+            prof.server, prof.server_peer_id = f"{name}.example:443", "a" * 64
+            prof.save()
+        for patcher in (
+            patch.object(backend, "NmStatusPoller"),
+            patch.object(QSystemTrayIcon, "isSystemTrayAvailable", return_value=False),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return app, PqpnQtWindow()
+
+    def test_qt_connect_does_not_block_the_window(self) -> None:
+        app, win = self._qt_window("a")
+        release = threading.Event()
+
+        def slow(_con, _active):
+            release.wait(5)
+            return True, ""
+
+        with patch.object(backend, "nm_set_active", side_effect=slow) as act:
+            win._on_nm_toggle()  # returns while nmcli is still running
+            self.assertIn("Connecting", win._overview_status.text())
+            self.assertFalse(win._overview_toggle.isEnabled())
+            win._apply_nm_status("pqpn-a", "inactive", "")
+            self.assertIn("Connecting", win._overview_status.text())
+            win._on_nm_toggle()  # a second click does not start another
+            release.set()
+            pump_qt(app, lambda: not win._tasks.busy)
+            act.assert_called_once_with("pqpn-a", True)
+        win.close()
+
+    def test_timeout_error_does_not_quote_the_invite(self) -> None:
+        exc = backend.subprocess.TimeoutExpired(["pqpn", "join", "pqpn://join?token=secret"], 30)
+        with patch.object(backend.subprocess, "run", side_effect=exc):
+            self.assertEqual(backend._run(["pqpn"]), (False, "No answer within 30 seconds."))
 
     def test_outage_notifications_require_sustained_observed_disconnect(self) -> None:
         tracker = backend.NmOutageTracker()
@@ -758,6 +816,7 @@ class BackendTests(unittest.TestCase):
             _overview_scope=Mock(),
             _overview_elapsed=Mock(),
             _overview_traffic=Mock(),
+            _tasks=Mock(busy=False),
             _nm_toggle_btn=Mock(),
             _overview_toggle=Mock(),
         )
@@ -794,6 +853,7 @@ class BackendTests(unittest.TestCase):
             self.assertIn("10.0.0.0/8", win._overview_scope.text())
             self.assertEqual(win._overview_toggle.text(), "Disconnect")
             win._overview_toggle.click()
+            pump_qt(app, lambda: not win._tasks.busy)
             toggle.assert_called_once_with("pqpn-home", False)
             win._apply_nm_status("pqpn-home", "transitioning", "Unavailable unless connected")
             self.assertFalse(win._overview_toggle.isEnabled())
