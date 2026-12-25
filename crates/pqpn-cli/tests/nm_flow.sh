@@ -27,9 +27,12 @@ $BIN nm install --root "$T/root" --program "$(realpath "$BIN")"
 test -f "$T/root/usr/lib/NetworkManager/VPN/nm-pqpn-service.name"
 test -f "$T/root/usr/share/dbus-1/system.d/nm-pqpn-service.conf"
 test -L "$T/root/usr/libexec/nm-pqpn-service"
+test -L "$T/root/usr/libexec/nm-pqpn-auth-dialog"
 
 echo "== verify argv[0]=nm-pqpn-service dispatch"
 "$T/root/usr/libexec/nm-pqpn-service" --bogus 2>&1 | grep -q "nm-pqpn-service: unknown argument" && echo "symlink dispatch OK"
+{ printf 'DONE\n\n'; sleep 5; } | timeout 2 "$T/root/usr/libexec/nm-pqpn-auth-dialog" -u x -n work -s y --external-ui-mode -i \
+    -t kuipa-passphrase -t x-vpn-message:Passphrase: | grep -x "\[kuipa-passphrase\]"
 
 if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v gdbus >/dev/null; then
     BUS="org.freedesktop.NetworkManager.pqpn.Test$$"
@@ -52,4 +55,5 @@ $BIN nm install --root "$T/root" --uninstall
 test ! -e "$T/root/usr/lib/NetworkManager/VPN/nm-pqpn-service.name"
 test ! -e "$T/root/usr/share/dbus-1/system.d/nm-pqpn-service.conf"
 test ! -L "$T/root/usr/libexec/nm-pqpn-service"
+test ! -L "$T/root/usr/libexec/nm-pqpn-auth-dialog"
 echo "All NetworkManager checks passed."

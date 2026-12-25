@@ -11,6 +11,8 @@ mod kuipa_shim;
 mod mgmt_cli;
 #[cfg(target_os = "linux")]
 mod nm;
+#[cfg(target_os = "linux")]
+mod nm_auth;
 mod open;
 mod profiles;
 mod route;
@@ -3173,12 +3175,14 @@ fn main() -> ExitCode {
     // When invoked via `/usr/libexec/nm-pqpn-service`, act as the NetworkManager
     // VPN D-Bus service directly.
     #[cfg(target_os = "linux")]
-    if argv
+    match argv
         .first()
         .and_then(|a| Path::new(a).file_name())
-        .is_some_and(|n| n == "nm-pqpn-service")
+        .and_then(|n| n.to_str())
     {
-        return nm::service_main(&argv[1..]);
+        Some("nm-pqpn-service") => return nm::service_main(&argv[1..]),
+        Some("nm-pqpn-auth-dialog") => return nm_auth::main(&argv[1..]),
+        _ => {}
     }
     match tokio::runtime::Runtime::new() {
         Ok(rt) => rt.block_on(async_main()),
