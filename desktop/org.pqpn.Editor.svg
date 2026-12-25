@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 108 108">
+  <!-- The PQPN mark, same geometry as android/app/src/main/res/drawable/ic_launcher_foreground.xml.
+     Also the source of browser/icons/icon{48,128}.png:
+       rsvg-convert -w 48 -h 48 desktop/org.pqpn.Editor.svg -o browser/icons/icon48.png
+     Keep <svg> within the first 256 bytes: GNOME detects the file type from them. -->
+  <rect x="4" y="4" width="100" height="100" rx="24" fill="#0f6b61"/>
+  <g transform="translate(54 54) scale(0.98) translate(-55.75 -53.75)" fill="none" stroke="#f0faf7">
+    <circle cx="51" cy="51" r="24" stroke-width="7.5"/>
+    <circle cx="53.5" cy="48.5" r="13.5" stroke-width="4.5" stroke-opacity="0.6"/>
+    <circle cx="56" cy="46.5" r="5" fill="#f0faf7" stroke="none"/>
+    <path d="M68 68C72.5 73.5 77 79.5 84.5 80.5" stroke-width="7.5" stroke-linecap="round"/>
+  </g>
+</svg>

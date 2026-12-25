@@ -1018,7 +1018,7 @@ def set_autostart(enabled: bool) -> tuple[bool, str]:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(
                 "[Desktop Entry]\nType=Application\nName=PQPN VPN Editor\n"
-                "Exec=pqpn-editor --qt --background\nIcon=network-vpn\n"
+                "Exec=pqpn-editor --qt --background\nIcon=org.pqpn.Editor\n"
                 f"Terminal=false\n{_AUTOSTART_MARKER}\n",
                 encoding="utf-8",
             )
