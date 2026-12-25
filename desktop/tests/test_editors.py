@@ -724,16 +724,66 @@ class BackendTests(unittest.TestCase):
         with patch.object(backend.threading, "Thread"), \
              patch.object(backend, "nm_connection_status", return_value="active"), \
              patch.object(backend, "_nm_active_path", side_effect=["/old", "/new"]), \
-             patch.object(backend, "nm_routing_scope", return_value="old routes"), \
-             patch.object(backend, "shared_services", return_value="Shared with you: nothing"), \
-             patch.object(backend, "tunnel_conflicts", return_value=[]):
+             patch.object(backend, "nm_routing_scope", return_value="old routes"):
             poller.request("pqpn-work")
             poller._run()
         callbacks[0]()
         update.assert_called_once_with(
-            "pqpn-work", "active", "Unavailable from NetworkManager\nShared with you: nothing", None, None
+            "pqpn-work", "active", "Unavailable from NetworkManager", None, None
         )
         poller.close()
+
+    def test_nm_poller_shows_the_status_before_the_slow_gateway_lookup(self) -> None:
+        release, status = threading.Event(), ["active"]
+        updates: list[tuple] = []
+
+        def shares(_profile: str) -> str:
+            release.wait(5)
+            return "Shared with you: demo"
+
+        def wait_for(cond) -> None:
+            deadline = time.monotonic() + 2
+            while not cond() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertTrue(cond(), updates)
+
+        poller = backend.NmStatusPoller(lambda cb: cb(), lambda *a: updates.append(a))
+        with patch.object(backend, "nm_connection_status", side_effect=lambda _n: status[0]), \
+             patch.object(backend, "_nm_active_path", return_value="/a"), \
+             patch.object(backend, "nm_routing_scope", return_value="routes"), \
+             patch.object(backend, "nm_dns_text", return_value="DNS: x"), \
+             patch.object(backend, "nm_active_since", return_value=None), \
+             patch.object(backend, "nm_tunnel_traffic", return_value=None), \
+             patch.object(backend, "cli_session_for", return_value=None), \
+             patch.object(backend, "tunnel_conflicts", return_value=[]), \
+             patch.object(backend, "shared_services", side_effect=shares) as lookup:
+            try:
+                poller.request("pqpn-work")
+                wait_for(lambda: updates)
+                self.assertEqual(updates[0][1:3], ("active", "routes\nDNS: x"))
+                wait_for(lambda: not poller._running)
+                poller.request("pqpn-work")  # a second poll does not start a second lookup
+                wait_for(lambda: len(updates) == 2 and not poller._running)
+                self.assertEqual(lookup.call_count, 1)
+                release.set()
+                wait_for(lambda: len(updates) == 3 and not poller._extras_running)
+                self.assertEqual(updates[2][2], "routes\nDNS: x\nShared with you: demo")
+
+                # A lookup that ends after the connection dropped changes nothing.
+                release.clear()
+                poller.request("pqpn-work")
+                wait_for(lambda: len(updates) == 4 and not poller._running)
+                self.assertIn("demo", updates[3][2])  # the last answer stays on screen
+                status[0] = "inactive"
+                poller.request("pqpn-work")
+                wait_for(lambda: len(updates) == 5 and not poller._running)
+                release.set()
+                wait_for(lambda: not poller._extras_running)
+                time.sleep(0.05)
+                self.assertEqual((len(updates), updates[-1][1]), (5, "inactive"))
+            finally:
+                release.set()
+                poller.close()
 
     def test_nm_switch_never_connects_after_failed_disconnect(self) -> None:
         with patch.object(backend, "nm_set_active", side_effect=[(False, "busy")]) as act:
