@@ -18,6 +18,12 @@ on 64-bit ARM and x86 devices. To build the app, see
    and stores the key wrapped by an Android Keystore key.
 3. Tap **Connect** and accept the system VPN prompt once.
 
+If the gateway asks an administrator to approve new devices, the connection says
+**Waiting for approval** and shows the ID of this device, which the administrator can
+compare before approving. The app does not learn of the approval by itself: tap **Connect**
+again later. Until then it says **Not approved yet**, also if the administrator turned
+the device away.
+
 Opening an invite shows the **Add connection** screen with the link filled in.
 **Review invitation** shows the unauthenticated gateway identity; **Verify
 gateway** makes the gateway prove it and state its routes, and **Join**
@@ -53,9 +59,18 @@ the home screen opens the same screen later.
   Fast (4) or Maximum (8). More can raise throughput on a fast link at some
   battery cost. Changing it reconnects a running tunnel.
 - The home screen shows throughput, totals and uptime while the app is open.
+- **Shared with you** on the home screen lists the services that other devices
+  [share](everyday.md#sharing-a-service-with-another-device) with this one while it is connected. **Copy** copies the address,
+  **Open** opens it in the browser as a web page (`http://`), which needs a browser
+  that the active split profile sends through the VPN. An older gateway does not send
+  the list.
 - A Quick Settings tile connects the last-used connection.
 - The tunnel follows the active network: it reconnects after Wi-Fi/mobile
   changes, with backoff when the gateway is lost.
+
+| Shared with you | Waiting for approval |
+|---|---|
+| ![A service shared by another device](images/android-shared.png) | ![A connection waiting for approval, with the device ID](images/android-waiting.png) |
 
 | Manage menu | Performance picker |
 |---|---|
