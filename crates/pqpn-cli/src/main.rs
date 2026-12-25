@@ -2479,6 +2479,8 @@ fn annotate_connect_error_msg(
         || lower.contains("unauthorized")
         || lower.contains("not authorized")
         || lower.contains("rejected")
+        // How the gateway drops a client it does not admit: a bare HTTP/2 stream cancel.
+        || lower.contains("stream no longer needed")
     {
         if let Some(pid) = client_peer_id {
             return format!(
@@ -3292,6 +3294,16 @@ mod tests {
         let wrong = crate::annotate_connect_error_msg(&wrong_gateway, Some(pid), true);
         assert!(wrong.contains("may not be your gateway"), "{wrong}");
         assert!(!wrong.contains("pqpn authorize"), "{wrong}");
+
+        let dropped = crate::annotate_connect_error_msg(
+            "http/2 error: stream error received: stream no longer needed",
+            Some(pid),
+            true,
+        );
+        assert!(
+            dropped.contains(&format!("pqpn authorize {pid}")),
+            "{dropped}"
+        );
     }
 
     #[test]
