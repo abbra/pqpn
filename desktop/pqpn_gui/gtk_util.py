@@ -61,3 +61,31 @@ def pill_button(label: str, clicked: Callable[[], object], *css: str) -> Gtk.But
         btn.add_css_class(name)
     btn.connect("clicked", lambda *_: clicked())
     return btn
+
+
+def message_group() -> tuple[Adw.PreferencesGroup, Gtk.Label]:
+    """A place in a dialog for what is going on or went wrong; see ``set_message``."""
+    label = Gtk.Label(wrap=True, xalign=0, selectable=True)
+    group = Adw.PreferencesGroup(visible=False)
+    group.add(label)
+    return group, label
+
+
+def set_message(group: Adw.PreferencesGroup, label: Gtk.Label, text: str, *, error: bool = True) -> None:
+    group.set_visible(bool(text))
+    label.set_label(text)
+    (label.add_css_class if error else label.remove_css_class)("error")
+
+
+def dialog_page(
+    title: str, content: Gtk.Widget, start: Gtk.Widget | None, end: Gtk.Widget | None
+) -> Adw.NavigationPage:
+    header = Adw.HeaderBar(show_start_title_buttons=False, show_end_title_buttons=False)
+    if start is not None:
+        header.pack_start(start)
+    if end is not None:
+        header.pack_end(end)
+    view = Adw.ToolbarView()
+    view.add_top_bar(header)
+    view.set_content(content)
+    return Adw.NavigationPage.new(view, title)

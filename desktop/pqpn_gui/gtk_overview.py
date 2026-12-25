@@ -28,6 +28,7 @@ class OverviewPage(Adw.PreferencesPage):
         self,
         on_action: Callable[[str], object],
         on_manage: Callable[[], object],
+        on_protect: Callable[[], object],
         toast: Callable[[str], object],
     ) -> None:
         super().__init__()
@@ -64,6 +65,12 @@ class OverviewPage(Adw.PreferencesPage):
         self._detail_rows: list[Gtk.Widget] = []
         self._latency = info_row("Latency", prop=True)
         more.add(self._details)
+        self.protection = info_row("Key Protection")
+        self.protection.add_prefix(Gtk.Image(icon_name="security-high-symbolic"))
+        self._protect_arrow = Gtk.Image(icon_name="go-next-symbolic")
+        self.protection.add_suffix(self._protect_arrow)
+        self.protection.connect("activated", lambda *_: on_protect())
+        more.add(self.protection)
         manage = info_row("Manage Gateway", "Sessions, devices and invites, for administrators")
         manage.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
         manage.set_activatable(True)
@@ -86,6 +93,18 @@ class OverviewPage(Adw.PreferencesPage):
             self.button.remove_css_class("suggested-action")
         else:
             self.button.add_css_class("suggested-action")
+
+    def show_protection(self, prof: ClientProfile) -> None:
+        """Say whether the key is protected, or offer it where that can work."""
+        sealed, offer = backend.is_protected(prof), backend.can_offer_protection(prof)
+        self.protection.set_visible(sealed or offer)
+        self.protection.set_activatable(offer)
+        self._protect_arrow.set_visible(offer)
+        self.protection.set_title("Key Protection" if sealed else "Protect the Key\u2026")
+        self.protection.set_subtitle(
+            "This device\u2019s key is protected by kuipa" if sealed
+            else "It is an ordinary file now. kuipa can bind it to this computer or a security key."
+        )
 
     def show_details(
         self, prof: ClientProfile, device_id: str, scope: Scope | None, error: str

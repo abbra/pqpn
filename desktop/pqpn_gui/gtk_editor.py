@@ -19,6 +19,7 @@ from .backend import ClientProfile  # noqa: E402
 from .gtk_admin import GtkAdminPane  # noqa: E402
 from .gtk_join import JoinDialog  # noqa: E402
 from .gtk_overview import OverviewPage  # noqa: E402
+from .gtk_protect import ProtectDialog  # noqa: E402
 from .gtk_util import copy_text, install_css, pill_button  # noqa: E402
 
 _PAGE_TITLES = {
@@ -117,7 +118,9 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         content_toolbar.add_top_bar(content_header)
 
         self._view_stack = Adw.ViewStack(hhomogeneous=False)
-        self._overview = OverviewPage(self._on_overview_action, lambda: self._show_page("admin"), self._toast)
+        self._overview = OverviewPage(
+            self._on_overview_action, lambda: self._show_page("admin"), self._on_protect, self._toast
+        )
         self._view_stack.add_named(self._overview, "overview")
         prefs = Adw.PreferencesPage()
         self._view_stack.add_named(prefs, "config")
@@ -645,6 +648,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._clean = self._read_from_form(replace(prof))
         self._on_page_changed()
         self._refresh_client_peer_id()
+        self._overview.show_protection(prof)
         self._refresh_nm_status()
         self._refresh_routing_preview()
         self._admin_pane.set_profile(prof)
@@ -772,6 +776,7 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
         self._join_dialog = JoinDialog(
             self._tasks, self._on_joined,
             lambda output: self._show_failure("Could Not Join", output), prefill_uri,
+            self._protect_new,
         )
         self._join_dialog.present(self)
 
@@ -786,6 +791,20 @@ class PqpnGtkWindow(Adw.ApplicationWindow):
             self._resolve_unsaved(show)
         elif self._current is not None and self._current.name == name:
             self._connect()
+
+    def _protect_new(self, name: str) -> None:
+        if self._current is not None and self._current.name == name:
+            self._on_protect()
+
+    def _on_protect(self) -> None:
+        self._resolve_unsaved(self._show_protect_dialog)
+
+    def _show_protect_dialog(self) -> None:
+        prof = self._current
+        assert prof is not None
+
+        # Its file changes: load it again, or the next Save would bring the old key's name back.
+        ProtectDialog(self._tasks, prof, lambda: self._reload_profiles(select_name=prof.name)).present(self)
 
     def _on_new_profile(self) -> None:
         self._resolve_unsaved(self._show_new_profile_dialog)

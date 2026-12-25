@@ -169,8 +169,12 @@ class PqpnQtWindow(QMainWindow):
         id_browse.clicked.connect(lambda: self._browse_into(self._identity, "Select identity.json"))
         id_gen = QPushButton("Generate")
         id_gen.clicked.connect(self._on_generate_keys)
+        self._protect_btn = QPushButton("Protect…")
+        self._protect_btn.setToolTip("Protect this key with kuipa: bind it to this computer or a security key")
+        self._protect_btn.clicked.connect(self._on_protect)
         id_row.addWidget(id_browse)
         id_row.addWidget(id_gen)
+        id_row.addWidget(self._protect_btn)
 
         self._client_peer = QLineEdit()
         self._client_peer.setReadOnly(True)
@@ -552,6 +556,7 @@ class PqpnQtWindow(QMainWindow):
         self._loading = True
         self._current = prof
         self.setWindowTitle(f"PQPN VPN Editor — {prof.name}")
+        self._protect_btn.setVisible(backend.can_offer_protection(prof))
         self._server.setText(prof.server)
         self._peer_id.setText(prof.server_peer_id)
         self._sni.setText(prof.sni)
@@ -778,6 +783,74 @@ class PqpnQtWindow(QMainWindow):
                 QMessageBox.information(self, "Joined", f"Joined profile '{name}'.")
         else:
             QMessageBox.critical(self, "Could Not Join", backend.failure_text(out))
+
+    def _on_protect(self) -> None:
+        if not self._resolve_unsaved() or self._current is None:
+            return
+        prof = self._current
+        if self._tasks.run(
+            "Checking key protection…", lambda: backend.check_protection(prof),
+            lambda *result: self._confirm_protect(prof, *result),
+        ):
+            self._set_editable(False)
+        else:
+            QMessageBox.information(self, "Protect the Key", "Another operation is still running.")
+
+    def _confirm_protect(
+        self, prof: ClientProfile, ok: bool, error: str, found: backend.Protection | None
+    ) -> None:
+        self._set_editable(True)
+        if not ok or found is None or found.problem:
+            text = found.problem if found else backend.failure_text(error)
+            QMessageBox.warning(self, "Key Cannot Be Protected", text)
+            return
+        choices = {backend.UNLOCK_TEXT[c][0]: c for c in found.choices()}
+        help_text = "\n".join(f"{t}: {backend.UNLOCK_TEXT[c][1]}" for t, c in choices.items())
+        title, accepted = QInputDialog.getItem(
+            self, "Protect the Key", f"{help_text}\n\n{backend.LOST_KEY_TEXT}\n\nThe key is opened by:",
+            list(choices), 0, False,
+        )
+        if not accepted:
+            return
+        unlock, seal, secret = choices[title], found.seal, ""
+        if len(found.seals) > 1:
+            seals = list(dict.fromkeys([found.seal, *found.seals]))
+            seal, accepted = QInputDialog.getItem(self, "Protect the Key", "Seal:", seals, 0, False)
+            if not accepted:
+                return
+        if unlock != "tpm":
+            label = "Security key PIN, if it has one:" if unlock == "security-key" else "Passphrase or PIN:"
+            hidden = QLineEdit.EchoMode.Password
+            secret, accepted = QInputDialog.getText(self, "Protect the Key", label, hidden)
+            if accepted and unlock == "passphrase" and not found.device:
+                again, accepted = QInputDialog.getText(
+                    self, "Protect the Key", "The same passphrase again:", hidden
+                )
+                if accepted and again != secret:
+                    QMessageBox.warning(self, "Protect the Key", "The passphrases differ.")
+                    return
+            if not accepted:
+                return
+        if not self._tasks.run(
+            "Protecting the key…", lambda: backend.protect_key(prof, unlock, seal, secret),
+            lambda *result: self._on_protected(prof, *result),
+        ):
+            QMessageBox.information(self, "Protect the Key", "Another operation is still running.")
+            return
+        self._set_editable(False)
+        self._status("Touch your security key each time it blinks" if unlock == "security-key"
+                     else "Protecting the key…")
+
+    def _on_protected(self, prof: ClientProfile, ok: bool, text: str) -> None:
+        self._set_editable(True)
+        if not ok:
+            QMessageBox.critical(self, "Could Not Protect the Key", backend.failure_text(text))
+            return
+        self._reload_profiles(select_name=prof.name)
+        QMessageBox.information(
+            self, "The Key Is Protected",
+            text or "The gateway accepted the protected key, and the unprotected file is deleted.",
+        )
 
     def _on_new_profile(self) -> None:
         if not self._resolve_unsaved():
