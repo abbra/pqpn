@@ -15,7 +15,8 @@ flowchart LR
     end
 ```
 
-All files are in `contrib/examples/edge-devices/`.
+All files are in `contrib/examples/edge-devices/`,
+or in `/usr/share/doc/pqpn-doc/examples/edge-devices/` with the `pqpn-doc` package.
 
 | Concern | Choice |
 |---|---|

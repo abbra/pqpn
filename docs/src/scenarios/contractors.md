@@ -15,7 +15,8 @@ flowchart LR
     end
 ```
 
-All files are in `contrib/examples/contractors/`.
+All files are in `contrib/examples/contractors/`,
+or in `/usr/share/doc/pqpn-doc/examples/contractors/` with the `pqpn-doc` package.
 
 | Concern | Choice |
 |---|---|
@@ -79,7 +80,7 @@ systemctl enable --now pqpn-server.service
 As an IPA administrator (`kinit admin`):
 
 ```sh
-contrib/examples/contractors/ipa/onboard.sh contractor1 30
+ipa/onboard.sh contractor1 30
 ```
 
 ```sh

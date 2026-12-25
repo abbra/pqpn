@@ -28,7 +28,8 @@ flowchart LR
     end
 ```
 
-All files are in `contrib/examples/branch-office/`.
+All files are in `contrib/examples/branch-office/`,
+or in `/usr/share/doc/pqpn-doc/examples/branch-office/` with the `pqpn-doc` package.
 
 | Concern | Choice |
 |---|---|

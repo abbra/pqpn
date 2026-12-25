@@ -4,7 +4,8 @@ Many sites already own port 443 on a shared edge: Nginx, Apache, HAProxy,
 Envoy or Caddy terminate TLS for several services, and the PQPN gateway has to
 sit behind that. Layer-3 routing (`--tun`, `--netns`, Android, NetworkManager)
 makes this stricter than ordinary web proxying, because the tunnel is not a
-request/response exchange. Files are in `contrib/examples/fronting-proxy/`.
+request/response exchange. Files are in `contrib/examples/fronting-proxy/`,
+or in `/usr/share/doc/pqpn-doc/examples/fronting-proxy/` with the `pqpn-doc` package.
 
 ```mermaid
 flowchart LR

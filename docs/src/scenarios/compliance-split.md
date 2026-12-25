@@ -13,7 +13,8 @@ flowchart LR
     GG["gw-gen: pqpn-server<br/>ML-DSA-65 / ML-KEM-768<br/>pqpn-gen0, nft"] --> I["IPA 10.20.0.11-12<br/>intranet 10.20.1.0/24"]
 ```
 
-All files are in `contrib/examples/compliance-split/`.
+All files are in `contrib/examples/compliance-split/`,
+or in `/usr/share/doc/pqpn-doc/examples/compliance-split/` with the `pqpn-doc` package.
 
 ## What pins the suite (read this first)
 

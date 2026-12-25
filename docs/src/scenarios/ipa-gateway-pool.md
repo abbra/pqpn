@@ -3,7 +3,8 @@
 One gateway is one machine and a single point of failure. To
 scale out and survive a node loss, put several identical gateways behind a TCP
 load balancer. It extends the [cloud IPA scenario](ipa-cloud.md); files are in
-`contrib/examples/ipa-gateway-pool/`.
+`contrib/examples/ipa-gateway-pool/`,
+or in `/usr/share/doc/pqpn-doc/examples/ipa-gateway-pool/` with the `pqpn-doc` package.
 
 ```mermaid
 flowchart LR

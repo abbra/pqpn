@@ -4,7 +4,8 @@ A new machine in a cloud or branch has no line of sight to the IPA servers and
 no credentials except one value in its user-data. This page follows it through
 the whole life: **enroll** through the gateway, **switch** to the shared fleet
 seal, then run permanently like any host in the
-[cloud IPA scenario](ipa-cloud.md). Files: `contrib/examples/ipa-bootstrap/`.
+[cloud IPA scenario](ipa-cloud.md). Files: `contrib/examples/ipa-bootstrap/`,
+or in `/usr/share/doc/pqpn-doc/examples/ipa-bootstrap/` with the `pqpn-doc` package.
 
 ```mermaid
 sequenceDiagram

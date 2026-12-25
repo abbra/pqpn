@@ -34,8 +34,12 @@
 %bcond gtk3 1
 %endif
 %bcond editor 1
+%bcond doc 1
 
 %global selinuxtype targeted
+
+# The example scripts in pqpn-doc must not pull in what they call.
+%global __requires_exclude_from ^%{_docdir}/.*$
 
 # Force --locked for all cargo invocations.  Without it, cargo resolves the
 # dependency graph from scratch in the offline build environment and fails to
@@ -96,6 +100,13 @@ BuildRequires:  pkgconfig(gtk+-3.0)
 BuildRequires:  desktop-file-utils
 BuildRequires:  python3-devel
 %endif
+%if %{with doc}
+BuildRequires:  mdbook
+%endif
+
+%if %{with doc}
+Suggests:       %{name}-doc = %{version}-%{release}
+%endif
 
 %description
 pqpn is a post-quantum virtual private network that tunnels L3 IP traffic and
@@ -112,8 +123,6 @@ systemd gateway daemon and `NetworkManager-pqpn` for desktop VPN integration.
 %license LICENSE.dependencies
 %license cargo-vendor.txt
 %doc README.md
-%doc docs/book.toml
-%doc docs/src
 %{_bindir}/pqpn
 %{_datadir}/bash-completion/completions/pqpn
 %{_datadir}/zsh/site-functions/_pqpn
@@ -226,6 +235,30 @@ and NetworkManager connections using GTK4/Libadwaita or PyQt6.
 %endif
 
 
+# ── Subpackage: documentation and example configurations ─────────────────────
+%if %{with doc}
+%package doc
+Summary:        Documentation and example configurations for pqpn
+# The book: GPL-3.0-or-later. docs/mermaid.min.js: MIT; docs/mermaid-init.js:
+# MPL-2.0. Added by mdBook: its theme (MPL-2.0), elasticlunr, clipboard and mark.js
+# (MIT), highlight.js (BSD-3-Clause), the ayu theme (CC0-1.0), Open Sans
+# (Apache-2.0) and Source Code Pro (OFL-1.1).
+License:        GPL-3.0-or-later AND MIT AND MPL-2.0 AND BSD-3-Clause AND CC0-1.0 AND Apache-2.0 AND OFL-1.1
+BuildArch:      noarch
+Provides:       bundled(js-mermaid) = 11.6.0
+
+%description doc
+The pqpn manual as HTML pages, starting at
+%{_docdir}/%{name}-doc/html/index.html, and the example configurations its
+scenarios use, in %{_docdir}/%{name}-doc/examples.
+
+%files doc
+%license LICENSE
+%doc html
+%doc contrib/examples
+%endif
+
+
 # ── Prep ───────────────────────────────────────────────────────────────────────
 %prep
 # -a1 unpacks Source1 (vendor/ and Cargo.lock) inside the source directory.
@@ -294,6 +327,12 @@ target/rpm/pqpn completions fish > pqpn.fish
     -DPQPN_BUILD_GTK4=%{?with_nm_gnome:ON}%{!?with_nm_gnome:OFF} \
     -DPQPN_BUILD_GTK3=%{?with_gtk3:ON}%{!?with_gtk3:OFF}
 %cmake_build
+%endif
+
+# Build the manual. mdbook-mermaid is not packaged; docs/mermaid-init.js draws the
+# diagrams without it.
+%if %{with doc}
+mdbook build docs --dest-dir "$PWD/html"
 %endif
 
 # Build SELinux policy modules (pqpn.pp for server, pqpn_nm.pp for NetworkManager).

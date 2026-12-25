@@ -22,7 +22,8 @@ flowchart LR
     end
 ```
 
-All files are in `contrib/examples/ci-runners/`.
+All files are in `contrib/examples/ci-runners/`,
+or in `/usr/share/doc/pqpn-doc/examples/ci-runners/` with the `pqpn-doc` package.
 
 | Concern | Choice |
 |---|---|

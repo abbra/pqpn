@@ -13,6 +13,7 @@ for Rust dependencies):
 | `NetworkManager-pqpn` | `nm-pqpn-service` D-Bus plugin, `libnm` plugin, and the `pqpn_nm` SELinux policy module |
 | `NetworkManager-pqpn-gnome` | GTK3/GTK4 `libnm` editor modules for GNOME Settings and `nm-connection-editor` |
 | `pqpn-editor` | Standalone GTK4/Qt6 desktop profile manager (`pqpn-editor`) |
+| `pqpn-doc` | This manual as HTML and the example configurations of the [scenarios](../scenarios/overview.md), in `/usr/share/doc/pqpn-doc/` |
 
 ## SELinux policy (`pqpn_t`)
 
