@@ -2,17 +2,22 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::access::{AccessRules, Identity, Limits, Traffic, Verdict};
+use crate::buffers::BufferRing;
 use crate::denial::{Denial, DenialLog};
 use crate::flow::{Clock, Packet, Replies};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use pqpn_crypto::PeerId;
-use pqpn_proto::{DestinationAcl, IpNet, RouteAction, RoutingTable, SessionId, flow_hash};
-use tokio::sync::{RwLock, mpsc};
+use pqpn_proto::{
+    DestinationAcl, FRAME_HEADER_LEN, IpNet, RouteAction, RoutingTable, SessionId, flow_hash,
+};
+use tokio::sync::mpsc;
 
 /// Thread-safe virtual IPv4 address pool backed by a CIDR subnet.
 ///
@@ -285,6 +290,110 @@ impl IpPool {
     }
 }
 
+/// One L3 IP packet, or a run of packets sliced from a single buffer.
+#[derive(Debug)]
+pub enum L3Packets {
+    /// A single L3 packet.
+    One(Bytes),
+    /// Multiple L3 packets located at `(offset, len)` spans inside `data`.
+    Batch {
+        /// Shared backing buffer containing all packets in this run.
+        data: Bytes,
+        /// `(start, len)` byte spans within `data`.
+        spans: Vec<(u32, u16)>,
+    },
+    /// A single unsegmented GSO super-packet with its 10-byte `virtio_net_hdr`.
+    Gso {
+        /// 10-byte `virtio_net_hdr` describing segmentation/checksum offload.
+        hdr: [u8; 10],
+        /// Raw IPv4/IPv6 super-packet payload.
+        data: Bytes,
+    },
+    /// A GSO super-packet pre-laid out for in-place sealing:
+    /// `[4B H2 len][FRAME_HEADER_LEN][10B virtio_net_hdr][packet][TAG_LEN]`.
+    GsoFramed(BytesMut),
+}
+
+impl From<Bytes> for L3Packets {
+    fn from(packet: Bytes) -> Self {
+        Self::One(packet)
+    }
+}
+
+impl L3Packets {
+    /// Number of packets in this item.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::One(_) | Self::Gso { .. } | Self::GsoFramed(_) => 1,
+            Self::Batch { spans, .. } => spans.len(),
+        }
+    }
+
+    /// Returns `true` if this item contains no packets.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Return the packet at `idx`, if in bounds.
+    #[must_use]
+    pub fn packet(&self, idx: usize) -> Option<&[u8]> {
+        match self {
+            Self::One(b) | Self::Gso { data: b, .. } => (idx == 0).then_some(b.as_ref()),
+            Self::GsoFramed(b) => {
+                let start = 4 + FRAME_HEADER_LEN + 10;
+                let end = b.len().saturating_sub(pqpn_crypto::TAG_LEN);
+                (idx == 0 && start <= end).then(|| &b[start..end])
+            }
+            Self::Batch { data, spans } => {
+                let &(start, len) = spans.get(idx)?;
+                let start = start as usize;
+                let end = start + usize::from(len);
+                Some(&data[start..end])
+            }
+        }
+    }
+
+    /// Iterate over the packets in order.
+    pub fn iter(&self) -> L3PacketsIter<'_> {
+        L3PacketsIter {
+            packets: self,
+            idx: 0,
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a L3Packets {
+    type Item = &'a [u8];
+    type IntoIter = L3PacketsIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Iterator over the packets in [`L3Packets`].
+pub struct L3PacketsIter<'a> {
+    packets: &'a L3Packets,
+    idx: usize,
+}
+
+impl<'a> Iterator for L3PacketsIter<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let pkt = self.packets.packet(self.idx)?;
+        self.idx += 1;
+        Some(pkt)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.packets.len().saturating_sub(self.idx);
+        (rem, Some(rem))
+    }
+}
+
 /// Active peer registration in [`L3Router`].
 #[derive(Debug, Clone)]
 pub struct PeerRouteHandle {
@@ -297,26 +406,156 @@ pub struct PeerRouteHandle {
     /// Assigned virtual IPv6 address, when the gateway has an IPv6 prefix.
     pub assigned_ip6: Option<Ipv6Addr>,
     /// Channel delivering plaintext L3 packets to be encrypted and sent to this peer.
-    pub packet_tx: mpsc::Sender<Bytes>,
+    pub packet_tx: mpsc::Sender<L3Packets>,
     /// Additional connections ("shards") of the same peer. When non-empty,
     /// packets are spread over `packet_tx` and these by [`flow_hash`], so each
     /// flow stays on one connection while flows proceed in parallel.
-    pub shards: Arc<Vec<mpsc::Sender<Bytes>>>,
+    pub shards: Arc<Vec<mpsc::Sender<L3Packets>>>,
     /// Additional client-side subnets routed through this peer (site-to-site /
     /// legacy subnet gateway mode). Source IPs inside these CIDRs are accepted
     /// from this peer and return traffic for them is forwarded back to it.
     pub routed_subnets: Vec<IpNet>,
+    vnet_gso: Arc<AtomicBool>,
     access: Arc<SessionAccess>,
+}
+
+fn flush_egress_run(
+    sender: &mpsc::Sender<L3Packets>,
+    data: &[u8],
+    packets: &[Range<usize>],
+    run: Range<usize>,
+    ring: &mut BufferRing,
+    issues: &mut Vec<(usize, RouteOutcome)>,
+) {
+    if run.is_empty() {
+        return;
+    }
+    if run.len() == 1 {
+        let pkt = Bytes::copy_from_slice(&data[packets[run.start].clone()]);
+        if sender.try_send(L3Packets::One(pkt)).is_err() {
+            issues.push((run.start, RouteOutcome::NoRoute));
+        }
+        return;
+    }
+    let head = &packets[run.start];
+    let tail = &packets[run.end - 1];
+    let slice = &data[head.start..tail.end];
+    let mut buf = ring.take(slice.len());
+    buf.extend_from_slice(slice);
+    let copy = buf.split().freeze();
+    ring.put(buf);
+    let mut spans = Vec::with_capacity(run.len());
+    for range in &packets[run.clone()] {
+        let start = u32::try_from(range.start - head.start).unwrap_or(0);
+        let len = u16::try_from(range.len()).unwrap_or(u16::MAX);
+        spans.push((start, len));
+    }
+    if sender
+        .try_send(L3Packets::Batch { data: copy, spans })
+        .is_err()
+    {
+        for idx in run {
+            issues.push((idx, RouteOutcome::NoRoute));
+        }
+    }
+}
+
+fn flush_backing_run(
+    sender: &mpsc::Sender<L3Packets>,
+    backing: &Bytes,
+    run: &[(usize, &[u8])],
+    issues: &mut Vec<(usize, RouteOutcome)>,
+) {
+    if run.is_empty() {
+        return;
+    }
+    if run.len() == 1 {
+        let (idx, pkt) = run[0];
+        if sender
+            .try_send(L3Packets::One(backing.slice_ref(pkt)))
+            .is_err()
+        {
+            issues.push((idx, RouteOutcome::NoRoute));
+        }
+        return;
+    }
+    let base = backing.as_ptr().addr();
+    let head_start = run[0].1.as_ptr().addr().saturating_sub(base);
+    let tail_pkt = run[run.len() - 1].1;
+    let tail_end = tail_pkt.as_ptr().addr().saturating_sub(base) + tail_pkt.len();
+    if tail_end <= backing.len() && head_start <= tail_end {
+        let data = backing.slice(head_start..tail_end);
+        let mut spans = Vec::with_capacity(run.len());
+        let mut monotonic = true;
+        for &(_, pkt) in run {
+            let start = pkt.as_ptr().addr().saturating_sub(base);
+            if start < head_start || start + pkt.len() > tail_end {
+                monotonic = false;
+                break;
+            }
+            let rel = u32::try_from(start - head_start).unwrap_or(0);
+            let len = u16::try_from(pkt.len()).unwrap_or(u16::MAX);
+            spans.push((rel, len));
+        }
+        if monotonic {
+            if sender.try_send(L3Packets::Batch { data, spans }).is_err() {
+                for &(idx, _) in run {
+                    issues.push((idx, RouteOutcome::NoRoute));
+                }
+            }
+            return;
+        }
+    }
+    for &(idx, pkt) in run {
+        if sender
+            .try_send(L3Packets::One(backing.slice_ref(pkt)))
+            .is_err()
+        {
+            issues.push((idx, RouteOutcome::NoRoute));
+        }
+    }
 }
 
 impl PeerRouteHandle {
     /// Hand `packet` to the peer's connection without waiting. Call
     /// [`SessionAccess::will_receive`] first.
     fn deliver(&self, packet: Bytes) -> bool {
-        self.sender_for(&packet).try_send(packet).is_ok()
+        self.sender_for(&packet)
+            .try_send(L3Packets::One(packet))
+            .is_ok()
     }
 
-    fn sender_for(&self, packet: &[u8]) -> &mpsc::Sender<Bytes> {
+    /// Queue the packets `run` of `packets`, which are at these places in `data`.
+    fn deliver_run(
+        &self,
+        data: &[u8],
+        packets: &[Range<usize>],
+        run: Range<usize>,
+        ring: &mut BufferRing,
+        issues: &mut Vec<(usize, RouteOutcome)>,
+    ) {
+        if run.is_empty() {
+            return;
+        }
+        if self.shards.is_empty() {
+            flush_egress_run(&self.packet_tx, data, packets, run, ring, issues);
+            return;
+        }
+        let mut sub_start = run.start;
+        let mut prev_sender = self.sender_for(&data[packets[sub_start].clone()]);
+        for idx in (run.start + 1)..run.end {
+            let sender = self.sender_for(&data[packets[idx].clone()]);
+            if !std::ptr::eq(sender, prev_sender) {
+                flush_egress_run(prev_sender, data, packets, sub_start..idx, ring, issues);
+                sub_start = idx;
+                prev_sender = sender;
+            }
+        }
+        flush_egress_run(prev_sender, data, packets, sub_start..run.end, ring, issues);
+    }
+
+    #[inline]
+    fn sender_for(&self, packet: &[u8]) -> &mpsc::Sender<L3Packets> {
         if self.shards.is_empty() {
             return &self.packet_tx;
         }
@@ -327,6 +566,11 @@ impl PeerRouteHandle {
         }
     }
 }
+
+/// With fewer packets than this, a read is delivered packet by packet. That was up to
+/// 12 % faster in tests with an MTU of 9000, where a read has 7 packets. With an MTU of
+/// 1380 it has 49, and delivering them together was 7 % faster.
+const BATCH_MIN: usize = 16;
 
 /// Maximum additional shard connections per peer.
 pub const MAX_SHARDS: usize = 15;
@@ -356,7 +600,8 @@ pub struct PeerPolicy {
 #[derive(Debug)]
 struct SessionAccess {
     peer_id: PeerId,
-    state: std::sync::RwLock<SessionLimits>,
+    unlimited: AtomicBool,
+    state: RwLock<SessionLimits>,
     /// Connections opened to the device, if it is limited.
     replies: Mutex<Replies>,
     denials: Mutex<DenialLog>,
@@ -389,6 +634,11 @@ impl SessionAccess {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    #[inline]
+    fn is_unlimited(&self) -> bool {
+        self.unlimited.load(Ordering::Acquire)
+    }
+
     /// Whether the device may open a connection.
     fn may_open(&self, dst: IpAddr, traffic: Traffic) -> bool {
         self.state().limits.check(dst, traffic).allowed()
@@ -396,7 +646,11 @@ impl SessionAccess {
 
     /// Whether the device may send `packet`: it may open the connection, or it
     /// answers one. Its own `deny_cidrs` stop answers too.
+    #[inline]
     fn may_send(&self, packet: &Packet, clock: &mut Clock) -> bool {
+        if self.is_unlimited() {
+            return true;
+        }
         let state = self.state();
         if state.limits.unlimited() {
             return true;
@@ -410,7 +664,11 @@ impl SessionAccess {
     }
 
     /// Remember what the device receives, if its limits do not let it answer.
+    #[inline]
     fn will_receive(&self, packet: &Packet, clock: &mut Clock) {
+        if self.is_unlimited() {
+            return;
+        }
         let state = self.state();
         if state.limits.unlimited() {
             return;
@@ -430,6 +688,7 @@ impl SessionAccess {
     fn set_limits(&self, limits: Limits) {
         let mut state = self.state_mut();
         if state.limits != limits {
+            self.unlimited.store(limits.unlimited(), Ordering::Release);
             state.limits = limits;
             self.replies().clear();
         }
@@ -464,6 +723,99 @@ pub enum RouteOutcome {
     NoRoute,
 }
 
+/// Read-mostly snapshot paired with a monotonic generation counter so readers
+/// can cache an `Arc<T>` and check for updates with a single `Acquire` load.
+struct VersionedSnapshot<T> {
+    version: AtomicU64,
+    current: RwLock<Arc<T>>,
+}
+
+impl<T> VersionedSnapshot<T> {
+    fn new(value: T) -> Self {
+        Self {
+            version: AtomicU64::new(1),
+            current: RwLock::new(Arc::new(value)),
+        }
+    }
+
+    fn publish(&self, value: T) {
+        let mut guard = self
+            .current
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Arc::new(value);
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    fn load_arc(&self) -> Arc<T> {
+        Arc::clone(
+            &self
+                .current
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn cache(&self) -> SnapshotCache<T> {
+        let guard = self
+            .current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let version = self.version.load(Ordering::Acquire);
+        SnapshotCache {
+            version,
+            value: Arc::clone(&guard),
+        }
+    }
+}
+
+/// Per-task cached handle to a [`VersionedSnapshot`], avoiding lock
+/// acquisitions and atomic RMWs on steady-state reads.
+pub(crate) struct SnapshotCache<T> {
+    version: u64,
+    value: Arc<T>,
+}
+
+impl<T> SnapshotCache<T> {
+    #[inline]
+    fn get(&mut self, snap: &VersionedSnapshot<T>) -> &T {
+        let v = snap.version.load(Ordering::Acquire);
+        if v != self.version {
+            self.refresh(snap);
+        }
+        &self.value
+    }
+
+    #[cold]
+    fn refresh(&mut self, snap: &VersionedSnapshot<T>) {
+        let guard = snap
+            .current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.version = snap.version.load(Ordering::Acquire);
+        self.value = Arc::clone(&guard);
+    }
+}
+
+pub(crate) type TableCache = SnapshotCache<RoutingTable<PeerRouteHandle>>;
+pub(crate) type EgressCache = SnapshotCache<Vec<mpsc::Sender<L3Packets>>>;
+
+#[inline]
+fn egress_for<'a>(
+    egress: &'a [mpsc::Sender<L3Packets>],
+    packet: &[u8],
+) -> Option<&'a mpsc::Sender<L3Packets>> {
+    match egress.len() {
+        0 => None,
+        1 => Some(&egress[0]),
+        n => Some(&egress[flow_hash(packet) as usize % n]),
+    }
+}
+
+std::thread_local! {
+    static FALLBACK_RING: std::cell::RefCell<BufferRing> = std::cell::RefCell::new(BufferRing::default());
+}
+
 /// Gateway L3 router managing virtual IP allocation, anti-spoofing, ACL
 /// checks, and longest-prefix-match peer-to-peer packet forwarding.
 ///
@@ -472,12 +824,15 @@ pub enum RouteOutcome {
 pub struct L3Router {
     pool: IpPool,
     acl: DestinationAcl,
-    table: RwLock<RoutingTable<PeerRouteHandle>>,
+    table_write: tokio::sync::Mutex<()>,
+    table_snap: VersionedSnapshot<RoutingTable<PeerRouteHandle>>,
     by_session: Mutex<HashMap<SessionId, Ipv4Addr>>,
-    policies: std::sync::RwLock<HashMap<PeerId, PeerPolicy>>,
+    policies: RwLock<HashMap<PeerId, PeerPolicy>>,
     rules: AccessRules,
-    sessions: std::sync::RwLock<HashMap<SessionId, Arc<SessionAccess>>>,
-    egress_tx: RwLock<Option<mpsc::Sender<Bytes>>>,
+    sessions: RwLock<HashMap<SessionId, Arc<SessionAccess>>>,
+    egress_snap: VersionedSnapshot<Vec<mpsc::Sender<L3Packets>>>,
+    gso_peers: AtomicUsize,
+    total_peers: AtomicUsize,
     /// Optional IPv6 prefix (length <= 96): a peer with IPv4 address `a` also
     /// owns the IPv6 address whose low 32 bits are `a`.
     ipv6: Option<IpNet>,
@@ -490,14 +845,25 @@ impl L3Router {
         Self {
             pool: IpPool::new_v4(subnet),
             acl,
-            table: RwLock::new(RoutingTable::new()),
+            table_write: tokio::sync::Mutex::new(()),
+            table_snap: VersionedSnapshot::new(RoutingTable::new()),
             by_session: Mutex::new(HashMap::new()),
             policies: std::sync::RwLock::new(HashMap::new()),
-            egress_tx: RwLock::new(None),
+            egress_snap: VersionedSnapshot::new(Vec::new()),
             rules: AccessRules::default(),
             sessions: std::sync::RwLock::new(HashMap::new()),
+            gso_peers: AtomicUsize::new(0),
+            total_peers: AtomicUsize::new(0),
             ipv6: None,
         }
+    }
+
+    pub(crate) fn table_cache(&self) -> TableCache {
+        self.table_snap.cache()
+    }
+
+    pub(crate) fn egress_cache(&self) -> EgressCache {
+        self.egress_snap.cache()
     }
 
     /// Give every peer (and the gateway) an IPv6 address inside `prefix`,
@@ -572,8 +938,15 @@ impl L3Router {
 
     /// Attach an L3 egress packet sink (such as a gateway TUN interface) for
     /// packets destined outside the connected-peer table.
-    pub async fn set_egress(&self, tx: mpsc::Sender<Bytes>) {
-        *self.egress_tx.write().await = Some(tx);
+    pub async fn set_egress(&self, tx: mpsc::Sender<L3Packets>) {
+        self.set_egress_queues(vec![tx]).await;
+    }
+
+    /// Attach multiple L3 egress packet sinks (such as multi-queue TUN writers)
+    /// for packets destined outside the connected-peer table.
+    #[expect(clippy::unused_async)]
+    pub async fn set_egress_queues(&self, txs: Vec<mpsc::Sender<L3Packets>>) {
+        self.egress_snap.publish(txs);
     }
 
     /// The virtual IP pool's CIDR subnet.
@@ -754,7 +1127,7 @@ impl L3Router {
         &self,
         session_id: SessionId,
         peer_id: PeerId,
-        packet_tx: mpsc::Sender<Bytes>,
+        packet_tx: mpsc::Sender<L3Packets>,
     ) -> Option<Ipv4Addr> {
         self.register_peer_with_subnets(session_id, peer_id, packet_tx, Vec::new())
             .await
@@ -775,10 +1148,11 @@ impl L3Router {
         &self,
         session_id: SessionId,
         peer_id: PeerId,
-        packet_tx: mpsc::Sender<Bytes>,
+        packet_tx: mpsc::Sender<L3Packets>,
         routed_subnets: Vec<IpNet>,
     ) -> Result<Ipv4Addr, RegisterError> {
-        let mut table = self.table.write().await;
+        let _write_guard = self.table_write.lock().await;
+        let mut table = (*self.table_snap.load_arc()).clone();
         if let Some(net) = routed_subnets
             .iter()
             .find(|net| table.get(**net).is_some_and(|h| h.peer_id != peer_id))
@@ -799,11 +1173,13 @@ impl L3Router {
         // Kept locked until the session is listed, so that a reload in between
         // cannot leave old limits here.
         let mut sessions = self.sessions_mut();
+        let limits = self.limits_of(peer_id, None);
         let access = Arc::new(SessionAccess {
             peer_id,
-            state: std::sync::RwLock::new(SessionLimits {
+            unlimited: AtomicBool::new(limits.unlimited()),
+            state: RwLock::new(SessionLimits {
                 identity: None,
-                limits: self.limits_of(peer_id, None),
+                limits,
             }),
             replies: Mutex::default(),
             denials: Mutex::default(),
@@ -818,12 +1194,15 @@ impl L3Router {
             packet_tx,
             shards: Arc::new(Vec::new()),
             routed_subnets: routed_subnets.clone(),
+            vnet_gso: Arc::new(AtomicBool::new(false)),
             access,
         };
         Self::install(&mut table, &handle);
         for net in routed_subnets {
             table.insert(net, handle.clone());
         }
+        self.table_snap.publish(table);
+        self.total_peers.fetch_add(1, Ordering::AcqRel);
         self.by_session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -839,7 +1218,7 @@ impl L3Router {
         &self,
         primary: SessionId,
         peer_id: PeerId,
-        tx: mpsc::Sender<Bytes>,
+        tx: mpsc::Sender<L3Packets>,
     ) -> Option<Ipv4Addr> {
         let ip = *self
             .by_session
@@ -847,7 +1226,8 @@ impl L3Router {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&primary)?;
         let net = IpNet::host(IpAddr::V4(ip));
-        let mut table = self.table.write().await;
+        let _write_guard = self.table_write.lock().await;
+        let mut table = (*self.table_snap.load_arc()).clone();
         let mut handle = table.remove(net)?;
         let ok = handle.peer_id == peer_id && handle.shards.len() < MAX_SHARDS;
         if ok {
@@ -861,14 +1241,16 @@ impl L3Router {
             for sub in subnets {
                 table.insert(sub, handle.clone());
             }
+            self.table_snap.publish(table);
         }
         ok.then_some(ip)
     }
 
     /// Remove a shard connection previously added with [`attach_shard`](Self::attach_shard).
-    pub async fn detach_shard(&self, ip: Ipv4Addr, tx: &mpsc::Sender<Bytes>) {
+    pub async fn detach_shard(&self, ip: Ipv4Addr, tx: &mpsc::Sender<L3Packets>) {
         let net = IpNet::host(IpAddr::V4(ip));
-        let mut table = self.table.write().await;
+        let _write_guard = self.table_write.lock().await;
+        let mut table = (*self.table_snap.load_arc()).clone();
         if let Some(mut handle) = table.remove(net) {
             let shards: Vec<_> = handle
                 .shards
@@ -882,6 +1264,7 @@ impl L3Router {
             for sub in subnets {
                 table.insert(sub, handle.clone());
             }
+            self.table_snap.publish(table);
         }
     }
 
@@ -889,8 +1272,13 @@ impl L3Router {
     /// its virtual IP.
     pub async fn unregister_peer(&self, assigned_ip: Ipv4Addr) {
         {
-            let mut table = self.table.write().await;
+            let _write_guard = self.table_write.lock().await;
+            let mut table = (*self.table_snap.load_arc()).clone();
             if let Some(handle) = table.remove(IpNet::host(IpAddr::V4(assigned_ip))) {
+                self.total_peers.fetch_sub(1, Ordering::AcqRel);
+                if handle.vnet_gso.load(Ordering::Acquire) {
+                    self.gso_peers.fetch_sub(1, Ordering::AcqRel);
+                }
                 self.sessions_mut().remove(&handle.session_id);
                 if let Some(v6) = handle.assigned_ip6 {
                     let _ = table.remove(IpNet::host(IpAddr::V6(v6)));
@@ -904,6 +1292,7 @@ impl L3Router {
                         let _ = table.remove(sub);
                     }
                 }
+                self.table_snap.publish(table);
             }
         }
         self.by_session
@@ -929,17 +1318,42 @@ impl L3Router {
     /// (or from one of that peer's registered `routed_subnets`). `sender` is the
     /// session that was assigned the address, for a data shard its primary: a shard
     /// may outlive it, and the address may then belong to another device.
+    #[expect(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn route_packet(
         &self,
         sender: SessionId,
         sender_ip: Ipv4Addr,
         raw_packet: impl Into<Bytes>,
     ) -> RouteOutcome {
-        let raw_packet = raw_packet.into();
+        let table = self.table_snap.load_arc();
+        let egress = self.egress_snap.load_arc();
+        self.route_packet_in_table(&table, &egress, sender, sender_ip, raw_packet.into())
+    }
+
+    pub(crate) fn route_packet_cached(
+        &self,
+        sender: SessionId,
+        sender_ip: Ipv4Addr,
+        raw_packet: Bytes,
+        table_cache: &mut TableCache,
+        egress_cache: &mut EgressCache,
+    ) -> RouteOutcome {
+        let table = table_cache.get(&self.table_snap);
+        let egress = egress_cache.get(&self.egress_snap);
+        self.route_packet_in_table(table, egress, sender, sender_ip, raw_packet)
+    }
+
+    fn route_packet_in_table(
+        &self,
+        table: &RoutingTable<PeerRouteHandle>,
+        egress: &[mpsc::Sender<L3Packets>],
+        sender: SessionId,
+        sender_ip: Ipv4Addr,
+        raw_packet: Bytes,
+    ) -> RouteOutcome {
         let Some(packet) = Packet::parse(&raw_packet) else {
             return RouteOutcome::Malformed;
         };
-        let table = self.table.read().await;
         let Some((_, from)) = table
             .lookup(IpAddr::V4(sender_ip))
             .filter(|(_, h)| h.session_id == sender && self.owns(h, packet.src))
@@ -958,8 +1372,8 @@ impl L3Router {
             } else {
                 RouteOutcome::NoRoute
             }
-        } else if let Some(tx) = self.egress_tx.read().await.as_ref() {
-            if tx.try_send(raw_packet).is_ok() {
+        } else if let Some(tx) = egress_for(egress, &raw_packet) {
+            if tx.try_send(L3Packets::One(raw_packet)).is_ok() {
                 RouteOutcome::DeliveredToEgress
             } else {
                 RouteOutcome::NoRoute
@@ -970,10 +1384,11 @@ impl L3Router {
     }
 
     /// Validate and forward a batch of L3 packets sliced zero-copy from
-    /// `backing` under a single routing-table read lock.
+    /// `backing` under a single routing-table snapshot.
     ///
     /// Returns `(packet_index, outcome)` only for packets that were not
     /// delivered (`SpoofedSource`, `DeniedByAcl`, or `NoRoute`).
+    #[expect(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn route_batch(
         &self,
         sender: SessionId,
@@ -981,76 +1396,226 @@ impl L3Router {
         backing: &Bytes,
         packets: &[&[u8]],
     ) -> Vec<(usize, RouteOutcome)> {
+        let table = self.table_snap.load_arc();
+        let egress = self.egress_snap.load_arc();
+        self.route_batch_in_table(&table, &egress, sender, sender_ip, backing, packets)
+    }
+
+    pub(crate) fn route_batch_cached(
+        &self,
+        sender: SessionId,
+        sender_ip: Ipv4Addr,
+        backing: &Bytes,
+        packets: &[&[u8]],
+        table_cache: &mut TableCache,
+        egress_cache: &mut EgressCache,
+    ) -> Vec<(usize, RouteOutcome)> {
+        let table = table_cache.get(&self.table_snap);
+        let egress = egress_cache.get(&self.egress_snap);
+        self.route_batch_in_table(table, egress, sender, sender_ip, backing, packets)
+    }
+
+    fn route_batch_in_table(
+        &self,
+        table: &RoutingTable<PeerRouteHandle>,
+        egress: &[mpsc::Sender<L3Packets>],
+        sender: SessionId,
+        sender_ip: Ipv4Addr,
+        backing: &Bytes,
+        packets: &[&[u8]],
+    ) -> Vec<(usize, RouteOutcome)> {
         let mut issues = Vec::new();
-        let table = self.table.read().await;
         let sender_handle = table
             .lookup(IpAddr::V4(sender_ip))
             .map(|(_, h)| h)
             .filter(|h| h.session_id == sender);
+        let from_unlimited = sender_handle.is_some_and(|h| h.access.is_unlimited());
         let mut clock = Clock::default();
-        // Packets of a connection come in a row and are all decided alike. A
-        // request for a new TCP connection differs from the packets after it.
-        let mut last: Option<(Packet, Option<&PeerRouteHandle>)> = None;
-        let mut egress_guard: Option<
-            tokio::sync::RwLockReadGuard<'_, Option<mpsc::Sender<Bytes>>>,
-        > = None;
+        let mut last_packet: Option<Packet> = None;
+        let mut last_dst_allowed: Option<IpAddr> = None;
+        let mut last_handle: Option<(IpAddr, Option<&PeerRouteHandle>)> = None;
+        let mut last_both_unlimited = false;
+        let mut run_sender: Option<&mpsc::Sender<L3Packets>> = None;
+        let mut run: Vec<(usize, &[u8])> = Vec::new();
 
-        for (idx, pkt) in packets.iter().enumerate() {
+        for (idx, &pkt) in packets.iter().enumerate() {
             let Some(packet) = Packet::parse(pkt) else {
                 issues.push((idx, RouteOutcome::Malformed));
                 continue;
             };
-            let dst_handle = match last {
-                Some((allowed, handle)) if allowed == packet => handle,
-                _ => {
-                    let Some(from) = sender_handle.filter(|h| self.owns(h, packet.src)) else {
-                        issues.push((idx, RouteOutcome::SpoofedSource));
-                        continue;
-                    };
-                    if !self.may_forward(from, &packet, &mut clock) {
-                        issues.push((idx, RouteOutcome::DeniedByAcl));
-                        continue;
-                    }
-                    let handle = match last {
-                        Some((previous, handle)) if previous.dst == packet.dst => handle,
-                        _ => table.lookup(packet.dst).map(|(_, h)| h),
-                    };
-                    if let Some(to) = handle {
-                        to.access.will_receive(&packet, &mut clock);
-                    }
-                    last = Some((packet, handle));
-                    handle
+            let dst_handle = if let Some(prev) = &last_packet
+                && (*prev == packet
+                    || (last_both_unlimited && prev.src == packet.src && prev.dst == packet.dst))
+            {
+                last_handle.and_then(|(_, h)| h)
+            } else {
+                let src_ok = last_packet.as_ref().is_some_and(|p| p.src == packet.src);
+                let Some(from) = sender_handle.filter(|h| src_ok || self.owns(h, packet.src))
+                else {
+                    issues.push((idx, RouteOutcome::SpoofedSource));
+                    continue;
+                };
+                let dst_allowed = last_dst_allowed == Some(packet.dst)
+                    || self.global_dest_allowed(packet.dst, None);
+                if !dst_allowed || !from.access.may_send(&packet, &mut clock) {
+                    issues.push((idx, RouteOutcome::DeniedByAcl));
+                    continue;
                 }
+                last_dst_allowed = Some(packet.dst);
+                let handle = match last_handle {
+                    Some((dst, h)) if dst == packet.dst => h,
+                    _ => table.lookup(packet.dst).map(|(_, h)| h),
+                };
+                if let Some(to) = handle {
+                    to.access.will_receive(&packet, &mut clock);
+                }
+                last_both_unlimited =
+                    from_unlimited && handle.is_none_or(|h| h.access.is_unlimited());
+                last_handle = Some((packet.dst, handle));
+                last_packet = Some(packet);
+                handle
             };
 
-            if let Some(h) = dst_handle {
-                if !h.deliver(backing.slice_ref(pkt)) {
-                    issues.push((idx, RouteOutcome::NoRoute));
-                }
+            let target = if let Some(h) = dst_handle {
+                Some(h.sender_for(pkt))
             } else {
-                if egress_guard.is_none() {
-                    egress_guard = Some(self.egress_tx.read().await);
+                egress_for(egress, pkt)
+            };
+
+            if let Some(sender_tx) = target {
+                if let Some(prev_tx) = run_sender
+                    && !std::ptr::eq(sender_tx, prev_tx)
+                {
+                    flush_backing_run(prev_tx, backing, &run, &mut issues);
+                    run.clear();
                 }
-                if let Some(tx) = egress_guard.as_ref().and_then(|g| g.as_ref()) {
-                    if tx.try_send(backing.slice_ref(pkt)).is_err() {
-                        issues.push((idx, RouteOutcome::NoRoute));
-                    }
-                } else {
+                run_sender = Some(sender_tx);
+                run.push((idx, pkt));
+            } else {
+                if let Some(prev_tx) = run_sender.take() {
+                    flush_backing_run(prev_tx, backing, &run, &mut issues);
+                    run.clear();
+                }
+                issues.push((idx, RouteOutcome::NoRoute));
+            }
+        }
+        if let Some(prev_tx) = run_sender {
+            flush_backing_run(prev_tx, backing, &run, &mut issues);
+        }
+        issues
+    }
+
+    /// Deliver packets from the gateway's egress TUN interface, which are at these
+    /// places in `data`, to the devices they are addressed to. Returns
+    /// `(packet_index, outcome)` for those that were not delivered.
+    #[expect(clippy::unused_async, clippy::unused_async_trait_impl)]
+    pub async fn deliver_batch_from_egress(
+        &self,
+        data: &[u8],
+        packets: &[Range<usize>],
+    ) -> Vec<(usize, RouteOutcome)> {
+        let table = self.table_snap.load_arc();
+        FALLBACK_RING.with(|cell| {
+            let mut ring = cell.borrow_mut();
+            Self::deliver_batch_from_egress_in_table(&table, data, packets, &mut ring)
+        })
+    }
+
+    pub(crate) fn deliver_batch_from_egress_cached(
+        &self,
+        data: &[u8],
+        packets: &[Range<usize>],
+        ring: &mut BufferRing,
+        table_cache: &mut TableCache,
+    ) -> Vec<(usize, RouteOutcome)> {
+        let table = table_cache.get(&self.table_snap);
+        Self::deliver_batch_from_egress_in_table(table, data, packets, ring)
+    }
+
+    fn deliver_batch_from_egress_in_table(
+        table: &RoutingTable<PeerRouteHandle>,
+        data: &[u8],
+        packets: &[Range<usize>],
+        ring: &mut BufferRing,
+    ) -> Vec<(usize, RouteOutcome)> {
+        let mut issues = Vec::new();
+        let mut clock = Clock::default();
+        if packets.len() < BATCH_MIN {
+            for (idx, range) in packets.iter().enumerate() {
+                let raw_packet = Bytes::copy_from_slice(&data[range.clone()]);
+                let Some(packet) = Packet::parse(&raw_packet) else {
+                    issues.push((idx, RouteOutcome::Malformed));
+                    continue;
+                };
+                let Some((_, to)) = table.lookup(packet.dst) else {
+                    issues.push((idx, RouteOutcome::NoRoute));
+                    continue;
+                };
+                to.access.will_receive(&packet, &mut clock);
+                if !to.deliver(raw_packet) {
                     issues.push((idx, RouteOutcome::NoRoute));
                 }
             }
+            return issues;
+        }
+        // Where the packets for one device in a row begin, and the last of them.
+        // Packets of a connection (or to an unlimited device) are all decided alike.
+        let mut run: Option<(usize, &PeerRouteHandle)> = None;
+        let mut last: Option<Packet> = None;
+        let mut last_to_unlimited = false;
+        for (idx, range) in packets.iter().enumerate() {
+            let Some(packet) = Packet::parse(&data[range.clone()]) else {
+                if let Some((first, before)) = run.take() {
+                    before.deliver_run(data, packets, first..idx, ring, &mut issues);
+                }
+                issues.push((idx, RouteOutcome::Malformed));
+                continue;
+            };
+            let to = if let (Some(prev), Some((_, to))) = (&last, run)
+                && (*prev == packet || (last_to_unlimited && prev.dst == packet.dst))
+            {
+                Some(to)
+            } else {
+                let to = if let (Some(prev), Some((_, to))) = (&last, run)
+                    && packet.dst == prev.dst
+                {
+                    Some(to)
+                } else {
+                    table.lookup(packet.dst).map(|(_, to)| to)
+                };
+                if let Some(to) = to {
+                    to.access.will_receive(&packet, &mut clock);
+                    last_to_unlimited = to.access.is_unlimited();
+                } else {
+                    last_to_unlimited = false;
+                    issues.push((idx, RouteOutcome::NoRoute));
+                }
+                to
+            };
+            if let Some((first, before)) = run
+                && !to.is_some_and(|to| std::ptr::eq(to, before))
+            {
+                before.deliver_run(data, packets, first..idx, ring, &mut issues);
+                run = None;
+            }
+            run = run.or_else(|| to.map(|to| (idx, to)));
+            last = to.map(|_| packet);
+        }
+        if let Some((first, to)) = run {
+            to.deliver_run(data, packets, first..packets.len(), ring, &mut issues);
         }
         issues
     }
 
     /// Deliver an inbound L3 packet from the gateway's egress TUN interface to
     /// the destination peer whose assigned virtual IP matches `meta.dst`.
+    #[expect(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn deliver_from_egress(&self, raw_packet: impl Into<Bytes>) -> RouteOutcome {
         let raw_packet = raw_packet.into();
         let Some(packet) = Packet::parse(&raw_packet) else {
             return RouteOutcome::Malformed;
         };
-        let table = self.table.read().await;
+        let table = self.table_snap.load_arc();
         let Some((_, to)) = table.lookup(packet.dst) else {
             return RouteOutcome::NoRoute;
         };
@@ -1059,6 +1624,170 @@ impl L3Router {
             RouteOutcome::DeliveredToPeer(to.session_id)
         } else {
             RouteOutcome::NoRoute
+        }
+    }
+
+    /// Record that the peer at `assigned_ip` supports `FrameKind::IpGsoPacket`.
+    #[expect(clippy::unused_async, clippy::unused_async_trait_impl)]
+    pub async fn enable_peer_gso(&self, assigned_ip: Ipv4Addr) {
+        let table = self.table_snap.load_arc();
+        if let Some((_, handle)) = table.lookup(IpAddr::V4(assigned_ip))
+            && !handle.vnet_gso.swap(true, Ordering::AcqRel)
+        {
+            self.gso_peers.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Whether at least one peer is connected and every connected peer
+    /// supports `FrameKind::IpGsoPacket`.
+    #[must_use]
+    pub fn all_peers_support_gso(&self) -> bool {
+        let total = self.total_peers.load(Ordering::Acquire);
+        total > 0 && self.gso_peers.load(Ordering::Acquire) == total
+    }
+
+    /// Validate and forward a passthrough GSO super-packet from a peer.
+    #[expect(clippy::unused_async, clippy::unused_async_trait_impl)]
+    pub async fn route_gso_packet(
+        &self,
+        sender: SessionId,
+        sender_ip: Ipv4Addr,
+        hdr: [u8; 10],
+        raw_packet: impl Into<Bytes>,
+    ) -> RouteOutcome {
+        let table = self.table_snap.load_arc();
+        let egress = self.egress_snap.load_arc();
+        self.route_gso_packet_in_table(&table, &egress, sender, sender_ip, hdr, raw_packet.into())
+    }
+
+    pub(crate) fn route_gso_packet_cached(
+        &self,
+        sender: SessionId,
+        sender_ip: Ipv4Addr,
+        hdr: [u8; 10],
+        raw_packet: Bytes,
+        table_cache: &mut TableCache,
+        egress_cache: &mut EgressCache,
+    ) -> RouteOutcome {
+        let table = table_cache.get(&self.table_snap);
+        let egress = egress_cache.get(&self.egress_snap);
+        self.route_gso_packet_in_table(table, egress, sender, sender_ip, hdr, raw_packet)
+    }
+
+    fn route_gso_packet_in_table(
+        &self,
+        table: &RoutingTable<PeerRouteHandle>,
+        egress: &[mpsc::Sender<L3Packets>],
+        sender: SessionId,
+        sender_ip: Ipv4Addr,
+        hdr: [u8; 10],
+        raw_packet: Bytes,
+    ) -> RouteOutcome {
+        let Some(packet) = Packet::parse(&raw_packet) else {
+            return RouteOutcome::Malformed;
+        };
+        let Some((_, from)) = table
+            .lookup(IpAddr::V4(sender_ip))
+            .filter(|(_, h)| h.session_id == sender && self.owns(h, packet.src))
+        else {
+            return RouteOutcome::SpoofedSource;
+        };
+        let mut clock = Clock::default();
+        if !self.may_forward(from, &packet, &mut clock) {
+            return RouteOutcome::DeniedByAcl;
+        }
+        if let Some((_, to)) = table.lookup(packet.dst) {
+            to.access.will_receive(&packet, &mut clock);
+            let msg = if to.vnet_gso.load(Ordering::Acquire) {
+                L3Packets::Gso {
+                    hdr,
+                    data: raw_packet,
+                }
+            } else {
+                // Only peers with VnetCaps receive GSO frames; if another peer
+                // lacks GSO, drop rather than injecting an unsegmented frame.
+                return RouteOutcome::NoRoute;
+            };
+            if to
+                .sender_for(msg.packet(0).unwrap_or_default())
+                .try_send(msg)
+                .is_ok()
+            {
+                RouteOutcome::DeliveredToPeer(to.session_id)
+            } else {
+                RouteOutcome::NoRoute
+            }
+        } else if let Some(tx) = egress_for(egress, &raw_packet) {
+            if tx
+                .try_send(L3Packets::Gso {
+                    hdr,
+                    data: raw_packet,
+                })
+                .is_ok()
+            {
+                RouteOutcome::DeliveredToEgress
+            } else {
+                RouteOutcome::NoRoute
+            }
+        } else {
+            RouteOutcome::NoRoute
+        }
+    }
+
+    /// Deliver unsegmented GSO super-packets from the gateway's egress TUN to
+    /// peers that advertised `VnetCaps`.
+    #[expect(clippy::unused_async)]
+    pub async fn deliver_gso_from_egress(
+        &self,
+        data: &[u8],
+        gso_packets: &[([u8; 10], Range<usize>)],
+    ) {
+        let table = self.table_snap.load_arc();
+        FALLBACK_RING.with(|cell| {
+            let mut ring = cell.borrow_mut();
+            Self::deliver_gso_from_egress_in_table(&table, data, gso_packets, &mut ring);
+        });
+    }
+
+    pub(crate) fn deliver_gso_from_egress_cached(
+        &self,
+        data: &[u8],
+        gso_packets: &[([u8; 10], Range<usize>)],
+        ring: &mut BufferRing,
+        table_cache: &mut TableCache,
+    ) {
+        let table = table_cache.get(&self.table_snap);
+        Self::deliver_gso_from_egress_in_table(table, data, gso_packets, ring);
+    }
+
+    fn deliver_gso_from_egress_in_table(
+        table: &RoutingTable<PeerRouteHandle>,
+        data: &[u8],
+        gso_packets: &[([u8; 10], Range<usize>)],
+        ring: &mut BufferRing,
+    ) {
+        let mut clock = Clock::default();
+        for (hdr, range) in gso_packets {
+            let slice = &data[range.clone()];
+            let Some(packet) = Packet::parse(slice) else {
+                continue;
+            };
+            let Some((_, to)) = table.lookup(packet.dst) else {
+                continue;
+            };
+            if !to.vnet_gso.load(Ordering::Acquire) {
+                continue;
+            }
+            to.access.will_receive(&packet, &mut clock);
+            let total = 4 + FRAME_HEADER_LEN + 10 + slice.len() + pqpn_crypto::TAG_LEN;
+            let mut buf = ring.take(total);
+            buf.resize(4 + FRAME_HEADER_LEN, 0);
+            buf.extend_from_slice(hdr);
+            buf.extend_from_slice(slice);
+            buf.resize(total, 0);
+            let framed = buf.split();
+            ring.put(buf);
+            let _ = to.sender_for(slice).try_send(L3Packets::GsoFramed(framed));
         }
     }
 }
@@ -1193,6 +1922,62 @@ mod tests {
         }
         let (s, _r) = mpsc::channel(8);
         assert!(r.attach_shard(sid(1), pid(1), s).await.is_none());
+    }
+
+    fn drain_packets(rx: &mut mpsc::Receiver<L3Packets>) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            out.extend(item.iter().map(<[u8]>::to_vec));
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_batch_from_egress_reaches_each_device_in_order() {
+        let r = router();
+        let outside = Ipv4Addr::new(192, 0, 2, 9);
+        let (tx_a, mut rx_a) = mpsc::channel(64);
+        let (tx_b, mut rx_b) = mpsc::channel(1);
+        let a = r.register_peer(sid(1), pid(1), tx_a).await.expect("a");
+        let b = r.register_peer(sid(2), pid(2), tx_b).await.expect("b");
+        let mut data = Vec::new();
+        let mut places = Vec::new();
+        let mut add = |packet: &[u8]| {
+            places.push(data.len()..data.len() + packet.len());
+            data.extend_from_slice(packet);
+        };
+        let nobody = Ipv4Addr::new(10, 100, 9, 9);
+        // Two separate runs to `b`: capacity 1 takes the first run and drops the second.
+        let to = [a, a, nobody, nobody, a, b, b, a, b, a];
+        for (port, dst) in (1..).zip(to) {
+            add(&tcp4(outside, dst, port));
+        }
+        add(b"junk");
+        for port in 90..99 {
+            add(&tcp4(outside, a, port));
+        }
+        let mut issues = r.deliver_batch_from_egress(&data, &places).await;
+        issues.sort_by_key(|(idx, _)| *idx);
+        let expected = [
+            (2, RouteOutcome::NoRoute),
+            (3, RouteOutcome::NoRoute),
+            (8, RouteOutcome::NoRoute), // the queue is full
+            (10, RouteOutcome::Malformed),
+        ];
+        assert_eq!(issues, expected);
+        let got_a = drain_packets(&mut rx_a);
+        let want_a: Vec<Vec<u8>> = [0, 1, 4, 7, 9]
+            .into_iter()
+            .chain(11..places.len())
+            .map(|idx| data[places[idx].clone()].to_vec())
+            .collect();
+        assert_eq!(got_a, want_a);
+        let got_b = drain_packets(&mut rx_b);
+        let want_b: Vec<Vec<u8>> = [5, 6]
+            .into_iter()
+            .map(|idx| data[places[idx].clone()].to_vec())
+            .collect();
+        assert_eq!(got_b, want_b);
     }
 
     #[tokio::test]
@@ -1568,10 +2353,7 @@ mod tests {
                 (7, RouteOutcome::Malformed),
             ]
         );
-        let mut received = Vec::new();
-        while let Ok(packet) = a_rx.try_recv() {
-            received.push(packet);
-        }
+        let received = drain_packets(&mut a_rx);
         assert_eq!(received, [0, 1, 3, 5, 8].map(|n: usize| batch[n].clone()));
     }
 
@@ -1619,6 +2401,115 @@ mod tests {
         r.unregister_peer(b).await;
         assert_eq!(
             r.route_packet(sid(1), a, tcp6(a6, b6)).await,
+            RouteOutcome::NoRoute
+        );
+    }
+
+    #[tokio::test]
+    async fn set_egress_queues_spreads_flows_across_queues() {
+        let r = router();
+        let (a_tx, _a_rx) = mpsc::channel(8);
+        let a = r.register_peer(sid(1), pid(1), a_tx).await.unwrap();
+        let mut txs = Vec::new();
+        let mut rxs = Vec::new();
+        for _ in 0..4 {
+            let (tx, rx) = mpsc::channel(64);
+            txs.push(tx);
+            rxs.push(rx);
+        }
+        r.set_egress_queues(txs).await;
+
+        let outside = Ipv4Addr::new(198, 51, 100, 10);
+        for sport in 40_000..40_032u16 {
+            let pkt = tcp4(a, outside, sport);
+            assert_eq!(
+                r.route_packet(sid(1), a, pkt).await,
+                RouteOutcome::DeliveredToEgress
+            );
+        }
+
+        let mut hit_queues = 0usize;
+        for rx in &mut rxs {
+            if rx.try_recv().is_ok() {
+                hit_queues += 1;
+            }
+        }
+        assert!(
+            hit_queues >= 2,
+            "expected flows to spread across queues, hit {hit_queues}"
+        );
+
+        // Same flow must consistently land on the same queue.
+        for rx in &mut rxs {
+            while rx.try_recv().is_ok() {}
+        }
+        for _ in 0..8 {
+            assert_eq!(
+                r.route_packet(sid(1), a, tcp4(a, outside, 55_555)).await,
+                RouteOutcome::DeliveredToEgress
+            );
+        }
+        let non_empty: Vec<usize> = rxs
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, rx)| {
+                let mut count = 0;
+                while rx.try_recv().is_ok() {
+                    count += 1;
+                }
+                (count > 0).then_some((i, count))
+            })
+            .map(|(i, count)| {
+                assert_eq!(count, 8);
+                i
+            })
+            .collect();
+        assert_eq!(non_empty.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn table_cache_observes_route_updates() {
+        let r = router();
+        let mut cache = r.table_cache();
+        let mut egress_cache = r.egress_cache();
+
+        let (a_tx, _a_rx) = mpsc::channel(8);
+        let a = r.register_peer(sid(1), pid(1), a_tx).await.unwrap();
+        let b_ip = Ipv4Addr::new(10, 100, 0, 99);
+        assert_eq!(
+            r.route_packet_cached(
+                sid(1),
+                a,
+                Bytes::from(tcp4(a, b_ip, 4000)),
+                &mut cache,
+                &mut egress_cache
+            ),
+            RouteOutcome::NoRoute
+        );
+
+        let (b_tx, mut b_rx) = mpsc::channel(8);
+        let b = r.register_peer(sid(2), pid(2), b_tx).await.unwrap();
+        assert_eq!(
+            r.route_packet_cached(
+                sid(1),
+                a,
+                Bytes::from(tcp4(a, b, 4000)),
+                &mut cache,
+                &mut egress_cache
+            ),
+            RouteOutcome::DeliveredToPeer(sid(2))
+        );
+        assert!(b_rx.try_recv().is_ok());
+
+        r.unregister_peer(b).await;
+        assert_eq!(
+            r.route_packet_cached(
+                sid(1),
+                a,
+                Bytes::from(tcp4(a, b, 4000)),
+                &mut cache,
+                &mut egress_cache
+            ),
             RouteOutcome::NoRoute
         );
     }

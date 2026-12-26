@@ -8,7 +8,7 @@ use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use pqpn_crypto::PeerId;
 use pqpn_proto::{DestinationAcl, SessionId};
-use pqpn_transport::{IpPool, L3Router, PeerPolicy};
+use pqpn_transport::{IpPool, L3Packets, L3Router, PeerPolicy};
 use tokio::sync::mpsc;
 
 const BATCH: usize = 64;
@@ -65,6 +65,100 @@ fn device_to_device(c: &mut Criterion, name: &str, flows: u16, from: PeerPolicy,
     group.finish();
 }
 
+/// A gateway with `count` devices, and a queue for each.
+struct Fleet {
+    rt: tokio::runtime::Runtime,
+    router: L3Router,
+    sender: SessionId,
+    devices: Vec<(Ipv4Addr, mpsc::Receiver<L3Packets>)>,
+}
+
+impl Fleet {
+    fn new(count: u32) -> Self {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let router = L3Router::new(IpPool::default_subnet(), DestinationAcl::default_secure());
+        let session = |n: u32| {
+            let mut id = [0; 16];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            SessionId::from_bytes(id)
+        };
+        let devices = (0..count)
+            .map(|n| {
+                let mut peer = [0; 32];
+                peer[..4].copy_from_slice(&n.to_be_bytes());
+                let (tx, rx) = mpsc::channel(BATCH);
+                let added = router.register_peer(session(n), PeerId::from_bytes(peer), tx);
+                (rt.block_on(added).expect("address"), rx)
+            })
+            .collect();
+        Self {
+            rt,
+            router,
+            sender: session(0),
+            devices,
+        }
+    }
+
+    /// One packet from `src` to each of the last devices, or all to the last one.
+    fn packets(&self, src: Ipv4Addr, spread: bool) -> Bytes {
+        let last = self.devices.iter().rev();
+        let to = last
+            .cycle()
+            .step_by(if spread { 1 } else { self.devices.len() });
+        to.take(BATCH)
+            .zip(40_000..)
+            .flat_map(|((dst, _), port)| tcp(src, *dst, if spread { port } else { 40_000 }))
+            .collect::<Vec<u8>>()
+            .into()
+    }
+
+    fn drain(&mut self) {
+        for (_, rx) in self.devices.iter_mut().rev().take(BATCH) {
+            while rx.try_recv().is_ok() {}
+        }
+    }
+}
+
+/// Packets between devices, and from the network behind the gateway, with many
+/// devices online.
+fn many_devices(c: &mut Criterion) {
+    let mut group = c.benchmark_group("many_devices");
+    group.throughput(Throughput::Elements(BATCH as u64));
+    for count in [100, 5000] {
+        let mut fleet = Fleet::new(count);
+        let outside = Ipv4Addr::new(192, 0, 2, 9);
+        let own = fleet.devices[0].0;
+        for (to, spread) in [("one", false), ("64", true)] {
+            let data = fleet.packets(own, spread);
+            let slices: Vec<&[u8]> = data.chunks(PACKET).collect();
+            group.bench_function(format!("device_to_{to}_of_{count}"), |bencher| {
+                bencher.iter(|| {
+                    let routed =
+                        fleet
+                            .router
+                            .route_batch(fleet.sender, own, black_box(&data), &slices);
+                    assert_eq!(fleet.rt.block_on(routed), []);
+                    fleet.drain();
+                });
+            });
+            let data = fleet.packets(outside, spread);
+            let places: Vec<_> = (0..BATCH).map(|n| n * PACKET..(n + 1) * PACKET).collect();
+            group.bench_function(format!("egress_to_{to}_of_{count}"), |bencher| {
+                bencher.iter(|| {
+                    let delivered = fleet
+                        .router
+                        .deliver_batch_from_egress(black_box(&data), &places);
+                    assert_eq!(fleet.rt.block_on(delivered), []);
+                    fleet.drain();
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
 fn benches(c: &mut Criterion) {
     let limited = |net: &str| PeerPolicy {
         allow_cidrs: vec![net.parse().expect("net")],
@@ -86,5 +180,5 @@ fn benches(c: &mut Criterion) {
     );
 }
 
-criterion_group!(router, benches);
+criterion_group!(router, benches, many_devices);
 criterion_main!(router);
