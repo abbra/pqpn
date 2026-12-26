@@ -34,7 +34,7 @@ use tokio::sync::mpsc;
 
 use crate::browser_proxy::{BrowserProxyState, hash_browser_proxy_token};
 use crate::gateway::{
-    GatewayCounters, PeerAllowlist, SessionTable, SharedServerSession, StreamMap,
+    GatewayCounters, OutFrame, PeerAllowlist, SessionTable, SharedServerSession, StreamMap,
 };
 use crate::join::{JoinAuthority, JoinOutcome, JoinRefusal};
 use crate::router::L3Router;
@@ -235,7 +235,7 @@ pub(crate) struct MgmtStreamParams<R: SendDispatch> {
     pub(crate) role: R,
     pub(crate) rx: mpsc::Receiver<Vec<u8>>,
     pub(crate) session: SharedServerSession,
-    pub(crate) out_tx: mpsc::Sender<Vec<u8>>,
+    pub(crate) out_tx: mpsc::Sender<OutFrame>,
     pub(crate) tcp_streams: StreamMap,
     pub(crate) tcp_budget: Arc<AtomicUsize>,
     pub(crate) ctx: MgmtContext,
@@ -304,7 +304,7 @@ async fn send_tcp_data(
     session: &SharedServerSession,
     stream_id: u32,
     payload: Vec<u8>,
-    out_tx: &mpsc::Sender<Vec<u8>>,
+    out_tx: &mpsc::Sender<OutFrame>,
 ) -> bool {
     // One frame carries at most MAX_FRAME_PAYLOAD bytes; larger replies are split.
     for chunk in payload.chunks(pqpn_proto::MAX_FRAME_PAYLOAD) {
@@ -320,7 +320,7 @@ async fn send_tcp_data(
         }) else {
             return false;
         };
-        if out_tx.send(wire).await.is_err() {
+        if out_tx.send(OutFrame::Wire(wire)).await.is_err() {
             return false;
         }
     }
@@ -330,7 +330,7 @@ async fn send_tcp_data(
 async fn send_tcp_close(
     session: &SharedServerSession,
     stream_id: u32,
-    out_tx: &mpsc::Sender<Vec<u8>>,
+    out_tx: &mpsc::Sender<OutFrame>,
 ) {
     let Ok(wire) = ({
         let guard = session.read().await;
@@ -344,7 +344,7 @@ async fn send_tcp_close(
     }) else {
         return;
     };
-    let _ = out_tx.send(wire).await;
+    let _ = out_tx.send(OutFrame::Wire(wire)).await;
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -971,34 +971,14 @@ async fn handle_gateway_stats(ctx: &MgmtContext) -> String {
     push_kv_u64(&mut out, "active_tcp_streams", active_tcp_streams, false);
     push_kv_u64(&mut out, "active_leases", active_leases, false);
     push_kv_u64(&mut out, "pool_capacity", pool_capacity, false);
-    push_kv_u64(
-        &mut out,
-        "rx_bytes",
-        ctx.counters.rx_bytes.load(Ordering::Relaxed),
-        false,
-    );
-    push_kv_u64(
-        &mut out,
-        "tx_bytes",
-        ctx.counters.tx_bytes.load(Ordering::Relaxed),
-        false,
-    );
-    push_kv_u64(
-        &mut out,
-        "rx_packets",
-        ctx.counters.rx_packets.load(Ordering::Relaxed),
-        false,
-    );
-    push_kv_u64(
-        &mut out,
-        "tx_packets",
-        ctx.counters.tx_packets.load(Ordering::Relaxed),
-        false,
-    );
+    push_kv_u64(&mut out, "rx_bytes", ctx.counters.rx_bytes(), false);
+    push_kv_u64(&mut out, "tx_bytes", ctx.counters.tx_bytes(), false);
+    push_kv_u64(&mut out, "rx_packets", ctx.counters.rx_packets(), false);
+    push_kv_u64(&mut out, "tx_packets", ctx.counters.tx_packets(), false);
     push_kv_u64(
         &mut out,
         "dropped_packets",
-        ctx.counters.dropped_packets.load(Ordering::Relaxed),
+        ctx.counters.dropped_packets(),
         false,
     );
     push_kv_u64(
@@ -1054,30 +1034,10 @@ async fn handle_sessions_list(ctx: &MgmtContext) -> String {
             info.connected_at.elapsed().as_secs(),
             false,
         );
-        push_kv_u64(
-            &mut out,
-            "rx_bytes",
-            info.counters.rx_bytes.load(Ordering::Relaxed),
-            false,
-        );
-        push_kv_u64(
-            &mut out,
-            "tx_bytes",
-            info.counters.tx_bytes.load(Ordering::Relaxed),
-            false,
-        );
-        push_kv_u64(
-            &mut out,
-            "rx_packets",
-            info.counters.rx_packets.load(Ordering::Relaxed),
-            false,
-        );
-        push_kv_u64(
-            &mut out,
-            "tx_packets",
-            info.counters.tx_packets.load(Ordering::Relaxed),
-            false,
-        );
+        push_kv_u64(&mut out, "rx_bytes", info.counters.rx_bytes(), false);
+        push_kv_u64(&mut out, "tx_bytes", info.counters.tx_bytes(), false);
+        push_kv_u64(&mut out, "rx_packets", info.counters.rx_packets(), false);
+        push_kv_u64(&mut out, "tx_packets", info.counters.tx_packets(), false);
         push_kv_u64(
             &mut out,
             "active_tcp_streams",
@@ -1258,8 +1218,8 @@ async fn handle_usage_list(ctx: &MgmtContext) -> String {
     let mut live: HashMap<PeerId, (u64, u64, u64)> = HashMap::new();
     for (_, info) in ctx.sessions.snapshot().await {
         let e = live.entry(info.peer_id).or_default();
-        e.0 += info.counters.rx_bytes.load(Ordering::Relaxed);
-        e.1 += info.counters.tx_bytes.load(Ordering::Relaxed);
+        e.0 += info.counters.rx_bytes();
+        e.1 += info.counters.tx_bytes();
         e.2 += 1;
     }
     let mut peers: HashSet<PeerId> = ctx.directory.known().into_iter().collect();
@@ -2483,20 +2443,19 @@ mod tests {
         let router = Arc::new(L3Router::new(subnet, DestinationAcl::allow_all()));
         let sessions = Arc::new(SessionTable::new());
         let counters = Arc::new(GatewayCounters::default());
-        counters.rx_bytes.store(1234, Ordering::Relaxed);
-        counters.tx_bytes.store(5678, Ordering::Relaxed);
-        counters.rx_packets.store(10, Ordering::Relaxed);
-        counters.tx_packets.store(20, Ordering::Relaxed);
-        counters.dropped_packets.store(2, Ordering::Relaxed);
+        let gs = counters.shard(0);
+        gs.rx_bytes.store(1234, Ordering::Relaxed);
+        gs.tx_bytes.store(5678, Ordering::Relaxed);
+        gs.rx_packets.store(10, Ordering::Relaxed);
+        gs.tx_packets.store(20, Ordering::Relaxed);
+        gs.dropped_packets.store(2, Ordering::Relaxed);
         counters.handshakes_ok.store(3, Ordering::Relaxed);
         counters.handshakes_failed.store(1, Ordering::Relaxed);
         counters.rekeys.store(4, Ordering::Relaxed);
 
         let sc = Arc::new(crate::gateway::SessionCounters::default());
-        sc.rx_bytes.store(100, Ordering::Relaxed);
-        sc.tx_bytes.store(200, Ordering::Relaxed);
-        sc.rx_packets.store(5, Ordering::Relaxed);
-        sc.tx_packets.store(6, Ordering::Relaxed);
+        sc.add_rx(5, 100);
+        sc.add_tx(6, 200);
         sc.rekeys.store(1, Ordering::Relaxed);
         let tcp_budget = Arc::new(AtomicUsize::new(2));
 

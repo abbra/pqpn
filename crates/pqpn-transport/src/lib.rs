@@ -4,6 +4,7 @@
 mod access;
 mod blocklist;
 mod browser_proxy;
+mod buffers;
 mod dataplane;
 mod denial;
 mod directory;
@@ -22,6 +23,7 @@ mod router;
 mod shares;
 pub mod tls;
 mod tunnel;
+mod worker;
 mod ws;
 
 pub use access::{AccessGroup, AccessRules, Grant, Identity, Limits, PortRange, Traffic, Verdict};
@@ -29,7 +31,7 @@ pub use browser_proxy::{
     BrowserProxyConfig, DEFAULT_MAX_BROWSER_PROXY_STREAMS, PROXY_STATUS_PATH, cert_der_sha256,
     hash_browser_proxy_token, parse_token_or_hash,
 };
-pub use dataplane::{PacketDevice, ProxyServer};
+pub use dataplane::{PacketBatch, PacketDevice, ProxyServer};
 pub use directory::NameConfig;
 pub use dns::DnsConfig;
 pub use error::{Error, Result};
@@ -45,12 +47,15 @@ pub use join::{
 pub use kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelayConfig};
 pub use mgmt::{MEMBER_MAX_INVITE_TTL_SECS, MGMT_TARGET, MgmtConfig};
 pub use options::{Liveness, SocketHook};
-pub use router::{IpPool, L3Router, PeerPolicy, PeerRouteHandle, RegisterError, RouteOutcome};
+pub use router::{
+    IpPool, L3Packets, L3Router, PeerPolicy, PeerRouteHandle, RegisterError, RouteOutcome,
+};
 pub use tls::TlsCertPolicy;
 pub use tunnel::{
     Active, ActiveTunnelState, Closed, Disconnected, H2Connection, H2Ready, PushedShares,
     TUNNEL_PATH, TcpProbe, Tunnel, TunnelMux, TunnelState,
 };
+pub use worker::WorkerPool;
 pub use ws::WS_TUNNEL_PATH;
 
 #[cfg(test)]

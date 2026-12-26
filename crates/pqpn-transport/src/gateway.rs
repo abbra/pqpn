@@ -13,7 +13,7 @@ use pqpn_crypto::{ClientCertVerifier, IdentityKeyPair, KemKeyPair, PeerId};
 use pqpn_proto::{
     ClientFinish, ClientHello, DEFAULT_MTU, DestinationAcl, FRAME_HEADER_LEN, FrameHeader,
     FrameKind, IpNet, MAX_FRAME_PAYLOAD, OpenFailure, PeerAuthorizer, PlainFrame, RouteConfig,
-    Session, SessionId, pack_ip_batch, unpack_ip_batch,
+    Session, SessionId, unpack_ip_batch,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
@@ -24,7 +24,8 @@ use tokio_rustls::TlsAcceptor;
 use crate::access::{AccessRules, Identity, Traffic};
 use crate::blocklist::BlockList;
 use crate::browser_proxy::{self, BrowserProxyConfig, BrowserProxyState, PROXY_STATUS_PATH};
-use crate::dataplane::PacketDevice;
+use crate::buffers::BufferRing;
+use crate::dataplane::{PacketBatch, PacketDevice};
 use crate::error::{Error, Result};
 use crate::flow::Packet;
 use crate::framing::{H2FrameReader, H2FrameWriter};
@@ -35,8 +36,11 @@ use crate::mgmt::{
     spawn_mgmt_stream,
 };
 use crate::proxy_protocol;
-use crate::router::{IpPool, L3Router, PeerPolicy, RegisterError, RouteOutcome};
+use crate::router::{
+    EgressCache, IpPool, L3Packets, L3Router, PeerPolicy, RegisterError, RouteOutcome, TableCache,
+};
 use crate::tunnel::TUNNEL_PATH;
+use crate::worker::WorkerPool;
 use crate::ws::WS_TUNNEL_PATH;
 
 /// Number of independent shards in [`SessionTable`] to avoid global lock contention.
@@ -44,6 +48,36 @@ const SESSION_SHARDS: usize = 16;
 
 /// Maximum number of queued frames coalesced into a single HTTP/2 write.
 const WRITE_BATCH: usize = 32;
+
+/// No more frames are added to a write of this size. Larger ones are not faster, and
+/// their buffers would take a lot of memory.
+const WRITE_BYTES: usize = 200_000;
+
+/// A connection that had nothing to send for this long frees its buffers.
+const BUFFERS_IDLE: Duration = Duration::from_secs(1);
+
+/// Outgoing tunnel frame queued for HTTP/2 transmission.
+pub(crate) enum OutFrame {
+    /// Control or TCP stream wire frame without an HTTP/2 length prefix.
+    Wire(Vec<u8>),
+    /// L3 data frame already prefixed with its 4-byte big-endian HTTP/2 length.
+    Preframed(Bytes),
+}
+
+impl OutFrame {
+    fn len(&self) -> usize {
+        match self {
+            Self::Wire(v) => v.len(),
+            Self::Preframed(b) => b.len().saturating_sub(4),
+        }
+    }
+}
+
+impl From<Vec<u8>> for OutFrame {
+    fn from(wire: Vec<u8>) -> Self {
+        Self::Wire(wire)
+    }
+}
 
 /// DNS stub queries being answered at once, across all clients; excess queries
 /// are dropped (clients retry).
@@ -146,7 +180,7 @@ impl Drop for AbortOnDrop {
 /// which resets the gateway's dead-peer deadline.
 fn spawn_keepalive_probes(
     session: SharedServerSession,
-    out_tx: mpsc::Sender<Vec<u8>>,
+    out_tx: mpsc::Sender<OutFrame>,
     every: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -166,7 +200,7 @@ fn spawn_keepalive_probes(
             };
             match wire {
                 Ok(w) => {
-                    if out_tx.send(w).await.is_err() {
+                    if out_tx.send(OutFrame::Wire(w)).await.is_err() {
                         return;
                     }
                 }
@@ -184,7 +218,7 @@ struct SharesPush {
     sessions: Arc<SessionTable>,
     peer_labels: Arc<std::sync::RwLock<HashMap<PeerId, String>>>,
     session: SharedServerSession,
-    out_tx: mpsc::Sender<Vec<u8>>,
+    out_tx: mpsc::Sender<OutFrame>,
     /// Notified by the connection's writer after each write.
     wrote: Arc<tokio::sync::Notify>,
 }
@@ -215,7 +249,7 @@ impl SharesPush {
                     })
                 };
                 let Ok(wire) = wire else { return };
-                if self.out_tx.send(wire).await.is_err() {
+                if self.out_tx.send(OutFrame::Wire(wire)).await.is_err() {
                     return;
                 }
                 sent = Some(rows);
@@ -238,9 +272,10 @@ struct TunnelSessionInit {
     connected_at: Instant,
     kick: Arc<tokio::sync::Notify>,
     counters: Arc<SessionCounters>,
+    counter_shard: usize,
     tcp_budget: Arc<AtomicUsize>,
-    l3_tx: mpsc::Sender<Bytes>,
-    l3_rx: mpsc::Receiver<Bytes>,
+    l3_tx: mpsc::Sender<L3Packets>,
+    l3_rx: mpsc::Receiver<L3Packets>,
 }
 
 /// Per-stream runtime context for an authenticated gateway tunnel session.
@@ -252,11 +287,14 @@ struct TunnelSessionCtx {
     connected_at: Instant,
     kick: Arc<tokio::sync::Notify>,
     counters: Arc<SessionCounters>,
+    counter_shard: usize,
+    table_cache: TableCache,
+    egress_cache: EgressCache,
     /// The primary session, on a data shard. Its address and limits apply here.
     shard_of: Option<SessionId>,
-    l3_tx: mpsc::Sender<Bytes>,
+    l3_tx: mpsc::Sender<L3Packets>,
     session: SharedServerSession,
-    out_tx: mpsc::Sender<Vec<u8>>,
+    out_tx: mpsc::Sender<OutFrame>,
     tcp_streams: StreamMap,
     tcp_budget: Arc<AtomicUsize>,
     /// Pushes the share list; none on a data shard.
@@ -308,27 +346,129 @@ pub struct ClientCertPolicy {
     pub crl_file: Option<std::path::PathBuf>,
 }
 
-/// Lock-free per-session traffic and rekey counters.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct SessionRxCounters {
+    rx_bytes: AtomicU64,
+    rx_packets: AtomicU64,
+}
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct SessionTxCounters {
+    tx_bytes: AtomicU64,
+    tx_packets: AtomicU64,
+}
+
+/// Lock-free per-session traffic and rekey counters, with RX and TX on
+/// separate cache lines so concurrent reader and writer tasks do not contend.
 #[derive(Debug, Default)]
 pub(crate) struct SessionCounters {
-    pub(crate) rx_bytes: AtomicU64,
-    pub(crate) tx_bytes: AtomicU64,
-    pub(crate) rx_packets: AtomicU64,
-    pub(crate) tx_packets: AtomicU64,
+    rx: SessionRxCounters,
+    tx: SessionTxCounters,
     pub(crate) rekeys: AtomicU64,
 }
 
-/// Lock-free gateway-wide traffic, handshake, and drop counters.
+impl SessionCounters {
+    #[inline]
+    pub(crate) fn add_rx(&self, packets: u64, bytes: u64) {
+        if packets > 0 {
+            self.rx.rx_packets.fetch_add(packets, Ordering::Relaxed);
+        }
+        self.rx.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn add_tx(&self, packets: u64, bytes: u64) {
+        if packets > 0 {
+            self.tx.tx_packets.fetch_add(packets, Ordering::Relaxed);
+        }
+        self.tx.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn rx_bytes(&self) -> u64 {
+        self.rx.rx_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn tx_bytes(&self) -> u64 {
+        self.tx.tx_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn rx_packets(&self) -> u64 {
+        self.rx.rx_packets.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn tx_packets(&self) -> u64 {
+        self.tx.tx_packets.load(Ordering::Relaxed)
+    }
+}
+
+const COUNTER_SHARDS: usize = 16;
+
+#[repr(align(64))]
 #[derive(Debug, Default)]
-pub(crate) struct GatewayCounters {
+pub(crate) struct CounterShard {
     pub(crate) rx_bytes: AtomicU64,
     pub(crate) tx_bytes: AtomicU64,
     pub(crate) rx_packets: AtomicU64,
     pub(crate) tx_packets: AtomicU64,
     pub(crate) dropped_packets: AtomicU64,
+}
+
+/// Lock-free gateway-wide traffic, handshake, and drop counters.
+#[derive(Debug, Default)]
+pub(crate) struct GatewayCounters {
+    shards: [CounterShard; COUNTER_SHARDS],
+    next_shard: AtomicUsize,
     pub(crate) handshakes_ok: AtomicU64,
     pub(crate) handshakes_failed: AtomicU64,
     pub(crate) rekeys: AtomicU64,
+}
+
+impl GatewayCounters {
+    pub(crate) fn alloc_shard(&self) -> usize {
+        self.next_shard.fetch_add(1, Ordering::Relaxed) % COUNTER_SHARDS
+    }
+
+    #[inline]
+    pub(crate) fn shard(&self, idx: usize) -> &CounterShard {
+        &self.shards[idx % COUNTER_SHARDS]
+    }
+
+    pub(crate) fn rx_bytes(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.rx_bytes.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    pub(crate) fn tx_bytes(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.tx_bytes.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    pub(crate) fn rx_packets(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.rx_packets.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    pub(crate) fn tx_packets(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.tx_packets.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    pub(crate) fn dropped_packets(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.dropped_packets.load(Ordering::Relaxed))
+            .sum()
+    }
 }
 
 /// Metadata tracked per active session in the sharded [`SessionTable`].
@@ -1051,8 +1191,8 @@ impl Gateway {
             let (mut rx, mut tx) = self.directory.usage_of(p);
             let mut n = 0;
             for (_, i) in live.iter().filter(|(_, i)| i.peer_id == p) {
-                rx += i.counters.rx_bytes.load(Ordering::Relaxed);
-                tx += i.counters.tx_bytes.load(Ordering::Relaxed);
+                rx += i.counters.rx_bytes();
+                tx += i.counters.tx_bytes();
                 n += 1;
             }
             let _ = write!(
@@ -1105,31 +1245,31 @@ impl Gateway {
                 "pqpn_rx_bytes_total",
                 "Bytes received from clients.",
                 "counter",
-                load(&c.rx_bytes),
+                c.rx_bytes(),
             ),
             (
                 "pqpn_tx_bytes_total",
                 "Bytes sent to clients.",
                 "counter",
-                load(&c.tx_bytes),
+                c.tx_bytes(),
             ),
             (
                 "pqpn_rx_packets_total",
                 "Packets received from clients.",
                 "counter",
-                load(&c.rx_packets),
+                c.rx_packets(),
             ),
             (
                 "pqpn_tx_packets_total",
                 "Packets sent to clients.",
                 "counter",
-                load(&c.tx_packets),
+                c.tx_packets(),
             ),
             (
                 "pqpn_dropped_packets_total",
                 "Packets dropped by policy.",
                 "counter",
-                load(&c.dropped_packets),
+                c.dropped_packets(),
             ),
             (
                 "pqpn_handshakes_ok_total",
@@ -1294,35 +1434,95 @@ impl Gateway {
     /// interface) so packets destined outside the connected-peer table are
     /// handed to the gateway kernel and reply packets are routed back to peers.
     pub async fn attach_egress_device<D: PacketDevice + 'static>(&self, device: D) {
-        let dev = Arc::new(device);
-        let (tx, mut rx) = mpsc::channel::<Bytes>(2048);
-        self.router.set_egress(tx).await;
+        self.attach_egress_devices(vec![device]).await;
+    }
 
-        let dev_w = Arc::clone(&dev);
-        tokio::spawn(async move {
-            while let Some(pkt) = rx.recv().await {
-                if let Err(err) = dev_w.write_packet(&pkt).await {
-                    tracing::debug!(error = %err, "gateway egress TUN write failed");
+    /// Attach one or more multi-queue host-side L3 egress packet devices
+    /// (such as `IFF_MULTI_QUEUE` TUN queues) so kernel TUN reads and writes
+    /// scale across queues and cores.
+    pub async fn attach_egress_devices<D: PacketDevice + 'static>(&self, devices: Vec<D>) {
+        if devices.is_empty() {
+            return;
+        }
+        let devs: Vec<Arc<D>> = devices.into_iter().map(Arc::new).collect();
+        let mut txs = Vec::with_capacity(devs.len());
+        for dev_w in &devs {
+            let (tx, mut rx) = mpsc::channel::<L3Packets>(1024);
+            txs.push(tx);
+            let dev_w = Arc::clone(dev_w);
+            tokio::spawn(async move {
+                while let Some(pkts) = rx.recv().await {
+                    match &pkts {
+                        L3Packets::Gso { hdr, data } => {
+                            if let Err(err) = dev_w.write_vnet_packet(hdr, data).await {
+                                tracing::debug!(error = %err, "gateway egress TUN GSO write failed");
+                            }
+                        }
+                        L3Packets::GsoFramed(buf) => {
+                            let hdr_start = 4 + FRAME_HEADER_LEN;
+                            let data_start = hdr_start + 10;
+                            let data_end = buf.len().saturating_sub(pqpn_crypto::TAG_LEN);
+                            if data_start <= data_end
+                                && let Ok(hdr) = <[u8; 10]>::try_from(&buf[hdr_start..data_start])
+                                && let Err(err) = dev_w
+                                    .write_vnet_packet(&hdr, &buf[data_start..data_end])
+                                    .await
+                            {
+                                tracing::debug!(error = %err, "gateway egress TUN GSO write failed");
+                            }
+                        }
+                        L3Packets::One(_) | L3Packets::Batch { .. } => {
+                            for pkt in &pkts {
+                                if let Err(err) = dev_w.write_packet(pkt).await {
+                                    tracing::debug!(error = %err, "gateway egress TUN write failed");
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-        });
+            });
+        }
+        self.router.set_egress_queues(txs).await;
 
-        let router = Arc::clone(&self.router);
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 65_536];
-            loop {
-                match dev.read_packet(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let _ = router.deliver_from_egress(buf[..n].to_vec()).await;
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "gateway egress TUN read failed");
-                        break;
+        for dev in devs {
+            let router = Arc::clone(&self.router);
+            tokio::spawn(async move {
+                let mut batch = PacketBatch::new();
+                let mut ring = BufferRing::default();
+                let mut table_cache = router.table_cache();
+                loop {
+                    let allow_gso = router.all_peers_support_gso();
+                    match dev.read_packets_with_gso(&mut batch, allow_gso).await {
+                        Ok(()) if batch.is_empty() => break,
+                        Ok(()) => {
+                            let (data, gso) = batch.gso_packets();
+                            if !gso.is_empty() {
+                                router.deliver_gso_from_egress_cached(
+                                    data,
+                                    gso,
+                                    &mut ring,
+                                    &mut table_cache,
+                                );
+                            }
+                            let (data, packets) = batch.packets();
+                            if !packets.is_empty() {
+                                router.deliver_batch_from_egress_cached(
+                                    data,
+                                    packets,
+                                    &mut ring,
+                                    &mut table_cache,
+                                );
+                            }
+                            batch.clear();
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "gateway egress TUN read failed");
+                            break;
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
     }
 
     /// Bind and serve HTTPS/2 VPN connections using OpenSSL-backed TLS 1.3.
@@ -1412,6 +1612,7 @@ impl Gateway {
             "PQPN HTTP/2 gateway listening on Unix socket (no TLS)"
         );
         let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let workers = WorkerPool::new(WorkerPool::default_server_workers())?;
         let _housekeeping = self.spawn_housekeeping();
         loop {
             let (stream, _) = listener.accept().await?;
@@ -1419,9 +1620,17 @@ impl Gateway {
                 tracing::warn!("connection limit reached; dropping connection");
                 continue;
             };
+            let Ok(std_stream) = stream.into_std() else {
+                tracing::debug!("failed to detach accepted Unix socket stream");
+                continue;
+            };
             let gw = Arc::clone(&self);
-            tokio::spawn(async move {
+            workers.spawn_rr(async move {
                 let _permit = permit;
+                let Ok(stream) = tokio::net::UnixStream::from_std(std_stream) else {
+                    tracing::debug!("failed to attach Unix socket stream to worker");
+                    return;
+                };
                 if let Err(err) = gw
                     .serve_h2_io_with_remote(stream, IpAddr::V4(Ipv4Addr::LOCALHOST), true)
                     .await
@@ -1443,18 +1652,27 @@ impl Gateway {
         acceptor: TlsAcceptor,
     ) -> Result<()> {
         let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let workers = WorkerPool::new(WorkerPool::default_server_workers())?;
         let _housekeeping = self.spawn_housekeeping();
         loop {
-            let (mut tcp, mut remote) = listener.accept().await?;
+            let (tcp, mut remote) = listener.accept().await?;
             let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
                 tracing::warn!(%remote, "connection limit reached; dropping connection");
                 continue;
             };
             let _ = tcp.set_nodelay(true);
+            let Ok(std_tcp) = tcp.into_std() else {
+                tracing::debug!(%remote, "failed to detach accepted TCP stream");
+                continue;
+            };
             let acceptor = acceptor.clone();
             let gw = Arc::clone(&self);
-            tokio::spawn(async move {
+            workers.spawn_rr(async move {
                 let _permit = permit;
+                let Ok(mut tcp) = TcpStream::from_std(std_tcp) else {
+                    tracing::debug!(%remote, "failed to attach TCP stream to worker");
+                    return;
+                };
                 let trust_forwarded = ip_in(&gw.forwarded_from, remote.ip());
                 if gw.proxy_protocol && header_expected_from(&gw.proxy_protocol_from, remote.ip()) {
                     match timeout(CONNECT_TIMEOUT, proxy_protocol::read_header(&mut tcp)).await {
@@ -1597,8 +1815,8 @@ impl Gateway {
     {
         let mut builder = h2::server::Builder::new();
         builder
-            .initial_window_size(8 * 1024 * 1024)
-            .initial_connection_window_size(16 * 1024 * 1024)
+            .initial_window_size(16 * 1024 * 1024)
+            .initial_connection_window_size(32 * 1024 * 1024)
             .max_frame_size(131_072)
             .max_concurrent_streams(MAX_H2_STREAMS)
             .enable_connect_protocol();
@@ -1839,7 +2057,7 @@ impl Gateway {
         // Certificate- or kuipa-admitted peers are not in the allowlist and
         // must not be closed by an allowlist reload.
         let admitted_by_allowlist = identity.is_none();
-        let (l3_tx, l3_rx) = mpsc::channel::<Bytes>(1024);
+        let (l3_tx, l3_rx) = mpsc::channel::<L3Packets>(1024);
         let routed_subnets = self
             .peer_routes
             .read()
@@ -1887,6 +2105,7 @@ impl Gateway {
             suite = ?established.suite(),
             "client authenticated"
         );
+        let counter_shard = self.counters.alloc_shard();
         self.run_authenticated_session(
             established,
             admitted_by_allowlist,
@@ -1900,6 +2119,7 @@ impl Gateway {
                 connected_at,
                 kick,
                 counters,
+                counter_shard,
                 tcp_budget,
                 l3_tx,
                 l3_rx,
@@ -1917,7 +2137,7 @@ impl Gateway {
         init: TunnelSessionInit,
     ) -> Result<()> {
         let session: SharedServerSession = Arc::new(RwLock::new(established));
-        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(1024);
+        let (out_tx, out_rx) = mpsc::channel::<OutFrame>(1024);
         let wrote = Arc::new(tokio::sync::Notify::new());
         let write_task = spawn_frame_writer(writer, out_rx, Arc::clone(&wrote));
         self.push_route_config(init.assigned_ip, &session, &out_tx)
@@ -1939,6 +2159,7 @@ impl Gateway {
             init.l3_rx,
             Arc::clone(&init.counters),
             Arc::clone(&self.counters),
+            init.counter_shard,
         );
 
         let mut ctx = TunnelSessionCtx {
@@ -1949,6 +2170,9 @@ impl Gateway {
             connected_at: init.connected_at,
             kick: Arc::clone(&init.kick),
             counters: init.counters,
+            counter_shard: init.counter_shard,
+            table_cache: self.router.table_cache(),
+            egress_cache: self.router.egress_cache(),
             shard_of: None,
             l3_tx: init.l3_tx,
             session,
@@ -1999,8 +2223,8 @@ impl Gateway {
         self.shares.owner_moved(ctx.peer_id);
         self.directory.add_usage(
             ctx.peer_id,
-            ctx.counters.rx_bytes.load(Ordering::Relaxed),
-            ctx.counters.tx_bytes.load(Ordering::Relaxed),
+            ctx.counters.rx_bytes(),
+            ctx.counters.tx_bytes(),
         );
         self.directory.touch(ctx.peer_id);
         tracing::info!(
@@ -2068,19 +2292,22 @@ impl Gateway {
         Ok(())
     }
 
-    async fn route_ip(&self, ctx: &TunnelSessionCtx, packet: Bytes) {
-        if self.serve_dns_stub(ctx.peer_id, ctx.assigned_ip, &packet) {
+    fn route_ip(&self, ctx: &mut TunnelSessionCtx, packet: &Bytes) {
+        if self.serve_dns_stub(ctx.peer_id, ctx.assigned_ip, packet) {
             return;
         }
-        let noise = is_link_noise(&packet, self.router.ipv6_prefix().is_some());
-        let outcome = self
-            .router
-            .route_packet(ctx.sender(), ctx.assigned_ip, packet.clone())
-            .await;
-        self.log_route_outcome(ctx, &packet, outcome, noise);
+        let noise = is_link_noise(packet, self.router.ipv6_prefix().is_some());
+        let outcome = self.router.route_packet_cached(
+            ctx.sender(),
+            ctx.assigned_ip,
+            packet.clone(),
+            &mut ctx.table_cache,
+            &mut ctx.egress_cache,
+        );
+        self.log_route_outcome(ctx, packet, outcome, noise);
     }
 
-    async fn route_ip_batch(&self, ctx: &TunnelSessionCtx, backing: &Bytes, packets: &[&[u8]]) {
+    fn route_ip_batch(&self, ctx: &mut TunnelSessionCtx, backing: &Bytes, packets: &[&[u8]]) {
         if self.dns.stub_addr().is_some() {
             // Rare path: answer DNS queries, route the rest one by one.
             let rest: Vec<&[u8]> = packets
@@ -2090,17 +2317,20 @@ impl Gateway {
                 .collect();
             if rest.len() != packets.len() {
                 for pkt in rest {
-                    self.route_ip(ctx, Bytes::copy_from_slice(pkt)).await;
+                    self.route_ip(ctx, &Bytes::copy_from_slice(pkt));
                 }
                 return;
             }
         }
         let ipv6_enabled = self.router.ipv6_prefix().is_some();
-        for (idx, outcome) in self
-            .router
-            .route_batch(ctx.sender(), ctx.assigned_ip, backing, packets)
-            .await
-        {
+        for (idx, outcome) in self.router.route_batch_cached(
+            ctx.sender(),
+            ctx.assigned_ip,
+            backing,
+            packets,
+            &mut ctx.table_cache,
+            &mut ctx.egress_cache,
+        ) {
             let noise = is_link_noise(packets[idx], ipv6_enabled);
             self.log_route_outcome(ctx, packets[idx], outcome, noise);
         }
@@ -2119,6 +2349,7 @@ impl Gateway {
             RouteOutcome::NoRoute | RouteOutcome::SpoofedSource | RouteOutcome::DeniedByAcl
         ) {
             self.counters
+                .shard(ctx.counter_shard)
                 .dropped_packets
                 .fetch_add(1, Ordering::Relaxed);
         }
@@ -2159,7 +2390,7 @@ impl Gateway {
         &self,
         assigned_ip: Ipv4Addr,
         session: &SharedServerSession,
-        out_tx: &mpsc::Sender<Vec<u8>>,
+        out_tx: &mpsc::Sender<OutFrame>,
     ) -> Result<()> {
         let route_cfg = RouteConfig {
             assigned_ipv4: Some(assigned_ip),
@@ -2179,7 +2410,7 @@ impl Gateway {
                 })?
                 .to_bytes()?
         };
-        let _ = out_tx.send(cfg_wire).await;
+        let _ = out_tx.send(OutFrame::Wire(cfg_wire)).await;
         Ok(())
     }
 
@@ -2314,6 +2545,7 @@ impl Gateway {
                 tcp_streams: Arc::clone(&ctx.tcp_streams),
                 session_counters: Arc::clone(&ctx.counters),
                 gateway_counters: Arc::clone(&self.counters),
+                counter_shard: ctx.counter_shard,
             },
             Arc::clone(&ctx.tcp_budget),
         );
@@ -2384,31 +2616,30 @@ impl Gateway {
     }
 
     fn record_rx(&self, ctx: &TunnelSessionCtx, packets: u64, bytes: u64) {
+        ctx.counters.add_rx(packets, bytes);
+        let shard = self.counters.shard(ctx.counter_shard);
         if packets > 0 {
-            ctx.counters
-                .rx_packets
-                .fetch_add(packets, Ordering::Relaxed);
-            self.counters
-                .rx_packets
-                .fetch_add(packets, Ordering::Relaxed);
+            shard.rx_packets.fetch_add(packets, Ordering::Relaxed);
         }
-        ctx.counters.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
-        self.counters.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+        shard.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    #[expect(clippy::too_many_lines)]
     async fn dispatch_frame(
         &self,
         hdr: &FrameHeader,
         wire: &Bytes,
         pt_len: usize,
-        ctx: &TunnelSessionCtx,
+        ctx: &mut TunnelSessionCtx,
     ) -> Result<bool> {
         let payload = &wire[FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len];
         match hdr.kind {
             FrameKind::IpPacket => {
                 self.record_rx(ctx, 1, pt_len as u64);
-                self.route_ip(ctx, wire.slice(FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len))
-                    .await;
+                self.route_ip(
+                    ctx,
+                    &wire.slice(FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len),
+                );
             }
             FrameKind::IpPacketBatch => {
                 let mut pkts = Vec::with_capacity(64);
@@ -2417,7 +2648,7 @@ impl Gateway {
                 }
                 let byte_count: u64 = pkts.iter().map(|p| p.len() as u64).sum();
                 self.record_rx(ctx, pkts.len() as u64, byte_count);
-                self.route_ip_batch(ctx, wire, &pkts).await;
+                self.route_ip_batch(ctx, wire, &pkts);
             }
             FrameKind::TcpOpen => {
                 let target = String::from_utf8(payload.to_vec())
@@ -2441,7 +2672,7 @@ impl Gateway {
                 let new_epoch = {
                     let mut guard = ctx.session.write().await;
                     let ack = guard.respond_rekey(payload)?;
-                    let _ = ctx.out_tx.send(ack.to_bytes()?).await;
+                    let _ = ctx.out_tx.send(OutFrame::Wire(ack.to_bytes()?)).await;
                     guard.epoch()
                 };
                 ctx.counters.rekeys.fetch_add(1, Ordering::Relaxed);
@@ -2481,8 +2712,37 @@ impl Gateway {
                             })?
                             .to_bytes()?
                     };
-                    let _ = ctx.out_tx.send(pong_wire).await;
+                    let _ = ctx.out_tx.send(OutFrame::Wire(pong_wire)).await;
                 }
+            }
+            FrameKind::IpGsoPacket => {
+                if let Some((hdr_slice, _)) = payload.split_at_checked(10)
+                    && let Ok(hdr) = <[u8; 10]>::try_from(hdr_slice)
+                {
+                    let pkt = wire.slice(FRAME_HEADER_LEN + 10..FRAME_HEADER_LEN + pt_len);
+                    self.record_rx(ctx, 1, pkt.len() as u64);
+                    let noise = is_link_noise(&pkt, self.router.ipv6_prefix().is_some());
+                    let outcome = self.router.route_gso_packet_cached(
+                        ctx.sender(),
+                        ctx.assigned_ip,
+                        hdr,
+                        pkt.clone(),
+                        &mut ctx.table_cache,
+                        &mut ctx.egress_cache,
+                    );
+                    self.log_route_outcome(ctx, &pkt, outcome, noise);
+                }
+            }
+            FrameKind::VnetCaps => {
+                self.router.enable_peer_gso(ctx.assigned_ip).await;
+                send_tcp_frame(
+                    &ctx.session,
+                    FrameKind::VnetCaps,
+                    0,
+                    Vec::new(),
+                    &ctx.out_tx,
+                )
+                .await;
             }
             FrameKind::Close => return Ok(true),
             FrameKind::UdpDatagram
@@ -2496,24 +2756,59 @@ impl Gateway {
     }
 }
 
+/// The next message. Calls `idle` once if none comes for [`BUFFERS_IDLE`].
+async fn recv_or_idle<T>(rx: &mut mpsc::Receiver<T>, idle: impl FnOnce()) -> Option<T> {
+    if let Ok(message) = rx.try_recv() {
+        return Some(message);
+    }
+    if let Ok(message) = tokio::time::timeout(BUFFERS_IDLE, rx.recv()).await {
+        return message;
+    }
+    idle();
+    rx.recv().await
+}
+
 fn spawn_frame_writer(
     mut writer: H2FrameWriter,
-    mut out_rx: mpsc::Receiver<Vec<u8>>,
+    mut out_rx: mpsc::Receiver<OutFrame>,
     wrote: Arc<tokio::sync::Notify>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(WRITE_BATCH);
-        while let Some(wire) = out_rx.recv().await {
+        let mut batch: Vec<OutFrame> = Vec::with_capacity(WRITE_BATCH);
+        let mut preframed: Vec<Bytes> = Vec::with_capacity(WRITE_BATCH);
+        while let Some(frame) = recv_or_idle(&mut out_rx, || writer.release_buffers()).await {
             // Coalesce whatever is already queued into one h2 write.
-            batch.push(wire);
-            while batch.len() < WRITE_BATCH {
+            let mut bytes = frame.len();
+            batch.push(frame);
+            while batch.len() < WRITE_BATCH && bytes < WRITE_BYTES {
                 match out_rx.try_recv() {
-                    Ok(w) => batch.push(w),
+                    Ok(f) => {
+                        bytes += f.len();
+                        batch.push(f);
+                    }
                     Err(_) => break,
                 }
             }
-            let res = writer.write_messages(&batch).await;
-            batch.clear();
+            let res = if writer.is_raw_h2()
+                && batch.iter().all(|f| matches!(f, OutFrame::Preframed(_)))
+            {
+                preframed.extend(batch.drain(..).filter_map(|f| match f {
+                    OutFrame::Preframed(b) => Some(b),
+                    OutFrame::Wire(_) => None,
+                }));
+                writer.write_preframed(&mut preframed).await
+            } else {
+                let slices: Vec<&[u8]> = batch
+                    .iter()
+                    .map(|f| match f {
+                        OutFrame::Wire(v) => v.as_slice(),
+                        OutFrame::Preframed(b) => &b[4..],
+                    })
+                    .collect();
+                let res = writer.write_messages(&slices).await;
+                batch.clear();
+                res
+            };
             if res.is_err() {
                 break;
             }
@@ -2523,109 +2818,179 @@ fn spawn_frame_writer(
     })
 }
 
+#[expect(clippy::too_many_lines)]
 fn spawn_l3_sender(
     session: SharedServerSession,
-    out_tx: mpsc::Sender<Vec<u8>>,
-    l3_rx: mpsc::Receiver<Bytes>,
+    out_tx: mpsc::Sender<OutFrame>,
+    l3_rx: mpsc::Receiver<L3Packets>,
     session_counters: Arc<SessionCounters>,
     gateway_counters: Arc<GatewayCounters>,
+    counter_shard: usize,
 ) -> tokio::task::JoinHandle<()> {
     let mut rx = l3_rx;
     tokio::spawn(async move {
-        let mut batch: Vec<Bytes> = Vec::with_capacity(IP_BATCH_MAX);
-        let mut carry: Option<Bytes> = None;
+        let mut carry: Option<(L3Packets, usize)> = None;
+        let mut ring = BufferRing::default();
+        let max_buf = 4 + FRAME_HEADER_LEN + IP_BATCH_BYTES + pqpn_crypto::TAG_LEN;
         loop {
-            let first = match carry.take() {
-                Some(p) => p,
-                None => match rx.recv().await {
-                    Some(p) => p,
+            let (first, start_idx) = match carry.take() {
+                Some(c) => c,
+                None => match recv_or_idle(&mut rx, || ring.clear()).await {
+                    Some(p) => (p, 0),
                     None => break,
                 },
             };
-            let mut bytes = first.len() + 2;
-            batch.push(first);
-            // Pack the already-queued packets into one sealed frame.
-            while batch.len() < IP_BATCH_MAX {
+
+            if let L3Packets::GsoFramed(mut framed) = first {
+                let overhead = 4 + FRAME_HEADER_LEN + 10 + pqpn_crypto::TAG_LEN;
+                if framed.len() <= overhead
+                    || framed.len() - 4 - FRAME_HEADER_LEN - pqpn_crypto::TAG_LEN
+                        > MAX_FRAME_PAYLOAD
+                {
+                    continue;
+                }
+                let byte_count = (framed.len() - overhead) as u64;
+                let sealed = {
+                    let guard = session.read().await;
+                    guard.seal_wire_in_place(FrameKind::IpGsoPacket, 0, &mut framed[4..])
+                };
+                if sealed.is_err() {
+                    continue;
+                }
+                let h2_len = u32::try_from(framed.len() - 4).unwrap_or(u32::MAX);
+                framed[..4].copy_from_slice(&h2_len.to_be_bytes());
+                if out_tx
+                    .send(OutFrame::Preframed(framed.freeze()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                session_counters.add_tx(1, byte_count);
+                let shard = gateway_counters.shard(counter_shard);
+                shard.tx_packets.fetch_add(1, Ordering::Relaxed);
+                shard.tx_bytes.fetch_add(byte_count, Ordering::Relaxed);
+                continue;
+            }
+            let mut buf = ring.take(max_buf);
+            buf.resize(4 + FRAME_HEADER_LEN, 0);
+            if let L3Packets::Gso { hdr, data } = first {
+                if 10 + data.len() > MAX_FRAME_PAYLOAD {
+                    ring.put(buf);
+                    continue;
+                }
+                let byte_count = data.len() as u64;
+                buf.extend_from_slice(&hdr);
+                buf.extend_from_slice(&data);
+                buf.resize(buf.len() + pqpn_crypto::TAG_LEN, 0);
+                let sealed = {
+                    let guard = session.read().await;
+                    guard.seal_wire_in_place(FrameKind::IpGsoPacket, 0, &mut buf[4..])
+                };
+                if sealed.is_err() {
+                    ring.put(buf);
+                    continue;
+                }
+                let h2_len = u32::try_from(buf.len() - 4).unwrap_or(u32::MAX);
+                buf[..4].copy_from_slice(&h2_len.to_be_bytes());
+                let preframed = buf.split().freeze();
+                ring.put(buf);
+                if out_tx.send(OutFrame::Preframed(preframed)).await.is_err() {
+                    break;
+                }
+                session_counters.add_tx(1, byte_count);
+                let shard = gateway_counters.shard(counter_shard);
+                shard.tx_packets.fetch_add(1, Ordering::Relaxed);
+                shard.tx_bytes.fetch_add(byte_count, Ordering::Relaxed);
+                continue;
+            }
+            let mut pkt_count = 0usize;
+            let mut byte_count = 0u64;
+            carry = append_l3_item(first, start_idx, &mut buf, &mut pkt_count, &mut byte_count);
+            while carry.is_none()
+                && pkt_count < IP_BATCH_MAX
+                && (buf.len() - (4 + FRAME_HEADER_LEN)) < IP_BATCH_BYTES
+            {
                 match rx.try_recv() {
-                    Ok(p) if bytes + p.len() + 2 > IP_BATCH_BYTES => {
-                        carry = Some(p);
-                        break;
-                    }
-                    Ok(p) => {
-                        bytes += p.len() + 2;
-                        batch.push(p);
+                    Ok(item) => {
+                        carry = append_l3_item(item, 0, &mut buf, &mut pkt_count, &mut byte_count);
                     }
                     Err(_) => break,
                 }
             }
-            if !send_l3(
-                &session,
-                &out_tx,
-                std::mem::take(&mut batch),
-                &session_counters,
-                &gateway_counters,
-            )
-            .await
-            {
+            if pkt_count == 0 {
+                ring.put(buf);
+                continue;
+            }
+            let kind = if pkt_count == 1 {
+                // Single packet: shift out the 2-byte batch item length prefix.
+                let body_start = 4 + FRAME_HEADER_LEN;
+                let pkt_len = buf.len() - body_start - 2;
+                buf.copy_within(body_start + 2.., body_start);
+                buf.truncate(body_start + pkt_len);
+                FrameKind::IpPacket
+            } else {
+                FrameKind::IpPacketBatch
+            };
+            buf.resize(buf.len() + pqpn_crypto::TAG_LEN, 0);
+            let sealed = {
+                let guard = session.read().await;
+                guard.seal_wire_in_place(kind, 0, &mut buf[4..])
+            };
+            if sealed.is_err() {
+                ring.put(buf);
+                continue;
+            }
+            let h2_len = u32::try_from(buf.len() - 4).unwrap_or(u32::MAX);
+            buf[..4].copy_from_slice(&h2_len.to_be_bytes());
+            let preframed = buf.split().freeze();
+            ring.put(buf);
+            if out_tx.send(OutFrame::Preframed(preframed)).await.is_err() {
                 break;
             }
+            session_counters.add_tx(pkt_count as u64, byte_count);
+            let shard = gateway_counters.shard(counter_shard);
+            shard
+                .tx_packets
+                .fetch_add(pkt_count as u64, Ordering::Relaxed);
+            shard.tx_bytes.fetch_add(byte_count, Ordering::Relaxed);
         }
     })
 }
 
-/// Seal `packets` (as a batch frame when more than one) and queue the wire
-/// bytes. Returns `false` once the connection's writer is gone.
-async fn send_l3(
-    session: &SharedServerSession,
-    out_tx: &mpsc::Sender<Vec<u8>>,
-    mut packets: Vec<Bytes>,
-    session_counters: &SessionCounters,
-    gateway_counters: &GatewayCounters,
-) -> bool {
-    let pkt_count = packets.len() as u64;
-    let byte_count: u64 = packets.iter().map(|p| p.len() as u64).sum();
-    let frame = if packets.len() == 1 {
-        PlainFrame {
-            kind: FrameKind::IpPacket,
-            stream_id: 0,
-            payload: packets.remove(0).to_vec(),
-        }
-    } else {
-        match pack_ip_batch(&packets) {
-            Ok(payload) => PlainFrame {
-                kind: FrameKind::IpPacketBatch,
-                stream_id: 0,
-                payload,
-            },
-            Err(_) => return true,
-        }
-    };
-    let wire = {
-        let guard = session.read().await;
-        guard.seal_frame_wire(&frame)
-    };
-    match wire {
-        Ok(w) => {
-            if out_tx.send(w).await.is_ok() {
-                session_counters
-                    .tx_packets
-                    .fetch_add(pkt_count, Ordering::Relaxed);
-                session_counters
-                    .tx_bytes
-                    .fetch_add(byte_count, Ordering::Relaxed);
-                gateway_counters
-                    .tx_packets
-                    .fetch_add(pkt_count, Ordering::Relaxed);
-                gateway_counters
-                    .tx_bytes
-                    .fetch_add(byte_count, Ordering::Relaxed);
-                true
-            } else {
-                false
-            }
-        }
-        Err(_) => true,
+fn append_l3_item(
+    item: L3Packets,
+    from_idx: usize,
+    buf: &mut bytes::BytesMut,
+    pkt_count: &mut usize,
+    byte_count: &mut u64,
+) -> Option<(L3Packets, usize)> {
+    if matches!(item, L3Packets::Gso { .. } | L3Packets::GsoFramed(_)) {
+        return Some((item, 0));
     }
+    let body_start = 4 + FRAME_HEADER_LEN;
+    for idx in from_idx..item.len() {
+        let Some(pkt) = item.packet(idx) else {
+            break;
+        };
+        let Ok(len) = u16::try_from(pkt.len()) else {
+            continue;
+        };
+        if pkt.is_empty() {
+            continue;
+        }
+        if *pkt_count > 0
+            && (*pkt_count >= IP_BATCH_MAX
+                || (buf.len() - body_start) + 2 + pkt.len() > IP_BATCH_BYTES)
+        {
+            return Some((item, idx));
+        }
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(pkt);
+        *pkt_count += 1;
+        *byte_count += pkt.len() as u64;
+    }
+    None
 }
 
 /// One client `TcpOpen` the gateway is about to dial.
@@ -2638,10 +3003,11 @@ struct OutboundTcp {
     peer_labels: Arc<PeerLabels>,
     router: Arc<L3Router>,
     session: SharedServerSession,
-    out_tx: mpsc::Sender<Vec<u8>>,
+    out_tx: mpsc::Sender<OutFrame>,
     tcp_streams: StreamMap,
     session_counters: Arc<SessionCounters>,
     gateway_counters: Arc<GatewayCounters>,
+    counter_shard: usize,
 }
 
 fn spawn_outbound_tcp(job: OutboundTcp, tcp_budget: Arc<AtomicUsize>) {
@@ -2664,6 +3030,7 @@ async fn run_outbound_tcp(job: OutboundTcp) {
         tcp_streams,
         session_counters,
         gateway_counters,
+        counter_shard,
     } = job;
     let (session, out_tx, tcp_streams) = (&session, &out_tx, &tcp_streams);
     {
@@ -2730,14 +3097,13 @@ async fn run_outbound_tcp(job: OutboundTcp) {
                     };
                     match wire {
                         Ok(w) => {
-                            if out_tx.send(w).await.is_err() {
+                            if out_tx.send(OutFrame::Wire(w)).await.is_err() {
                                 break;
                             }
                             let bytes = n as u64;
-                            session_counters
-                                .tx_bytes
-                                .fetch_add(bytes, Ordering::Relaxed);
+                            session_counters.add_tx(0, bytes);
                             gateway_counters
+                                .shard(counter_shard)
                                 .tx_bytes
                                 .fetch_add(bytes, Ordering::Relaxed);
                         }
@@ -2801,7 +3167,7 @@ fn is_link_noise(packet: &[u8], ipv6_enabled: bool) -> bool {
 async fn send_tcp_close(
     session: &SharedServerSession,
     stream_id: u32,
-    out_tx: &mpsc::Sender<Vec<u8>>,
+    out_tx: &mpsc::Sender<OutFrame>,
     reason: Option<OpenFailure>,
 ) {
     let payload = reason.map(|r| vec![r as u8]).unwrap_or_default();
@@ -2813,7 +3179,7 @@ async fn send_tcp_frame(
     kind: FrameKind,
     stream_id: u32,
     payload: Vec<u8>,
-    out_tx: &mpsc::Sender<Vec<u8>>,
+    out_tx: &mpsc::Sender<OutFrame>,
 ) {
     let close_wire = {
         let guard = session.read().await;
@@ -2826,7 +3192,7 @@ async fn send_tcp_frame(
             .and_then(|f| f.to_bytes())
     };
     if let Ok(wire) = close_wire {
-        let _ = out_tx.send(wire).await;
+        let _ = out_tx.send(OutFrame::Wire(wire)).await;
     }
 }
 
