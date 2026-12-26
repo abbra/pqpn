@@ -5,8 +5,6 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
-use pqpn_proto::inspect_ip_packet;
-
 use crate::access::Traffic;
 
 /// Entries per generation; a session remembers up to twice as many flows.
@@ -43,7 +41,7 @@ impl Flow {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Kind {
     /// `opens` is a connection request.
     Tcp {
@@ -58,35 +56,81 @@ enum Kind {
     Ping(u16),
     Pong(u16),
     /// An error about this packet, which the sender of the error had received.
-    IcmpError(Option<Flow>),
+    IcmpError(Box<Flow>),
     Icmp,
     /// Another protocol, or a fragment without ports.
     Other,
 }
 
 /// The parts of a packet that decide about access.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Packet {
     pub(crate) src: IpAddr,
     pub(crate) dst: IpAddr,
     kind: Kind,
 }
 
+#[inline]
 fn port(bytes: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]))
 }
 
 impl Packet {
     /// Read the headers of a complete packet; `None` if it is malformed.
+    #[inline]
     pub(crate) fn parse(packet: &[u8]) -> Option<Self> {
-        let meta = inspect_ip_packet(packet).ok()?;
-        Some(Self::with_ports(
-            meta.src,
-            meta.dst,
-            meta.protocol,
-            packet,
-            true,
-        ))
+        let first = *packet.first()?;
+        match first >> 4 {
+            4 => {
+                if packet.len() < 20 {
+                    return None;
+                }
+                let ihl = usize::from(first & 0x0f) * 4;
+                let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+                if ihl < 20 || (total_len != 0 && (total_len < ihl || total_len > packet.len())) {
+                    return None;
+                }
+                let src = IpAddr::V4(Ipv4Addr::new(
+                    packet[12], packet[13], packet[14], packet[15],
+                ));
+                let dst = IpAddr::V4(Ipv4Addr::new(
+                    packet[16], packet[17], packet[18], packet[19],
+                ));
+                let fragment = u16::from_be_bytes([packet[6], packet[7]]) & 0x1fff;
+                let kind = if fragment != 0 {
+                    None
+                } else {
+                    let payload = packet.get(ihl..).unwrap_or_default();
+                    Kind::read(packet[9], true, payload, true)
+                };
+                Some(Self {
+                    src,
+                    dst,
+                    kind: kind.unwrap_or(Kind::Other),
+                })
+            }
+            6 => {
+                if packet.len() < 40 {
+                    return None;
+                }
+                let payload_len = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+                if 40 + payload_len > packet.len() {
+                    return None;
+                }
+                let src_bytes: [u8; 16] = packet[8..24].try_into().ok()?;
+                let dst_bytes: [u8; 16] = packet[24..40].try_into().ok()?;
+                let src = IpAddr::V6(Ipv6Addr::from(src_bytes));
+                let dst = IpAddr::V6(Ipv6Addr::from(dst_bytes));
+                let payload = packet.get(40..).unwrap_or_default();
+                let kind = Kind::read(packet[6], false, payload, true);
+                Some(Self {
+                    src,
+                    dst,
+                    kind: kind.unwrap_or(Kind::Other),
+                })
+            }
+            _ => None,
+        }
     }
 
     /// The flow of the packet that an ICMP error quotes. It is cut short, so its
@@ -181,7 +225,9 @@ impl Packet {
             } => (TCP, dest, source),
             Kind::Udp { source, dest } => (UDP, dest, source),
             Kind::Pong(id) => (ICMP, id, 0),
-            Kind::IcmpError(about) => return about.filter(|flow| flow.remote == self.dst),
+            Kind::IcmpError(ref about) => {
+                return (about.remote == self.dst).then_some(*about.as_ref());
+            }
             _ => return None,
         };
         Some(Flow {
@@ -211,7 +257,10 @@ impl Kind {
                 (8, true) | (128, false) => Self::Ping(port(payload, 4)?),
                 (0, true) | (129, false) => Self::Pong(port(payload, 4)?),
                 (3 | 11 | 12, true) | (1..=4, false) if quotes => {
-                    Self::IcmpError(payload.get(8..).and_then(Packet::quoted))
+                    match payload.get(8..).and_then(Packet::quoted) {
+                        Some(flow) => Self::IcmpError(Box::new(flow)),
+                        None => Self::Icmp,
+                    }
                 }
                 _ => Self::Icmp,
             }),

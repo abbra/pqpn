@@ -3,6 +3,7 @@
 use bytes::{BufMut, Bytes, BytesMut};
 use h2::{RecvStream, SendStream};
 
+use crate::buffers::BufferRing;
 use crate::error::{Error, Result};
 use crate::ws::{self, WsFrame};
 
@@ -19,6 +20,7 @@ enum FrameMode {
 pub struct H2FrameReader {
     stream: RecvStream,
     buf: BytesMut,
+    ring: BufferRing,
     mode: FrameMode,
 }
 
@@ -28,7 +30,8 @@ impl H2FrameReader {
     pub fn new(stream: RecvStream) -> Self {
         Self {
             stream,
-            buf: BytesMut::with_capacity(8192),
+            buf: BytesMut::with_capacity(128 * 1024),
+            ring: BufferRing::default(),
             mode: FrameMode::RawH2,
         }
     }
@@ -38,7 +41,8 @@ impl H2FrameReader {
     pub fn new_websocket(stream: RecvStream) -> Self {
         Self {
             stream,
-            buf: BytesMut::with_capacity(8192),
+            buf: BytesMut::with_capacity(128 * 1024),
+            ring: BufferRing::default(),
             mode: FrameMode::WebSocket,
         }
     }
@@ -98,6 +102,11 @@ impl H2FrameReader {
                 }
             }
 
+            if self.buf.is_empty() && self.buf.capacity() < 65_536 {
+                let old = std::mem::replace(&mut self.buf, self.ring.take(128 * 1024));
+                self.ring.put(old);
+            }
+
             match self.stream.data().await {
                 Some(Ok(chunk)) => {
                     let _ = self.stream.flow_control().release_capacity(chunk.len());
@@ -119,6 +128,8 @@ impl H2FrameReader {
 pub struct H2FrameWriter {
     stream: SendStream<Bytes>,
     mode: FrameMode,
+    /// Buffers that the HTTP/2 stream may still be sending.
+    used: BufferRing,
 }
 
 impl H2FrameWriter {
@@ -128,6 +139,7 @@ impl H2FrameWriter {
         Self {
             stream,
             mode: FrameMode::RawH2,
+            used: BufferRing::default(),
         }
     }
 
@@ -137,6 +149,7 @@ impl H2FrameWriter {
         Self {
             stream,
             mode: FrameMode::WebSocket,
+            used: BufferRing::default(),
         }
     }
 
@@ -170,7 +183,7 @@ impl H2FrameWriter {
             .iter()
             .map(|p| header_bytes + p.as_ref().len())
             .sum();
-        let mut framed = BytesMut::with_capacity(total);
+        let mut framed = self.used.take(total);
         for payload in payloads {
             let payload = payload.as_ref();
             if payload.len() > MAX_H2_MESSAGE_LEN {
@@ -188,7 +201,8 @@ impl H2FrameWriter {
                 }
             }
         }
-        let mut remaining = framed.freeze();
+        let mut remaining = framed.split().freeze();
+        self.used.put(framed);
 
         while !remaining.is_empty() {
             self.stream.reserve_capacity(remaining.len());
@@ -199,6 +213,47 @@ impl H2FrameWriter {
             self.stream.send_data(chunk, false)?;
         }
         Ok(())
+    }
+
+    /// Whether this writer uses raw length-prefixed HTTP/2 framing (not WebSocket).
+    #[must_use]
+    pub(crate) fn is_raw_h2(&self) -> bool {
+        matches!(self.mode, FrameMode::RawH2)
+    }
+
+    /// Write pre-framed messages (`[4-byte big-endian length][payload]`)
+    /// directly onto the HTTP/2 stream without an intermediate copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`] if any message exceeds [`MAX_H2_MESSAGE_LEN`]
+    /// or [`Error::H2`] on send failure.
+    pub(crate) async fn write_preframed(&mut self, chunks: &mut Vec<Bytes>) -> Result<()> {
+        if !self.is_raw_h2() {
+            let slices: Vec<&[u8]> = chunks.iter().map(|c| &c[4..]).collect();
+            let res = self.write_messages(&slices).await;
+            chunks.clear();
+            return res;
+        }
+        for mut remaining in chunks.drain(..) {
+            if remaining.len() < 4 || remaining.len() - 4 > MAX_H2_MESSAGE_LEN {
+                return Err(Error::Protocol("outgoing h2 message exceeds max length"));
+            }
+            while !remaining.is_empty() {
+                self.stream.reserve_capacity(remaining.len());
+                let available = std::future::poll_fn(|cx| self.stream.poll_capacity(cx))
+                    .await
+                    .ok_or(Error::Closed)??;
+                let chunk = remaining.split_to(available.min(remaining.len()));
+                self.stream.send_data(chunk, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Free the memory that is kept for the next messages.
+    pub(crate) fn release_buffers(&mut self) {
+        self.used.clear();
     }
 
     /// Gracefully finish the HTTP/2 send stream with `END_STREAM`.
