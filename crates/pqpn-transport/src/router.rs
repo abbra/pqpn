@@ -4,9 +4,10 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::access::{AccessRules, Identity, Limits, Traffic, Verdict};
+use crate::denial::{Denial, DenialLog};
 use crate::flow::{Clock, Packet, Replies};
 use bytes::Bytes;
 use pqpn_crypto::PeerId;
@@ -358,6 +359,7 @@ struct SessionAccess {
     state: std::sync::RwLock<SessionLimits>,
     /// Connections opened to the device, if it is limited.
     replies: Mutex<Replies>,
+    denials: Mutex<DenialLog>,
 }
 
 #[derive(Debug)]
@@ -697,6 +699,45 @@ impl L3Router {
                 .is_some_and(|s| s.may_open(ip, Traffic::Tcp(port)))
     }
 
+    /// Why `session` was refused `traffic` to `dst`, if it is time to log that.
+    pub(crate) fn denial(
+        &self,
+        session: SessionId,
+        dst: IpAddr,
+        traffic: Traffic,
+    ) -> Option<Denial> {
+        let access = Arc::clone(self.sessions().get(&session)?);
+        let repeated = access
+            .denials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note(dst, traffic, Instant::now())?;
+        let port = match traffic {
+            Traffic::Tcp(port) | Traffic::Udp(port) => Some(port),
+            _ => None,
+        };
+        let state = access.state();
+        let user = match &state.identity {
+            Some(identity) => identity.name().map(str::to_owned),
+            None => self
+                .policies
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&access.peer_id)
+                .and_then(|p| p.principal.clone()),
+        };
+        Some(Denial {
+            peer_id: access.peer_id,
+            user,
+            reason: if self.global_dest_allowed(dst, port) {
+                state.limits.check(dst, traffic).to_string()
+            } else {
+                "gateway-wide deny_cidrs".to_owned()
+            },
+            repeated,
+        })
+    }
+
     /// Whether a live session of `peer` may reach `dst`, at least on some port.
     #[must_use]
     pub fn peer_reaches(&self, peer: PeerId, dst: IpAddr) -> bool {
@@ -765,6 +806,7 @@ impl L3Router {
                 limits: self.limits_of(peer_id, None),
             }),
             replies: Mutex::default(),
+            denials: Mutex::default(),
         });
         sessions.insert(session_id, Arc::clone(&access));
         drop(sessions);
@@ -1366,6 +1408,13 @@ mod tests {
         ]));
         assert_eq!((reach(1), reach(3)), ([true, false], [false, true]));
         assert_eq!(reach(9), [false, false], "no such session");
+
+        let denial = |s| r.denial(sid(s), "192.0.2.200".parse().unwrap(), Traffic::Tcp(22));
+        let first = denial(1).unwrap();
+        assert_eq!(first.user.as_deref(), Some("alice@X"));
+        assert_eq!(first.reason, "not allowed for access group a");
+        assert_eq!((denial(1), denial(9)), (None, None));
+        assert_eq!(denial(3).unwrap().user.as_deref(), Some("bob@X"));
     }
 
     #[tokio::test]

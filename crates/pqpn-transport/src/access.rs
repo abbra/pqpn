@@ -31,6 +31,17 @@ impl Identity {
         }
     }
 
+    /// A name for the log.
+    pub(crate) fn name(&self) -> Option<&str> {
+        let cert = self.cert.as_ref();
+        self.principals
+            .first()
+            .or_else(|| cert.and_then(|c| c.emails.first()))
+            .or_else(|| cert.and_then(|c| c.dns_names.first()))
+            .or_else(|| cert.and_then(|c| c.subject_cn.as_ref()))
+            .map(String::as_str)
+    }
+
     /// Whether `member`, as written in a group, names this identity.
     ///
     /// A certificate matches by its email address, by `host/NAME@REALM` for its
@@ -60,7 +71,7 @@ impl Identity {
 }
 
 /// What is sent to a destination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Traffic {
     /// To this TCP port.
     Tcp(u16),
@@ -71,6 +82,17 @@ pub enum Traffic {
     Icmp,
     /// Anything whose port is unknown.
     Other,
+}
+
+impl fmt::Display for Traffic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp(port) => write!(f, "tcp/{port}"),
+            Self::Udp(port) => write!(f, "udp/{port}"),
+            Self::Icmp => f.write_str("icmp"),
+            Self::Other => f.write_str("other"),
+        }
+    }
 }
 
 /// Ports of a resource: `tcp/5432` or `udp/10000-20000`.
@@ -251,6 +273,23 @@ impl Verdict<'_> {
             self,
             Self::Unlimited | Self::DeviceAllows(_) | Self::Granted(_)
         )
+    }
+}
+
+impl fmt::Display for Verdict<'_> {
+    /// The rule that decided, without the name of the device.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unlimited => f.write_str("nothing limits the device"),
+            Self::DeviceAllows(net) => write!(f, "allow_cidrs {net} of the device"),
+            Self::Granted(g) => write!(f, "group {} may reach {}", g.group, g.resource),
+            Self::DeviceDenies(net) => write!(f, "deny_cidrs {net} of the device"),
+            Self::OutsideDevice => f.write_str("outside the allow_cidrs of the device"),
+            Self::NotGranted([]) => f.write_str("in no access group, and access.default is deny"),
+            Self::NotGranted(groups) => {
+                write!(f, "not allowed for access group {}", groups.join(", "))
+            }
+        }
     }
 }
 

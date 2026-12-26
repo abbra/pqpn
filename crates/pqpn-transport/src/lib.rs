@@ -5,6 +5,7 @@ mod access;
 mod blocklist;
 mod browser_proxy;
 mod dataplane;
+mod denial;
 mod directory;
 mod dns;
 mod error;
