@@ -19,6 +19,14 @@ For settings and measured results, see
 - **Zero-copy L3 batch routing:** `L3Router::route_batch` validates and routes
   `IpPacketBatch` frames under a single table read lock using zero-copy `Bytes`
   slices and a SplitMix64 word-sized 5-tuple flow hash.
+- **Batches from the egress TUN:** the gateway reads all waiting packets into one
+  buffer, segments TCP super-packets there in place, and routes them under one
+  table lock. Reads with fewer than 16 packets (large MTU) are delivered packet
+  by packet, which is faster for them.
+- **Routes of devices are hashed:** `RoutingTable` keeps single addresses in a hash
+  table, so the number of connected devices does not slow down a lookup.
+- **Buffers of the send path are reused:** they are freed when a connection has
+  nothing to send for a second.
 - **HTTP/2 & WebSocket transport:** The gateway configures 8 MiB per-stream and
   16 MiB connection flow-control windows with a 128 KiB max frame size; RFC 6455
   WebSocket unmasking uses 32-byte chunked XOR so LLVM lowers bulk masking to
