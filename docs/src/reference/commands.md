@@ -290,14 +290,17 @@ pqpn manage [OPTIONS] <SUBCOMMAND>
 
 ## `pqpn access check`
 
-`pqpn access check (--peer DEVICE | --principal USER@REALM | --group NAME) --dest IP [--config server.toml]`
+`pqpn access check (--peer DEVICE | --principal USER@REALM | --group NAME) --dest IP [--port PORT] [--config server.toml]`
 says whether a device, a person, or a browser token in a group may reach an address, and
 which rule decides:
 
 ```console
-$ pqpn access check --principal alice@CORP.EXAMPLE --dest 10.0.5.10
-ALLOWED: group dba may reach db (10.0.5.0/24)
+$ pqpn access check --principal alice@CORP.EXAMPLE --dest 10.0.5.10 --port 5432
+ALLOWED: group dba may reach db (10.0.5.10/32 tcp/5432)
 ```
+
+`PORT` is `5432` or `tcp/5432` for TCP, `udp/53` for UDP. Without it, the answer names the ports
+that are allowed.
 
 It covers the gateway-wide ACL, the device's own limits and the
 [group rules](configuration.md#access-rules-by-group), and decides with the same code as the

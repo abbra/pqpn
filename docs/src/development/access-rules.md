@@ -1,6 +1,6 @@
 # Proposal: access rules by group
 
-Status: accepted. [Step 1](#steps) is implemented and described in the
+Status: accepted. [Steps 1 and 2](#steps) are implemented and described in the
 [configuration reference](../reference/configuration.md#access-rules-by-group); the rest is
 not. The proposal extends the `[access]` section
 of `server.toml` so that an administrator can say "the DBAs reach the database on port
@@ -77,10 +77,12 @@ verified certificate. A name counts only if it was verified for this connection.
 closes gap 1.
 
 **Replies.** Permission is needed to open a connection, not to answer one. When the gateway
-delivers a packet to a restricted device, it remembers the addresses, protocol and ports for
-a few minutes and lets the answers through. The table has a fixed size per device; when it
-is full, the oldest entry goes. Unrestricted devices do not use it. `deny_cidrs` also stops
-replies.
+delivers a packet to a restricted device that could not answer it by its rules, it remembers the
+addresses, protocol and ports, and lets the answers through: for 3 minutes after the last packet,
+and for 3 hours with TCP, which is longer than the usual time to the first keepalive. Only TCP,
+UDP, ping, and ICMP errors about a remembered packet count as answers, and a TCP packet that opens
+a connection never does. The table has a fixed size per session and forgets what was used least
+recently. Unrestricted devices do not use it. `deny_cidrs` also stops replies.
 
 **Ports.** They apply to TCP and UDP. ICMP is allowed to every address of a resource, so that
 `ping` and path MTU discovery work. If the port cannot be read (later IP fragments, IPv6
@@ -114,7 +116,8 @@ service needs to reach SSSD.
 
 `systemctl reload pqpn-server` reads `[access]` again. If it is invalid, the old rules stay and
 the error is logged. After a reload, open proxied TCP connections that are no longer allowed
-are closed and the reply table is emptied, so removing access works at once.
+are closed, and the reply table of each device whose limits changed is emptied, so removing access
+works at once.
 
 ## Previewing
 
@@ -144,8 +147,10 @@ Each is one pull request that is useful by itself.
 1. **Close the gaps** (done): identity from every kind of admission, rules 4 and 5, browser
    tokens, and an `access check` that covers all of it. This closes gaps 1 to 4, and 9 except
    for ports and live state.
-2. **Replies and ports.** Together, because ports cannot work without the reply table.
-   Measure throughput before and after.
+2. **Replies and ports** (done). Together, because ports cannot work without the reply table.
+   This closes gaps 5 and 6. Packets in a row that belong to one connection are decided once, so
+   limits cost next to nothing for bulk traffic. If every packet belongs to another connection,
+   one that a limited device receives costs about 35 ns more (`cargo bench --bench router`).
 3. **Groups on devices** (`--group`, `groups=`), reload and `access diff`.
 4. **FreeIPA groups**, after the checks above.
 5. **Management call and GUI page.**

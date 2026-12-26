@@ -2656,7 +2656,7 @@ async fn run_outbound_tcp(job: OutboundTcp) {
             }
             let allowed: Vec<_> = addrs
                 .into_iter()
-                .filter(|addr| router.dest_allowed(sender, addr.ip(), Some(addr.port())))
+                .filter(|addr| router.tcp_allowed(sender, *addr))
                 .collect();
             if allowed.is_empty() {
                 tracing::warn!(%target, "outbound TcpOpen blocked by gateway ACL or access rules");

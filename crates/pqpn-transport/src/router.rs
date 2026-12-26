@@ -1,17 +1,16 @@
 //! Virtual IP address pool and L3 longest-prefix-match peer-to-peer router.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use crate::access::{AccessRules, Identity, Limits};
+use crate::access::{AccessRules, Identity, Limits, Traffic, Verdict};
+use crate::flow::{Clock, Packet, Replies};
 use bytes::Bytes;
 use pqpn_crypto::PeerId;
-use pqpn_proto::{
-    DestinationAcl, IpNet, RouteAction, RoutingTable, SessionId, flow_hash, inspect_ip_packet,
-};
+use pqpn_proto::{DestinationAcl, IpNet, RouteAction, RoutingTable, SessionId, flow_hash};
 use tokio::sync::{RwLock, mpsc};
 
 /// Thread-safe virtual IPv4 address pool backed by a CIDR subnet.
@@ -306,9 +305,16 @@ pub struct PeerRouteHandle {
     /// legacy subnet gateway mode). Source IPs inside these CIDRs are accepted
     /// from this peer and return traffic for them is forwarded back to it.
     pub routed_subnets: Vec<IpNet>,
+    access: Arc<SessionAccess>,
 }
 
 impl PeerRouteHandle {
+    /// Hand `packet` to the peer's connection without waiting. Call
+    /// [`SessionAccess::will_receive`] first.
+    fn deliver(&self, packet: Bytes) -> bool {
+        self.sender_for(&packet).try_send(packet).is_ok()
+    }
+
     fn sender_for(&self, packet: &[u8]) -> &mpsc::Sender<Bytes> {
         if self.shards.is_empty() {
             return &self.packet_tx;
@@ -345,13 +351,87 @@ pub struct PeerPolicy {
     pub principal: Option<String>,
 }
 
-/// A live session and what it may reach.
-struct SessionLimits {
+/// What a live session may send. Shared by its routes.
+#[derive(Debug)]
+struct SessionAccess {
     peer_id: PeerId,
+    state: std::sync::RwLock<SessionLimits>,
+    /// Connections opened to the device, if it is limited.
+    replies: Mutex<Replies>,
+}
+
+#[derive(Debug)]
+struct SessionLimits {
     /// Names verified at admission; `None` for an allowlisted device, whose
     /// principal may change with a reload.
     identity: Option<Identity>,
     limits: Limits,
+}
+
+impl SessionAccess {
+    fn state(&self) -> std::sync::RwLockReadGuard<'_, SessionLimits> {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn state_mut(&self) -> std::sync::RwLockWriteGuard<'_, SessionLimits> {
+        self.state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn replies(&self) -> std::sync::MutexGuard<'_, Replies> {
+        self.replies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the device may open a connection.
+    fn may_open(&self, dst: IpAddr, traffic: Traffic) -> bool {
+        self.state().limits.check(dst, traffic).allowed()
+    }
+
+    /// Whether the device may send `packet`: it may open the connection, or it
+    /// answers one. Its own `deny_cidrs` stop answers too.
+    fn may_send(&self, packet: &Packet, clock: &mut Clock) -> bool {
+        let state = self.state();
+        if state.limits.unlimited() {
+            return true;
+        }
+        match state.limits.check(packet.dst, packet.traffic()) {
+            Verdict::OutsideDevice | Verdict::NotGranted(_) => packet
+                .answers()
+                .is_some_and(|flow| self.replies().allows(flow, clock.now())),
+            verdict => verdict.allowed(),
+        }
+    }
+
+    /// Remember what the device receives, if its limits do not let it answer.
+    fn will_receive(&self, packet: &Packet, clock: &mut Clock) {
+        let state = self.state();
+        if state.limits.unlimited() {
+            return;
+        }
+        if let Some(flow) = packet.received()
+            && !state
+                .limits
+                .check(packet.src, packet.answer_traffic())
+                .allowed()
+        {
+            self.replies().note(flow, clock.now());
+        }
+    }
+
+    /// Use new limits. Connections to the device stay answerable unless the
+    /// limits changed, because every new device reloads all of them.
+    fn set_limits(&self, limits: Limits) {
+        let mut state = self.state_mut();
+        if state.limits != limits {
+            state.limits = limits;
+            self.replies().clear();
+        }
+    }
 }
 
 /// Why [`L3Router::register_peer_with_subnets`] refused a peer.
@@ -394,7 +474,7 @@ pub struct L3Router {
     by_session: Mutex<HashMap<SessionId, Ipv4Addr>>,
     policies: std::sync::RwLock<HashMap<PeerId, PeerPolicy>>,
     rules: AccessRules,
-    limits: std::sync::RwLock<HashMap<SessionId, SessionLimits>>,
+    sessions: std::sync::RwLock<HashMap<SessionId, Arc<SessionAccess>>>,
     egress_tx: RwLock<Option<mpsc::Sender<Bytes>>>,
     /// Optional IPv6 prefix (length <= 96): a peer with IPv4 address `a` also
     /// owns the IPv6 address whose low 32 bits are `a`.
@@ -413,7 +493,7 @@ impl L3Router {
             policies: std::sync::RwLock::new(HashMap::new()),
             egress_tx: RwLock::new(None),
             rules: AccessRules::default(),
-            limits: std::sync::RwLock::new(HashMap::new()),
+            sessions: std::sync::RwLock::new(HashMap::new()),
             ipv6: None,
         }
     }
@@ -543,13 +623,12 @@ impl L3Router {
     /// registered `session` was admitted, instead of those of the device's
     /// allowlist entry.
     pub fn identify(&self, session: SessionId, identity: Identity) {
-        let mut sessions = self
-            .limits
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = sessions.get_mut(&session) {
-            entry.limits = self.limits_of(entry.peer_id, Some(&identity));
-            entry.identity = Some(identity);
+        // Kept locked, so that a reload in between cannot be undone.
+        let sessions = self.sessions();
+        if let Some(access) = sessions.get(&session) {
+            let limits = self.limits_of(access.peer_id, Some(&identity));
+            access.state_mut().identity = Some(identity);
+            access.set_limits(limits);
         }
     }
 
@@ -562,12 +641,9 @@ impl L3Router {
             .policies
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = policies;
-        let mut sessions = self
-            .limits
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for entry in sessions.values_mut() {
-            entry.limits = self.limits_of(entry.peer_id, entry.identity.as_ref());
+        for access in self.sessions_mut().values() {
+            let limits = self.limits_of(access.peer_id, access.state().identity.as_ref());
+            access.set_limits(limits);
         }
     }
 
@@ -594,29 +670,41 @@ impl L3Router {
         self.peer_expiry(peer).is_some_and(|t| unix_now() >= t)
     }
 
-    /// Whether `session` may reach `dst`: the global ACL and the session's
-    /// limits must both allow it. A session that has ended may reach nothing.
-    #[must_use]
-    pub fn dest_allowed(&self, session: SessionId, dst: IpAddr, port: Option<u16>) -> bool {
-        self.global_dest_allowed(dst, port)
-            && self
-                .limits
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&session)
-                .is_some_and(|s| s.limits.check(dst).allowed())
+    fn sessions(&self) -> std::sync::RwLockReadGuard<'_, HashMap<SessionId, Arc<SessionAccess>>> {
+        self.sessions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether a live session of `peer` may reach `dst`.
+    fn sessions_mut(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, HashMap<SessionId, Arc<SessionAccess>>> {
+        self.sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether `session` may open a TCP connection to `target`: the global ACL
+    /// and the session's limits must both allow it. A session that has ended may
+    /// reach nothing.
     #[must_use]
-    pub fn peer_dest_allowed(&self, peer: PeerId, dst: IpAddr) -> bool {
+    pub fn tcp_allowed(&self, session: SessionId, target: SocketAddr) -> bool {
+        let (ip, port) = (target.ip(), target.port());
+        self.global_dest_allowed(ip, Some(port))
+            && self
+                .sessions()
+                .get(&session)
+                .is_some_and(|s| s.may_open(ip, Traffic::Tcp(port)))
+    }
+
+    /// Whether a live session of `peer` may reach `dst`, at least on some port.
+    #[must_use]
+    pub fn peer_reaches(&self, peer: PeerId, dst: IpAddr) -> bool {
         self.global_dest_allowed(dst, None)
             && self
-                .limits
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sessions()
                 .values()
-                .any(|s| s.peer_id == peer && s.limits.check(dst).allowed())
+                .any(|s| s.peer_id == peer && s.may_open(dst, Traffic::Icmp))
     }
 
     /// Allocate a virtual IP for a newly authenticated peer and install its
@@ -667,6 +755,19 @@ impl L3Router {
             Some(ip) => return Err(RegisterError::PinnedIpUnavailable(ip)),
             None => self.pool.allocate().ok_or(RegisterError::PoolExhausted)?,
         };
+        // Kept locked until the session is listed, so that a reload in between
+        // cannot leave old limits here.
+        let mut sessions = self.sessions_mut();
+        let access = Arc::new(SessionAccess {
+            peer_id,
+            state: std::sync::RwLock::new(SessionLimits {
+                identity: None,
+                limits: self.limits_of(peer_id, None),
+            }),
+            replies: Mutex::default(),
+        });
+        sessions.insert(session_id, Arc::clone(&access));
+        drop(sessions);
         let handle = PeerRouteHandle {
             session_id,
             peer_id,
@@ -675,6 +776,7 @@ impl L3Router {
             packet_tx,
             shards: Arc::new(Vec::new()),
             routed_subnets: routed_subnets.clone(),
+            access,
         };
         Self::install(&mut table, &handle);
         for net in routed_subnets {
@@ -684,20 +786,6 @@ impl L3Router {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(session_id, assigned_ip);
-        // Locked first, so that a reload in between cannot leave old limits here.
-        let mut sessions = self
-            .limits
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let limits = self.limits_of(peer_id, None);
-        sessions.insert(
-            session_id,
-            SessionLimits {
-                peer_id,
-                identity: None,
-                limits,
-            },
-        );
         Ok(assigned_ip)
     }
 
@@ -761,10 +849,7 @@ impl L3Router {
         {
             let mut table = self.table.write().await;
             if let Some(handle) = table.remove(IpNet::host(IpAddr::V4(assigned_ip))) {
-                self.limits
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&handle.session_id);
+                self.sessions_mut().remove(&handle.session_id);
                 if let Some(v6) = handle.assigned_ip6 {
                     let _ = table.remove(IpNet::host(IpAddr::V6(v6)));
                 }
@@ -793,6 +878,11 @@ impl L3Router {
             || handle.routed_subnets.iter().any(|net| net.contains(src))
     }
 
+    /// Whether the global ACL and the sender's limits allow `packet`.
+    fn may_forward(&self, from: &PeerRouteHandle, packet: &Packet, clock: &mut Clock) -> bool {
+        self.global_dest_allowed(packet.dst, None) && from.access.may_send(packet, clock)
+    }
+
     /// Validate and forward a plaintext L3 IP packet originating from `sender_ip`
     /// (or from one of that peer's registered `routed_subnets`). `sender` is the
     /// session that was assigned the address, for a data shard its primary: a shard
@@ -804,32 +894,25 @@ impl L3Router {
         raw_packet: impl Into<Bytes>,
     ) -> RouteOutcome {
         let raw_packet = raw_packet.into();
-        let Ok(meta) = inspect_ip_packet(&raw_packet) else {
+        let Some(packet) = Packet::parse(&raw_packet) else {
             return RouteOutcome::Malformed;
         };
-        let src_ok = {
-            let table = self.table.read().await;
-            table
-                .lookup(IpAddr::V4(sender_ip))
-                .is_some_and(|(_, h)| h.session_id == sender && self.owns(h, meta.src))
-        };
-        if !src_ok {
+        let table = self.table.read().await;
+        let Some((_, from)) = table
+            .lookup(IpAddr::V4(sender_ip))
+            .filter(|(_, h)| h.session_id == sender && self.owns(h, packet.src))
+        else {
             return RouteOutcome::SpoofedSource;
-        }
-        if !self.dest_allowed(sender, meta.dst, None) {
+        };
+        let mut clock = Clock::default();
+        if !self.may_forward(from, &packet, &mut clock) {
             return RouteOutcome::DeniedByAcl;
         }
 
-        let target = {
-            let table = self.table.read().await;
-            table
-                .lookup(meta.dst)
-                .map(|(_, h)| (h.session_id, h.sender_for(&raw_packet).clone()))
-        };
-
-        if let Some((dst_session, tx)) = target {
-            if tx.try_send(raw_packet).is_ok() {
-                RouteOutcome::DeliveredToPeer(dst_session)
+        if let Some((_, to)) = table.lookup(packet.dst) {
+            to.access.will_receive(&packet, &mut clock);
+            if to.deliver(raw_packet) {
+                RouteOutcome::DeliveredToPeer(to.session_id)
             } else {
                 RouteOutcome::NoRoute
             }
@@ -862,36 +945,44 @@ impl L3Router {
             .lookup(IpAddr::V4(sender_ip))
             .map(|(_, h)| h)
             .filter(|h| h.session_id == sender);
-        let mut last_dst: Option<(IpAddr, Option<&PeerRouteHandle>)> = None;
+        let mut clock = Clock::default();
+        // Packets of a connection come in a row and are all decided alike. A
+        // request for a new TCP connection differs from the packets after it.
+        let mut last: Option<(Packet, Option<&PeerRouteHandle>)> = None;
         let mut egress_guard: Option<
             tokio::sync::RwLockReadGuard<'_, Option<mpsc::Sender<Bytes>>>,
         > = None;
 
         for (idx, pkt) in packets.iter().enumerate() {
-            let Ok(meta) = inspect_ip_packet(pkt) else {
+            let Some(packet) = Packet::parse(pkt) else {
                 issues.push((idx, RouteOutcome::Malformed));
                 continue;
             };
-            if !sender_handle.is_some_and(|h| self.owns(h, meta.src)) {
-                issues.push((idx, RouteOutcome::SpoofedSource));
-                continue;
-            }
-            if !self.dest_allowed(sender, meta.dst, None) {
-                issues.push((idx, RouteOutcome::DeniedByAcl));
-                continue;
-            }
-
-            let dst_handle = match last_dst {
-                Some((cached_dst, h)) if cached_dst == meta.dst => h,
+            let dst_handle = match last {
+                Some((allowed, handle)) if allowed == packet => handle,
                 _ => {
-                    let h = table.lookup(meta.dst).map(|(_, h)| h);
-                    last_dst = Some((meta.dst, h));
-                    h
+                    let Some(from) = sender_handle.filter(|h| self.owns(h, packet.src)) else {
+                        issues.push((idx, RouteOutcome::SpoofedSource));
+                        continue;
+                    };
+                    if !self.may_forward(from, &packet, &mut clock) {
+                        issues.push((idx, RouteOutcome::DeniedByAcl));
+                        continue;
+                    }
+                    let handle = match last {
+                        Some((previous, handle)) if previous.dst == packet.dst => handle,
+                        _ => table.lookup(packet.dst).map(|(_, h)| h),
+                    };
+                    if let Some(to) = handle {
+                        to.access.will_receive(&packet, &mut clock);
+                    }
+                    last = Some((packet, handle));
+                    handle
                 }
             };
 
             if let Some(h) = dst_handle {
-                if h.sender_for(pkt).try_send(backing.slice_ref(pkt)).is_err() {
+                if !h.deliver(backing.slice_ref(pkt)) {
                     issues.push((idx, RouteOutcome::NoRoute));
                 }
             } else {
@@ -914,21 +1005,16 @@ impl L3Router {
     /// the destination peer whose assigned virtual IP matches `meta.dst`.
     pub async fn deliver_from_egress(&self, raw_packet: impl Into<Bytes>) -> RouteOutcome {
         let raw_packet = raw_packet.into();
-        let Ok(meta) = inspect_ip_packet(&raw_packet) else {
+        let Some(packet) = Packet::parse(&raw_packet) else {
             return RouteOutcome::Malformed;
         };
-        let target = {
-            let table = self.table.read().await;
-            table
-                .lookup(meta.dst)
-                .map(|(_, h)| (h.session_id, h.sender_for(&raw_packet).clone()))
+        let table = self.table.read().await;
+        let Some((_, to)) = table.lookup(packet.dst) else {
+            return RouteOutcome::NoRoute;
         };
-        if let Some((dst_session, tx)) = target {
-            if tx.try_send(raw_packet).is_ok() {
-                RouteOutcome::DeliveredToPeer(dst_session)
-            } else {
-                RouteOutcome::NoRoute
-            }
+        to.access.will_receive(&packet, &mut Clock::default());
+        if to.deliver(raw_packet) {
+            RouteOutcome::DeliveredToPeer(to.session_id)
         } else {
             RouteOutcome::NoRoute
         }
@@ -1238,7 +1324,12 @@ mod tests {
     async fn group_rules_follow_the_verified_name_of_each_session() {
         let group = |member: &str, net: &str| crate::access::AccessGroup {
             members: vec![member.into()],
-            allow: vec![("r".into(), net.parse().unwrap())],
+            allow: vec![crate::access::Grant {
+                group: String::new(),
+                resource: "r".into(),
+                net: net.parse().unwrap(),
+                ports: Vec::new(),
+            }],
         };
         let r = router().with_access_rules(AccessRules {
             groups: [
@@ -1249,7 +1340,8 @@ mod tests {
             default_allow: false,
         });
         let reach = |s| {
-            ["192.0.2.1", "192.0.2.200"].map(|d| r.dest_allowed(sid(s), d.parse().unwrap(), None))
+            ["192.0.2.1", "192.0.2.200"]
+                .map(|d| r.tcp_allowed(sid(s), SocketAddr::new(d.parse().unwrap(), 1)))
         };
         // Two sessions of one device, used by different people.
         for s in [1, 2] {
@@ -1299,11 +1391,139 @@ mod tests {
         );
         let batch = r.route_batch(sid(1), ip, &packet, &[&packet]).await;
         assert_eq!(batch, [(0, RouteOutcome::SpoofedSource)]);
-        assert!(!r.dest_allowed(sid(1), Ipv4Addr::new(192, 0, 2, 1).into(), None));
+        assert!(!r.tcp_allowed(sid(1), "192.0.2.1:1".parse().unwrap()));
         assert_eq!(
             r.route_packet(sid(2), ip, packet).await,
             RouteOutcome::NoRoute
         );
+    }
+
+    #[tokio::test]
+    async fn a_limited_device_answers_connections_but_opens_none() {
+        use crate::flow::tests::{tcp, v4};
+        const SYN: u8 = 0x02;
+        const ACK: u8 = 0x10;
+        let r = router();
+        let limit = |net: &str| {
+            let policy = PeerPolicy {
+                allow_cidrs: vec!["192.0.2.0/24".parse().unwrap()],
+                deny_cidrs: vec![net.parse().unwrap()],
+                ..Default::default()
+            };
+            r.set_peer_policies(HashMap::from([(pid(2), policy)]));
+        };
+        limit("203.0.113.0/24");
+        let (a_tx, _a_rx) = mpsc::channel(64);
+        let (b_tx, _b_rx) = mpsc::channel(64);
+        let a = r.register_peer(sid(1), pid(1), a_tx).await.unwrap();
+        let b = r.register_peer(sid(2), pid(2), b_tx).await.unwrap();
+        let to_b = |port, flags| v4(6, a.octets(), b.octets(), &tcp(4000, port, flags));
+        let to_a = |port, flags| v4(6, b.octets(), a.octets(), &tcp(port, 4000, flags));
+        let (reaches_a, reaches_b) = (
+            RouteOutcome::DeliveredToPeer(sid(1)),
+            RouteOutcome::DeliveredToPeer(sid(2)),
+        );
+        let from_b = async |packet: Vec<u8>| {
+            let packet = Bytes::from(packet);
+            let one = r.route_packet(sid(2), b, packet.clone()).await;
+            let batch = r.route_batch(sid(2), b, &packet, &[&packet]).await;
+            assert_eq!(batch.is_empty(), one == reaches_a, "both paths agree");
+            one
+        };
+
+        assert_eq!(from_b(to_a(22, ACK)).await, RouteOutcome::DeniedByAcl);
+        assert_eq!(r.route_packet(sid(1), a, to_b(22, SYN)).await, reaches_b);
+        assert_eq!(from_b(to_a(22, SYN | ACK)).await, reaches_a);
+        assert_eq!(from_b(to_a(22, SYN)).await, RouteOutcome::DeniedByAcl);
+        assert_eq!(from_b(to_a(23, ACK)).await, RouteOutcome::DeniedByAcl);
+
+        // A reload that does not change the limits keeps the connection.
+        limit("203.0.113.0/24");
+        assert_eq!(from_b(to_a(22, ACK)).await, reaches_a);
+        // One that does ends it, until the other side sends again.
+        limit("198.51.100.0/24");
+        assert_eq!(from_b(to_a(22, ACK)).await, RouteOutcome::DeniedByAcl);
+        assert_eq!(r.route_packet(sid(1), a, to_b(22, ACK)).await, reaches_b);
+        assert_eq!(from_b(to_a(22, ACK)).await, reaches_a);
+        // deny_cidrs stop answers too.
+        limit("10.100.0.0/16");
+        assert_eq!(r.route_packet(sid(1), a, to_b(22, ACK)).await, reaches_b);
+        assert_eq!(from_b(to_a(22, ACK)).await, RouteOutcome::DeniedByAcl);
+
+        // It answers a ping, but may not send one.
+        let echo = |kind| [kind, 0, 0, 0, 0, 7, 0, 1];
+        limit("203.0.113.0/24");
+        let request_a = v4(1, b.octets(), a.octets(), &echo(8));
+        let answer_a = v4(1, b.octets(), a.octets(), &echo(0));
+        assert_eq!(from_b(answer_a.clone()).await, RouteOutcome::DeniedByAcl);
+        let request_b = v4(1, a.octets(), b.octets(), &echo(8));
+        assert_eq!(r.route_packet(sid(1), a, request_b).await, reaches_b);
+        assert_eq!(from_b(answer_a).await, reaches_a);
+        assert_eq!(from_b(request_a).await, RouteOutcome::DeniedByAcl);
+
+        // Hosts behind the gateway are answered as well.
+        limit("203.0.113.0/24");
+        let host = [198, 51, 100, 7];
+        let query = v4(17, host, b.octets(), &[0x20, 0, 0, 53, 0, 8, 0, 0]);
+        let answer = v4(17, b.octets(), host, &[0, 53, 0x20, 0, 0, 8, 0, 0]);
+        assert_eq!(from_b(answer.clone()).await, RouteOutcome::DeniedByAcl);
+        assert_eq!(r.deliver_from_egress(query).await, reaches_b);
+        let (egress, _egress_rx) = mpsc::channel(8);
+        r.set_egress(egress).await;
+        assert_eq!(
+            r.route_packet(sid(2), b, answer).await,
+            RouteOutcome::DeliveredToEgress
+        );
+    }
+
+    #[tokio::test]
+    async fn every_packet_of_a_mixed_batch_is_decided_by_itself() {
+        use crate::flow::tests::{tcp, v4};
+        let r = router();
+        let limited = PeerPolicy {
+            allow_cidrs: vec!["192.0.2.0/24".parse().unwrap()],
+            ..Default::default()
+        };
+        r.set_peer_policies(HashMap::from([(pid(2), limited)]));
+        let (a_tx, mut a_rx) = mpsc::channel(64);
+        let (b_tx, _b_rx) = mpsc::channel(64);
+        let a = r.register_peer(sid(1), pid(1), a_tx).await.unwrap();
+        let b = r.register_peer(sid(2), pid(2), b_tx).await.unwrap();
+        // One batch opens two connections; both can be answered.
+        let open = |port| v4(6, a.octets(), b.octets(), &tcp(4000, port, 0x02));
+        let backing = Bytes::from([open(22), open(22), open(80)].concat());
+        let packets: Vec<&[u8]> = backing.chunks(40).collect();
+        assert_eq!(r.route_batch(sid(1), a, &backing, &packets).await, []);
+
+        let send =
+            |src: Ipv4Addr, port, flags| v4(6, src.octets(), a.octets(), &tcp(port, 4000, flags));
+        let batch = [
+            send(b, 22, 0x10),
+            send(b, 22, 0x10),
+            send(b, 22, 0x02), // a new connection between the same ports
+            send(b, 22, 0x10),
+            send(b, 23, 0x10), // nobody asked
+            send(b, 80, 0x10),
+            send(a, 80, 0x10), // not its address
+            vec![0; 40],
+            send(b, 80, 0x10),
+        ];
+        let backing = Bytes::from(batch.concat());
+        let packets: Vec<&[u8]> = backing.chunks(40).collect();
+        assert_eq!(
+            r.route_batch(sid(2), b, &backing, &packets).await,
+            [
+                (2, RouteOutcome::DeniedByAcl),
+                (4, RouteOutcome::DeniedByAcl),
+                (6, RouteOutcome::SpoofedSource),
+                (7, RouteOutcome::Malformed),
+            ]
+        );
+        let mut received = Vec::new();
+        while let Ok(packet) = a_rx.try_recv() {
+            received.push(packet);
+        }
+        assert_eq!(received, [0, 1, 3, 5, 8].map(|n: usize| batch[n].clone()));
     }
 
     #[tokio::test]

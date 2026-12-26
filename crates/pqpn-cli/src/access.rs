@@ -7,7 +7,9 @@ use std::path::PathBuf;
 
 use pqpn_crypto::PeerId;
 use pqpn_proto::{DestinationAcl, IpNet, RouteAction};
-use pqpn_transport::{AccessGroup, AccessRules, Identity, Limits, PeerPolicy, Verdict};
+use pqpn_transport::{
+    AccessGroup, AccessRules, Grant, Identity, Limits, PeerPolicy, PortRange, Traffic, Verdict,
+};
 use serde::Deserialize;
 
 use crate::config::{self, AuthorizedPeerEntry, CliError};
@@ -20,14 +22,53 @@ pub enum DefaultAccess {
     Deny,
 }
 
+/// `["10.0.5.0/24"]`, or `{ nets = ["10.0.5.0/24"], ports = ["tcp/5432"] }`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(
+    untagged,
+    expecting = "expected a list of networks, or { nets = [\"10.0.5.0/24\"], ports = [\"tcp/5432\"] }"
+)]
+pub enum ResourceFile {
+    Nets(Vec<IpNet>),
+    Ports(PortResource),
+}
+
+/// Networks of which only some ports may be reached.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortResource {
+    nets: Vec<IpNet>,
+    ports: Vec<String>,
+}
+
+impl ResourceFile {
+    fn nets(&self) -> &[IpNet] {
+        match self {
+            Self::Nets(nets) => nets,
+            Self::Ports(resource) => &resource.nets,
+        }
+    }
+
+    /// The ports; none means every port.
+    fn ports(&self) -> Result<Vec<PortRange>, String> {
+        match self {
+            Self::Nets(_) => Ok(Vec::new()),
+            Self::Ports(r) if r.ports.is_empty() => {
+                Err("ports is empty; leave it out to allow every port".to_owned())
+            }
+            Self::Ports(r) => r.ports.iter().map(|p| p.parse()).collect(),
+        }
+    }
+}
+
 /// `[access]`: which groups of people may reach which named resources.
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AccessFile {
     /// For devices in no group; `deny` if unset and there are rules.
     pub default: Option<DefaultAccess>,
-    /// Resource name -> destination CIDRs, e.g. `db = ["10.0.5.0/24"]`.
-    pub resources: HashMap<String, Vec<IpNet>>,
+    /// Resource name -> networks and ports.
+    pub resources: HashMap<String, ResourceFile>,
     /// Group name -> members: principals (`alice@CORP.EXAMPLE`) or names in client certificates.
     pub groups: HashMap<String, Vec<String>>,
     /// Group name -> resources its members may reach.
@@ -48,10 +89,13 @@ impl AccessFile {
                 }
             }
         }
-        for (name, cidrs) in &self.resources {
-            if cidrs.is_empty() {
-                return Err(format!("access.resources.{name}: no CIDRs").into());
+        for (name, resource) in &self.resources {
+            if resource.nets().is_empty() {
+                return Err(format!("access.resources.{name}: no networks").into());
             }
+            resource
+                .ports()
+                .map_err(|e| format!("access.resources.{name}: {e}"))?;
         }
         Ok(())
     }
@@ -70,14 +114,23 @@ impl AccessFile {
         let group = |(name, members): (&String, &Vec<String>)| {
             let mut resources: Vec<&String> = self.allow.get(name).into_iter().flatten().collect();
             resources.sort();
-            let nets = |r: &String| {
-                let nets = self.resources.get(r).cloned().unwrap_or_default();
-                let name = r.clone();
-                nets.into_iter().map(move |net| (name.clone(), net))
-            };
+            let mut allow = Vec::new();
+            for resource in resources {
+                // Both were validated; an invalid resource grants nothing.
+                let Some(file) = self.resources.get(resource) else {
+                    continue;
+                };
+                let Ok(ports) = file.ports() else { continue };
+                allow.extend(file.nets().iter().map(|net| Grant {
+                    group: name.clone(),
+                    resource: resource.clone(),
+                    net: *net,
+                    ports: ports.clone(),
+                }));
+            }
             let group = AccessGroup {
                 members: members.clone(),
-                allow: resources.into_iter().flat_map(nets).collect(),
+                allow,
             };
             (name.clone(), group)
         };
@@ -131,9 +184,22 @@ struct CheckArgs {
     /// Destination address to test.
     #[arg(long)]
     dest: IpAddr,
+    /// Port to test, e.g. `5432` (TCP) or `udp/53`. Without it, says which ports are allowed.
+    #[arg(long, value_name = "PORT", value_parser = parse_port)]
+    port: Option<Traffic>,
     /// Server config (default: the first existing server.toml).
     #[arg(short, long)]
     config: Option<PathBuf>,
+}
+
+fn parse_port(s: &str) -> Result<Traffic, String> {
+    let (protocol, port) = s.split_once('/').unwrap_or(("tcp", s));
+    let port = port.parse().ok().filter(|p| *p != 0);
+    match (protocol, port) {
+        ("tcp", Some(port)) => Ok(Traffic::Tcp(port)),
+        ("udp", Some(port)) => Ok(Traffic::Udp(port)),
+        _ => Err("write 5432, tcp/5432 or udp/53".to_owned()),
+    }
 }
 
 /// `pqpn access`.
@@ -166,7 +232,7 @@ pub fn run(args: &AccessArgs) -> Result<(), CliError> {
         (a.group.join(", "), rules.group_limits(a.group.clone()))
     };
     let acl = crate::build_destination_acl(cfg.deny_cidrs, cfg.allow_cidrs);
-    println!("{}", explain(&who, &acl, &limits, a.dest));
+    println!("{}", explain(&who, &acl, &limits, a.dest, a.port));
     Ok(())
 }
 
@@ -208,20 +274,51 @@ fn find_device(cfg: &config::ServerFile, wanted: &str) -> Result<(String, PeerPo
 }
 
 /// The decision for `dest` and the rule behind it.
-fn explain(who: &str, acl: &DestinationAcl, limits: &Limits, dest: IpAddr) -> String {
+fn explain(
+    who: &str,
+    acl: &DestinationAcl,
+    limits: &Limits,
+    dest: IpAddr,
+    port: Option<Traffic>,
+) -> String {
     if acl.check(dest, None) == RouteAction::Deny {
         return format!("DENIED: the gateway lets no device reach {dest}");
     }
-    let verdict = limits.check(dest);
-    let word = if verdict.allowed() {
-        "ALLOWED"
+    // Without a port, ask whether there is any: ICMP needs no particular one.
+    let verdict = limits.check(dest, port.unwrap_or(Traffic::Icmp));
+    let mut word = if verdict.allowed() {
+        "ALLOWED".to_owned()
     } else {
-        "DENIED"
+        "DENIED".to_owned()
+    };
+    if port.is_none()
+        && matches!(verdict, Verdict::Granted(_))
+        && limits.grants_for(dest).all(|g| !g.ports.is_empty())
+    {
+        let ports: Vec<String> = limits
+            .grants_for(dest)
+            .flat_map(|g| g.ports.iter().map(ToString::to_string))
+            .collect();
+        word = format!("ALLOWED on {} and for ping", ports.join(", "));
+    }
+    let target = match port {
+        Some(Traffic::Tcp(port)) => format!("{dest} tcp/{port}"),
+        Some(Traffic::Udp(port)) => format!("{dest} udp/{port}"),
+        _ => dest.to_string(),
     };
     let why = match verdict {
         Verdict::Unlimited => format!("no rule limits {who}"),
         Verdict::DeviceAllows(net) => format!("{dest} is in the allow_cidrs {net} of {who}"),
-        Verdict::Granted(g) => format!("group {} may reach {} ({})", g.group, g.resource, g.net),
+        Verdict::Granted(g) => {
+            let ports: Vec<String> = g.ports.iter().map(ToString::to_string).collect();
+            let what = format!("{} {}", g.net, ports.join(", "));
+            format!(
+                "group {} may reach {} ({})",
+                g.group,
+                g.resource,
+                what.trim_end()
+            )
+        }
         Verdict::DeviceDenies(net) => format!("{dest} is in the deny_cidrs {net} of {who}"),
         Verdict::OutsideDevice => format!("{dest} is outside the allow_cidrs of {who}"),
         Verdict::NotGranted([]) => {
@@ -229,7 +326,7 @@ fn explain(who: &str, acl: &DestinationAcl, limits: &Limits, dest: IpAddr) -> St
         }
         Verdict::NotGranted(groups) => {
             format!(
-                "{who} is in {}, which may not reach {dest}",
+                "{who} is in {}, which may not reach {target}",
                 groups.join(", ")
             )
         }
@@ -247,11 +344,12 @@ mod tests {
             {default}
             [resources]
             db = ["10.0.5.0/24"]
+            sql = {{ nets = ["10.0.8.0/24"], ports = ["tcp/5432", "udp/10-20"] }}
             [groups]
             dba = ["alice@X"]
             empty = ["dave@X"]
             [allow]
-            dba = ["db"]
+            dba = ["db", "sql"]
             "#
         );
         let file: AccessFile = toml::from_str(&text).unwrap();
@@ -264,7 +362,9 @@ mod tests {
             .rules()
             .device_limits(&PeerPolicy::default(), &Identity::principal(who));
         let acl = DestinationAcl::default_secure();
-        explain(who, &acl, &limits, dest.parse().unwrap())
+        let (dest, port) = dest.split_once(' ').unwrap_or((dest, ""));
+        let port = (!port.is_empty()).then(|| parse_port(port).unwrap());
+        explain(who, &acl, &limits, dest.parse().unwrap(), port)
     }
 
     #[test]
@@ -282,6 +382,25 @@ mod tests {
         let bad: AccessFile = toml::from_str("[groups]\ng=[]\n[allow]\ng=[\"nope\"]").unwrap();
         assert!(bad.validate().is_err());
         assert_eq!(rules("").groups_without_rules(), ["empty"]);
+        for (resource, expected) in [
+            ("[]", "no networks"),
+            ("{ nets = [\"10.0.0.0/8\"], ports = [] }", "ports is empty"),
+            (
+                "{ nets = [\"10.0.0.0/8\"], ports = [\"5432\"] }",
+                "write tcp/5432",
+            ),
+            (
+                "{ nets = [\"10.0.0.0/8\"], port = [\"tcp/1\"] }",
+                "expected a list of networks",
+            ),
+        ] {
+            let text = format!("[resources]\nr = {resource}");
+            let error = match toml::from_str::<AccessFile>(&text) {
+                Ok(file) => file.validate().unwrap_err().to_string(),
+                Err(e) => e.to_string(),
+            };
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[test]
@@ -336,6 +455,22 @@ mod tests {
                 "DENIED: dave@X is in empty, which may not reach 10.0.5.7",
             ),
             ("eve@X", "10.0.5.7", "ALLOWED: no rule limits eve@X"),
+            (
+                "alice@X",
+                "10.0.8.7 5432",
+                "ALLOWED: group dba may reach sql (10.0.8.0/24 tcp/5432, udp/10-20)",
+            ),
+            (
+                "alice@X",
+                "10.0.8.7 udp/5432",
+                "DENIED: alice@X is in dba, which may not reach 10.0.8.7 udp/5432",
+            ),
+            (
+                "alice@X",
+                "10.0.8.7",
+                "ALLOWED on tcp/5432, udp/10-20 and for ping: \
+                 group dba may reach sql (10.0.8.0/24 tcp/5432, udp/10-20)",
+            ),
         ] {
             assert_eq!(preview(&file, who, dest), expected);
         }

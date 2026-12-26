@@ -9,6 +9,7 @@ mod directory;
 mod dns;
 mod error;
 mod events;
+mod flow;
 mod framing;
 mod gateway;
 mod join;
@@ -22,7 +23,7 @@ pub mod tls;
 mod tunnel;
 mod ws;
 
-pub use access::{AccessGroup, AccessRules, Grant, Identity, Limits, Verdict};
+pub use access::{AccessGroup, AccessRules, Grant, Identity, Limits, PortRange, Traffic, Verdict};
 pub use browser_proxy::{
     BrowserProxyConfig, DEFAULT_MAX_BROWSER_PROXY_STREAMS, PROXY_STATUS_PATH, cert_der_sha256,
     hash_browser_proxy_token, parse_token_or_hash,
@@ -1438,7 +1439,12 @@ mod tests {
     fn only(member: &str) -> AccessRules {
         let group = AccessGroup {
             members: vec![member.to_owned()],
-            allow: vec![("lab".to_owned(), "192.0.2.0/24".parse().unwrap())],
+            allow: vec![Grant {
+                group: "group".to_owned(),
+                resource: "lab".to_owned(),
+                net: "192.0.2.0/24".parse().unwrap(),
+                ports: Vec::new(),
+            }],
         };
         AccessRules {
             groups: [("group".to_owned(), group)].into(),
@@ -1448,7 +1454,7 @@ mod tests {
 
     /// The rules of [`only`] recognised `peer`.
     async fn assert_in_group(gw: &Gateway, peer: PeerId) {
-        let reach = |ip: &str| gw.router().peer_dest_allowed(peer, ip.parse().unwrap());
+        let reach = |ip: &str| gw.router().peer_reaches(peer, ip.parse().unwrap());
         // The gateway registers the session just after the handshake.
         for _ in 0..200 {
             if reach("192.0.2.1") {
@@ -1848,7 +1854,12 @@ mod tests {
         let target = echo.local_addr().expect("addr").to_string();
         let mut rules = only("nobody");
         let lab = rules.groups.get_mut("group").unwrap();
-        lab.allow = vec![("echo".to_owned(), "127.0.0.1/32".parse().unwrap())];
+        lab.allow[0].net = "127.0.0.1/32".parse().unwrap();
+        lab.allow[0].ports = vec![
+            format!("tcp/{}", echo.local_addr().unwrap().port())
+                .parse()
+                .unwrap(),
+        ];
         let digest = hash_browser_proxy_token("member").unwrap();
         let bp = BrowserProxyConfig::from_tokens(&["member", "stranger"])
             .expect("bp")

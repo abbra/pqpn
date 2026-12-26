@@ -29,7 +29,7 @@ use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
-use crate::access::Limits;
+use crate::access::{Limits, Traffic};
 use crate::error::{Error, Result};
 use crate::router::L3Router;
 
@@ -548,7 +548,7 @@ async fn dial_allowed_target(
     }
     let Some(target) = addrs.into_iter().find(|addr| {
         router.global_dest_allowed(addr.ip(), Some(addr.port()))
-            && limits.check(addr.ip()).allowed()
+            && limits.check(addr.ip(), Traffic::Tcp(addr.port())).allowed()
     }) else {
         tracing::warn!(%authority, "browser proxy CONNECT blocked by gateway ACL or access rules");
         return Err(StatusCode::FORBIDDEN);

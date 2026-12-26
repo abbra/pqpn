@@ -632,7 +632,7 @@ async fn visible_devices<R: MgmtRole>(_role: R, ctx: &MgmtContext) -> Vec<Device
                 reachable: session
                     .filter(|_| id != ctx.caller)
                     .and_then(|s| s.0.parse().ok())
-                    .map(|ip: std::net::IpAddr| ctx.router.peer_dest_allowed(ctx.caller, ip)),
+                    .map(|ip: std::net::IpAddr| ctx.router.peer_reaches(ctx.caller, ip)),
                 access_expires: ctx.router.peer_expiry(id),
             }
         })
