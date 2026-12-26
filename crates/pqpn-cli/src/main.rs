@@ -2118,7 +2118,8 @@ async fn attach_gateway_tun(
         let IpNet::V4 { prefix_len, .. } = subnet else {
             return Err("--tun-ifname requires an IPv4 subnet".into());
         };
-        let (fd, actual_name) = pqpn_tun::open_tun(ifname)
+        let queues = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        let (fds, actual_name) = pqpn_tun::open_tun_queues(ifname, queues)
             .map_err(|e| format!("cannot open gateway TUN `{ifname}`: {e}"))?;
         let gw_ip = gateway.router().gateway_ip();
         let mut addrs = vec![(IpAddr::V4(gw_ip), prefix_len)];
@@ -2132,9 +2133,15 @@ async fn attach_gateway_tun(
         tun_routes.dedup();
         pqpn_tun::configure_tun(&actual_name, &addrs, mtu, &tun_routes)
             .map_err(|e| format!("cannot configure gateway TUN `{actual_name}`: {e}"))?;
-        let dev = pqpn_tun::TunDevice::new(fd)?;
-        gateway.attach_egress_device(dev).await;
-        println!("Gateway L3 egress TUN ready: {actual_name} = {gw_ip}/{prefix_len} (MTU {mtu})");
+        let mut devices = Vec::with_capacity(fds.len());
+        for fd in fds {
+            devices.push(pqpn_tun::TunDevice::new(fd)?);
+        }
+        let q_count = devices.len();
+        gateway.attach_egress_devices(devices).await;
+        println!(
+            "Gateway L3 egress TUN ready: {actual_name} = {gw_ip}/{prefix_len} (MTU {mtu}, {q_count} queue(s))"
+        );
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
@@ -2963,7 +2970,20 @@ async fn run_netns(
         }
     );
     let mut child = netns.child;
-    let devices: Vec<Arc<pqpn_tun::TunDevice>> = netns.devices.into_iter().map(Arc::new).collect();
+    let devices: Vec<Arc<pqpn_tun::TunDevice>> = netns
+        .devices
+        .into_iter()
+        .enumerate()
+        .map(|(idx, dev)| {
+            if let Some(handle) = mux.worker_handle(idx) {
+                let fd = dev.into_inner_fd();
+                let _guard = handle.enter();
+                pqpn_tun::TunDevice::new(fd).map(Arc::new)
+            } else {
+                Ok(Arc::new(dev))
+            }
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
     let bridge = mux.bridge_packet_devices(devices).await?;
 
     let wait = tokio::task::spawn_blocking(move || {
@@ -3103,7 +3123,11 @@ async fn run_host_tun(
         .map_err(|e| format!("cannot configure TUN `{actual_name}`: {e}"))?;
     let devices = fds
         .into_iter()
-        .map(|fd| pqpn_tun::TunDevice::new(fd).map(Arc::new))
+        .enumerate()
+        .map(|(idx, fd)| {
+            let _guard = mux.worker_handle(idx).map(tokio::runtime::Handle::enter);
+            pqpn_tun::TunDevice::new(fd).map(Arc::new)
+        })
         .collect::<std::io::Result<Vec<_>>>()?;
     println!(
         "Host TUN ready: {actual_name} = {addr}/32, {} route(s) via the tunnel (MTU {})",

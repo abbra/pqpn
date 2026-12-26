@@ -37,7 +37,9 @@ use std::time::Duration;
 
 use pqpn_crypto::{CipherSuite, IdentityKeyPair, PeerId};
 use pqpn_proto::{RouteConfig, SessionId};
-use pqpn_transport::{H2Connection, Liveness, SocketHook, TlsCertPolicy, Tunnel, TunnelMux};
+use pqpn_transport::{
+    H2Connection, Liveness, SocketHook, TlsCertPolicy, Tunnel, TunnelMux, WorkerPool,
+};
 
 /// Failure while establishing a session.
 #[derive(Debug)]
@@ -140,6 +142,7 @@ pub struct Connected {
     tls_policy: TlsCertPolicy,
     server: String,
     sni: String,
+    workers: Option<Arc<WorkerPool>>,
 }
 
 /// Client identity chosen; ready for the post-quantum handshake.
@@ -149,6 +152,7 @@ pub struct Identified {
     server: String,
     sni: String,
     id: IdentityKeyPair,
+    workers: Option<Arc<WorkerPool>>,
 }
 
 /// Authenticated tunnel plus the configuration pushed by the gateway.
@@ -224,7 +228,27 @@ impl Session<Configured> {
     ///
     /// Returns the transport error if the connection fails.
     pub async fn connect(self, server: &str, sni: &str) -> Result<Session<Connected>, Error> {
-        let (h2, tls_policy) = connect_primary(&self.params, server, sni).await?;
+        let workers = if self.params.shards > 1 {
+            Some(Arc::new(
+                WorkerPool::new(usize::from(self.params.shards))
+                    .map_err(pqpn_transport::Error::Io)?,
+            ))
+        } else {
+            None
+        };
+        let (h2, tls_policy) = if let Some(ref pool) = workers {
+            let params = Arc::clone(&self.params);
+            let server = server.to_owned();
+            let sni = sni.to_owned();
+            pool.spawn_on(
+                0,
+                async move { connect_primary(&params, &server, &sni).await },
+            )
+            .await
+            .map_err(|_| pqpn_transport::Error::Closed)??
+        } else {
+            connect_primary(&self.params, server, sni).await?
+        };
         Ok(Session {
             params: self.params,
             state: Connected {
@@ -232,6 +256,7 @@ impl Session<Configured> {
                 tls_policy,
                 server: server.to_owned(),
                 sni: sni.to_owned(),
+                workers,
             },
         })
     }
@@ -272,6 +297,7 @@ impl Session<Connected> {
             tls_policy,
             server,
             sni,
+            workers,
         } = self.state;
         Session {
             params: self.params,
@@ -281,6 +307,7 @@ impl Session<Connected> {
                 server,
                 sni,
                 id,
+                workers,
             },
         }
     }
@@ -301,6 +328,7 @@ impl Session<Identified> {
             server,
             sni,
             id,
+            workers,
         } = state;
         let p = &params;
         let active = h2
@@ -309,15 +337,30 @@ impl Session<Identified> {
             .handshake_with_cert(p.suite, &id, p.server_peer_id, p.client_cert_chain.clone())
             .await?;
         let (peer_id, session_id) = (active.peer_id(), active.session_id());
-        let mut mux = active.into_multiplexed_with(p.liveness);
+        let mut mux = active.into_multiplexed_with_workers(p.liveness, workers.clone());
         let route = mux.wait_route_config().await?;
         if p.allow_default_route == Some(false) && has_default_route(&route.routes) {
             return Err(Error::DefaultRouteNotApproved);
         }
         for n in 1..p.shards {
-            let shard = Tunnel::new()
-                .connect_https_with(&server, &sni, &tls_policy, p.socket_hook.as_ref())
-                .await?
+            let ready = if let Some(ref pool) = workers {
+                let server = server.clone();
+                let sni = sni.clone();
+                let tls_policy = tls_policy.clone();
+                let hook = p.socket_hook.clone();
+                pool.spawn_on(usize::from(n), async move {
+                    Tunnel::new()
+                        .connect_https_with(&server, &sni, &tls_policy, hook.as_ref())
+                        .await
+                })
+                .await
+                .map_err(|_| pqpn_transport::Error::Closed)??
+            } else {
+                Tunnel::new()
+                    .connect_https_with(&server, &sni, &tls_policy, p.socket_hook.as_ref())
+                    .await?
+            };
+            let shard = ready
                 .handshake_with_cert(p.suite, &id, p.server_peer_id, p.client_cert_chain.clone())
                 .await?;
             mux.attach_shard(shard).await?;
@@ -513,6 +556,7 @@ mod tests {
                 tls_policy: TlsCertPolicy::SystemRoots,
                 server: "gw.test:1".into(),
                 sni: "gw.test".into(),
+                workers: None,
             },
         }
         .with_identity(me)
