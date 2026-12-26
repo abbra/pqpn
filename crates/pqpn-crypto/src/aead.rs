@@ -113,6 +113,33 @@ impl TrafficKey {
         }
     }
 
+    /// Seal `buf[..buf.len() - TAG_LEN]` in place under `counter` and `aad`,
+    /// writing the authentication tag into the trailing [`TAG_LEN`] bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Malformed`] if `buf.len() < TAG_LEN` or [`Error::OpenSsl`]
+    /// if encryption fails.
+    pub fn seal_in_place(&self, counter: u64, aad: &[u8], buf: &mut [u8]) -> Result<()> {
+        if buf.len() < TAG_LEN {
+            return Err(Error::Malformed("in-place seal buffer too small"));
+        }
+        let pt_len = buf.len() - TAG_LEN;
+        let (data, tag) = buf.split_at_mut(pt_len);
+        let nonce = make_nonce(self.iv_prefix, counter);
+        let mut ctx = AeadEncryptCtx::new(aes_256_gcm()?, self.key.as_ref(), &nonce, None)?;
+        if !aad.is_empty() {
+            ctx.set_aad(aad)?;
+        }
+        let n = ctx.update_in_place(data)?;
+        let final_n = ctx.finalize(&mut tag[..0])?;
+        if n + final_n != pt_len {
+            return Err(Error::Malformed("unexpected AEAD seal output length"));
+        }
+        ctx.tag(tag)?;
+        Ok(())
+    }
+
     /// Open `sealed` (`ciphertext || tag`) under `counter` and `aad`.
     ///
     /// # Errors
@@ -194,5 +221,13 @@ mod tests {
         let mut bad = sealed;
         bad[0] ^= 1;
         assert!(tk.open_in_place(7, aad, &mut bad).is_err());
+
+        let mut in_place = Vec::from(pt.as_slice());
+        in_place.resize(pt.len() + TAG_LEN, 0);
+        tk.seal_in_place(7, aad, &mut in_place)
+            .expect("seal_in_place");
+        assert_eq!(in_place, tk.seal(7, aad, pt).expect("seal"));
+        let n2 = tk.open_in_place(7, aad, &mut in_place).expect("open2");
+        assert_eq!(&in_place[..n2], pt);
     }
 }

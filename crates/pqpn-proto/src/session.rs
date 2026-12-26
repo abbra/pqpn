@@ -12,8 +12,8 @@ use pqpn_crypto::{
 
 use crate::error::{Error, Result};
 use crate::frame::{
-    ClientFinish, ClientHello, EncryptedFrame, FrameHeader, FrameKind, MAX_FRAME_PAYLOAD,
-    PlainFrame, ServerHello, SessionId,
+    ClientFinish, ClientHello, EncryptedFrame, FRAME_HEADER_LEN, FrameHeader, FrameKind,
+    MAX_FRAME_PAYLOAD, PlainFrame, ServerHello, SessionId,
 };
 use crate::state::{
     ActiveKeys, AuthenticatedState, AwaitingFinish, Client, Closed, Established, HelloSent, Init,
@@ -549,26 +549,95 @@ impl<R: Role, S: TrafficState> Session<R, S> {
     ///
     /// Same as [`seal_frame`](Self::seal_frame).
     pub fn seal_frame_wire(&self, frame: &PlainFrame) -> Result<Vec<u8>> {
-        if frame.payload.len() > MAX_FRAME_PAYLOAD {
-            return Err(Error::FrameTooLarge(frame.payload.len()));
+        let mut out = Vec::new();
+        self.seal_frame_wire_into(frame, &mut out)?;
+        Ok(out)
+    }
+
+    /// Like [`seal_frame_wire`](Self::seal_frame_wire), but replaces the contents of
+    /// `out`, whose memory is reused.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`seal_frame`](Self::seal_frame).
+    pub fn seal_frame_wire_into(&self, frame: &PlainFrame, out: &mut Vec<u8>) -> Result<()> {
+        self.seal_raw_wire_into(frame.kind, frame.stream_id, &frame.payload, out)
+    }
+
+    /// Seal `kind`, `stream_id`, and `payload` directly into canonical wire
+    /// bytes in `out`, reusing its capacity.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`seal_frame`](Self::seal_frame).
+    pub fn seal_raw_wire_into(
+        &self,
+        kind: FrameKind,
+        stream_id: u32,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if payload.len() > MAX_FRAME_PAYLOAD {
+            return Err(Error::FrameTooLarge(payload.len()));
         }
         let keys = self.state.keys();
         let counter = next_send_counter(&keys.send_counter)?;
-        let ct_len = u32::try_from(frame.payload.len() + pqpn_crypto::TAG_LEN)
-            .map_err(|_| Error::FrameTooLarge(frame.payload.len()))?;
+        let ct_len = u32::try_from(payload.len() + pqpn_crypto::TAG_LEN)
+            .map_err(|_| Error::FrameTooLarge(payload.len()))?;
         let hdr = EncryptedFrame::header_bytes(
-            frame.kind,
+            kind,
             keys.epoch,
-            frame.stream_id,
+            stream_id,
             counter,
             keys.session_id,
             ct_len,
         );
-        let mut out = Vec::with_capacity(hdr.len() + ct_len as usize);
+        out.clear();
+        out.reserve(hdr.len() + ct_len as usize);
         out.extend_from_slice(&hdr);
+        keys.send_key.seal_into(counter, &hdr, payload, out)?;
+        Ok(())
+    }
+
+    /// Seal `buf` in place: `buf` must have length
+    /// `FRAME_HEADER_LEN + pt_len + TAG_LEN`, with the plaintext already
+    /// placed in `buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::FrameTooLarge`] if the plaintext exceeds
+    /// [`MAX_FRAME_PAYLOAD`], or [`Error::Malformed`] / [`Error::Crypto`] if
+    /// `buf` is too small or sealing fails.
+    pub fn seal_wire_in_place(
+        &self,
+        kind: FrameKind,
+        stream_id: u32,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        let overhead = FRAME_HEADER_LEN + pqpn_crypto::TAG_LEN;
+        if buf.len() < overhead {
+            return Err(Error::Malformed("in-place wire buffer too small"));
+        }
+        let pt_len = buf.len() - overhead;
+        if pt_len > MAX_FRAME_PAYLOAD {
+            return Err(Error::FrameTooLarge(pt_len));
+        }
+        let keys = self.state.keys();
+        let counter = next_send_counter(&keys.send_counter)?;
+        let ct_len = u32::try_from(pt_len + pqpn_crypto::TAG_LEN)
+            .map_err(|_| Error::FrameTooLarge(pt_len))?;
+        let hdr = EncryptedFrame::header_bytes(
+            kind,
+            keys.epoch,
+            stream_id,
+            counter,
+            keys.session_id,
+            ct_len,
+        );
+        buf[..FRAME_HEADER_LEN].copy_from_slice(&hdr);
         keys.send_key
-            .seal_into(counter, &hdr, &frame.payload, &mut out)?;
-        Ok(out)
+            .seal_in_place(counter, &hdr, &mut buf[FRAME_HEADER_LEN..])?;
+        Ok(())
     }
 
     /// Authenticate, anti-replay check, and decrypt an [`EncryptedFrame`].
@@ -816,6 +885,73 @@ fn accept_window(window: &Mutex<ReplayWindow>, counter: u64) -> Result<()> {
         .lock()
         .map_err(|_| Error::Crypto(pqpn_crypto::Error::DecryptionFailed))?;
     Ok(guard.accept(counter)?)
+}
+
+#[cfg(test)]
+mod in_place_tests {
+    use pqpn_crypto::{PeerId, TrafficKey};
+
+    use super::*;
+
+    #[test]
+    fn seal_wire_in_place_matches_open_wire_in_place() {
+        let raw = [0x22; pqpn_crypto::KEY_LEN];
+        let send_key =
+            TrafficKey::try_new(pqpn_crypto::SecretBuf::from_slice(&raw), [1, 2, 3, 4]).unwrap();
+        let recv_key =
+            TrafficKey::try_new(pqpn_crypto::SecretBuf::from_slice(&raw), [1, 2, 3, 4]).unwrap();
+        let session_id = SessionId::from_bytes([9; 16]);
+        let peer_id = PeerId::from_bytes([0; 32]);
+        let keys_s = ActiveKeys {
+            suite: pqpn_crypto::CipherSuite::default(),
+            session_id,
+            peer_id,
+            epoch: 0,
+            send_key,
+            send_counter: AtomicU64::new(0),
+            recv_key: TrafficKey::try_new(
+                pqpn_crypto::SecretBuf::from_slice(&[0x33; pqpn_crypto::KEY_LEN]),
+                [5, 6, 7, 8],
+            )
+            .unwrap(),
+            recv_window: Mutex::new(ReplayWindow::new()),
+            prev_recv: None,
+            rekey_secret: pqpn_crypto::SecretBuf::from_slice(&[0; 32]),
+        };
+        let keys_c = ActiveKeys {
+            suite: pqpn_crypto::CipherSuite::default(),
+            session_id,
+            peer_id,
+            epoch: 0,
+            send_key: TrafficKey::try_new(
+                pqpn_crypto::SecretBuf::from_slice(&[0x33; pqpn_crypto::KEY_LEN]),
+                [5, 6, 7, 8],
+            )
+            .unwrap(),
+            send_counter: AtomicU64::new(0),
+            recv_key,
+            recv_window: Mutex::new(ReplayWindow::new()),
+            prev_recv: None,
+            rekey_secret: pqpn_crypto::SecretBuf::from_slice(&[0; 32]),
+        };
+        let server = Session::<crate::Server, Established> {
+            role: std::marker::PhantomData,
+            state: Established { keys: keys_s },
+        };
+        let client = Session::<crate::Client, Established> {
+            role: std::marker::PhantomData,
+            state: Established { keys: keys_c },
+        };
+        let pt = b"hello in-place seal";
+        let mut buf = vec![0u8; FRAME_HEADER_LEN + pt.len() + pqpn_crypto::TAG_LEN];
+        buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt.len()].copy_from_slice(pt);
+        server
+            .seal_wire_in_place(FrameKind::IpPacket, 0, &mut buf)
+            .unwrap();
+        let (hdr, pt_len) = client.open_wire_in_place(&mut buf).unwrap();
+        assert_eq!(hdr.kind, FrameKind::IpPacket);
+        assert_eq!(&buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len], pt);
+    }
 }
 
 // Compile-time Send + Sync guarantees for async multi-threaded runtimes.

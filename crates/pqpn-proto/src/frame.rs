@@ -350,6 +350,11 @@ pub enum FrameKind {
     /// returns it). Sent at the start of a session and after the list changed. Peers that
     /// predate it drop the unknown frame.
     Shares = 0x0E,
+    /// L3 TCP GSO super-packet prefixed with a 10-byte `virtio_net_hdr`.
+    /// Only sent when both peers advertised [`FrameKind::VnetCaps`].
+    IpGsoPacket = 0x0F,
+    /// Empty capability advertisement indicating support for [`FrameKind::IpGsoPacket`].
+    VnetCaps = 0x10,
 }
 
 impl FrameKind {
@@ -374,6 +379,8 @@ impl FrameKind {
             0x0C => Ok(Self::ShardJoin),
             0x0D => Ok(Self::TcpOpenOk),
             0x0E => Ok(Self::Shares),
+            0x0F => Ok(Self::IpGsoPacket),
+            0x10 => Ok(Self::VnetCaps),
             _ => Err(Error::Malformed("frame kind")),
         }
     }
@@ -418,8 +425,19 @@ impl OpenFailure {
 ///
 /// Returns [`Error::Malformed`] if a packet is empty or longer than `u16::MAX`.
 pub fn pack_ip_batch<T: AsRef<[u8]>>(packets: &[T]) -> Result<Vec<u8>> {
-    let total = packets.iter().map(|p| 2 + p.as_ref().len()).sum();
-    let mut out = Vec::with_capacity(total);
+    let mut out = Vec::new();
+    pack_ip_batch_into(packets, &mut out)?;
+    Ok(out)
+}
+
+/// Like [`pack_ip_batch`], but replaces the contents of `out`, whose memory is reused.
+///
+/// # Errors
+///
+/// Same as [`pack_ip_batch`].
+pub fn pack_ip_batch_into<T: AsRef<[u8]>>(packets: &[T], out: &mut Vec<u8>) -> Result<()> {
+    out.clear();
+    out.reserve(packets.iter().map(|p| 2 + p.as_ref().len()).sum());
     for packet in packets {
         let packet = packet.as_ref();
         let len = u16::try_from(packet.len())
@@ -429,7 +447,7 @@ pub fn pack_ip_batch<T: AsRef<[u8]>>(packets: &[T]) -> Result<Vec<u8>> {
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(packet);
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Iterate over the packets of an [`FrameKind::IpPacketBatch`] payload.
