@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::ops::Range;
 use std::sync::Arc;
 
 use pqpn_proto::{SplitAction, SplitTunnelPolicy};
@@ -11,6 +12,74 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::error::{Error, Result};
 use crate::tunnel::TunnelMux;
+
+/// A passthrough GSO super-packet: `(virtio_net_hdr, byte_range_in_batch)`.
+pub type GsoPacketEntry = ([u8; 10], Range<usize>);
+
+/// Packets read from a [`PacketDevice`], one after another in one buffer.
+#[derive(Debug, Default)]
+pub struct PacketBatch {
+    data: Vec<u8>,
+    packets: Vec<Range<usize>>,
+    gso: Vec<GsoPacketEntry>,
+}
+
+impl PacketBatch {
+    /// The most one read of a device returns.
+    pub const READ_SIZE: usize = 65_536;
+    /// As many packets as go into one frame of the tunnel.
+    const MAX_PACKETS: usize = crate::tunnel::IP_BATCH_MAX;
+
+    /// An empty batch.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// For the next read: the buffer, with space to append
+    /// [`READ_SIZE`](Self::READ_SIZE) bytes, and the places of the packets in it.
+    pub fn buffer(&mut self) -> (&mut Vec<u8>, &mut Vec<Range<usize>>) {
+        self.data.reserve(Self::READ_SIZE);
+        (&mut self.data, &mut self.packets)
+    }
+
+    /// Record a GSO super-packet whose payload is already in `data` at `range`.
+    pub fn push_gso(&mut self, hdr: [u8; 10], range: Range<usize>) {
+        self.gso.push((hdr, range));
+    }
+
+    /// Whether to add another read, if there is one, before passing the packets on.
+    #[must_use]
+    pub fn has_room(&self) -> bool {
+        (self.packets.len() + self.gso.len()) < Self::MAX_PACKETS
+            && self.data.len() < Self::READ_SIZE / 2
+    }
+
+    /// Whether there is no packet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.packets.is_empty() && self.gso.is_empty()
+    }
+
+    /// The buffer, and where the plain packets are in it.
+    #[must_use]
+    pub fn packets(&self) -> (&[u8], &[Range<usize>]) {
+        (&self.data, &self.packets)
+    }
+
+    /// The buffer, and where any passthrough GSO super-packets are in it.
+    #[must_use]
+    pub fn gso_packets(&self) -> (&[u8], &[GsoPacketEntry]) {
+        (&self.data, &self.gso)
+    }
+
+    /// Remove the packets, but keep the memory.
+    pub fn clear(&mut self) {
+        self.data.clear();
+        self.packets.clear();
+        self.gso.clear();
+    }
+}
 
 /// Platform-agnostic L3 IP packet device abstraction.
 ///
@@ -31,8 +100,50 @@ pub trait PacketDevice: Send + Sync {
         None
     }
 
+    /// Wait for packets and add them to `batch`, with those that are already queued
+    /// if the device can read several. An empty batch means that the device has ended.
+    fn read_packets(&self, batch: &mut PacketBatch) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            let (data, packets) = batch.buffer();
+            let start = data.len();
+            data.resize(start + PacketBatch::READ_SIZE, 0);
+            let read = self.read_packet(&mut data[start..]).await;
+            let end = start + *read.as_ref().unwrap_or(&0);
+            data.truncate(end);
+            if read? > 0 {
+                packets.push(start..end);
+            }
+            Ok(())
+        }
+    }
+
+    /// Whether this device supports `virtio_net_hdr` GSO passthrough.
+    fn supports_vnet_hdr(&self) -> bool {
+        false
+    }
+
+    /// Wait for packets and add them to `batch`, keeping GSO super-packets
+    /// unsegmented when `allow_gso` is true and the device supports it.
+    fn read_packets_with_gso(
+        &self,
+        batch: &mut PacketBatch,
+        _allow_gso: bool,
+    ) -> impl Future<Output = Result<()>> + Send {
+        self.read_packets(batch)
+    }
+
     /// Write a decrypted raw IPv4/IPv6 packet to the OS interface.
     fn write_packet(&self, packet: &[u8]) -> impl Future<Output = Result<()>> + Send;
+
+    /// Write a decrypted GSO/checksum-offload packet with its 10-byte
+    /// `virtio_net_hdr` to the OS interface.
+    fn write_vnet_packet(
+        &self,
+        _hdr: &[u8; 10],
+        packet: &[u8],
+    ) -> impl Future<Output = Result<()>> + Send {
+        self.write_packet(packet)
+    }
 }
 
 /// Unprivileged local proxy exposing both **SOCKS5 (RFC 1928)** and **HTTP
