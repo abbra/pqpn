@@ -164,6 +164,17 @@ not stop others from using it. An unused UDP flow or ping can be answered for 3 
 idle TCP connection for 3 hours, of up to 4096 connections per device. Only `deny_cidrs`, the
 device's own and the gateway-wide ones, stop answers too.
 
+When a rule refuses something, the gateway log says to whom, what, and why:
+
+```text
+WARN dropped L3 packet … device="laptop" user="alice@CORP.EXAMPLE" dest=10.0.5.10 traffic=tcp/22 reason="not allowed for access group dba" repeated=0 outcome=DeniedByAcl
+```
+
+The same destination and port is logged once a minute for each session, and `repeated` counts
+what was left out. A session that tries more than 64 destinations in a minute is not logged
+further until some of them are a minute old. The metric `pqpn_dropped_packets_total` counts every
+dropped packet.
+
 Changing `[access]` needs a restart; changes
 in a peers file apply to connected devices at once. `pqpn access check` previews a decision.
 

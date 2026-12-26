@@ -21,11 +21,12 @@ use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
-use crate::access::{AccessRules, Identity};
+use crate::access::{AccessRules, Identity, Traffic};
 use crate::blocklist::BlockList;
 use crate::browser_proxy::{self, BrowserProxyConfig, BrowserProxyState, PROXY_STATUS_PATH};
 use crate::dataplane::PacketDevice;
 use crate::error::{Error, Result};
+use crate::flow::Packet;
 use crate::framing::{H2FrameReader, H2FrameWriter};
 use crate::join::{self, JOIN_PATH, JoinAuthority};
 use crate::kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelay, KuipaRelayConfig, UnlockedPrincipals};
@@ -2074,9 +2075,9 @@ impl Gateway {
         let noise = is_link_noise(&packet, self.router.ipv6_prefix().is_some());
         let outcome = self
             .router
-            .route_packet(ctx.sender(), ctx.assigned_ip, packet)
+            .route_packet(ctx.sender(), ctx.assigned_ip, packet.clone())
             .await;
-        self.log_route_outcome(ctx.assigned_ip, ctx.session_id, outcome, noise);
+        self.log_route_outcome(ctx, &packet, outcome, noise);
     }
 
     async fn route_ip_batch(&self, ctx: &TunnelSessionCtx, backing: &Bytes, packets: &[&[u8]]) {
@@ -2101,17 +2102,18 @@ impl Gateway {
             .await
         {
             let noise = is_link_noise(packets[idx], ipv6_enabled);
-            self.log_route_outcome(ctx.assigned_ip, ctx.session_id, outcome, noise);
+            self.log_route_outcome(ctx, packets[idx], outcome, noise);
         }
     }
 
     fn log_route_outcome(
         &self,
-        assigned_ip: Ipv4Addr,
-        session_id: SessionId,
+        ctx: &TunnelSessionCtx,
+        packet: &[u8],
         outcome: RouteOutcome,
         noise: bool,
     ) {
+        let (session_id, assigned_ip) = (ctx.session_id, ctx.assigned_ip);
         if matches!(
             outcome,
             RouteOutcome::NoRoute | RouteOutcome::SpoofedSource | RouteOutcome::DeniedByAcl
@@ -2131,8 +2133,24 @@ impl Gateway {
                 // Interface bring-up chatter (IPv6 ND/MLD, `0.0.0.0` probes)
                 // is dropped by design; it is not an attack worth a warning.
                 tracing::debug!(%session_id, %assigned_ip, ?outcome, "dropped link-local L3 packet");
-            } else {
+            } else if outcome == RouteOutcome::SpoofedSource {
                 tracing::warn!(%session_id, %assigned_ip, ?outcome, "dropped L3 packet");
+            } else if let Some(packet) = Packet::parse(packet) {
+                let (dest, traffic) = (packet.dst, packet.traffic());
+                if let Some(denial) = self.router.denial(ctx.sender(), dest, traffic) {
+                    tracing::warn!(
+                        %session_id,
+                        %assigned_ip,
+                        device = device_name(&self.peer_labels, denial.peer_id),
+                        user = denial.user,
+                        %dest,
+                        %traffic,
+                        reason = denial.reason,
+                        repeated = denial.repeated,
+                        ?outcome,
+                        "dropped L3 packet"
+                    );
+                }
             }
         }
     }
@@ -2289,6 +2307,7 @@ impl Gateway {
                 target,
                 rx,
                 sender: ctx.sender(),
+                peer_labels: Arc::clone(&self.peer_labels),
                 router: Arc::clone(&self.router),
                 session: Arc::clone(&ctx.session),
                 out_tx: ctx.out_tx.clone(),
@@ -2616,6 +2635,7 @@ struct OutboundTcp {
     rx: mpsc::Receiver<Vec<u8>>,
     /// The session whose limits apply.
     sender: SessionId,
+    peer_labels: Arc<PeerLabels>,
     router: Arc<L3Router>,
     session: SharedServerSession,
     out_tx: mpsc::Sender<Vec<u8>>,
@@ -2637,6 +2657,7 @@ async fn run_outbound_tcp(job: OutboundTcp) {
         target,
         mut rx,
         sender,
+        peer_labels,
         router,
         session,
         out_tx,
@@ -2651,15 +2672,13 @@ async fn run_outbound_tcp(job: OutboundTcp) {
                 .await
                 .map_err(|_| OpenFailure::ResolveFailed)?
                 .collect();
-            if addrs.is_empty() {
+            let Some(first) = addrs.first().copied() else {
                 return Err(OpenFailure::ResolveFailed);
-            }
-            let allowed: Vec<_> = addrs
-                .into_iter()
-                .filter(|addr| router.tcp_allowed(sender, *addr))
-                .collect();
+            };
+            let mut allowed = addrs;
+            allowed.retain(|addr| router.tcp_allowed(sender, *addr));
             if allowed.is_empty() {
-                tracing::warn!(%target, "outbound TcpOpen blocked by gateway ACL or access rules");
+                log_refused_tcp(&router, sender, &target, first, &peer_labels);
                 return Err(OpenFailure::Denied);
             }
             // A dual-stack name may list an address family the target does not
@@ -2735,6 +2754,34 @@ async fn run_outbound_tcp(job: OutboundTcp) {
         write_loop.abort();
         send_tcp_close(session, stream_id, out_tx, None).await;
     }
+}
+
+type PeerLabels = std::sync::RwLock<HashMap<PeerId, String>>;
+
+fn log_refused_tcp(
+    router: &L3Router,
+    sender: SessionId,
+    target: &str,
+    addr: std::net::SocketAddr,
+    labels: &PeerLabels,
+) {
+    let Some(denial) = router.denial(sender, addr.ip(), Traffic::Tcp(addr.port())) else {
+        return;
+    };
+    tracing::warn!(
+        device = device_name(labels, denial.peer_id),
+        user = denial.user,
+        %target,
+        reason = denial.reason,
+        repeated = denial.repeated,
+        "outbound TcpOpen blocked by gateway ACL or access rules"
+    );
+}
+
+/// The label of a device for the log, or its peer ID.
+fn device_name(labels: &PeerLabels, peer: PeerId) -> String {
+    let label = labels.read().ok().and_then(|l| l.get(&peer).cloned());
+    label.unwrap_or_else(|| peer.to_string())
 }
 
 /// Packets a freshly brought-up interface emits on its own: IPv4 from the

@@ -546,11 +546,18 @@ async fn dial_allowed_target(
     if addrs.is_empty() {
         return Err(StatusCode::BAD_GATEWAY);
     }
-    let Some(target) = addrs.into_iter().find(|addr| {
+    let Some(target) = addrs.iter().copied().find(|addr| {
         router.global_dest_allowed(addr.ip(), Some(addr.port()))
             && limits.check(addr.ip(), Traffic::Tcp(addr.port())).allowed()
     }) else {
-        tracing::warn!(%authority, "browser proxy CONNECT blocked by gateway ACL or access rules");
+        let first = addrs[0];
+        let traffic = Traffic::Tcp(first.port());
+        let reason = if router.global_dest_allowed(first.ip(), Some(first.port())) {
+            limits.check(first.ip(), traffic).to_string()
+        } else {
+            "gateway-wide deny_cidrs".to_owned()
+        };
+        tracing::warn!(%authority, reason, "browser proxy CONNECT blocked by gateway ACL or access rules");
         return Err(StatusCode::FORBIDDEN);
     };
     let stream = timeout(CONNECT_DIAL_TIMEOUT, TcpStream::connect(target))
