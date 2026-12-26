@@ -118,8 +118,9 @@ management stream (`pqpn-mgmt/v1`); see
 default = "deny"
 
 [access.resources]
-db = ["10.0.5.0/24"]
-web = ["10.0.6.0/24"]
+web = ["10.0.6.0/24"]                                       # every port
+db = { nets = ["10.0.5.10/32"], ports = ["tcp/5432"] }
+voip = { nets = ["10.0.7.0/24"], ports = ["tcp/5061", "udp/10000-20000"] }
 
 [access.groups]
 dba = ["alice@CORP.EXAMPLE"]
@@ -127,7 +128,7 @@ staff = ["alice@CORP.EXAMPLE", "bob@CORP.EXAMPLE", "host/kiosk.corp.example@CORP
 
 [access.allow]
 dba = ["db"]
-staff = ["web"]
+staff = ["web", "voip"]
 ```
 
 1. The gateway-wide `deny_cidrs`/`allow_cidrs` and the device's own `deny_cidrs` always apply.
@@ -153,8 +154,17 @@ Groups are decided by how the device was admitted:
 A common name does not say which realm it belongs to, so `CN=alice` is not a member that is
 written as `alice@CORP.EXAMPLE`. Any realm matches for a DNS name.
 
-Access is checked in the direction in which a packet travels, so a device can answer another
-device only if its own rules allow that address. Changing `[access]` needs a restart; changes
+Ports apply to TCP and UDP. `ping` and other ICMP is allowed to every address of a resource. A
+packet whose port cannot be read, such as a later fragment, a packet with IPv6 extension headers
+or one of another protocol, passes only for resources without `ports`.
+
+Limits are about opening connections. A device may always answer TCP and UDP connections and
+pings that reach it from other devices or from hosts behind the gateway, so limiting a device does
+not stop others from using it. An unused UDP flow or ping can be answered for 3 minutes and an
+idle TCP connection for 3 hours, of up to 4096 connections per device. Only `deny_cidrs`, the
+device's own and the gateway-wide ones, stop answers too.
+
+Changing `[access]` needs a restart; changes
 in a peers file apply to connected devices at once. `pqpn access check` previews a decision.
 
 ## Client profile (`client.toml`, `<name>.toml`)

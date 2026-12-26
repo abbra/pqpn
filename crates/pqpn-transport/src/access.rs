@@ -3,6 +3,7 @@
 //! `pqpn access check` all decide with [`Limits::check`].
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::net::IpAddr;
 
 use pqpn_crypto::VerifiedClientCert;
@@ -58,6 +59,73 @@ impl Identity {
     }
 }
 
+/// What is sent to a destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Traffic {
+    /// To this TCP port.
+    Tcp(u16),
+    /// To this UDP port.
+    Udp(u16),
+    /// ICMP. Allowed for every address of a resource whatever its ports, so
+    /// that `ping` and path MTU discovery work.
+    Icmp,
+    /// Anything whose port is unknown.
+    Other,
+}
+
+/// Ports of a resource: `tcp/5432` or `udp/10000-20000`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortRange {
+    /// UDP instead of TCP.
+    udp: bool,
+    first: u16,
+    last: u16,
+}
+
+impl PortRange {
+    const fn contains(self, traffic: Traffic) -> bool {
+        let (udp, port) = match traffic {
+            Traffic::Tcp(port) => (false, port),
+            Traffic::Udp(port) => (true, port),
+            Traffic::Icmp => return true,
+            Traffic::Other => return false,
+        };
+        self.udp == udp && self.first <= port && port <= self.last
+    }
+}
+
+impl std::str::FromStr for PortRange {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let parse = || {
+            let (protocol, ports) = s.split_once('/')?;
+            let udp = match protocol {
+                "tcp" => false,
+                "udp" => true,
+                _ => return None,
+            };
+            let (first, last) = ports.split_once('-').unwrap_or((ports, ports));
+            let (first, last) = (first.parse().ok()?, last.parse().ok()?);
+            (1 <= first && first <= last).then_some(Self { udp, first, last })
+        };
+        parse().ok_or_else(|| {
+            format!("`{s}` is not a port; write tcp/5432, udp/53 or udp/10000-20000")
+        })
+    }
+}
+
+impl fmt::Display for PortRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let protocol = if self.udp { "udp" } else { "tcp" };
+        write!(f, "{protocol}/{}", self.first)?;
+        if self.last > self.first {
+            write!(f, "-{}", self.last)?;
+        }
+        Ok(())
+    }
+}
+
 /// One network that a group may reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
@@ -67,6 +135,15 @@ pub struct Grant {
     pub resource: String,
     /// The network.
     pub net: IpNet,
+    /// Its ports; every protocol and port if empty.
+    pub ports: Vec<PortRange>,
+}
+
+impl Grant {
+    fn covers(&self, dst: IpAddr, traffic: Traffic) -> bool {
+        self.net.contains(dst)
+            && (self.ports.is_empty() || self.ports.iter().any(|p| p.contains(traffic)))
+    }
 }
 
 /// A group of `[access.groups]` with what `[access.allow]` gives it.
@@ -74,8 +151,8 @@ pub struct Grant {
 pub struct AccessGroup {
     /// Principals or certificate names.
     pub members: Vec<String>,
-    /// Resource names and their networks.
-    pub allow: Vec<(String, IpNet)>,
+    /// What the group may reach.
+    pub allow: Vec<Grant>,
 }
 
 /// The rules of `[access]`.
@@ -123,15 +200,8 @@ impl AccessRules {
         let scope = if groups.is_empty() && self.default_allow {
             Scope::Everything
         } else {
-            let grants = groups.iter().filter_map(|name| {
-                let group = self.groups.get(name)?;
-                Some(group.allow.iter().map(|(resource, net)| Grant {
-                    group: name.clone(),
-                    resource: resource.clone(),
-                    net: *net,
-                }))
-            });
-            Scope::Grants(grants.flatten().collect())
+            let known = groups.iter().filter_map(|name| self.groups.get(name));
+            Scope::Grants(known.flat_map(|g| g.allow.iter().cloned()).collect())
         };
         Limits {
             deny: Vec::new(),
@@ -141,7 +211,7 @@ impl AccessRules {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Scope {
     Everything,
     Device(Vec<IpNet>),
@@ -149,7 +219,7 @@ enum Scope {
 }
 
 /// What one session or browser token may reach, besides the gateway-wide ACL.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
     deny: Vec<IpNet>,
     groups: Vec<String>,
@@ -185,9 +255,9 @@ impl Verdict<'_> {
 }
 
 impl Limits {
-    /// Decide about `dst`.
+    /// Decide about `traffic` to `dst`.
     #[must_use]
-    pub fn check(&self, dst: IpAddr) -> Verdict<'_> {
+    pub fn check(&self, dst: IpAddr, traffic: Traffic) -> Verdict<'_> {
         let dst = dst.to_canonical();
         if let Some(net) = self.deny.iter().find(|n| n.contains(dst)) {
             return Verdict::DeviceDenies(*net);
@@ -200,9 +270,25 @@ impl Limits {
                 .map_or(Verdict::OutsideDevice, |n| Verdict::DeviceAllows(*n)),
             Scope::Grants(grants) => grants
                 .iter()
-                .find(|g| g.net.contains(dst))
+                .find(|g| g.covers(dst, traffic))
                 .map_or(Verdict::NotGranted(&self.groups), Verdict::Granted),
         }
+    }
+
+    /// Whether nothing but the gateway-wide ACL limits this device.
+    #[must_use]
+    pub const fn unlimited(&self) -> bool {
+        matches!(self.scope, Scope::Everything) && self.deny.is_empty()
+    }
+
+    /// The group rules that cover some port of `dst`.
+    pub fn grants_for(&self, dst: IpAddr) -> impl Iterator<Item = &Grant> {
+        let grants = match &self.scope {
+            Scope::Grants(grants) => grants.as_slice(),
+            _ => &[],
+        };
+        let dst = dst.to_canonical();
+        grants.iter().filter(move |g| g.net.contains(dst))
     }
 
     /// The groups that were found.
@@ -221,7 +307,12 @@ mod tests {
             members: members.iter().map(ToString::to_string).collect(),
             allow: allow
                 .iter()
-                .map(|(r, n)| ((*r).to_owned(), n.parse().unwrap()))
+                .map(|(resource, net)| Grant {
+                    group: String::new(),
+                    resource: (*resource).to_owned(),
+                    net: net.parse().unwrap(),
+                    ports: Vec::new(),
+                })
                 .collect(),
         };
         AccessRules {
@@ -244,7 +335,7 @@ mod tests {
     }
 
     fn reaches(limits: &Limits, dst: &str) -> bool {
-        limits.check(dst.parse().unwrap()).allowed()
+        limits.check(dst.parse().unwrap(), Traffic::Other).allowed()
     }
 
     #[test]
@@ -290,6 +381,52 @@ mod tests {
         };
         let alice = rules(false).device_limits(&denied, &Identity::principal("alice@X"));
         assert!(reaches(&alice, "10.0.5.1") && !reaches(&alice, "10.0.5.9"));
+    }
+
+    #[test]
+    fn ports_limit_tcp_and_udp_but_not_ping() {
+        let mut rules = rules(false);
+        let ports = ["tcp/5432", "udp/10-20"].map(|p| p.parse().unwrap());
+        rules.groups.get_mut("dba").unwrap().allow[0].ports = ports.to_vec();
+        let limits = rules.device_limits(&PeerPolicy::default(), &Identity::principal("alice@X"));
+        let allowed = |dst: &str, t| limits.check(dst.parse().unwrap(), t).allowed();
+        for traffic in [
+            Traffic::Tcp(5432),
+            Traffic::Udp(10),
+            Traffic::Udp(20),
+            Traffic::Icmp,
+        ] {
+            assert!(allowed("10.0.5.1", traffic), "{traffic:?}");
+        }
+        for traffic in [
+            Traffic::Tcp(5433),
+            Traffic::Tcp(10),
+            Traffic::Udp(5432),
+            Traffic::Udp(21),
+            Traffic::Other,
+        ] {
+            assert!(!allowed("10.0.5.1", traffic), "{traffic:?}");
+            assert!(allowed("10.0.6.1", traffic), "a resource without ports");
+        }
+    }
+
+    #[test]
+    fn port_ranges_are_written_as_they_are_read() {
+        for text in ["tcp/5432", "udp/10000-20000", "tcp/1-65535"] {
+            assert_eq!(text.parse::<PortRange>().unwrap().to_string(), text);
+        }
+        for text in [
+            "5432",
+            "tcp",
+            "tcp/",
+            "tcp/0",
+            "tcp/9-8",
+            "tcp/70000",
+            "icmp/1",
+            "TCP/1",
+        ] {
+            assert!(text.parse::<PortRange>().is_err(), "{text}");
+        }
     }
 
     #[test]
