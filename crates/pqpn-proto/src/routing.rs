@@ -1,7 +1,10 @@
 //! IPv4/IPv6 CIDR prefixes, longest-prefix-match routing tables, route
 //! advertisement, L3 packet header inspection, split-tunneling, and ACLs.
 
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
 use std::fmt;
+use std::hash::{BuildHasher, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
@@ -95,6 +98,22 @@ impl IpNet {
         match self {
             Self::V4 { network, .. } => IpAddr::V4(network),
             Self::V6 { network, .. } => IpAddr::V6(network),
+        }
+    }
+
+    /// The address, if this is a network of just one.
+    #[must_use]
+    pub const fn as_host(self) -> Option<IpAddr> {
+        match self {
+            Self::V4 {
+                network,
+                prefix_len: 32,
+            } => Some(IpAddr::V4(network)),
+            Self::V6 {
+                network,
+                prefix_len: 128,
+            } => Some(IpAddr::V6(network)),
+            _ => None,
         }
     }
 
@@ -388,10 +407,70 @@ impl RouteConfig {
 
 // ── Longest-prefix-match RoutingTable ───────────────────────────────────────
 
+/// Seeded fast hasher for trusted IPv4/IPv6 host keys.
+#[derive(Clone, Debug)]
+struct IpHashBuilder {
+    seed: u64,
+}
+
+impl Default for IpHashBuilder {
+    fn default() -> Self {
+        Self {
+            seed: RandomState::new().hash_one(0u64),
+        }
+    }
+}
+
+impl BuildHasher for IpHashBuilder {
+    type Hasher = IpHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        IpHasher { state: self.seed }
+    }
+}
+
+struct IpHasher {
+    state: u64,
+}
+
+impl Hasher for IpHasher {
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.state = (self.state ^ u64::from(v)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    #[expect(clippy::cast_possible_truncation)]
+    fn write_u128(&mut self, v: u128) {
+        let lo = v as u64;
+        let hi = (v >> 64) as u64;
+        self.state = (self.state ^ lo).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.state = (self.state ^ hi).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.state = (self.state ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state ^ (self.state >> 32)
+    }
+}
+
 /// Longest-prefix-match CIDR routing table for IPv4 and IPv6.
+///
+/// Single addresses, such as those of connected devices, are hashed, so their
+/// number does not matter. Wider networks are few and are searched in turn.
 #[derive(Debug, Clone)]
 pub struct RoutingTable<T> {
-    entries: Vec<(IpNet, T)>,
+    hosts_v4: HashMap<u32, T, IpHashBuilder>,
+    hosts_v6: HashMap<u128, T, IpHashBuilder>,
+    nets: Vec<(IpNet, T)>,
 }
 
 impl<T> Default for RoutingTable<T> {
@@ -403,37 +482,78 @@ impl<T> Default for RoutingTable<T> {
 impl<T> RoutingTable<T> {
     /// Create an empty routing table.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            entries: Vec::new(),
+            hosts_v4: HashMap::with_hasher(IpHashBuilder::default()),
+            hosts_v6: HashMap::with_hasher(IpHashBuilder::default()),
+            nets: Vec::new(),
         }
     }
 
     /// Insert or replace the route for `net`.
     pub fn insert(&mut self, net: IpNet, target: T) {
-        if let Some((_, existing)) = self.entries.iter_mut().find(|(n, _)| *n == net) {
-            *existing = target;
-        } else {
-            self.entries.push((net, target));
+        match net.as_host() {
+            Some(IpAddr::V4(v4)) => {
+                self.hosts_v4.insert(v4.to_bits(), target);
+            }
+            Some(IpAddr::V6(v6)) => {
+                self.hosts_v6.insert(v6.to_bits(), target);
+            }
+            None => {
+                if let Some((_, existing)) = self.nets.iter_mut().find(|(n, _)| *n == net) {
+                    *existing = target;
+                } else {
+                    self.nets.push((net, target));
+                }
+            }
         }
     }
 
     /// Exact-match lookup of the route installed for `net`.
     #[must_use]
     pub fn get(&self, net: IpNet) -> Option<&T> {
-        self.entries.iter().find(|(n, _)| *n == net).map(|(_, t)| t)
+        match net.as_host() {
+            Some(IpAddr::V4(v4)) => self.hosts_v4.get(&v4.to_bits()),
+            Some(IpAddr::V6(v6)) => self.hosts_v6.get(&v6.to_bits()),
+            None => self.nets.iter().find(|(n, _)| *n == net).map(|(_, t)| t),
+        }
     }
 
     /// Remove the route for `net`, returning its previous target if present.
     pub fn remove(&mut self, net: IpNet) -> Option<T> {
-        let pos = self.entries.iter().position(|(n, _)| *n == net)?;
-        Some(self.entries.swap_remove(pos).1)
+        match net.as_host() {
+            Some(IpAddr::V4(v4)) => self.hosts_v4.remove(&v4.to_bits()),
+            Some(IpAddr::V6(v6)) => self.hosts_v6.remove(&v6.to_bits()),
+            None => {
+                let pos = self.nets.iter().position(|(n, _)| *n == net)?;
+                Some(self.nets.swap_remove(pos).1)
+            }
+        }
     }
 
     /// Perform longest-prefix-match lookup for `addr`.
+    #[inline]
     #[must_use]
     pub fn lookup(&self, addr: IpAddr) -> Option<(IpNet, &T)> {
-        self.entries
+        // No prefix is longer than that of a single address.
+        match addr {
+            IpAddr::V4(v4) => {
+                if let Some(target) = self.hosts_v4.get(&v4.to_bits()) {
+                    return Some((IpNet::host(addr), target));
+                }
+            }
+            IpAddr::V6(v6) => {
+                if !self.hosts_v6.is_empty()
+                    && let Some(target) = self.hosts_v6.get(&v6.to_bits())
+                {
+                    return Some((IpNet::host(addr), target));
+                }
+            }
+        }
+        if self.nets.is_empty() {
+            return None;
+        }
+        self.nets
             .iter()
             .filter(|(net, _)| net.contains(addr))
             .max_by_key(|(net, _)| net.prefix_len())
@@ -443,13 +563,13 @@ impl<T> RoutingTable<T> {
     /// Number of installed routes.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.hosts_v4.len() + self.hosts_v6.len() + self.nets.len()
     }
 
     /// Returns `true` if the table has no routes.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.hosts_v4.is_empty() && self.hosts_v6.is_empty() && self.nets.is_empty()
     }
 }
 
@@ -601,10 +721,38 @@ pub struct AclRule {
     pub action: RouteAction,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct V4AclRule {
+    network: u32,
+    mask: u32,
+    prefix_len: u8,
+    port_range: Option<(u16, u16)>,
+    action: RouteAction,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct V6AclRule {
+    network: u128,
+    mask: u128,
+    prefix_len: u8,
+    port_range: Option<(u16, u16)>,
+    action: RouteAction,
+}
+
+#[inline]
+fn port_matches(range: Option<(u16, u16)>, port: Option<u16>) -> bool {
+    match (range, port) {
+        (Some((lo, hi)), Some(p)) => p >= lo && p <= hi,
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
+}
+
 /// Gateway destination ACL preventing SSRF and enforcing per-CIDR egress rules.
 #[derive(Debug, Clone)]
 pub struct DestinationAcl {
-    rules: Vec<AclRule>,
+    v4_rules: Vec<V4AclRule>,
+    v6_rules: Vec<V6AclRule>,
     default_action: RouteAction,
 }
 
@@ -648,51 +796,101 @@ impl DestinationAcl {
                 prefix_len: 10,
             },
         ];
-        let rules = deny_nets
-            .into_iter()
-            .map(|net| AclRule {
+        let mut acl = Self::allow_all();
+        for net in deny_nets {
+            acl.add_rule(AclRule {
                 net,
                 port_range: None,
                 action: RouteAction::Deny,
-            })
-            .collect();
-        Self {
-            rules,
-            default_action: RouteAction::Allow,
+            });
         }
+        acl
     }
 
     /// Permissive ACL allowing all destinations (intended for loopback tests).
     #[must_use]
     pub const fn allow_all() -> Self {
         Self {
-            rules: Vec::new(),
+            v4_rules: Vec::new(),
+            v6_rules: Vec::new(),
             default_action: RouteAction::Allow,
         }
     }
 
     /// Add an [`AclRule`] to this policy.
     pub fn add_rule(&mut self, rule: AclRule) {
-        self.rules.push(rule);
+        let new_key = (rule.net.prefix_len(), u8::from(rule.port_range.is_some()));
+        match rule.net {
+            IpNet::V4 {
+                network,
+                prefix_len,
+            } => {
+                // Keep descending order by `(prefix_len, has_port)` and place newer
+                // ties first to preserve `max_by_key` last-wins semantics.
+                let pos = self
+                    .v4_rules
+                    .iter()
+                    .position(|r| (r.prefix_len, u8::from(r.port_range.is_some())) <= new_key)
+                    .unwrap_or(self.v4_rules.len());
+                self.v4_rules.insert(
+                    pos,
+                    V4AclRule {
+                        network: network.to_bits(),
+                        mask: v4_mask(prefix_len),
+                        prefix_len,
+                        port_range: rule.port_range,
+                        action: rule.action,
+                    },
+                );
+            }
+            IpNet::V6 {
+                network,
+                prefix_len,
+            } => {
+                let pos = self
+                    .v6_rules
+                    .iter()
+                    .position(|r| (r.prefix_len, u8::from(r.port_range.is_some())) <= new_key)
+                    .unwrap_or(self.v6_rules.len());
+                self.v6_rules.insert(
+                    pos,
+                    V6AclRule {
+                        network: network.to_bits(),
+                        mask: v6_mask(prefix_len),
+                        prefix_len,
+                        port_range: rule.port_range,
+                        action: rule.action,
+                    },
+                );
+            }
+        }
     }
 
     /// Evaluate the most specific matching rule for `(dst, port)`.
+    #[inline]
     #[must_use]
     pub fn check(&self, dst: IpAddr, port: Option<u16>) -> RouteAction {
         // Map `::ffff:a.b.c.d` onto IPv4 so IPv4 rules cannot be bypassed via
         // IPv4-mapped IPv6 literals.
-        let dst = dst.to_canonical();
-        let best = self
-            .rules
-            .iter()
-            .filter(|r| r.net.contains(dst))
-            .filter(|r| match (r.port_range, port) {
-                (Some((lo, hi)), Some(p)) => p >= lo && p <= hi,
-                (Some(_), None) => false,
-                (None, _) => true,
-            })
-            .max_by_key(|r| (r.net.prefix_len(), u8::from(r.port_range.is_some())));
-        best.map_or(self.default_action, |r| r.action)
+        match dst.to_canonical() {
+            IpAddr::V4(v4) => {
+                let bits = v4.to_bits();
+                for r in &self.v4_rules {
+                    if (bits & r.mask) == r.network && port_matches(r.port_range, port) {
+                        return r.action;
+                    }
+                }
+            }
+            IpAddr::V6(v6) => {
+                let bits = v6.to_bits();
+                for r in &self.v6_rules {
+                    if (bits & r.mask) == r.network && port_matches(r.port_range, port) {
+                        return r.action;
+                    }
+                }
+            }
+        }
+        self.default_action
     }
 }
 
@@ -706,7 +904,7 @@ pub struct SplitTunnelPolicy {
 impl SplitTunnelPolicy {
     /// Route all traffic through the VPN tunnel by default.
     #[must_use]
-    pub const fn tunnel_all() -> Self {
+    pub fn tunnel_all() -> Self {
         Self {
             table: RoutingTable::new(),
             default_action: SplitAction::Tunnel,
@@ -755,6 +953,47 @@ impl SplitTunnelPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosts_and_networks_are_routed_alike() {
+        let net = |s: &str| s.parse::<IpNet>().unwrap();
+        let addr = |s: &str| s.parse::<IpAddr>().unwrap();
+        let mut table = RoutingTable::new();
+        for (n, target) in [
+            ("10.0.0.0/8", 1),
+            ("10.1.2.3/32", 2),
+            ("fd00::/64", 3),
+            ("fd00::5/128", 4),
+        ] {
+            table.insert(net(n), target);
+        }
+        assert_eq!(table.len(), 4);
+        assert_eq!(
+            table.lookup(addr("10.1.2.3")),
+            Some((net("10.1.2.3/32"), &2))
+        );
+        assert_eq!(
+            table.lookup(addr("10.1.2.4")),
+            Some((net("10.0.0.0/8"), &1))
+        );
+        assert_eq!(
+            table.lookup(addr("fd00::5")),
+            Some((net("fd00::5/128"), &4))
+        );
+        assert_eq!(table.lookup(addr("fd00::6")), Some((net("fd00::/64"), &3)));
+        assert_eq!(table.lookup(addr("::ffff:10.1.2.3")), None);
+        table.insert(net("10.1.2.3/32"), 5);
+        assert_eq!(table.get(net("10.1.2.3/32")), Some(&5));
+        // Without its own route, an address falls back to the network.
+        assert_eq!(table.remove(net("10.1.2.3/32")), Some(5));
+        assert_eq!(
+            table.lookup(addr("10.1.2.3")),
+            Some((net("10.0.0.0/8"), &1))
+        );
+        assert_eq!(table.remove(net("10.0.0.0/8")), Some(1));
+        assert_eq!(table.lookup(addr("10.1.2.3")), None);
+        assert_eq!((table.len(), table.is_empty()), (2, false));
+    }
 
     #[test]
     fn cidr_longest_prefix_match_and_masking() {
@@ -897,6 +1136,30 @@ mod tests {
         assert_eq!(
             policy.decide(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
             SplitAction::Tunnel
+        );
+    }
+
+    #[test]
+    fn acl_tie_breaking_prefers_later_rule_and_canonicalizes_v4_mapped() {
+        let mut acl = DestinationAcl::allow_all();
+        let net: IpNet = "10.20.0.0/16".parse().expect("net");
+        acl.add_rule(AclRule {
+            net,
+            port_range: None,
+            action: RouteAction::Deny,
+        });
+        acl.add_rule(AclRule {
+            net,
+            port_range: None,
+            action: RouteAction::Allow,
+        });
+        assert_eq!(
+            acl.check("10.20.1.2".parse().expect("v4"), None),
+            RouteAction::Allow
+        );
+        assert_eq!(
+            acl.check("::ffff:10.20.1.2".parse().expect("v4-mapped"), None),
+            RouteAction::Allow
         );
     }
 }
