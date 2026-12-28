@@ -349,7 +349,7 @@ job_deps() {
 
     echo "Checking active dependency graph for forbidden non-OpenSSL crypto crates…"
     local forbidden='^(aws-lc-rs|aead|aes|aes-gcm|aes-gcm-siv|chacha20|chacha20poly1305'
-    forbidden+='|ml-kem|ml-dsa|slh-dsa|sha1|sha2|sha3|hkdf|hmac|digest'
+    forbidden+='|ml-kem|ml-dsa|slh-dsa|sha2|sha3|hkdf|hmac|digest'
     forbidden+='|p256|p384|p521|ed25519-dalek|x25519-dalek|curve25519-dalek|rsa) '
     if cargo tree "${CARGO_EXTRA_ARGS[@]}" --workspace --locked --prefix none --format '{p}' \
         | grep -E "$forbidden"; then
@@ -357,10 +357,10 @@ job_deps() {
         return 1
     fi
 
-    if awk '/^\[\[package\]\]/{p=""} /^name = "ring"$/{p="ring"} /^source = / && p=="ring"{print; exit 1}' Cargo.lock; then
-        echo "OK: all cryptography comes from OpenSSL (native-ossl / shims/ring)"
+    if awk '/^\[\[package\]\]/{p=""} /^name = "(ring|sha1|md-5)"$/{p=$3} /^source = / && p!=""{print p, $0; exit 1}' Cargo.lock; then
+        echo "OK: all cryptography comes from OpenSSL (native-ossl / shims/{ring,md-5,sha1})"
     else
-        fail "Upstream crates.io ring (BoringSSL) found in Cargo.lock; use shims/ring"
+        fail "Upstream crates.io ring/sha1/md-5 found in Cargo.lock; use OpenSSL shims"
         return 1
     fi
 }

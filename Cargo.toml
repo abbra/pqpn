@@ -8,7 +8,9 @@ members = [
     "crates/pqpn-tun",
     "crates/pqpn-cli",
     "crates/pqpn-android",
+    "shims/md-5",
     "shims/ring",
+    "shims/sha1",
 ]
 resolver = "3"
 
@@ -58,11 +60,13 @@ missing_docs = "warn"
 pedantic = { level = "warn", priority = -1 }
 incompatible_msrv = "deny"
 
-# Replace crates.io `ring` (vendored BoringSSL) with OpenSSL via
-# `ring-native-ossl`, matching kuipa's shims/ring so no BoringSSL crate
-# enters Cargo.lock or vendor tarballs.
+# Replace crates.io `ring` (vendored BoringSSL) and `ironrdp-pdu`'s `md-5`/`sha1`
+# with OpenSSL shims via `native-ossl` / `ring-native-ossl`, so no BoringSSL or
+# RustCrypto digest crates enter Cargo.lock or vendor tarballs.
 [patch.crates-io]
+md-5 = { path = "shims/md-5" }
 ring = { path = "shims/ring" }
+sha1 = { path = "shims/sha1" }
 
 # Size- and battery-oriented build of the Android library
 # (contrib/ci/android-build.sh).

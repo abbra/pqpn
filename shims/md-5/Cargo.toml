@@ -1,0 +1,24 @@
+[package]
+name = "md-5"
+# Stays 0.10-compatible so ironrdp-pdu's `md-5 = "0.10"` requirement resolves
+# through the workspace [patch.crates-io] entry onto OpenSSL.
+version = "0.10.6"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Minimal md-5 0.10 API shim backed by system OpenSSL via native-ossl"
+
+[dependencies]
+native-ossl = "=0.4.0"
+
+[features]
+default = ["std"]
+std = []
+oid = []
+asm = []
+loongarch64_asm = []
+compress = []
+force-soft = []
+
+[lints]
+workspace = true
