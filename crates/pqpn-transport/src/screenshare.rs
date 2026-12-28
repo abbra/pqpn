@@ -139,6 +139,92 @@ impl FromStr for ClipboardPolicy {
     }
 }
 
+/// File transfer direction allowed for a screenshare session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileTransferPolicy {
+    /// File transfer disabled in both directions (safest default).
+    #[default]
+    Disabled,
+    /// Viewer may upload files to the remote host, but host cannot send files to viewer.
+    ToHost,
+    /// Host may send files to the viewer, but viewer cannot upload files to the remote host.
+    FromHost,
+    /// Bidirectional file transfer between viewer and remote host.
+    Bidirectional,
+}
+
+impl FileTransferPolicy {
+    /// Wire/config lowercase name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::ToHost => "to-host",
+            Self::FromHost => "from-host",
+            Self::Bidirectional => "bidirectional",
+        }
+    }
+
+    /// Return the strictest policy permitted by both `self` and `other`.
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Bidirectional, x) | (x, Self::Bidirectional) => x,
+            (Self::ToHost, Self::ToHost) => Self::ToHost,
+            (Self::FromHost, Self::FromHost) => Self::FromHost,
+            _ => Self::Disabled,
+        }
+    }
+
+    /// Whether viewer → host uploads are permitted.
+    #[must_use]
+    pub const fn allows_to_host(self) -> bool {
+        matches!(self, Self::ToHost | Self::Bidirectional)
+    }
+
+    /// Whether host → viewer downloads are permitted.
+    #[must_use]
+    pub const fn allows_from_host(self) -> bool {
+        matches!(self, Self::FromHost | Self::Bidirectional)
+    }
+}
+
+impl fmt::Display for FileTransferPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Error returned when parsing an invalid [`FileTransferPolicy`] string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseFileTransferPolicyError(String);
+
+impl fmt::Display for ParseFileTransferPolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid file_transfer policy `{}` (expected disabled, to-host, from-host, or bidirectional)",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ParseFileTransferPolicyError {}
+
+impl FromStr for FileTransferPolicy {
+    type Err = ParseFileTransferPolicyError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "disabled" | "none" | "off" => Ok(Self::Disabled),
+            "to-host" | "to_host" => Ok(Self::ToHost),
+            "from-host" | "from_host" => Ok(Self::FromHost),
+            "bidirectional" | "both" => Ok(Self::Bidirectional),
+            _ => Err(ParseFileTransferPolicyError(s.to_owned())),
+        }
+    }
+}
+
 /// Effective capability bounds for a screenshare session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenshareCaps {
@@ -148,8 +234,8 @@ pub struct ScreenshareCaps {
     pub clipboard: ClipboardPolicy,
     /// Whether audio redirection is allowed.
     pub audio: bool,
-    /// Whether file/drive redirection is allowed (default `false`).
-    pub file_transfer: bool,
+    /// Allowed file transfer direction (default [`FileTransferPolicy::Disabled`]).
+    pub file_transfer: FileTransferPolicy,
     /// Hard maximum duration in seconds for one session.
     pub max_session_secs: u64,
 }
@@ -160,7 +246,7 @@ impl Default for ScreenshareCaps {
             view_only: false,
             clipboard: ClipboardPolicy::Disabled,
             audio: false,
-            file_transfer: false,
+            file_transfer: FileTransferPolicy::Disabled,
             max_session_secs: DEFAULT_MAX_SESSION_SECS,
         }
     }
@@ -168,17 +254,25 @@ impl Default for ScreenshareCaps {
 
 impl ScreenshareCaps {
     /// Compute the strictest intersection of two capability sets.
+    ///
+    /// Read-only (`view_only = true`) sessions never allow viewer-to-host file
+    /// uploads (`ToHost` is stripped).
     #[must_use]
     pub fn intersect(self, other: Self) -> Self {
         let max_secs = match (self.max_session_secs, other.max_session_secs) {
             (0, x) | (x, 0) => x,
             (a, b) => a.min(b),
         };
+        let view_only = self.view_only || other.view_only;
+        let mut file_transfer = self.file_transfer.intersect(other.file_transfer);
+        if view_only {
+            file_transfer = file_transfer.intersect(FileTransferPolicy::FromHost);
+        }
         Self {
-            view_only: self.view_only || other.view_only,
+            view_only,
             clipboard: self.clipboard.intersect(other.clipboard),
             audio: self.audio && other.audio,
-            file_transfer: self.file_transfer && other.file_transfer,
+            file_transfer,
             max_session_secs: max_secs,
         }
     }
@@ -188,7 +282,7 @@ impl ScreenshareCaps {
         push_kv_bool(out, "view_only", self.view_only, true);
         push_kv_str(out, "clipboard", self.clipboard.as_str(), false);
         push_kv_bool(out, "audio", self.audio, false);
-        push_kv_bool(out, "file_transfer", self.file_transfer, false);
+        push_kv_str(out, "file_transfer", self.file_transfer.as_str(), false);
         push_kv_u64(out, "max_session_secs", self.max_session_secs, false);
         out.push('}');
     }
@@ -279,6 +373,10 @@ pub struct ScreenshareConfig {
     /// Allow authorized secondary viewers to attach in read-only shadow mode
     /// (`view_only = true`, `clipboard = disabled`) alongside an active owner.
     pub allow_shadowing: bool,
+    /// Default file transfer policy ceiling for admin / same-owner sessions when
+    /// no explicit `[access.screenshare]` resource rules are configured
+    /// (default: `FileTransferPolicy::Disabled`).
+    pub default_file_transfer: FileTransferPolicy,
     /// Named `[access.screenshare]` resources.
     pub resources: BTreeMap<String, ScreenshareResource>,
     /// Access group name -> granted `[access.screenshare]` resource names.
@@ -298,6 +396,7 @@ impl Default for ScreenshareConfig {
             host_seals: HashSet::new(),
             allow_any_host: false,
             allow_shadowing: false,
+            default_file_transfer: FileTransferPolicy::Disabled,
             resources: BTreeMap::new(),
             group_grants: BTreeMap::new(),
         }
@@ -449,6 +548,7 @@ impl ScreenshareConfig {
                 caps: ScreenshareCaps {
                     clipboard: ClipboardPolicy::Bidirectional,
                     audio: true,
+                    file_transfer: self.default_file_transfer,
                     ..ScreenshareCaps::default()
                 },
                 reason: if query.viewer_is_admin {
@@ -1574,7 +1674,7 @@ impl ScreenshareRegistry {
             view_only: true,
             clipboard: ClipboardPolicy::Disabled,
             audio: false,
-            file_transfer: false,
+            file_transfer: FileTransferPolicy::Disabled,
             max_session_secs: sess.capabilities.max_session_secs,
         })
     }
@@ -2673,7 +2773,7 @@ struct HostStreamIo<'a> {
     out_tx: &'a mpsc::Sender<OutFrame>,
 }
 
-fn close_orphan_endpoints(orphans: Vec<SpliceEndpoint>) {
+pub(crate) fn close_orphan_endpoints(orphans: Vec<SpliceEndpoint>) {
     if orphans.is_empty() {
         return;
     }
@@ -2762,64 +2862,56 @@ fn format_session_create_msg(
     msg
 }
 
-async fn run_splice(reg: Arc<ScreenshareRegistry>, splice: ActiveSplice) {
-    let ActiveSplice {
-        session_id,
-        splice_id,
-        kind,
-        mut host_ep,
-        mut viewer_ep,
-        mut abort_rx,
-        expires_unix,
-    } = splice;
-
+pub(crate) async fn pump_spliced_endpoints(
+    mut a: SpliceEndpoint,
+    mut b: SpliceEndpoint,
+    mut abort_rx: oneshot::Receiver<()>,
+    expires_unix: u64,
+    fallback_max_secs: u64,
+) {
     let remaining = expires_unix.saturating_sub(unix_now());
     if remaining == 0 {
         send_frame_on(
-            &host_ep.session,
+            &a.session,
             FrameKind::TcpClose,
-            host_ep.stream_id,
+            a.stream_id,
             Vec::new(),
-            &host_ep.out_tx,
+            &a.out_tx,
         )
         .await;
         send_frame_on(
-            &viewer_ep.session,
+            &b.session,
             FrameKind::TcpClose,
-            viewer_ep.stream_id,
+            b.stream_id,
             Vec::new(),
-            &viewer_ep.out_tx,
+            &b.out_tx,
         )
         .await;
-        let _ = host_ep.tcp_streams.lock().await.remove(&host_ep.stream_id);
-        let _ = viewer_ep
-            .tcp_streams
-            .lock()
-            .await
-            .remove(&viewer_ep.stream_id);
-        reg.on_splice_closed(&session_id, kind, splice_id);
+        let _ = a.tcp_streams.lock().await.remove(&a.stream_id);
+        let _ = b.tcp_streams.lock().await.remove(&b.stream_id);
         return;
     }
 
     send_frame_on(
-        &host_ep.session,
+        &a.session,
         FrameKind::TcpOpenOk,
-        host_ep.stream_id,
+        a.stream_id,
         Vec::new(),
-        &host_ep.out_tx,
+        &a.out_tx,
     )
     .await;
     send_frame_on(
-        &viewer_ep.session,
+        &b.session,
         FrameKind::TcpOpenOk,
-        viewer_ep.stream_id,
+        b.stream_id,
         Vec::new(),
-        &viewer_ep.out_tx,
+        &b.out_tx,
     )
     .await;
 
     let deadline = Instant::now()
         .checked_add(Duration::from_secs(remaining))
+        .or_else(|| Instant::now().checked_add(Duration::from_secs(fallback_max_secs)))
         .unwrap_or_else(|| Instant::now() + Duration::from_secs(DEFAULT_MAX_SESSION_SECS));
     let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
     tokio::pin!(sleep);
@@ -2828,15 +2920,15 @@ async fn run_splice(reg: Arc<ScreenshareRegistry>, splice: ActiveSplice) {
         tokio::select! {
             _ = &mut abort_rx => break,
             () = &mut sleep => break,
-            from_host = host_ep.rx.recv() => {
-                let Some(data) = from_host else { break };
-                if !send_tcp_bytes(&viewer_ep.session, viewer_ep.stream_id, data, &viewer_ep.out_tx).await {
+            from_a = a.rx.recv() => {
+                let Some(data) = from_a else { break };
+                if !send_tcp_bytes(&b.session, b.stream_id, data, &b.out_tx).await {
                     break;
                 }
             }
-            from_viewer = viewer_ep.rx.recv() => {
-                let Some(data) = from_viewer else { break };
-                if !send_tcp_bytes(&host_ep.session, host_ep.stream_id, data, &host_ep.out_tx).await {
+            from_b = b.rx.recv() => {
+                let Some(data) = from_b else { break };
+                if !send_tcp_bytes(&a.session, a.stream_id, data, &a.out_tx).await {
                     break;
                 }
             }
@@ -2844,31 +2936,47 @@ async fn run_splice(reg: Arc<ScreenshareRegistry>, splice: ActiveSplice) {
     }
 
     send_frame_on(
-        &host_ep.session,
+        &a.session,
         FrameKind::TcpClose,
-        host_ep.stream_id,
+        a.stream_id,
         Vec::new(),
-        &host_ep.out_tx,
+        &a.out_tx,
     )
     .await;
     send_frame_on(
-        &viewer_ep.session,
+        &b.session,
         FrameKind::TcpClose,
-        viewer_ep.stream_id,
+        b.stream_id,
         Vec::new(),
-        &viewer_ep.out_tx,
+        &b.out_tx,
     )
     .await;
-    let _ = host_ep.tcp_streams.lock().await.remove(&host_ep.stream_id);
-    let _ = viewer_ep
-        .tcp_streams
-        .lock()
-        .await
-        .remove(&viewer_ep.stream_id);
+    let _ = a.tcp_streams.lock().await.remove(&a.stream_id);
+    let _ = b.tcp_streams.lock().await.remove(&b.stream_id);
+}
+
+async fn run_splice(reg: Arc<ScreenshareRegistry>, splice: ActiveSplice) {
+    let ActiveSplice {
+        session_id,
+        splice_id,
+        kind,
+        host_ep,
+        viewer_ep,
+        abort_rx,
+        expires_unix,
+    } = splice;
+    pump_spliced_endpoints(
+        host_ep,
+        viewer_ep,
+        abort_rx,
+        expires_unix,
+        DEFAULT_MAX_SESSION_SECS,
+    )
+    .await;
     reg.on_splice_closed(&session_id, kind, splice_id);
 }
 
-async fn send_tcp_bytes(
+pub(crate) async fn send_tcp_bytes(
     session: &SharedServerSession,
     stream_id: u32,
     payload: Vec<u8>,
@@ -2890,7 +2998,7 @@ async fn send_tcp_bytes(
     true
 }
 
-async fn send_frame_on(
+pub(crate) async fn send_frame_on(
     session: &SharedServerSession,
     kind: FrameKind,
     stream_id: u32,
@@ -2912,13 +3020,13 @@ async fn send_frame_on(
     out_tx.send(OutFrame::Wire(wire)).await.is_ok()
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
-fn random_hex<const N: usize>() -> Result<String, String> {
+pub(crate) fn random_hex<const N: usize>() -> Result<String, String> {
     let mut bytes = [0u8; N];
     kdf::fill_random(&mut bytes).map_err(|_| "random generator failed".to_owned())?;
     let mut out = String::with_capacity(N * 2);
@@ -2948,7 +3056,7 @@ fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
-fn push_kv_str(out: &mut String, key: &str, val: &str, first: bool) {
+pub(crate) fn push_kv_str(out: &mut String, key: &str, val: &str, first: bool) {
     if !first {
         out.push(',');
     }
@@ -2957,7 +3065,7 @@ fn push_kv_str(out: &mut String, key: &str, val: &str, first: bool) {
     push_json_str(out, val);
 }
 
-fn push_kv_opt_str(out: &mut String, key: &str, val: Option<&str>, first: bool) {
+pub(crate) fn push_kv_opt_str(out: &mut String, key: &str, val: Option<&str>, first: bool) {
     if !first {
         out.push(',');
     }
@@ -2969,7 +3077,7 @@ fn push_kv_opt_str(out: &mut String, key: &str, val: Option<&str>, first: bool) 
     }
 }
 
-fn push_kv_u64(out: &mut String, key: &str, val: u64, first: bool) {
+pub(crate) fn push_kv_u64(out: &mut String, key: &str, val: u64, first: bool) {
     if !first {
         out.push(',');
     }
@@ -2977,7 +3085,7 @@ fn push_kv_u64(out: &mut String, key: &str, val: u64, first: bool) {
     let _ = write!(out, ":{val}");
 }
 
-fn push_kv_bool(out: &mut String, key: &str, val: bool, first: bool) {
+pub(crate) fn push_kv_bool(out: &mut String, key: &str, val: bool, first: bool) {
     if !first {
         out.push(',');
     }
@@ -2985,11 +3093,11 @@ fn push_kv_bool(out: &mut String, key: &str, val: bool, first: bool) {
     let _ = write!(out, ":{val}");
 }
 
-fn encode_ok(id: u64, result_json: &str) -> String {
+pub(crate) fn encode_ok(id: u64, result_json: &str) -> String {
     format!("{{\"id\":{id},\"ok\":true,\"result\":{result_json}}}")
 }
 
-fn encode_err(id: u64, msg: &str) -> String {
+pub(crate) fn encode_err(id: u64, msg: &str) -> String {
     let mut out = format!("{{\"id\":{id},\"ok\":false,\"error\":");
     push_json_str(&mut out, msg);
     out.push('}');
@@ -3045,7 +3153,7 @@ enum HostControlMsg {
 
 /// Tiny recursive-descent JSON value for parsing trusted-size host control lines.
 #[derive(Debug)]
-enum JsonVal {
+pub(crate) enum JsonVal {
     Null,
     Bool(bool),
     Num(u64),
@@ -3055,14 +3163,14 @@ enum JsonVal {
 }
 
 impl JsonVal {
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s),
             _ => None,
         }
     }
 
-    fn as_u64(&self) -> Option<u64> {
+    pub(crate) fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Num(n) => Some(*n),
             Self::Str(s) => s.parse().ok(),
@@ -3070,12 +3178,19 @@ impl JsonVal {
         }
     }
 
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
             _ => None,
         }
     }
+}
+
+pub(crate) fn parse_json_value(text: &str) -> Result<JsonVal, ()> {
+    let mut p = JsonParser::new(text);
+    let val = p.parse_val(0)?;
+    p.ws();
+    if p.i == p.b.len() { Ok(val) } else { Err(()) }
 }
 
 struct JsonParser<'a> {
@@ -3159,6 +3274,8 @@ impl<'a> JsonParser<'a> {
                         b'"' => out.push('"'),
                         b'\\' => out.push('\\'),
                         b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
                         b'n' => out.push('\n'),
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
@@ -3392,22 +3509,42 @@ mod tests {
             view_only: false,
             clipboard: ClipboardPolicy::Bidirectional,
             audio: true,
-            file_transfer: true,
+            file_transfer: FileTransferPolicy::Bidirectional,
             max_session_secs: 7200,
         };
         let b = ScreenshareCaps {
             view_only: true,
             clipboard: ClipboardPolicy::FromHost,
             audio: false,
-            file_transfer: false,
+            file_transfer: FileTransferPolicy::ToHost,
             max_session_secs: 1800,
         };
         let c = a.intersect(b);
         assert!(c.view_only);
         assert_eq!(c.clipboard, ClipboardPolicy::FromHost);
         assert!(!c.audio);
-        assert!(!c.file_transfer);
+        // view_only = true must strip viewer-to-host uploads (H3).
+        assert_eq!(c.file_transfer, FileTransferPolicy::Disabled);
         assert_eq!(c.max_session_secs, 1800);
+
+        let d = a.intersect(ScreenshareCaps {
+            view_only: true,
+            file_transfer: FileTransferPolicy::Bidirectional,
+            ..b
+        });
+        assert_eq!(d.file_transfer, FileTransferPolicy::FromHost);
+
+        let e = a.intersect(ScreenshareCaps {
+            view_only: false,
+            file_transfer: FileTransferPolicy::ToHost,
+            ..b
+        });
+        assert_eq!(e.file_transfer, FileTransferPolicy::ToHost);
+
+        assert_eq!(
+            FileTransferPolicy::ToHost.intersect(FileTransferPolicy::FromHost),
+            FileTransferPolicy::Disabled
+        );
     }
 
     #[test]
