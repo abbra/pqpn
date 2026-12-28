@@ -245,8 +245,44 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn find_sleep_bin() -> Option<PathBuf> {
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                let candidate = dir.join("sleep");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        [Path::new("/usr/bin/sleep"), Path::new("/bin/sleep")]
+            .into_iter()
+            .find(|p| p.is_file())
+            .map(Path::to_path_buf)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for_instance(name: &OsStr, pid: u32) -> Vec<u32> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        loop {
+            let found = running_instances(name);
+            if found.contains(&pid) || std::time::Instant::now() >= deadline {
+                return found;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn detects_a_running_process_by_executable_name() {
+        // Skip gracefully in restricted environments without readable /proc or `sleep`.
+        if fs::read("/proc/self/cmdline").is_err() {
+            return;
+        }
+        let Some(sleep_bin) = find_sleep_bin() else {
+            return;
+        };
+
         // This test binary is running as this user.
         let exe = std::env::current_exe().unwrap();
         // Not that nothing is found: a child another test is just starting still
@@ -255,11 +291,11 @@ mod tests {
             !running_instances(exe.as_os_str()).contains(&std::process::id()),
             "own pid is excluded"
         );
-        let mut child = std::process::Command::new("sleep")
+        let mut child = std::process::Command::new(&sleep_bin)
             .arg("5")
             .spawn()
             .unwrap();
-        let found = running_instances(OsStr::new("sleep"));
+        let found = wait_for_instance(OsStr::new("sleep"), child.id());
         let _ = child.kill();
         let _ = child.wait();
         assert!(found.contains(&child.id()), "{found:?}");
@@ -278,12 +314,12 @@ mod tests {
             }
         };
         let daemon = dir.join("demo-app-server");
-        std::os::unix::fs::symlink("/bin/sleep", &daemon).unwrap();
+        std::os::unix::fs::symlink(&sleep_bin, &daemon).unwrap();
         let mut child = std::process::Command::new(&daemon)
             .arg("5")
             .spawn()
             .unwrap();
-        let found = running_instances(OsStr::new("demo-app"));
+        let found = wait_for_instance(OsStr::new("demo-app"), child.id());
         let _ = child.kill();
         let _ = child.wait();
         let _ = fs::remove_dir_all(&dir);
