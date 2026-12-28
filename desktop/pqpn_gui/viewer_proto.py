@@ -20,6 +20,7 @@ TAG_H264_FRAME = 0x04
 TAG_AUDIO = 0x05
 TAG_CLOSED = 0x06
 TAG_CLIPBOARD_TEXT = 0x07
+TAG_FILE_EVENT = 0x08
 
 # Viewer -> Host/CLI command tags
 CMD_MOUSE_MOVE = 0x10
@@ -29,6 +30,7 @@ CMD_KEY = 0x13
 CMD_RESIZE_REQ = 0x14
 CMD_QUIT = 0x15
 CMD_CLIPBOARD_TEXT = 0x16
+CMD_FILE_CMD = 0x17
 
 AUDIO_CODEC_PCM = 1
 AUDIO_CODEC_OPUS = 2
@@ -259,6 +261,11 @@ def parse_event(tag: int, payload: bytes) -> dict[str, object]:
         return {"kind": "closed", "reason": payload.decode("utf-8", errors="replace")}
     if tag == TAG_CLIPBOARD_TEXT:
         return {"kind": "clipboard_text", "text": payload.decode("utf-8", errors="replace")}
+    if tag == TAG_FILE_EVENT:
+        info = json.loads(payload.decode("utf-8", errors="replace"))
+        if not isinstance(info, dict):
+            raise ValueError("TAG_FILE_EVENT payload must be a JSON object")
+        return {**info, "kind": "file_event"}
     return {"kind": "unknown", "tag": tag, "len": len(payload)}
 
 
@@ -300,6 +307,26 @@ def encode_clipboard_text(text: str) -> bytes:
         # UTF-8 decoders never see a split multi-byte sequence.
         data = data[: 256 * 1024].decode("utf-8", errors="ignore").encode("utf-8")
     return encode_frame(CMD_CLIPBOARD_TEXT, data)
+
+
+def encode_file_send(transfer_id: int, path: str) -> bytes:
+    payload = json.dumps({"cmd": "send", "transfer_id": int(transfer_id), "path": path}).encode("utf-8")
+    return encode_frame(CMD_FILE_CMD, payload)
+
+
+def encode_file_accept(transfer_id: int, directory: str) -> bytes:
+    payload = json.dumps({"cmd": "accept", "transfer_id": int(transfer_id), "dir": directory}).encode("utf-8")
+    return encode_frame(CMD_FILE_CMD, payload)
+
+
+def encode_file_reject(transfer_id: int, reason: str = "declined by user") -> bytes:
+    payload = json.dumps({"cmd": "reject", "transfer_id": int(transfer_id), "reason": reason}).encode("utf-8")
+    return encode_frame(CMD_FILE_CMD, payload)
+
+
+def encode_file_cancel(transfer_id: int, reason: str = "cancelled by user") -> bytes:
+    payload = json.dumps({"cmd": "cancel", "transfer_id": int(transfer_id), "reason": reason}).encode("utf-8")
+    return encode_frame(CMD_FILE_CMD, payload)
 
 
 def encode_quit() -> bytes:

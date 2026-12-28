@@ -69,6 +69,12 @@ class ScreenshareWindow(Adw.ApplicationWindow):
         self._first_frame_shown = False
         self._view_only = False
         self._clipboard_policy = "disabled"
+        self._file_transfer_policy = "disabled"
+        self._next_transfer_id = 1
+        self._offer_queue: list[tuple[int, str, int, str]] = []
+        self._active_offer_tid: int | None = None
+        self._active_offer_dlg: Adw.AlertDialog | None = None
+        self._base_subtitle = "Post-Quantum E2E IronRDP"
         self._last_remote_clip = ""
         self._last_sent_clip = ""
         self._gdk_clipboard = None
@@ -85,6 +91,14 @@ class ScreenshareWindow(Adw.ApplicationWindow):
             subtitle="Post-Quantum E2E IronRDP · Connecting…",
         )
         header.set_title_widget(self._title_widget)
+
+        self._send_file_btn = Gtk.Button(
+            icon_name="document-send-symbolic",
+            tooltip_text="Send file to remote host",
+        )
+        self._send_file_btn.set_visible(False)
+        self._send_file_btn.connect("clicked", self._on_send_file_clicked)
+        header.pack_end(self._send_file_btn)
 
         self._mute_btn = Gtk.ToggleButton(
             icon_name="audio-volume-high-symbolic",
@@ -352,13 +366,20 @@ class ScreenshareWindow(Adw.ApplicationWindow):
             trust = str(ev.get("trust", "E2E PQ verified"))
             self._view_only = bool(ev.get("view_only", False))
             self._clipboard_policy = str(ev.get("clipboard", "disabled"))
+            self._file_transfer_policy = str(ev.get("file_transfer", "disabled"))
+            self._send_file_btn.set_visible(
+                self._file_transfer_policy in ("to-host", "bidirectional")
+            )
             self._resize_fb(w, h)
             ro_tag = " · View-only" if self._view_only else ""
             self.set_title(f"PQPN {host}: {prof}")
             self._title_widget.set_title(f"{host} — {prof}")
-            self._title_widget.set_subtitle(f"PQ E2E IronRDP ({trust}){ro_tag}")
+            self._base_subtitle = f"PQ E2E IronRDP ({trust}){ro_tag}"
+            self._title_widget.set_subtitle(self._base_subtitle)
         elif kind == "clipboard_text":
             self._apply_remote_clipboard(str(ev.get("text", "")))
+        elif kind == "file_event":
+            self._handle_file_event(ev)
         elif kind == "resize":
             self._resize_fb(int(ev["width"]), int(ev["height"]))  # type: ignore[arg-type]
         elif kind == "rgba_rect":
@@ -448,10 +469,125 @@ class ScreenshareWindow(Adw.ApplicationWindow):
         self._last_sent_clip = norm
         self._send_cmd(vp.encode_clipboard_text(text))
 
+    def _on_send_file_clicked(self, _btn) -> None:
+        if self._file_transfer_policy not in ("to-host", "bidirectional"):
+            return
+        dialog = Gtk.FileDialog(title="Send file to remote host")
+        dialog.open(self, None, self._on_send_file_chosen)
+
+    def _on_send_file_chosen(self, dialog: Gtk.FileDialog, res) -> None:
+        try:
+            gfile = dialog.open_finish(res)
+        except Exception:
+            return
+        if gfile is None:
+            return
+        path = gfile.get_path()
+        if not path:
+            return
+        tid = self._next_transfer_id
+        self._next_transfer_id += 1
+        self._title_widget.set_subtitle(f"Uploading {os.path.basename(path)}…")
+        self._send_cmd(vp.encode_file_send(tid, path))
+
+    def _present_next_offer(self) -> None:
+        if self._closed or self._active_offer_dlg is not None or not self._offer_queue:
+            return
+        tid, name, size, dest_dir = self._offer_queue.pop(0)
+        dlg = Adw.AlertDialog(
+            heading="Receive file from remote host?",
+            body=f"{name} ({size:,} bytes) will be saved to {dest_dir}.",
+        )
+        dlg.add_response("reject", "Decline")
+        dlg.add_response("accept", "Save")
+        dlg.set_response_appearance("accept", Adw.ResponseAppearance.SUGGESTED)
+        self._active_offer_tid = tid
+        self._active_offer_dlg = dlg
+        dlg.connect(
+            "response",
+            lambda d, resp, t=tid, dest=dest_dir: self._on_offer_response(
+                t, dest, d, resp
+            ),
+        )
+        dlg.present(self)
+
+    def _on_offer_response(
+        self, tid: int, dest_dir: str, dlg: Adw.AlertDialog, resp: str
+    ) -> None:
+        if self._active_offer_dlg is not dlg:
+            return
+        self._active_offer_tid = None
+        self._active_offer_dlg = None
+        if not self._closed:
+            if resp == "accept":
+                self._send_cmd(vp.encode_file_accept(tid, dest_dir))
+            else:
+                self._send_cmd(vp.encode_file_reject(tid, "declined by user"))
+        self._present_next_offer()
+
+    def _dismiss_offer(self, tid: int) -> None:
+        self._offer_queue = [item for item in self._offer_queue if item[0] != tid]
+        if self._active_offer_tid == tid and self._active_offer_dlg is not None:
+            dlg = self._active_offer_dlg
+            self._active_offer_tid = None
+            self._active_offer_dlg = None
+            try:
+                dlg.force_close()
+            except Exception:
+                try:
+                    dlg.close()
+                except Exception:
+                    pass
+            self._present_next_offer()
+
+    def _clear_offers(self) -> None:
+        self._offer_queue.clear()
+        if self._active_offer_dlg is not None:
+            dlg = self._active_offer_dlg
+            self._active_offer_tid = None
+            self._active_offer_dlg = None
+            try:
+                dlg.force_close()
+            except Exception:
+                try:
+                    dlg.close()
+                except Exception:
+                    pass
+
+    def _handle_file_event(self, ev: dict[str, object]) -> None:
+        ftype = str(ev.get("event", ""))
+        tid = int(ev.get("transfer_id", 0))  # type: ignore[arg-type]
+        if ftype == "offer":
+            if tid <= 0 or self._file_transfer_policy not in ("from-host", "bidirectional"):
+                if tid > 0:
+                    self._send_cmd(vp.encode_file_reject(tid, "downloads disabled"))
+                return
+            name = str(ev.get("name", "file"))
+            size = int(ev.get("size_bytes", 0))  # type: ignore[arg-type]
+            dest_dir = os.path.join(os.path.expanduser("~"), "Downloads", "pqpn-transfers")
+            self._offer_queue.append((tid, name, size, dest_dir))
+            self._present_next_offer()
+        elif ftype == "progress":
+            done = int(ev.get("transferred_bytes", 0))  # type: ignore[arg-type]
+            total = max(1, int(ev.get("total_bytes", 1)))  # type: ignore[arg-type]
+            pct = min(100, int(done * 100 / total))
+            arrow = "Uploading" if ev.get("outbound") else "Downloading"
+            self._title_widget.set_subtitle(f"{arrow}… {pct}%")
+        elif ftype == "completed":
+            name = str(ev.get("name", "file"))
+            arrow = "Uploaded" if ev.get("outbound") else "Saved"
+            self._title_widget.set_subtitle(f"{arrow} {name} (SHA-256 verified)")
+        elif ftype == "failed":
+            if not ev.get("outbound") and tid > 0:
+                self._dismiss_offer(tid)
+            reason = str(ev.get("reason", "failed"))
+            self._title_widget.set_subtitle(f"File transfer failed: {reason}")
+
     def _on_close_request(self, _win) -> bool:
         if not self._closed:
             self._send_cmd(vp.encode_quit())
             self._closed = True
+        self._clear_offers()
         if self._gdk_clipboard is not None and self._clip_handler_id:
             self._gdk_clipboard.disconnect(self._clip_handler_id)
             self._clip_handler_id = 0

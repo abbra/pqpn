@@ -1149,6 +1149,49 @@ def screenshare_list_for_profile(profile: str) -> tuple[list[dict] | None, list[
     return hosts, sessions
 
 
+def file_drop_list_for_profile(profile: str) -> list[dict] | None:
+    """Query `pqpn send --list --json` for a profile (returns `None` when unavailable)."""
+    try:
+        res = subprocess.run(
+            [find_pqpn_bin(), "send", "--list", "--json", "--profile", profile],
+            capture_output=True, text=True, check=False, timeout=20,
+        )
+        data = json.loads(res.stdout) if res.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("enabled"):
+        return []
+    receivers = data.get("receivers")
+    return receivers if isinstance(receivers, list) else []
+
+
+def file_drop_send_cmd(
+    profile: ClientProfile,
+    target: str,
+    files: list[str],
+    *,
+    trust: str = "",
+    accept_new: bool = False,
+) -> tuple[list[str] | None, str]:
+    """Build a safe `pqpn send` command line for standalone P2P file drop."""
+    if not profile.path:
+        return None, "Save the profile before sending files."
+    if not _is_safe_cli_token(target):
+        return None, "Invalid target device name."
+    clean_files = [f for f in files if f]
+    if not clean_files:
+        return None, "Select at least one file to send."
+    cmd = [find_pqpn_bin(), "send", "--profile", str(profile.path)]
+    if trust:
+        if not _is_safe_cli_token(trust):
+            return None, "Invalid trust mode."
+        cmd += ["--trust", trust]
+    if accept_new:
+        cmd.append("--accept-new")
+    cmd += ["--", target, *clean_files]
+    return cmd, target
+
+
 def tunnel_conflicts() -> list[str]:
     """Route/DNS conflicts between simultaneous tunnels, as `pqpn status --conflicts` reports them."""
     try:
