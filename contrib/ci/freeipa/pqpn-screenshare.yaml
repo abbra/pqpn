@@ -1,0 +1,62 @@
+# FreeIPA master (with kuipad) + PQPN gateway (rootless Podman sandbox host) +
+# registered peer screenshare host + roaming viewer on qemu VMs (Fedora 45,
+# SELinux enforcing, vTPM 2.0, virgl GPU).
+#
+# Topology:
+#   master1 — FreeIPA master with ipacta (ML-DSA-65 CA) and kuipad hosting the
+#             shared `pqpn-screenshare-hosts` kuipa fleet seal
+#   client1 — pqpn-server gateway (pqpn_t) + local rootless Podman RDP sandbox
+#             host (vTPM enabled for shared host seal attestation)
+#   client2 — Registered peer screenshare host (vTPM + virgl GPU, GNOME /
+#             gnome-remote-desktop + rootless Podman, behind inbound nftables)
+#   client3 — Roaming viewer (vTPM + virgl GPU, pqpn + pqpn-editor + RDP
+#             clients, isolated from direct contact with master1 and client2)
+#
+# Usage with ci-freeipa's `freeipa-env`:
+#   freeipa-env up contrib/ci/freeipa/pqpn-screenshare.yaml --workdir ~/tmp/pqpn-screenshare
+#   contrib/ci/freeipa/build-rpms.sh ~/tmp/pqpn-rpms
+#   contrib/ci/freeipa/upgrade-pqpn.sh ~/tmp/pqpn-screenshare ~/tmp/pqpn-rpms
+#   freeipa-env run contrib/ci/freeipa/pqpn-screenshare.yaml --workdir ~/tmp/pqpn-screenshare
+#   contrib/ci/freeipa/test-pqpn-screenshare.sh ~/tmp/pqpn-screenshare
+#   freeipa-env down contrib/ci/freeipa/pqpn-screenshare.yaml --workdir ~/tmp/pqpn-screenshare
+name: pqpn-screenshare
+domain: ipa.test
+provider: nested
+inner: external
+hosts:
+  - {role: master, name: master1}
+  - {role: client, name: client1}
+  - {role: client, name: client2}
+  - {role: client, name: client3}
+resources:
+  master: {memory: 2500m, memory-swap: 5000m}
+  client: {memory: 4096m, memory-swap: 6000m}
+run:
+  mode: integration
+  tests:
+    - test_integration/test_kuipa_realm.py::TestKuipaRealm::test_install
+vm:
+  backend: qemu
+  image: containerdisk:ghcr.io/freeipa/ci-freeipa-vm-images/fedora-45:latest
+  cpus: 4
+  disk: 40G
+  selinux: enforcing
+  copr:
+    - abbra/pqc
+    - abbra/pqpn
+  vms:
+    - {name: client1, tpm: true}
+    - {name: client2, tpm: true, gpu: virgl}
+    - {name: client3, tpm: true, gpu: virgl}
+  guest_packages:
+    - ipa-distro
+    - ipacta
+    - pqpn
+    - pqpn-server
+    - NetworkManager-pqpn
+    # Rootless container sandbox + headless RDP viewer + video recorder stack.
+    - podman
+    - freerdp
+    - xorg-x11-server-Xvfb
+    - xdotool
+    - ffmpeg-free
