@@ -1481,7 +1481,7 @@ impl TunnelMux {
                 .expect("waiters lock poisoned")
                 .insert(stream_id, waiter);
         }
-        let (tx, rx) = mpsc::channel(64);
+        let (tx, rx) = mpsc::channel(256);
         {
             let mut map = self.streams.lock().await;
             map.insert(stream_id, tx);
@@ -1495,6 +1495,53 @@ impl TunnelMux {
             .await
             .map_err(|_| Error::Closed)?;
         Ok((stream_id, rx))
+    }
+
+    /// Ask the gateway to open a multiplexed TCP stream and wait for the
+    /// gateway's `TcpOpenOk` acknowledgement before returning it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] if the tunnel closed, or [`Error::Protocol`]
+    /// if the gateway refused the target or timed out.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the waiter lock is poisoned.
+    pub async fn open_tcp_stream_checked(
+        &self,
+        target: &str,
+        wait: Duration,
+    ) -> Result<(u32, mpsc::Receiver<Vec<u8>>)> {
+        let (tx, rx) = oneshot::channel();
+        let (sid, stream_rx) = self.open_tcp_stream_with(target, Some(tx)).await?;
+        let outcome = timeout(wait, rx).await;
+        self.telemetry
+            .open_waiters
+            .lock()
+            .expect("waiters lock poisoned")
+            .remove(&sid);
+        match outcome {
+            Ok(Ok(Ok(()))) => Ok((sid, stream_rx)),
+            Ok(Ok(Err(Some(OpenFailure::Denied)))) => {
+                self.close_tcp_stream(sid).await;
+                Err(Error::Protocol("target denied by gateway policy"))
+            }
+            Ok(Ok(Err(Some(OpenFailure::Busy)))) => {
+                self.close_tcp_stream(sid).await;
+                Err(Error::Protocol("gateway stream limit reached"))
+            }
+            Ok(Ok(Err(_)) | Err(_)) => {
+                self.close_tcp_stream(sid).await;
+                Err(Error::Protocol("gateway refused stream"))
+            }
+            Err(_) => {
+                self.close_tcp_stream(sid).await;
+                Err(Error::Protocol(
+                    "timed out waiting for stream acknowledgement",
+                ))
+            }
+        }
     }
 
     /// Ask the gateway to connect to `target` and report whether it did, then close the stream.
