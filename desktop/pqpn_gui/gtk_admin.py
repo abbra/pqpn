@@ -12,10 +12,11 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
 
-from .backend import ClientProfile, failure_advice  # noqa: E402
+from .backend import ClientProfile, failure_advice, launch_screenshare, screenshare_cmd  # noqa: E402
 from .mgmt_client import (  # noqa: E402
     CONFIRM_DENY,
     CONFIRM_KICK,
+    CONFIRM_KICK_SCREENSHARE,
     CONFIRM_REVOKE_PEER,
     CONFIRM_REVOKE_INVITE,
     CONFIRM_REVOKE_TOKEN,
@@ -35,6 +36,8 @@ from .mgmt_client import (  # noqa: E402
     token_mint_params,
     invite_detail,
     peer_rows,
+    screenshare_host_rows,
+    screenshare_session_rows,
     token_rows,
     short_hex,
     revoke_result,
@@ -279,6 +282,7 @@ class GtkAdminPane(Gtk.Box):
         self._stack.add_titled(self._build_peers_page(), "peers", "Peers & Routes")
         self._stack.add_titled(self._build_tokens_page(), "tokens", "Browser Tokens")
         self._stack.add_titled(self._build_invites_page(), "invites", "Invites")
+        self._stack.add_titled(self._build_screenshare_page(), "screenshare", "Screenshare")
 
     def _build_overview_page(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -468,6 +472,26 @@ class GtkAdminPane(Gtk.Box):
         box.append(scroll)
         return box
 
+    def _build_screenshare_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_margin_top(8)
+        box.set_margin_bottom(12)
+        box.set_margin_start(12)
+        box.set_margin_end(12)
+
+        self._screenshare_status_lbl = Gtk.Label(label="Screenshare: —", xalign=0)
+        box.append(self._screenshare_status_lbl)
+
+        lists = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        hosts_box, self._screenshare_hosts_list = self._headed_list("Registered Hosts")
+        sessions_box, self._screenshare_sessions_list = self._headed_list("Active & Detached Sessions")
+        lists.append(hosts_box)
+        lists.append(sessions_box)
+        scroll = Gtk.ScrolledWindow(vexpand=True)
+        scroll.set_child(lists)
+        box.append(scroll)
+        return box
+
     @staticmethod
     def _headed_list(title: str) -> tuple[Gtk.Box, Gtk.ListBox]:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -521,7 +545,7 @@ class GtkAdminPane(Gtk.Box):
     def _apply_member_view(self) -> None:
         """A member sees only the invite page, with the 24-hour lifetime cap."""
         member = self._role == "member"
-        for name in ("overview", "sessions", "peers", "tokens"):
+        for name in ("overview", "sessions", "peers", "tokens", "screenshare"):
             self._stack.get_page(self._stack.get_child_by_name(name)).set_visible(not member)
         if member:
             self._stack.set_visible_child_name("invites")
@@ -646,6 +670,7 @@ class GtkAdminPane(Gtk.Box):
         self._render_peers()
         self._render_tokens()
         self._render_invites()
+        self._render_screenshare()
         self._chart.set_history(self._history)
 
     def _on_interval_changed(self, _drop: Gtk.DropDown, _pspec: Any) -> None:
@@ -752,11 +777,13 @@ class GtkAdminPane(Gtk.Box):
         self._cfg_rows["dead_peer_timeout_secs"].set_subtitle(
             f"{info.get('dead_peer_timeout_secs', '—')}s"
         )
+        ss_state = snap.get("screenshare") or {}
         flags = [
             f"Browser Proxy: {'on' if info.get('browser_proxy_enabled') else 'off'}",
             f"PROXY Protocol: {'on' if info.get('proxy_protocol') else 'off'}",
             f"kuipa Relay: {'on' if info.get('kuipa_relay_enabled') else 'off'}",
             f"Join: {'on' if info.get('join_enabled') else 'off'}",
+            f"Screenshare: {'on' if ss_state.get('enabled') else 'off'}",
         ]
         self._cfg_rows["flags"].set_subtitle(" · ".join(flags))
 
@@ -764,6 +791,7 @@ class GtkAdminPane(Gtk.Box):
         self._render_peers()
         self._render_tokens()
         self._render_invites()
+        self._render_screenshare()
 
     @staticmethod
     def _clear_list_box(lb: Gtk.ListBox) -> None:
@@ -1134,4 +1162,122 @@ class GtkAdminPane(Gtk.Box):
             "invites.revoke",
             {"hash": inv_hash},
             lambda _res: self._toast_cb(f"Revoked invite sha256:{short_hex(inv_hash)}"),
+        ))
+
+    def _render_screenshare(self) -> None:
+        self._clear_list_box(self._screenshare_hosts_list)
+        self._clear_list_box(self._screenshare_sessions_list)
+        state = self._snapshot.get("screenshare") or {}
+        enabled = bool(state.get("enabled", False))
+        hosts = screenshare_host_rows(state)
+        sessions = screenshare_session_rows(state)
+        self._screenshare_status_lbl.set_text(
+            "Screenshare: —"
+            if not self._snapshot
+            else f"Screenshare: enabled ({len(hosts)} host(s), {len(sessions)} session(s))"
+            if enabled
+            else "Screenshare: disabled (enable [screenshare] in server.toml)"
+        )
+        if not hosts:
+            self._screenshare_hosts_list.append(Adw.ActionRow(title="No registered screenshare hosts"))
+        else:
+            for item in hosts:
+                row = Adw.ActionRow(
+                    title=GLib.markup_escape_text(item["title"]),
+                    subtitle=GLib.markup_escape_text(item["detail"]),
+                )
+                row.set_subtitle_selectable(True)
+                if self._profile is not None and item["profiles"]:
+                    first_prof = item["profiles"][0]
+                    connect_btn = Gtk.Button(label="Connect", valign=Gtk.Align.CENTER)
+                    connect_btn.add_css_class("suggested-action")
+                    connect_btn.connect(
+                        "clicked",
+                        lambda _b, h=item["selector"], p=first_prof: self._on_launch_screenshare(
+                            host=h, session_profile=p
+                        ),
+                    )
+                    row.add_suffix(connect_btn)
+                self._screenshare_hosts_list.append(row)
+
+        if not sessions:
+            self._screenshare_sessions_list.append(Adw.ActionRow(title="No active or detached screenshare sessions"))
+        else:
+            for item in sessions:
+                row = Adw.ActionRow(
+                    title=GLib.markup_escape_text(item["title"]),
+                    subtitle=GLib.markup_escape_text(item["detail"]),
+                )
+                row.set_subtitle_selectable(True)
+                if self._profile is not None:
+                    attach_btn = Gtk.Button(label="Attach", valign=Gtk.Align.CENTER)
+                    attach_btn.connect(
+                        "clicked",
+                        lambda _b, sid=item["session_id"]: self._on_launch_screenshare(
+                            session_id=sid, takeover=True
+                        ),
+                    )
+                    row.add_suffix(attach_btn)
+                if self._role == "admin":
+                    kick_btn = Gtk.Button(label="Kick", valign=Gtk.Align.CENTER)
+                    kick_btn.add_css_class("destructive-action")
+                    kick_btn.connect(
+                        "clicked",
+                        lambda _b, sid=item["session_id"]: self._on_kick_screenshare(sid),
+                    )
+                    row.add_suffix(kick_btn)
+                self._screenshare_sessions_list.append(row)
+
+    def _on_launch_screenshare(
+        self,
+        *,
+        host: str = "",
+        session_profile: str = "desktop",
+        session_id: str = "",
+        takeover: bool = False,
+    ) -> None:
+        if self._profile is None:
+            return
+        cmd, label = screenshare_cmd(
+            self._profile,
+            host=host,
+            session_profile=session_profile,
+            session_id=session_id,
+            takeover=takeover,
+            audio=True,
+            viewer="pipe",
+        )
+        if cmd is not None:
+            try:
+                from .gtk_viewer import ScreenshareWindow
+
+                root = self.get_root()
+                app = root.get_application() if isinstance(root, Gtk.Window) else None
+                win = ScreenshareWindow(
+                    application=app,
+                    cmd=cmd,
+                    title_hint=f"PQPN {label}",
+                )
+                win.present()
+                self._toast_cb(f"Opening integrated PQPN IronRDP viewer for {label}…")
+                return
+            except Exception:
+                pass
+        ok, msg = launch_screenshare(
+            self._profile,
+            host=host,
+            session_profile=session_profile,
+            session_id=session_id,
+            takeover=takeover,
+        )
+        if ok:
+            self._toast_cb(msg)
+        else:
+            self._set_error(msg)
+
+    def _on_kick_screenshare(self, session_id: str) -> None:
+        self._confirm(CONFIRM_KICK_SCREENSHARE, lambda: self._run_admin_rpc(
+            "screenshare.kick",
+            {"session_id": session_id},
+            lambda _res: self._toast_cb(f"Kicked screenshare session {short_hex(session_id)}"),
         ))
