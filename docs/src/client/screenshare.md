@@ -143,10 +143,19 @@ compromised gateway cannot impersonate a host:
 
 ## 5. Android and browser support
 
-- **Android (`pqpn-android`):** Exposes `screenshare_list`,
-  `screenshare_connect`, `screenshare_attach`, and `screenshare_stop` over
-  UniFFI, binding a local `127.0.0.1:<port>` E2E bridge with `kuipa` fleet seal
-  and TOFU verification for Android RDP clients.
+- **Android (`pqpn-android` & `android/`):** Exposes both viewer
+  (`screenshare_list`, `screenshare_open_viewer`, `screenshare_attach_viewer`,
+  `screenshare_stop`) and host (`screenshare_start_host`) bindings over UniFFI
+  and wires them into the Compose app's **Remote graphics**, **Host trust**,
+  **Share this screen**, and fullscreen built-in native `IronRDP` viewer
+  screens. As a viewer, `PqpnVpnService` runs over nested post-quantum E2E
+  `pqpn/v1` with zero loopback TCP ports, rendering RGBA and `MediaCodec` H.264
+  `AVC420` video, PCM/Opus audio, touch pointer/drag, soft/hardware keyboard,
+  portrait/landscape rotation, and clipboard sync with `kuipa` fleet seal or
+  fail-closed TOFU host verification. As a host, `ScreenshareHostService`
+  captures the Android screen with `MediaProjection` + `MediaCodec` H.264
+  (plus optional API 29+ playback audio and opt-in `AccessibilityService`
+  remote touch/navigation control) behind per-viewer consent prompts.
 - **Browser extension (`browser/screenshare/` & `browser/mgmt/`):** Includes a
   built-in **Screenshare** tab that connects directly to native `IronRDP`
   (`plain-in-e2e`) hosts inside a browser tab over nested post-quantum E2E
