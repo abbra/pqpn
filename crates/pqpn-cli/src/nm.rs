@@ -1987,13 +1987,18 @@ mod tests {
 
     #[test]
     fn whoever_controls_a_step_of_the_path_controls_the_file() {
+        use std::os::unix::fs::MetadataExt as _;
+
         let dir = std::env::temp_dir().join(format!("pqpn-nm-owner-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let me = pqpn_tun::effective_uid();
         let mine = (me != 0).then_some(me);
+        let root_uid = std::fs::symlink_metadata("/").map(|m| m.uid()).unwrap_or(0);
+        let expected_local = if root_uid != 0 { Some(root_uid) } else { mine };
+
         let file = dir.join("work.toml");
         std::fs::write(&file, "").unwrap();
-        // A file of root, but the link to it can be changed.
+        // A file of root (when available), but the link to it can be changed.
         let link = dir.join("link.toml");
         std::os::unix::fs::symlink("/etc/passwd", &link).unwrap();
         for path in [
@@ -2001,14 +2006,40 @@ mod tests {
             &link,
             &dir.join("../").join(dir.file_name().unwrap()),
         ] {
-            assert_eq!(controlling_uid(path).unwrap(), mine, "{}", path.display());
+            assert_eq!(
+                controlling_uid(path).unwrap(),
+                expected_local,
+                "{}",
+                path.display()
+            );
         }
-        assert_eq!(controlling_uid(Path::new("/etc/passwd")).unwrap(), None);
-        assert_eq!(
-            controlling_uid(Path::new("/usr/../etc/./passwd")).unwrap(),
-            None
-        );
-        assert!(controlling_uid(Path::new("/nonexistent/x")).is_err());
+
+        // System paths are owned by uid 0 on a normal host, but inside an
+        // unprivileged user namespace `/` or `/etc/passwd` can map to a
+        // non-zero uid (e.g. the namespace owner or overflowuid 65534).
+        let sys_paths_are_root = [
+            Path::new("/"),
+            Path::new("/etc"),
+            Path::new("/etc/passwd"),
+            Path::new("/usr"),
+        ]
+        .iter()
+        .all(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.uid() == 0));
+        if sys_paths_are_root {
+            assert_eq!(controlling_uid(Path::new("/etc/passwd")).unwrap(), None);
+            assert_eq!(
+                controlling_uid(Path::new("/usr/../etc/./passwd")).unwrap(),
+                None
+            );
+        } else if root_uid != 0 {
+            assert_eq!(
+                controlling_uid(Path::new("/etc/passwd")).unwrap(),
+                Some(root_uid)
+            );
+        }
+        if root_uid == 0 {
+            assert!(controlling_uid(Path::new("/nonexistent/x")).is_err());
+        }
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert!(!others_can_change(0o644, 0, false));
