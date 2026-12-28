@@ -35,12 +35,35 @@ host_groups = ["screenshare-hosts"]
 # host_seals = ["0123456789abcdef0123456789abcdef"]
 
 [access.screenshare]
-jump_browser = { hosts = ["gw-sandbox"], profiles = ["app:firefox"], clipboard = "disabled", audio = false, file_transfer = false, view_only = false, max_session_secs = 3600 }
-workstations = { hosts = ["group:workstations"], profiles = ["console", "gnome", "desktop"], clipboard = "bidirectional", audio = true, file_transfer = false, max_session_secs = 28800 }
+jump_browser = { hosts = ["gw-sandbox"], profiles = ["app:firefox"], clipboard = "disabled", audio = false, file_transfer = "disabled", view_only = false, max_session_secs = 3600 }
+workstations = { hosts = ["group:workstations"], profiles = ["console", "gnome", "desktop"], clipboard = "bidirectional", audio = true, file_transfer = "to-host", max_session_secs = 28800 }
 
 [access.allow]
 staff = ["web", "screenshare:workstations", "screenshare:jump_browser"]
 contractors = ["screenshare:jump_browser"]
+```
+
+### Standalone P2P file drop (`[file_transfer]`)
+
+To allow standalone end-to-end encrypted peer-to-peer file drops (`pqpn send`
+and `pqpn receive`) outside graphical sessions, enable `[file_transfer]` in
+`server.toml`. By default devices may only transfer to devices with the same
+owner (or admins); cross-owner drops require `allow_cross_owner = true` or an
+explicit `[access.file_transfer.<name>]` grant:
+
+```toml
+[file_transfer]
+enabled = true
+max_file_mb = 1024
+max_concurrent_transfers_per_peer = 4
+# allow_any_receiver = true
+# allow_cross_owner = false
+
+[access.file_transfer]
+team_drop = { hosts = ["group:workstations"], max_file_mb = 256 }
+
+[access.allow]
+staff = ["web", "screenshare:workstations", "file_transfer:team_drop"]
 ```
 
 ### Policy rules and live administration
@@ -100,8 +123,9 @@ Host-side defense in depth (`host.toml` top-level keys):
 - `max_shadow_viewers` (default `0`): set `> 0` alongside gateway
   `allow_shadowing = true` to permit concurrent read-only `--shadow` observers.
 - Local capability ceilings: `view_only`, `clipboard`, `audio`,
-  `max_session_secs`, plus per-container `memory`, `cpus`, `pids_limit`,
-  `network`, and `gpu`.
+  `file_transfer` (`"disabled"`, `"to-host"`, `"from-host"`, or
+  `"bidirectional"`), `max_file_bytes`, `transfer_dir`, `max_session_secs`,
+  plus per-container `memory`, `cpus`, `pids_limit`, `network`, and `gpu`.
 
 ### Build a sandbox image and start the service
 
