@@ -1,0 +1,38 @@
+# Minimal Fedora 45 rootless RDP sandbox image for `pqpn screenshare`.
+#
+# Runs Weston's headless RDP backend (linked against Fedora's system FreeRDP 3
+# and OpenSSL) inside a hardened rootless container (`--read-only`,
+# `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--network=none`),
+# exposing RDP exclusively over a bind-mounted 0600 Unix domain socket.
+#
+# Build:
+#   podman build -t localhost/pqpn-sandbox-rdp:dev contrib/screenshare
+FROM registry.fedoraproject.org/fedora:45
+
+RUN dnf -y --setopt=install_weak_deps=False install \
+        weston \
+        weston-libs-backend-rdp \
+        mesa-dri-drivers \
+        socat \
+        dejavu-sans-fonts \
+        dejavu-sans-mono-fonts \
+        xkeyboard-config \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf /var/cache/libdnf5
+
+# Unprivileged sandbox user (mapped to the rootless container UID).
+RUN useradd -m -u 1000 -s /bin/sh sandbox \
+    && mkdir -p /run/pqpn-ipc /run/pqpn-tls \
+    && chown 1000:1000 /run/pqpn-ipc /run/pqpn-tls
+
+COPY --chmod=0755 entrypoint.sh /usr/local/bin/pqpn-sandbox-entrypoint
+
+USER 1000:1000
+WORKDIR /home/sandbox
+ENV HOME=/home/sandbox \
+    XDG_RUNTIME_DIR=/tmp/xdg-runtime \
+    WLR_NO_HARDWARE_CURSORS=1 \
+    LIBGL_ALWAYS_SOFTWARE=1
+
+ENTRYPOINT ["/usr/local/bin/pqpn-sandbox-entrypoint"]
+CMD ["weston-terminal"]

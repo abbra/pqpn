@@ -1,0 +1,111 @@
+# Example configuration for pqpn-screenshare.service (/etc/pqpn-screenshare/host.toml)
+# or an unprivileged desktop user (`pqpn screenshare host --host-config ~/.config/pqpn/host.toml`).
+#
+# Pair this with a client profile whose ML-DSA PeerId (or host group / kuipa seal)
+# is authorized in server.toml under `[screenshare]` (`host_peers`, `host_groups`,
+# or `host_seals`).
+#
+# Validate readiness before starting the service:
+#   sudo -u pqpn-sandbox pqpn screenshare host --check \
+#       --host-config /etc/pqpn-screenshare/host.toml
+
+max_sessions = 4
+default_idle_timeout_secs = 1800
+
+# Defense-in-depth viewer policy enforced locally by this host agent (in addition
+# to the gateway's `[access.screenshare]` rules).
+# By default the host fails closed unless at least one of the rules below permits
+# the viewer.
+allow_any_gateway_viewer = false
+max_shadow_viewers = 0   # >0 allows authorized read-only --shadow observers on active sessions
+allow_peers = []
+allow_principals = []
+
+# Local capability ceilings (intersected with gateway policy).
+view_only = false
+clipboard = "disabled"   # disabled | to-host | from-host | bidirectional
+audio = true
+max_session_secs = 28800
+
+# Optional: shared `kuipa` fleet seal attestation key so viewers can verify
+# fleet membership automatically without TOFU prompts.
+# fleet_attest_key = "/etc/pqpn-screenshare/fleet-attest.json.sealed"
+# fleet_seal_id = "0123456789abcdef0123456789abcdef"
+
+# Per-session private 0700 IPC/TLS directories (defaults to $XDG_RUNTIME_DIR/pqpn-screenshare).
+runtime_dir = "/run/pqpn-screenshare"
+
+# ---------------------------------------------------------------------------
+# Recommended pure-PQC IronRDP profiles (`backend = "ironrdp"`, plain-in-e2e:
+# zero gnome-remote-desktop, zero FreeRDP, zero CredSSP/NLA, zero TCP ports)
+# ---------------------------------------------------------------------------
+
+# Rootless Podman headless GNOME 51 sandbox (Containerfile.gnome, PQPN_BACKEND=ironrdp):
+[profiles.gnome]
+mode = "container"
+backend = "ironrdp"
+persistent = true
+idle_timeout_secs = 1800
+image = "localhost/pqpn-sandbox-gnome:dev"
+network = "none"
+memory = "4g"
+cpus = "2"
+pids_limit = 512
+gpu = false
+audio = true
+
+# Console attachment to a logged-in GNOME desktop session (Mutter RemoteDesktop +
+# ScreenCast directly via zbus; requires local user consent by default):
+# [profiles.console]
+# mode = "console"
+# backend = "ironrdp"
+# persistent = false
+# console_prompt = true
+# audio = true
+
+# Native in-process IronRDP server (`capture = "mutter" | "virtual" | "test-pattern"`):
+# [profiles.native]
+# mode = "ironrdp"
+# backend = "ironrdp"
+# capture = "mutter"
+# persistent = false
+# audio = true
+
+# ---------------------------------------------------------------------------
+# Legacy external RDP bridge profiles (`backend = "rdp"`)
+# ---------------------------------------------------------------------------
+
+# Rootless Podman Weston RDP sandbox (Containerfile, strict --read-only --network=none):
+# [profiles.desktop]
+# mode = "container"
+# backend = "rdp"
+# persistent = true
+# idle_timeout_secs = 1800
+# image = "localhost/pqpn-sandbox-rdp:dev"
+# shell = "desktop"
+# network = "none"
+# memory = "2g"
+# cpus = "2"
+# pids_limit = 256
+# gpu = false
+
+# Single-application Weston kiosk sandbox:
+# [profiles."app:terminal"]
+# mode = "container"
+# backend = "rdp"
+# persistent = false
+# image = "localhost/pqpn-sandbox-rdp:dev"
+# shell = "kiosk"
+# command = ["weston-terminal"]
+# network = "none"
+# memory = "1g"
+# cpus = "1"
+# pids_limit = 128
+
+# Bridge to an existing local RDP daemon (gnome-remote-desktop or krdp):
+# [profiles.workstation]
+# mode = "local"
+# backend = "rdp"
+# persistent = true
+# local_target = "127.0.0.1:3389"
+# # rdp_tls_sha256 = "<64-hex SHA-256 fingerprint>"
