@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 pqpn-client.workspace = true
 pqpn-crypto.workspace = true
 pqpn-proto.workspace = true
+pqpn-screenshare.workspace = true
 pqpn-transport.workspace = true
 libc = "0.2"
 serde.workspace = true

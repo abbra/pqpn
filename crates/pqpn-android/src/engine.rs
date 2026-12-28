@@ -29,6 +29,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use crate::screenshare::ScreenshareContext;
 use crate::{
     Enrollment, Host, JoinScopeInfo, Profile, RouteInfo, SharedService, State, Stats, VpnError,
 };
@@ -52,12 +53,43 @@ pub struct Idle;
 pub struct Connected {
     mux: TunnelMux,
     route: RouteConfig,
+    suite: CipherSuite,
+    identity: IdentityKeyPair,
 }
 /// Packets flowing between the TUN fd and the gateway.
 pub struct Running {
     counters: Arc<Counters>,
     shares: PushedShares,
+    screenshare: Arc<ScreenshareContext>,
     supervisor: JoinHandle<()>,
+}
+
+#[cfg(test)]
+impl Connected {
+    pub(crate) fn for_test(
+        mux: TunnelMux,
+        route: RouteConfig,
+        suite: CipherSuite,
+        identity: IdentityKeyPair,
+    ) -> Self {
+        Self {
+            mux,
+            route,
+            suite,
+            identity,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Engine<Connected> {
+    pub(crate) fn from_connected_for_test(
+        rt: Runtime,
+        host: Arc<dyn Host>,
+        state: Connected,
+    ) -> Self {
+        Self { rt, host, state }
+    }
 }
 
 impl private::Sealed for Idle {}
@@ -419,8 +451,11 @@ impl Engine<Idle> {
         profile: Profile,
         cancel: &Notify,
     ) -> std::result::Result<Engine<Connected>, VpnError> {
+        let parsed_identity = IdentityKeyPair::from_key_bytes(&profile.identity)
+            .map_err(|e| VpnError::Identity(e.to_string()))?;
         let identity = StoredIdentity(profile.identity.clone());
         let params = session_params(profile, &self.host)?;
+        let suite = params.suite;
         let est = self
             .rt
             .block_on(async {
@@ -443,6 +478,8 @@ impl Engine<Idle> {
             state: Connected {
                 mux: est.mux,
                 route: est.route,
+                suite,
+                identity: parsed_identity,
             },
         })
     }
@@ -495,12 +532,19 @@ impl Engine<Connected> {
                 host.on_state(State::Disconnected, why.into());
             }
         });
+        let screenshare = Arc::new(ScreenshareContext::new(
+            rt.handle().clone(),
+            mux.clone(),
+            state.suite,
+            state.identity,
+        ));
         Ok(Engine {
             rt,
             host,
             state: Running {
                 counters,
                 shares: mux.shares(),
+                screenshare,
                 supervisor,
             },
         })
@@ -525,6 +569,13 @@ impl Engine<Running> {
     pub fn shares(&self) -> Option<Vec<SharedService>> {
         let (json, age) = self.state.shares.latest()?;
         shared_services(&json, age)
+    }
+
+    /// Handle for running screenshare RPCs and loopback E2E bridges on this
+    /// tunnel without holding `Vpn::slot`.
+    #[must_use]
+    pub(crate) fn screenshare(&self) -> Arc<ScreenshareContext> {
+        Arc::clone(&self.state.screenshare)
     }
 
     /// Tear everything down. The supervisor is aborted first, so a
@@ -744,7 +795,12 @@ mod tests {
         let engine = Engine {
             rt,
             host: host.clone() as Arc<dyn Host>,
-            state: Connected { mux, route },
+            state: Connected {
+                mux,
+                route,
+                suite,
+                identity: client_identity,
+            },
         };
         let info = engine.route();
         assert!(info.assigned_ipv4.is_some());

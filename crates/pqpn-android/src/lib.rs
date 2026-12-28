@@ -17,6 +17,14 @@
 //! VPN.
 
 mod engine;
+mod screenshare;
+
+pub use screenshare::{
+    ScreenshareAttachMode, ScreenshareAttachRequest, ScreenshareBridge, ScreenshareBridgeInfo,
+    ScreenshareClipboardPolicy, ScreenshareFleetSeal, ScreenshareHostInfo, ScreenshareList,
+    ScreenshareProfileInfo, ScreenshareRdpTransport, ScreenshareSessionInfo,
+    ScreenshareStartRequest, ScreenshareTofuPolicy, ScreenshareTrust, ScreenshareTrustOutcome,
+};
 
 use std::fmt;
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -232,6 +240,8 @@ pub enum VpnError {
     Tun(String),
     /// The call does not fit the current lifecycle state.
     State(String),
+    /// A `pqpn screenshare` operation or host identity trust check failed.
+    Screenshare(String),
 }
 
 impl fmt::Display for VpnError {
@@ -242,6 +252,7 @@ impl fmt::Display for VpnError {
             Self::Connect(m) => write!(f, "connect: {m}"),
             Self::Tun(m) => write!(f, "tun: {m}"),
             Self::State(m) => write!(f, "{m}"),
+            Self::Screenshare(m) => write!(f, "screenshare: {m}"),
         }
     }
 }
@@ -290,6 +301,13 @@ impl Vpn {
             return Err(VpnError::State(format!("not {want}")));
         }
         Ok(std::mem::replace(&mut *slot, Slot::Busy))
+    }
+
+    fn running_screenshare(&self) -> Result<Arc<screenshare::ScreenshareContext>, VpnError> {
+        match &*self.slot() {
+            Slot::Running(e) => Ok(e.screenshare()),
+            _ => Err(VpnError::State("not running".into())),
+        }
     }
 }
 
@@ -434,6 +452,56 @@ impl Vpn {
             Slot::Running(e) => e.shares(),
             _ => None,
         }
+    }
+
+    /// List authorized screenshare hosts, profiles, and active/detached
+    /// sessions over the running VPN tunnel.
+    ///
+    /// # Errors
+    ///
+    /// [`VpnError::State`] unless running; [`VpnError::Screenshare`] if the
+    /// gateway rejects or fails the RPC.
+    pub fn screenshare_list(&self) -> Result<ScreenshareList, VpnError> {
+        self.running_screenshare()?.list()
+    }
+
+    /// Start a new screenshare session on a remote host, complete the mandatory
+    /// nested E2E `pqpn/v1` handshake and host-trust check, and bind a local
+    /// `127.0.0.1:<port>` loopback bridge for an Android RDP viewer.
+    ///
+    /// # Errors
+    ///
+    /// [`VpnError::State`] unless running; [`VpnError::Screenshare`] if policy,
+    /// E2E handshake, host trust verification, or local bind fails.
+    pub fn screenshare_connect(
+        &self,
+        request: ScreenshareStartRequest,
+    ) -> Result<Arc<ScreenshareBridge>, VpnError> {
+        self.running_screenshare()?.connect(request)
+    }
+
+    /// Reattach to an existing screenshare session (with optional owner
+    /// takeover) and bind a local `127.0.0.1:<port>` E2E loopback bridge.
+    ///
+    /// # Errors
+    ///
+    /// [`VpnError::State`] unless running; [`VpnError::Screenshare`] if attach,
+    /// E2E handshake, host trust verification, or local bind fails.
+    pub fn screenshare_attach(
+        &self,
+        request: &ScreenshareAttachRequest,
+    ) -> Result<Arc<ScreenshareBridge>, VpnError> {
+        self.running_screenshare()?.attach(request)
+    }
+
+    /// Stop a screenshare session on the gateway and host.
+    ///
+    /// # Errors
+    ///
+    /// [`VpnError::State`] unless running; [`VpnError::Screenshare`] if the
+    /// gateway rejects or fails the RPC.
+    pub fn screenshare_stop(&self, session_id: &str) -> Result<(), VpnError> {
+        self.running_screenshare()?.stop_session(session_id)
     }
 
     /// Interrupt a blocking call in flight (a `connect` returns promptly with
