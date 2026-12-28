@@ -18,9 +18,11 @@
 
 use std::fmt;
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::future::Future;
 use std::io::{IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::pin::Pin;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -39,6 +41,7 @@ use crate::config::CliError;
 
 /// Interactive callback used when `kuipa` runs without a controlling terminal
 /// (for example inside `nm-pqpn-service` for GNOME / KDE / `nmcli --ask`).
+#[cfg(target_os = "linux")]
 pub trait KuipaPrompter: Send + Sync {
     /// Request a secret or factor response from the user (passphrase, FIDO2
     /// passkey PIN, KDC OTP / RADIUS / `IdP` challenge).
@@ -60,6 +63,7 @@ pub trait KuipaPrompter: Send + Sync {
 /// `nm-pqpn-service` runs as root, but the device key and user-scoped TPM
 /// credential of a `kuipa`-sealed identity are the owning user's: `kuipa` must
 /// see that user's home and runtime directory, not root's.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug)]
 pub struct RunAs {
     uid: u32,
@@ -71,6 +75,7 @@ pub struct RunAs {
     groups: Vec<u32>,
 }
 
+#[cfg(target_os = "linux")]
 impl RunAs {
     /// The user with this ID.
     ///
@@ -78,7 +83,6 @@ impl RunAs {
     ///
     /// Fails when there is no such user, or the lookup does not finish in time.
     /// It runs off the async executor, so a slow NSS/SSSD backend cannot stall activation.
-    #[cfg(target_os = "linux")]
     pub async fn for_uid(uid: u32) -> Result<Self, CliError> {
         Self::look_up(move || lookup_user(uid))
             .await?
@@ -90,7 +94,6 @@ impl RunAs {
     /// # Errors
     ///
     /// Fails when there is no such user, or the lookup does not finish in time.
-    #[cfg(target_os = "linux")]
     pub async fn for_user(name: &str) -> Result<Self, CliError> {
         let wanted = name.to_owned();
         Self::look_up(move || lookup_user_by_name(&wanted))
@@ -98,7 +101,6 @@ impl RunAs {
             .ok_or_else(|| format!("no user `{name}`").into())
     }
 
-    #[cfg(target_os = "linux")]
     async fn look_up(
         find: impl FnOnce() -> Option<PasswdEntry> + Send + 'static,
     ) -> Result<Option<Self>, CliError> {
@@ -131,7 +133,6 @@ impl RunAs {
     /// # Errors
     ///
     /// Fails when this process is neither root nor that user already.
-    #[cfg(target_os = "linux")]
     pub fn become_permanently(&self) -> Result<(), CliError> {
         if pqpn_tun::effective_uid() == self.uid {
             return Ok(());
@@ -140,7 +141,6 @@ impl RunAs {
             .map_err(|e| format!("cannot continue as user {}: {e}", self.name).into())
     }
 
-    #[cfg(target_os = "linux")]
     fn apply(&self, cmd: &mut Command) {
         let runtime = PathBuf::from(format!("/run/user/{}", self.uid));
         // Nothing to drop (nor any right to) after `become_permanently`.
@@ -158,9 +158,6 @@ impl RunAs {
             // owner's `kuipa` should talk to its own session, if any.
             .env_remove("DBUS_SESSION_BUS_ADDRESS");
     }
-
-    #[cfg(not(target_os = "linux"))]
-    fn apply(&self, _cmd: &mut Command) {}
 }
 
 /// Name, user ID, primary group ID and home directory.
@@ -283,8 +280,10 @@ pub struct KuipaClientOptions {
     /// Optional `--request <ID>` for approval-gated seals.
     pub request: Option<String>,
     /// Optional interactive prompter for headless/GUI environments (`nm-pqpn-service`).
+    #[cfg(target_os = "linux")]
     pub prompter: Option<Arc<dyn KuipaPrompter>>,
     /// Run `kuipa` as this user instead of as ourselves (root service only).
+    #[cfg(target_os = "linux")]
     pub run_as: Option<RunAs>,
     /// Host keytab to take a ticket from for `kuipa seal open`: this host,
     /// not a user, is the member of the shared seal.
@@ -293,17 +292,17 @@ pub struct KuipaClientOptions {
 
 impl fmt::Debug for KuipaClientOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KuipaClientOptions")
-            .field("bin", &self.bin)
+        let mut s = f.debug_struct("KuipaClientOptions");
+        s.field("bin", &self.bin)
             .field("passphrase_file", &self.passphrase_file)
             .field("has_passphrase_secret", &self.passphrase_secret.is_some())
             .field("passkey_pin_file", &self.passkey_pin_file)
             .field("has_passkey_pin_secret", &self.passkey_pin_secret.is_some())
-            .field("request", &self.request)
-            .field("has_prompter", &self.prompter.is_some())
-            .field("run_as", &self.run_as.as_ref().map(|r| &r.name))
-            .field("host_keytab", &self.host_keytab)
-            .finish()
+            .field("request", &self.request);
+        #[cfg(target_os = "linux")]
+        s.field("has_prompter", &self.prompter.is_some())
+            .field("run_as", &self.run_as.as_ref().map(|r| &r.name));
+        s.field("host_keytab", &self.host_keytab).finish()
     }
 }
 
@@ -327,20 +326,22 @@ pub struct KuipaEnrollmentOptions {
     /// Optional ephemeral key (`--ephemeral-key`) for a voucher issued with `--binding`.
     pub ephemeral_key: Option<PathBuf>,
     /// Optional interactive prompter for headless/GUI environments.
+    #[cfg(target_os = "linux")]
     pub prompter: Option<Arc<dyn KuipaPrompter>>,
 }
 
 impl fmt::Debug for KuipaEnrollmentOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KuipaEnrollmentOptions")
-            .field("bin", &self.bin)
+        let mut s = f.debug_struct("KuipaEnrollmentOptions");
+        s.field("bin", &self.bin)
             .field("enrollment_file", &self.enrollment_file)
             .field("server", &self.server)
             .field("hostname", &self.hostname)
             .field("voucher_file", &self.voucher_file)
-            .field("ephemeral_key", &self.ephemeral_key)
-            .field("has_prompter", &self.prompter.is_some())
-            .finish()
+            .field("ephemeral_key", &self.ephemeral_key);
+        #[cfg(target_os = "linux")]
+        s.field("has_prompter", &self.prompter.is_some());
+        s.finish()
     }
 }
 
@@ -450,7 +451,34 @@ impl TempSecretFile {
         &self.path
     }
 
-    pub(crate) fn create(secret: &str, owner: Option<&RunAs>) -> Result<Self, CliError> {
+    pub(crate) fn create(secret: &str) -> Result<Self, CliError> {
+        #[cfg(target_os = "linux")]
+        {
+            Self::create_for(secret, None)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::create_inner(secret)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn create_for(secret: &str, owner: Option<&RunAs>) -> Result<Self, CliError> {
+        let created = Self::create_inner(secret)?;
+        if let Some(r) = owner {
+            // The child runs as that user and must be able to traverse the
+            // directory and read the secret. Change ownership through the open
+            // descriptors, not the replaceable paths.
+            use std::os::unix::io::AsRawFd;
+            let dir_file = fs::File::open(&created.dir)?;
+            let sec_file = fs::File::open(&created.path)?;
+            fchown(dir_file.as_raw_fd(), r.uid, r.gid)?;
+            fchown(sec_file.as_raw_fd(), r.uid, r.gid)?;
+        }
+        Ok(created)
+    }
+
+    fn create_inner(secret: &str) -> Result<Self, CliError> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let base = std::env::var_os("XDG_RUNTIME_DIR")
@@ -470,18 +498,6 @@ impl TempSecretFile {
         file.write_all(secret.as_bytes())?;
         file.write_all(b"\n")?;
         file.flush()?;
-        if let Some(r) = owner {
-            // The child runs as that user and must be able to traverse the
-            // directory and read the secret. Change ownership through the open
-            // descriptors, not the replaceable paths.
-            #[cfg(unix)]
-            {
-                use std::os::unix::io::AsRawFd;
-                let dir_file = fs::File::open(&dir)?;
-                fchown(dir_file.as_raw_fd(), r.uid, r.gid)?;
-                fchown(file.as_raw_fd(), r.uid, r.gid)?;
-            }
-        }
         Ok(Self { dir, path })
     }
 }
@@ -538,7 +554,7 @@ async fn start_unlock_shim(
 
 /// Change the ownership of an open file descriptor. Unlike a path-based
 /// `chown`, this cannot be redirected by swapping the path for a symlink.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn fchown(fd: std::os::unix::io::RawFd, uid: u32, gid: u32) -> Result<(), CliError> {
     // SAFETY: `fchown` has no preconditions beyond a valid fd and user/group ids.
     let rc = unsafe { libc::fchown(fd, uid, gid) };
@@ -553,6 +569,7 @@ async fn host_ticket_for(opts: &KuipaClientOptions) -> Result<Option<HostTicket>
     let Some(keytab) = opts.host_keytab.clone() else {
         return Ok(None);
     };
+    #[cfg(target_os = "linux")]
     if opts.run_as.is_some() {
         return Err(
             "kuipa_host_keytab needs a root-owned identity: the host keytab is not a user's".into(),
@@ -585,15 +602,31 @@ fn stage_secret(
     label: &str,
     configured: Option<&Path>,
     inline: Option<&str>,
-    owner: Option<&RunAs>,
+    #[cfg(target_os = "linux")] owner: Option<&RunAs>,
 ) -> Result<Option<TempSecretFile>, CliError> {
     match (configured, inline) {
         (Some(path), _) => {
             let text = fs::read_to_string(path)
                 .map_err(|e| format!("cannot read {label} file {}: {e}", path.display()))?;
-            TempSecretFile::create(&text, owner).map(Some)
+            #[cfg(target_os = "linux")]
+            {
+                TempSecretFile::create_for(&text, owner).map(Some)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                TempSecretFile::create(&text).map(Some)
+            }
         }
-        (None, Some(secret)) => TempSecretFile::create(secret, owner).map(Some),
+        (None, Some(secret)) => {
+            #[cfg(target_os = "linux")]
+            {
+                TempSecretFile::create_for(secret, owner).map(Some)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                TempSecretFile::create(secret).map(Some)
+            }
+        }
         (None, None) => Ok(None),
     }
 }
@@ -613,12 +646,14 @@ pub async fn unlock_sealed_identity(
         "passphrase",
         opts.passphrase_file.as_deref(),
         opts.passphrase_secret.as_deref(),
+        #[cfg(target_os = "linux")]
         opts.run_as.as_ref(),
     )?;
     let temp_pin = stage_secret(
         "passkey PIN",
         opts.passkey_pin_file.as_deref(),
         opts.passkey_pin_secret.as_deref(),
+        #[cfg(target_os = "linux")]
         opts.run_as.as_ref(),
     )?;
     let pw_file = temp_pw.as_ref().map(|t| t.path.clone());
@@ -650,6 +685,7 @@ pub async fn unlock_sealed_identity(
     if let Some(req) = &opts.request {
         cmd.arg("--request").arg(req);
     }
+    #[cfg(target_os = "linux")]
     if let Some(run_as) = &opts.run_as {
         run_as.apply(&mut cmd);
     }
@@ -663,7 +699,13 @@ pub async fn unlock_sealed_identity(
         cmd.env("no_proxy", "127.0.0.1,localhost");
     }
 
-    let result = run_kuipa_cmd(cmd, true, opts.prompter.as_deref()).await;
+    let result = run_kuipa_cmd(
+        cmd,
+        true,
+        #[cfg(target_os = "linux")]
+        opts.prompter.as_deref(),
+    )
+    .await;
     if let Some(task) = shim_task {
         task.abort();
     }
@@ -793,7 +835,13 @@ pub async fn enroll_via_gateway(
     cmd.env("NO_PROXY", "127.0.0.1,localhost");
     cmd.env("no_proxy", "127.0.0.1,localhost");
 
-    let result = run_kuipa_cmd(cmd, false, opts.prompter.as_deref()).await;
+    let result = run_kuipa_cmd(
+        cmd,
+        false,
+        #[cfg(target_os = "linux")]
+        opts.prompter.as_deref(),
+    )
+    .await;
 
     shim_task.abort();
 
@@ -809,6 +857,7 @@ pub async fn enroll_via_gateway(
 
 /// Map a `kuipa` prompt string (e.g. `"Passkey PIN"`, `"Passphrase"`) to the
 /// corresponding `NetworkManager` `vpn.secrets` key.
+#[cfg(target_os = "linux")]
 #[must_use]
 pub fn classify_prompt_key(prompt: &str) -> &'static str {
     let lower = prompt.to_ascii_lowercase();
@@ -829,13 +878,12 @@ pub fn classify_prompt_key(prompt: &str) -> &'static str {
 async fn run_kuipa_cmd(
     mut cmd: Command,
     capture_stdout: bool,
-    prompter: Option<&dyn KuipaPrompter>,
+    #[cfg(target_os = "linux")] prompter: Option<&dyn KuipaPrompter>,
 ) -> Result<(ExitStatus, Vec<u8>), CliError> {
     #[cfg(target_os = "linux")]
     if let Some(prompter) = prompter {
         return run_kuipa_cmd_pty(cmd, capture_stdout, prompter).await;
     }
-    let _ = prompter;
     if std::io::stdin().is_terminal() {
         cmd.stdin(Stdio::inherit());
     } else {

@@ -622,7 +622,7 @@ fn register_device(
     let secret = opts
         .passphrase_secret
         .as_deref()
-        .map(|s| TempSecretFile::create(s, None))
+        .map(TempSecretFile::create)
         .transpose()
         .map_err(|e| e.to_string())?;
     let file = secret

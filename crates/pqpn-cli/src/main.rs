@@ -1572,6 +1572,7 @@ fn resolve_client_kuipa(
             hostname,
             voucher_file,
             ephemeral_key,
+            #[cfg(target_os = "linux")]
             prompter: None,
         })
     } else {
@@ -1585,7 +1586,9 @@ fn resolve_client_kuipa(
             passkey_pin_file,
             passkey_pin_secret: None,
             request,
+            #[cfg(target_os = "linux")]
             prompter: None,
+            #[cfg(target_os = "linux")]
             run_as: None,
             host_keytab,
         },
@@ -1996,6 +1999,42 @@ async fn start_metrics(
     Ok(())
 }
 
+fn build_gateway_config(
+    args: &ServerSettings,
+    join: Option<Arc<dyn pqpn_transport::JoinAuthority>>,
+    acl: DestinationAcl,
+    pushed_routes: Vec<IpNet>,
+) -> GatewayConfig {
+    GatewayConfig {
+        subnet: args.subnet,
+        ipv6_subnet: args.ipv6_subnet,
+        pushed_routes,
+        dns_servers: args.dns_servers.clone(),
+        acl,
+        mtu: args.mtu,
+        kuipa_relay: args.kuipa_relay.clone(),
+        join,
+        client_cert: args.client_cert.clone(),
+        peer_routes: args.peer_routes.clone(),
+        peer_policies: args.peer_policies.clone(),
+        access: args.access.rules(),
+        proxy_protocol: args.proxy_protocol,
+        proxy_protocol_from: args.proxy_protocol_from.clone(),
+        forwarded_from: args.forwarded_from.clone(),
+        dead_peer_timeout: args.dead_peer_timeout,
+        shared_pool_dir: args.shared_pool_dir.clone(),
+        directory_file: args.directory_file.clone(),
+        suspended_file: args.suspended_file.clone(),
+        revoked_file: args.revoked_file.clone(),
+        events_file: args.events_file.clone(),
+        events_keep: args.events_keep,
+        names: args.names.clone(),
+        dns: args.dns.clone(),
+        browser_proxy: None,
+        mgmt: args.mgmt.clone(),
+    }
+}
+
 async fn run_server(args: ServerSettings) -> Result<(), CliError> {
     let id = IdentityKeyPair::from_key_bytes(&read_secret_file(&args.identity)?)?;
     let kem = KemKeyPair::from_seed_json(&read_secret_file(&args.kem)?)?;
@@ -2010,7 +2049,7 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         );
     }
     let live_peers = (!args.allow_any).then(|| {
-        let set: HashSet<PeerId> = args.allow_peers.into_iter().collect();
+        let set: HashSet<PeerId> = args.allow_peers.iter().copied().collect();
         Arc::new(std::sync::RwLock::new(set))
     });
     let allowlist = live_peers.as_ref().map_or(PeerAllowlist::AllowAny, |set| {
@@ -2022,52 +2061,30 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
         args.join_approval,
     )?;
 
-    let acl = build_destination_acl(args.deny_cidrs, args.allow_cidrs);
-
+    let acl = build_destination_acl(args.deny_cidrs.clone(), args.allow_cidrs.clone());
     let pushed_routes = if args.push_routes.is_empty() {
         std::iter::once(args.subnet)
             .chain(args.ipv6_subnet)
             .collect()
     } else {
-        args.push_routes
+        args.push_routes.clone()
     };
     let _ = IpPool::new_v4(args.subnet);
-    let browser_proxy = args
+    let mut gw_cfg = build_gateway_config(&args, join, acl, pushed_routes);
+    gw_cfg.browser_proxy = args
         .browser_proxy
         .enabled
         .then(|| args.browser_proxy.tokens.proxy_config());
-    let gw_cfg = GatewayConfig {
-        subnet: args.subnet,
-        ipv6_subnet: args.ipv6_subnet,
-        pushed_routes,
-        dns_servers: args.dns_servers,
-        acl,
-        mtu: args.mtu,
-        kuipa_relay: args.kuipa_relay,
-        join,
-        client_cert: args.client_cert,
-        peer_routes: args.peer_routes.clone(),
-        peer_policies: args.peer_policies.clone(),
-        access: args.access.rules(),
-        proxy_protocol: args.proxy_protocol,
-        proxy_protocol_from: args.proxy_protocol_from,
-        forwarded_from: args.forwarded_from,
-        dead_peer_timeout: args.dead_peer_timeout,
-        shared_pool_dir: args.shared_pool_dir.clone(),
-        directory_file: args.directory_file.clone(),
-        suspended_file: args.suspended_file.clone(),
-        revoked_file: args.revoked_file.clone(),
-        events_file: args.events_file.clone(),
-        events_keep: args.events_keep,
-        names: args.names.clone(),
-        dns: args.dns.clone(),
-        browser_proxy,
-        mgmt: args.mgmt,
-    };
 
     let gateway = Arc::new(Gateway::try_with_config(id, kem, allowlist, gw_cfg)?);
     if let Some(ref ifname) = args.tun_ifname {
+        #[cfg(target_os = "linux")]
         attach_gateway_tun(&gateway, ifname, args.subnet, args.mtu, &args.peer_routes).await?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = ifname;
+            return Err("--tun-ifname is only supported on Linux".into());
+        }
     }
     start_metrics(&gateway, args.metrics_listen).await?;
     spawn_server_reloaders(
@@ -2106,6 +2123,7 @@ fn tun_route(net: &IpNet) -> (IpAddr, u8) {
     (net.network(), net.prefix_len())
 }
 
+#[cfg(target_os = "linux")]
 async fn attach_gateway_tun(
     gateway: &Gateway,
     ifname: &str,
@@ -2113,42 +2131,34 @@ async fn attach_gateway_tun(
     mtu: u16,
     peer_routes: &HashMap<PeerId, Vec<IpNet>>,
 ) -> Result<(), CliError> {
-    #[cfg(target_os = "linux")]
+    let IpNet::V4 { prefix_len, .. } = subnet else {
+        return Err("--tun-ifname requires an IPv4 subnet".into());
+    };
+    let queues = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let (fds, actual_name) = pqpn_tun::open_tun_queues(ifname, queues)
+        .map_err(|e| format!("cannot open gateway TUN `{ifname}`: {e}"))?;
+    let gw_ip = gateway.router().gateway_ip();
+    let mut addrs = vec![(IpAddr::V4(gw_ip), prefix_len)];
+    let mut tun_routes: Vec<_> = peer_routes.values().flatten().map(tun_route).collect();
+    if let Some(prefix) = gateway.router().ipv6_prefix()
+        && let Some(gw6) = gateway.router().v6_of(gw_ip)
     {
-        let IpNet::V4 { prefix_len, .. } = subnet else {
-            return Err("--tun-ifname requires an IPv4 subnet".into());
-        };
-        let queues = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-        let (fds, actual_name) = pqpn_tun::open_tun_queues(ifname, queues)
-            .map_err(|e| format!("cannot open gateway TUN `{ifname}`: {e}"))?;
-        let gw_ip = gateway.router().gateway_ip();
-        let mut addrs = vec![(IpAddr::V4(gw_ip), prefix_len)];
-        let mut tun_routes: Vec<_> = peer_routes.values().flatten().map(tun_route).collect();
-        if let Some(prefix) = gateway.router().ipv6_prefix()
-            && let Some(gw6) = gateway.router().v6_of(gw_ip)
-        {
-            addrs.push((IpAddr::V6(gw6), prefix.prefix_len()));
-        }
-        tun_routes.sort_unstable();
-        tun_routes.dedup();
-        pqpn_tun::configure_tun(&actual_name, &addrs, mtu, &tun_routes)
-            .map_err(|e| format!("cannot configure gateway TUN `{actual_name}`: {e}"))?;
-        let mut devices = Vec::with_capacity(fds.len());
-        for fd in fds {
-            devices.push(pqpn_tun::TunDevice::new(fd)?);
-        }
-        let q_count = devices.len();
-        gateway.attach_egress_devices(devices).await;
-        println!(
-            "Gateway L3 egress TUN ready: {actual_name} = {gw_ip}/{prefix_len} (MTU {mtu}, {q_count} queue(s))"
-        );
-        Ok(())
+        addrs.push((IpAddr::V6(gw6), prefix.prefix_len()));
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (gateway, ifname, subnet, mtu, peer_routes);
-        Err("--tun-ifname is only supported on Linux".into())
+    tun_routes.sort_unstable();
+    tun_routes.dedup();
+    pqpn_tun::configure_tun(&actual_name, &addrs, mtu, &tun_routes)
+        .map_err(|e| format!("cannot configure gateway TUN `{actual_name}`: {e}"))?;
+    let mut devices = Vec::with_capacity(fds.len());
+    for fd in fds {
+        devices.push(pqpn_tun::TunDevice::new(fd)?);
     }
+    let q_count = devices.len();
+    gateway.attach_egress_devices(devices).await;
+    println!(
+        "Gateway L3 egress TUN ready: {actual_name} = {gw_ip}/{prefix_len} (MTU {mtu}, {q_count} queue(s))"
+    );
+    Ok(())
 }
 
 struct ServerReloadConfig<'a> {
@@ -2178,7 +2188,7 @@ fn spawn_server_reloaders(gateway: &Arc<Gateway>, cfg: ServerReloadConfig<'_>) {
             Arc::clone(gateway),
             peers_files,
             cfg.static_allow_peers,
-            cfg.tun_ifname,
+            cfg.tun_ifname.as_deref(),
         );
     }
     if let Some(tokens_file) = cfg.browser_tokens_file {
@@ -2193,8 +2203,12 @@ fn spawn_peers_reloader(
     gateway: Arc<Gateway>,
     peers_files: Vec<PathBuf>,
     static_peers: Vec<PeerId>,
-    tun_ifname: Option<String>,
+    tun_ifname: Option<&str>,
 ) {
+    #[cfg(target_os = "linux")]
+    let tun_ifname = tun_ifname.map(ToOwned::to_owned);
+    #[cfg(not(target_os = "linux"))]
+    let _ = tun_ifname;
     tokio::spawn(async move {
         let newest = || {
             peers_files
@@ -2438,6 +2452,7 @@ impl pqpn_client::IdentitySource for CliIdentity<'_> {
 }
 
 /// Why [`open_session`] failed, for a caller that may try again.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnectFailure {
     /// The gateway cannot be reached now.
@@ -2452,6 +2467,7 @@ enum ConnectFailure {
 #[derive(Debug)]
 struct ConnectError {
     message: String,
+    #[cfg(target_os = "linux")]
     failure: ConnectFailure,
 }
 
@@ -2481,6 +2497,7 @@ fn says_refused(lower: &str) -> bool {
     .any(|s| lower.contains(s))
 }
 
+#[cfg(target_os = "linux")]
 fn connect_failure(err: &pqpn_client::Error) -> ConnectFailure {
     let pqpn_client::Error::Transport(err) = err else {
         return ConnectFailure::Final;
@@ -2528,6 +2545,7 @@ async fn open_session(
         .await
         .map_err(|e| ConnectError {
             message: annotate_connect_error(&e, args).to_string(),
+            #[cfg(target_os = "linux")]
             failure: connect_failure(&e),
         })?
         .into_state();
@@ -2678,6 +2696,17 @@ async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
     if let Some(address) = args.on_demand {
         return run_on_demand(&args, address).await;
     }
+    #[cfg(not(target_os = "linux"))]
+    if args.on_demand.is_some()
+        || args.fail_closed
+        || args.allow_conflicts
+        || !args.command.is_empty()
+    {
+        return Err(
+            "--on-demand, --fail-closed, --allow-conflicts, and namespace command execution are only supported on Linux"
+                .into(),
+        );
+    }
     let shards = if args.mode == DataplaneMode::Proxy {
         1
     } else {
@@ -2709,8 +2738,11 @@ async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
     };
     let (mux, route) = (est.mux, est.route);
     #[cfg(not(target_os = "linux"))]
-    if args.mode != DataplaneMode::Proxy {
-        return Err("--netns and --tun are only supported on Linux".into());
+    {
+        let _ = &route;
+        if args.mode != DataplaneMode::Proxy {
+            return Err("--netns and --tun are only supported on Linux".into());
+        }
     }
     #[cfg(target_os = "linux")]
     match args.mode {
@@ -2738,6 +2770,7 @@ async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
         proxy.local_addr()?
     );
     proxy.serve().await?;
+    drop(status_guard);
     Ok(())
 }
 
@@ -3004,6 +3037,7 @@ async fn run_netns(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn read_resolver_nameservers(path: &str) -> Option<Vec<String>> {
     fs::read_to_string(path)
         .ok()
@@ -3011,6 +3045,7 @@ fn read_resolver_nameservers(path: &str) -> Option<Vec<String>> {
         .filter(|servers| !servers.is_empty())
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn resolver_nameservers(config: &str) -> Vec<String> {
     config
         .lines()
@@ -3266,12 +3301,12 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         #[cfg(target_os = "linux")]
         Command::Down(arg) => profiles::run_lifecycle(profiles::Op::Down, &arg.profile)?,
         #[cfg(target_os = "linux")]
-        #[cfg(target_os = "linux")]
         Command::Unblock => {
             pqpn_tun::unblock_routes(&FAIL_CLOSED_ROUTES)
                 .map_err(|e| format!("cannot remove the fail-closed routes: {e}"))?;
             println!("Fail-closed routes removed");
         }
+        #[cfg(target_os = "linux")]
         Command::Switch(arg) if arg.proxy => profiles::switch_proxy_session(&arg.profile.profile)?,
         #[cfg(target_os = "linux")]
         Command::Switch(arg) => {
