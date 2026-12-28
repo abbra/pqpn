@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 description = "Rootless Linux TUN + user/network-namespace dataplane for PQPN (podman-style unprivileged L3 VPN)"
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 pqpn-transport.workspace = true
 libc = "0.2"
 tokio.workspace = true

@@ -244,6 +244,7 @@ mod tests {
         assert!(wrap_entry("[Desktop Entry]\nName=x\n", "p").is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn detects_a_running_process_by_executable_name() {
         // This test binary is running as this user.

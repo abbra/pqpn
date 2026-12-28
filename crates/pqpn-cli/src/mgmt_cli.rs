@@ -6,6 +6,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -393,7 +394,10 @@ pub(crate) async fn measure_through_gateway(
         command: MgmtCommand::Info,
     };
     let settings = resolve_mgmt_settings(&args)?;
+    #[cfg(target_os = "linux")]
     let outer_path_mtu = path_mtu_to(&settings.server).await;
+    #[cfg(not(target_os = "linux"))]
+    let outer_path_mtu = None;
     let mux = open_mgmt_mux(&settings).await?;
     let wait = Duration::from_secs(10);
     let none = Map::new();
@@ -439,6 +443,7 @@ pub(crate) async fn measure_through_gateway(
 }
 
 /// Path MTU the kernel has learned for a TCP connection to `server` (Linux).
+#[cfg(target_os = "linux")]
 async fn path_mtu_to(server: &str) -> Option<u32> {
     let stream = tokio::time::timeout(
         Duration::from_secs(5),
@@ -564,15 +569,21 @@ async fn run_directory(args: DirectoryArgs, command: MgmtCommand) -> Result<(), 
 }
 
 pub(crate) async fn run_mgmt(args: MgmtArgs) -> Result<(), CliError> {
+    #[cfg(target_os = "linux")]
     let mut settings = resolve_mgmt_settings(&args)?;
+    #[cfg(not(target_os = "linux"))]
+    let settings = resolve_mgmt_settings(&args)?;
     let timeout = Duration::from_secs(args.timeout);
     if let MgmtCommand::Stdio { prompt } = args.command {
         let lines = std::sync::Arc::new(StdinLines::spawn()?);
+        #[cfg(target_os = "linux")]
         if prompt {
             settings.kuipa.prompter = Some(std::sync::Arc::new(StdioPrompter(
                 std::sync::Arc::clone(&lines),
             )));
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = prompt;
         let mux = open_mgmt_mux(&settings).await?;
         return run_stdio_bridge(&mux, &lines, timeout).await;
     }
@@ -669,7 +680,9 @@ fn resolve_mgmt_settings(args: &MgmtArgs) -> Result<MgmtSettings, CliError> {
             passkey_pin_file: file.kuipa_passkey_pin_file,
             passkey_pin_secret: None,
             request: file.kuipa_request,
+            #[cfg(target_os = "linux")]
             prompter: None,
+            #[cfg(target_os = "linux")]
             run_as: None,
             host_keytab: file.kuipa_host_keytab,
         },
@@ -1154,6 +1167,7 @@ impl StdinLines {
     }
 
     /// The next `{"answer": SECRET}`.
+    #[cfg(any(target_os = "linux", test))]
     async fn answer(&self) -> Result<String, CliError> {
         let mut queue = self.0.lock().await;
         loop {
@@ -1174,14 +1188,17 @@ impl StdinLines {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 #[derive(serde::Deserialize)]
 struct StdinAnswer {
     answer: String,
 }
 
 /// Has whoever drives `pqpn manage stdio` ask the user.
+#[cfg(target_os = "linux")]
 struct StdioPrompter(std::sync::Arc<StdinLines>);
 
+#[cfg(target_os = "linux")]
 impl kuipa_shim::KuipaPrompter for StdioPrompter {
     fn prompt_secret<'a>(
         &'a self,
@@ -1204,7 +1221,7 @@ fn spawn_stdin_reader(
         .name("pqpn-mgmt-stdin".to_owned())
         .spawn(move || {
             let stdin = std::io::stdin();
-            let mut reader = std::io::BufReader::new(stdin.lock());
+            let mut reader = stdin.lock();
             let mut buf = String::new();
             loop {
                 buf.clear();

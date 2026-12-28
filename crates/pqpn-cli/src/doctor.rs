@@ -144,6 +144,7 @@ pub(crate) async fn run_doctor(args: &DoctorArgs) -> Result<(), CliError> {
                 .await;
             }
             if dns_server.is_some() || destination.is_some() {
+                #[cfg(target_os = "linux")]
                 check_tunnel(
                     tunnel_iface.as_deref(),
                     *dns_server,
@@ -152,6 +153,11 @@ pub(crate) async fn run_doctor(args: &DoctorArgs) -> Result<(), CliError> {
                     &mut checks,
                 )
                 .await;
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = dns_name;
+                    check_tunnel(tunnel_iface.as_deref(), &mut checks);
+                }
             }
         }
         None => {
@@ -622,6 +628,33 @@ fn perf_checks(r: &crate::mgmt_cli::PerfReport) -> Vec<CheckReport> {
     out
 }
 
+#[cfg(not(target_os = "linux"))]
+fn check_tunnel(ifname: Option<&str>, checks: &mut Vec<CheckReport>) {
+    let Some(ifname) = ifname else {
+        checks.push(CheckReport::fail(
+            "tunnel",
+            "no tunnel interface selected",
+            "pass --tunnel-iface with the interface shown by `pqpn status`",
+        ));
+        return;
+    };
+    let active = crate::status::active_clients();
+    if let Err(detail) = select_tunnel(&active, ifname) {
+        checks.push(CheckReport::fail(
+            "tunnel",
+            detail,
+            "start a host TUN connection and select its interface from `pqpn status`; proxy and namespace modes cannot be tested this way",
+        ));
+        return;
+    }
+    checks.push(CheckReport::fail(
+        "tunnel",
+        "interface-bound probes are only supported on Linux",
+        "run the checks on a Linux host with an active TUN connection",
+    ));
+}
+
+#[cfg(target_os = "linux")]
 async fn check_tunnel(
     ifname: Option<&str>,
     dns_server: Option<SocketAddr>,
@@ -646,60 +679,47 @@ async fn check_tunnel(
         ));
         return;
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (dns_server, dns_name, destination);
-        checks.push(CheckReport::fail(
-            "tunnel",
-            "interface-bound probes are only supported on Linux",
-            "run the checks on a Linux host with an active TUN connection",
-        ));
-    }
-    #[cfg(target_os = "linux")]
-    {
-        checks.push(CheckReport::ok(
-            "tunnel",
-            format!("selected active TUN {ifname}"),
-        ));
-        if let (Some(server), Some(name)) = (dns_server, dns_name) {
-            let result =
-                tokio::time::timeout(Duration::from_secs(5), probe_dns(ifname, server, name)).await;
-            match result {
-                Ok(Ok(())) => checks.push(CheckReport::ok(
-                    "internal_dns",
-                    format!("{name} resolved by {server} through {ifname}"),
-                )),
-                Ok(Err(e)) => checks.push(CheckReport::fail(
-                    "internal_dns",
-                    format!("DNS query to {server} through {ifname} failed: {e}"),
-                    "check the DNS name, server, tunnel route, gateway forwarding and DNS firewall",
-                )),
-                Err(_) => checks.push(CheckReport::fail(
-                    "internal_dns",
-                    format!("DNS query to {server} through {ifname} timed out after 5s"),
-                    "check the tunnel route, DNS server and UDP firewall",
-                )),
-            }
+    checks.push(CheckReport::ok(
+        "tunnel",
+        format!("selected active TUN {ifname}"),
+    ));
+    if let (Some(server), Some(name)) = (dns_server, dns_name) {
+        let result =
+            tokio::time::timeout(Duration::from_secs(5), probe_dns(ifname, server, name)).await;
+        match result {
+            Ok(Ok(())) => checks.push(CheckReport::ok(
+                "internal_dns",
+                format!("{name} resolved by {server} through {ifname}"),
+            )),
+            Ok(Err(e)) => checks.push(CheckReport::fail(
+                "internal_dns",
+                format!("DNS query to {server} through {ifname} failed: {e}"),
+                "check the DNS name, server, tunnel route, gateway forwarding and DNS firewall",
+            )),
+            Err(_) => checks.push(CheckReport::fail(
+                "internal_dns",
+                format!("DNS query to {server} through {ifname} timed out after 5s"),
+                "check the tunnel route, DNS server and UDP firewall",
+            )),
         }
-        if let Some(address) = destination {
-            let result =
-                tokio::time::timeout(Duration::from_secs(5), probe_tcp(ifname, address)).await;
-            match result {
-                Ok(Ok(())) => checks.push(CheckReport::ok(
-                    "tunnel_destination",
-                    format!("TCP {address} reachable through {ifname}"),
-                )),
-                Ok(Err(e)) => checks.push(CheckReport::fail(
-                    "tunnel_destination",
-                    format!("TCP {address} through {ifname} failed: {e}"),
-                    "check the tunnel route, gateway forwarding, destination service and firewall",
-                )),
-                Err(_) => checks.push(CheckReport::fail(
-                    "tunnel_destination",
-                    format!("TCP {address} through {ifname} timed out after 5s"),
-                    "check gateway forwarding, return routes and the destination firewall",
-                )),
-            }
+    }
+    if let Some(address) = destination {
+        let result = tokio::time::timeout(Duration::from_secs(5), probe_tcp(ifname, address)).await;
+        match result {
+            Ok(Ok(())) => checks.push(CheckReport::ok(
+                "tunnel_destination",
+                format!("TCP {address} reachable through {ifname}"),
+            )),
+            Ok(Err(e)) => checks.push(CheckReport::fail(
+                "tunnel_destination",
+                format!("TCP {address} through {ifname} failed: {e}"),
+                "check the tunnel route, gateway forwarding, destination service and firewall",
+            )),
+            Err(_) => checks.push(CheckReport::fail(
+                "tunnel_destination",
+                format!("TCP {address} through {ifname} timed out after 5s"),
+                "check gateway forwarding, return routes and the destination firewall",
+            )),
         }
     }
 }
@@ -1041,6 +1061,7 @@ fn has_linux_cap(bit: u32) -> bool {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_cap_eff(proc_status: &str, bit: u32) -> bool {
     let Some(line) = proc_status.lines().find(|l| l.starts_with("CapEff:")) else {
         return false;
@@ -1140,6 +1161,7 @@ mod tests {
     #[tokio::test]
     async fn missing_interface_fails_before_network_probes() {
         let mut checks = Vec::new();
+        #[cfg(target_os = "linux")]
         check_tunnel(
             None,
             Some("192.0.2.1:53".parse().unwrap()),
@@ -1148,6 +1170,8 @@ mod tests {
             &mut checks,
         )
         .await;
+        #[cfg(not(target_os = "linux"))]
+        check_tunnel(None, &mut checks);
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].name, "tunnel");
         assert_eq!(checks[0].status, CheckStatus::Fail);

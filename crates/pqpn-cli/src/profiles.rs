@@ -271,7 +271,14 @@ pub(crate) fn switch_proxy_session(profile: &str) -> Result<(), CliError> {
 /// Manager and state for a profile. Only `NetworkManager` is queried; a CLI
 /// session cannot be tied to a profile, so it is never reported here.
 fn manager_state(name: &str, nm: Option<&HashMap<String, bool>>, cli: &[u32]) -> String {
-    let nm_text = match nm.map(|nm| nm.get(&crate::nm::profile_con_name(name))) {
+    #[cfg(target_os = "linux")]
+    let nm_entry = nm.map(|nm| nm.get(&crate::nm::profile_con_name(name)));
+    #[cfg(not(target_os = "linux"))]
+    let nm_entry: Option<Option<&bool>> = {
+        let _ = (name, nm);
+        None
+    };
+    let nm_text = match nm_entry {
         None => "NetworkManager not queried",
         Some(Some(true)) => "NetworkManager: active",
         Some(Some(false)) => "NetworkManager: inactive",
@@ -384,6 +391,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn manager_state_reports_only_what_networkmanager_says() {
         let nm = HashMap::from([("pqpn-on".to_owned(), true), ("pqpn-off".to_owned(), false)]);
