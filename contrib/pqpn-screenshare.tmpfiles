@@ -1,0 +1,4 @@
+# Configuration, state, and runtime directories for pqpn-screenshare.service.
+d /etc/pqpn-screenshare        0750 root         pqpn-sandbox -
+d /var/lib/pqpn-screenshare    0750 pqpn-sandbox pqpn-sandbox -
+d /run/pqpn-screenshare        0700 pqpn-sandbox pqpn-sandbox -

@@ -34,6 +34,7 @@
 %bcond gtk3 1
 %endif
 %bcond editor 1
+%bcond screenshare 1
 %bcond doc 1
 
 %global selinuxtype targeted
@@ -60,8 +61,10 @@ License:        %{shrink:
     GPL-3.0-or-later AND
     ISC AND
     MIT AND
+    MPL-2.0 AND
     ((MIT OR Apache-2.0) AND Unicode-3.0) AND
     (Apache-2.0 OR Apache-2.0 WITH LLVM-exception OR MIT) AND
+    (Apache-2.0 OR BSD-3-Clause) AND
     (Apache-2.0 OR ISC OR MIT) AND
     (Apache-2.0 OR LGPL-2.1-or-later OR MIT) AND
     (Apache-2.0 OR MIT) AND
@@ -100,6 +103,9 @@ BuildRequires:  systemd-rpm-macros
 %if %{with selinux}
 BuildRequires:  bzip2
 BuildRequires:  selinux-policy-devel
+%if %{with screenshare}
+BuildRequires:  container-selinux
+%endif
 %endif
 %if %{with nm}
 BuildRequires:  cmake
@@ -179,6 +185,54 @@ recovery relay support.
 %endif
 
 
+# ── Subpackage: interactive remote graphics host agent ───────────────────────
+%if %{with screenshare}
+%package screenshare-host
+Summary:        PQPN interactive remote graphics host agent (`pqpn screenshare host`)
+License:        GPL-3.0-or-later
+BuildArch:      noarch
+Requires:       %{name} = %{version}-%{release}
+Recommends:     podman
+Recommends:     openssl
+Recommends:     gstreamer1
+Recommends:     gstreamer1-plugins-base
+Recommends:     gstreamer1-plugins-good
+Recommends:     gstreamer1-plugins-bad-free
+Recommends:     gstreamer1-plugin-openh264
+Recommends:     pipewire-gstreamer
+%if %{with selinux}
+Requires:       selinux-policy-%{selinuxtype}
+Requires(post): selinux-policy-%{selinuxtype}
+%{?selinux_requires}
+%endif
+%{?systemd_requires}
+
+%description screenshare-host
+Systemd service (`pqpn-screenshare.service`), resource-bounded slice
+(`pqpn-screenshare.slice`), dedicated unprivileged `pqpn-sandbox` account,
+configuration template, rootless Podman sandbox Containerfile, and separate
+`pqpn_screenshare_t` SELinux policy module for hosting interactive remote
+graphical sessions over PQPN without granting desktop or container permissions
+to `pqpn-server` (`pqpn_t`).
+
+%files screenshare-host
+%license LICENSE
+%{_libexecdir}/pqpn-screenshare-host
+%{_unitdir}/pqpn-screenshare.service
+%{_unitdir}/pqpn-screenshare.slice
+%{_sysusersdir}/pqpn-screenshare.conf
+%{_tmpfilesdir}/pqpn-screenshare.conf
+%dir %{_sysconfdir}/pqpn-screenshare
+%config(noreplace) %{_sysconfdir}/pqpn-screenshare/host.toml.example
+%dir %{_sharedstatedir}/pqpn-screenshare
+%ghost %dir %{_rundir}/pqpn-screenshare
+%{_datadir}/pqpn-screenshare/
+%if %{with selinux}
+%{_datadir}/selinux/packages/%{selinuxtype}/pqpn_screenshare.pp.bz2
+%endif
+%endif
+
+
 # ── Subpackage: NetworkManager VPN plugin ────────────────────────────────────
 %if %{with nm}
 %package -n NetworkManager-pqpn
@@ -242,6 +296,10 @@ Requires:       hicolor-icon-theme
 Recommends:     python3-gobject
 Recommends:     gtk4
 Recommends:     libadwaita
+Recommends:     gstreamer1-plugins-base
+Recommends:     gstreamer1-plugins-good
+Recommends:     gstreamer1-plugins-bad-free
+Recommends:     gstreamer1-plugin-openh264
 Suggests:       python3-pyqt6
 Suggests:       qt6-qtsvg
 
@@ -305,7 +363,7 @@ while read -r _name _ver _cksum; do
     # Skip crates introduced only in newer Fedora releases so one SRPM builds
     # across fedora-44, fedora-45, and rawhide.
     case "$_name" in
-        zcheapstr|zbus|zbus_macros|zbus_names|zvariant|zvariant_derive|zvariant_utils)
+        zcheapstr|zbus|zbus_macros|zbus_names|zvariant|zvariant_derive|zvariant_utils|ironrdp-*|tls_codec|tls_codec_derive)
             %if 0%{?fedora} < 45
             continue
             %endif
@@ -359,10 +417,19 @@ target/rpm/pqpn completions fish > pqpn.fish
 mdbook build docs --dest-dir "$PWD/html"
 %endif
 
-# Build SELinux policy modules (pqpn.pp.bz2 for server, pqpn_nm.pp.bz2 for NetworkManager).
+# Build SELinux policy modules (pqpn.pp.bz2 for server, pqpn_nm.pp.bz2 for NetworkManager,
+# pqpn_screenshare.pp.bz2 for screenshare-host).
 %if %{with selinux}
-make -C contrib/selinux -f %{_datadir}/selinux/devel/Makefile pqpn.pp pqpn_nm.pp
-bzip2 -9f contrib/selinux/pqpn.pp contrib/selinux/pqpn_nm.pp
+make -C contrib/selinux -f %{_datadir}/selinux/devel/Makefile pqpn.pp
+bzip2 -9f contrib/selinux/pqpn.pp
+%if %{with nm}
+make -C contrib/selinux -f %{_datadir}/selinux/devel/Makefile pqpn_nm.pp
+bzip2 -9f contrib/selinux/pqpn_nm.pp
+%endif
+%if %{with screenshare}
+make -C contrib/selinux -f %{_datadir}/selinux/devel/Makefile pqpn_screenshare.pp
+bzip2 -9f contrib/selinux/pqpn_screenshare.pp
+%endif
 %endif
 
 
@@ -407,6 +474,28 @@ install -Dpm 0644 desktop/org.pqpn.Editor.svg \
     %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/org.pqpn.Editor.svg
 %endif
 
+# Screenshare host agent wrapper, systemd unit/slice, sysusers, tmpfiles, and sample sandbox
+%if %{with screenshare}
+install -Dpm 0755 contrib/pqpn-screenshare-host %{buildroot}%{_libexecdir}/pqpn-screenshare-host
+install -Dpm 0644 contrib/pqpn-screenshare.service %{buildroot}%{_unitdir}/pqpn-screenshare.service
+install -Dpm 0644 contrib/pqpn-screenshare.slice %{buildroot}%{_unitdir}/pqpn-screenshare.slice
+install -Dpm 0644 contrib/pqpn-screenshare.sysusers %{buildroot}%{_sysusersdir}/pqpn-screenshare.conf
+install -Dpm 0644 contrib/pqpn-screenshare.tmpfiles %{buildroot}%{_tmpfilesdir}/pqpn-screenshare.conf
+install -d -m 0750 %{buildroot}%{_sysconfdir}/pqpn-screenshare
+install -Dpm 0644 contrib/screenshare/host.toml.example \
+    %{buildroot}%{_sysconfdir}/pqpn-screenshare/host.toml.example
+install -d -m 0750 %{buildroot}%{_sharedstatedir}/pqpn-screenshare
+install -d -m 0700 %{buildroot}%{_rundir}/pqpn-screenshare
+install -Dpm 0644 contrib/screenshare/Containerfile \
+    %{buildroot}%{_datadir}/pqpn-screenshare/Containerfile
+install -Dpm 0755 contrib/screenshare/entrypoint.sh \
+    %{buildroot}%{_datadir}/pqpn-screenshare/entrypoint.sh
+install -Dpm 0644 contrib/screenshare/Containerfile.gnome \
+    %{buildroot}%{_datadir}/pqpn-screenshare/Containerfile.gnome
+install -Dpm 0755 contrib/screenshare/entrypoint-gnome.sh \
+    %{buildroot}%{_datadir}/pqpn-screenshare/entrypoint-gnome.sh
+%endif
+
 # SELinux modules
 %if %{with selinux}
 install -Dpm 0644 contrib/selinux/pqpn.pp.bz2 \
@@ -415,13 +504,17 @@ install -Dpm 0644 contrib/selinux/pqpn.pp.bz2 \
 install -Dpm 0644 contrib/selinux/pqpn_nm.pp.bz2 \
     %{buildroot}%{_datadir}/selinux/packages/%{selinuxtype}/pqpn_nm.pp.bz2
 %endif
+%if %{with screenshare}
+install -Dpm 0644 contrib/selinux/pqpn_screenshare.pp.bz2 \
+    %{buildroot}%{_datadir}/selinux/packages/%{selinuxtype}/pqpn_screenshare.pp.bz2
+%endif
 %endif
 
 
 # ── Check ──────────────────────────────────────────────────────────────────────
 %if %{with check}
 %check
-%cargo_test -- -p pqpn-crypto -p pqpn-proto -p pqpn-transport -p pqpn-client -p pqpn-tun -p pqpn-cli --lib --bins
+%cargo_test -- -p pqpn-crypto -p pqpn-proto -p pqpn-transport -p pqpn-screenshare -p pqpn-client -p pqpn-tun -p pqpn-cli --lib --bins
 %if %{with editor}
 desktop-file-validate %{buildroot}%{_datadir}/applications/org.pqpn.Editor.desktop
 %endif
@@ -471,6 +564,34 @@ if [ $1 -eq 0 ]; then
     %selinux_modules_uninstall -s %{selinuxtype} pqpn_nm
     %selinux_relabel_post -s %{selinuxtype}
 fi
+%endif
+
+%if %{with screenshare}
+%if %{with selinux}
+%pre screenshare-host
+%selinux_relabel_pre -s %{selinuxtype}
+%endif
+
+%post screenshare-host
+%if %{with selinux}
+%selinux_modules_install -s %{selinuxtype} %{_datadir}/selinux/packages/%{selinuxtype}/pqpn_screenshare.pp.bz2
+%selinux_relabel_post -s %{selinuxtype}
+%endif
+%sysusers_create %{_sysusersdir}/pqpn-screenshare.conf
+systemd-tmpfiles --create %{_tmpfilesdir}/pqpn-screenshare.conf || :
+%systemd_post pqpn-screenshare.service
+
+%preun screenshare-host
+%systemd_preun pqpn-screenshare.service
+
+%postun screenshare-host
+%if %{with selinux}
+if [ $1 -eq 0 ]; then
+    %selinux_modules_uninstall -s %{selinuxtype} pqpn_screenshare
+    %selinux_relabel_post -s %{selinuxtype}
+fi
+%endif
+%systemd_postun_with_restart pqpn-screenshare.service
 %endif
 
 

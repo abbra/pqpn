@@ -1,0 +1,55 @@
+[Unit]
+Description=PQPN remote graphics host agent (pqpn screenshare host)
+Documentation=https://github.com/abbra/pqpn
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Slice=pqpn-screenshare.slice
+Delegate=yes
+DelegateSubgroup=agent
+ExecStart=/usr/libexec/pqpn-screenshare-host --config /etc/pqpn-screenshare/client.toml --host-config /etc/pqpn-screenshare/host.toml
+Restart=on-failure
+RestartSec=5s
+
+# Dedicated unprivileged service account, separate from the `pqpn` gateway user.
+# For rootless Podman sandboxes (`mode = "container"`), assign a subordinate
+# UID/GID range to `pqpn-sandbox` (e.g. `usermod --add-subuids 200000-265535 --add-subgids 200000-265535 pqpn-sandbox`).
+User=pqpn-sandbox
+Group=pqpn-sandbox
+
+Environment=HOME=/var/lib/pqpn-screenshare
+Environment=XDG_RUNTIME_DIR=/run/pqpn-screenshare
+RuntimeDirectory=pqpn-screenshare
+RuntimeDirectoryMode=0700
+
+# Zero ambient capabilities on the host agent itself.
+# Rootless Podman (`mode = "container"`) invokes `newuidmap`/`newgidmap` which
+# rely on `cap_setuid`/`cap_setgid` file capabilities across execve().
+AmbientCapabilities=
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+
+# Filesystem and kernel hardening.
+# Note: rootless Podman invokes newuidmap/newgidmap (file capabilities) and
+# creates user namespaces inside per-session sandboxes, so NoNewPrivileges and
+# RestrictNamespaces must remain off for container mode.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectHostname=yes
+ReadOnlyPaths=/etc/pqpn-screenshare
+ReadWritePaths=/var/lib/pqpn-screenshare /run/pqpn-screenshare
+DevicePolicy=auto
+LimitCORE=0
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+ProtectKernelLogs=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

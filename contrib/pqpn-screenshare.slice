@@ -1,0 +1,10 @@
+[Unit]
+Description=PQPN remote graphics host agent and sandbox slice
+Before=slices.target
+
+[Slice]
+# Prevent graphical sandboxes from starving pqpn-server or the host OS.
+CPUWeight=50
+MemoryHigh=4G
+MemoryMax=6G
+TasksMax=2048
