@@ -16,6 +16,9 @@ class FailuresTest {
             "connect: io error: Connection refused (os error 111)" to "not accepting connections",
             "connect: timed out" to "did not answer",
             "invalid profile: invalid invite: missing token" to "not a complete PQPN invite",
+            "screenshare: HOST IDENTITY CHANGED for `client2`" to "identity changed since it was pinned",
+            "screenshare: host `client2` did not present a trusted kuipa fleet seal attestation" to "did not prove a trusted kuipa fleet seal",
+            "screenshare: fleet attestation signature verification failed" to "not valid",
         )) {
             assertTrue(error, failureAdvice(error)!!.contains(advice))
         }

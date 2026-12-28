@@ -23,6 +23,14 @@ private val FAILURES = listOf(
         "The gateway did not answer. Check your internet connection.",
     "stream no longer needed|EOF waiting|rejected tunnel|tunnel closed" to
         "The gateway closed the connection. This device may not be authorized, or its access may have ended. Ask the gateway administrator.",
+    "HOST IDENTITY CHANGED" to
+        "This screenshare host's identity changed since it was pinned. Do not continue unless the host was intentionally re-keyed; if so, forget its pin under Host trust.",
+    "did not present a trusted kuipa fleet seal attestation" to
+        "This host did not prove a trusted kuipa fleet seal. Configure its fleet seal or allow TOFU pinning under Host trust.",
+    "fleet attestation|unknown seal|signature verification failed" to
+        "The host's fleet seal attestation is not valid. Do not connect until the host administrator checks its attestation key.",
+    "screenshare is disabled" to
+        "Interactive remote graphics (screenshare) is disabled on this gateway.",
     "VPN permission was revoked" to
         "Android no longer allows PQPN to run a VPN. Tap Connect and accept the request.",
 ).map { (pattern, text) -> Regex(pattern, RegexOption.IGNORE_CASE) to text }
