@@ -1,0 +1,19 @@
+## <summary>PQPN remote graphics host agent (pqpn screenshare host)</summary>
+
+########################################
+## <summary>
+##	Execute pqpn-screenshare-host in the pqpn_screenshare_t domain.
+## </summary>
+## <param name="domain">
+##	<summary>
+##	Domain allowed to transition.
+##	</summary>
+## </param>
+#
+interface(`pqpn_screenshare_domtrans',`
+	gen_require(`
+		type pqpn_screenshare_t, pqpn_screenshare_exec_t;
+	')
+
+	domtrans_pattern($1, pqpn_screenshare_exec_t, pqpn_screenshare_t)
+')
