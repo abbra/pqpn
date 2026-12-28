@@ -14,12 +14,13 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ironrdp_core::{Encode, decode, encode_vec};
 use ironrdp_displaycontrol::server::DisplayControlServer;
-use ironrdp_dvc::DrdynvcServer;
+use ironrdp_dvc::{DrdynvcServer, encode_dvc_messages};
 use ironrdp_pdu::bitmap::{BitmapData, BitmapUpdateData, Compression};
 use ironrdp_pdu::fast_path::{
     EncryptionFlags, FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode,
@@ -48,12 +49,18 @@ use ironrdp_pdu::rdp::headers::{
 };
 use ironrdp_pdu::x224::{X224, X224Data};
 use ironrdp_pdu::{Action, find_size};
+use ironrdp_svc::ChannelFlags;
 use ironrdp_svc::SvcProcessor as _;
 use pqpn_transport::ScreenshareCaps;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::error::{Error, Result};
+use crate::file_transfer::{
+    ActiveFileTransferPolicy, FileTransferCommand, FileTransferDestination, FileTransferDvcServer,
+    FileTransferDvcState, FileTransferEvent, FileTransferSession, TransferFrame, TransferLimits,
+    TransferRole,
+};
 use crate::ironrdp_audio::{
     AudioSource, HostAudioChannel, SilenceAudioSource, SvcDefragmenter, SvcSender,
     pcm_44100_stereo_format, send_svc_messages,
@@ -278,7 +285,23 @@ pub enum VideoFrame {
     Bgra(DisplayFrame),
 }
 
-/// Live video, audio, resize, and clipboard channels consumed by [`serve_ironrdp_live_session`].
+/// Host-side configuration for the `PQPN_FILE_TRANSFER` DVC inside
+/// [`serve_ironrdp_live_session`].
+#[derive(Debug)]
+pub struct HostFileTransferConfig {
+    /// Staging directory for incoming viewer uploads when `event_tx` is `None`.
+    pub transfer_dir: PathBuf,
+    /// Size, quota, and flow-control bounds.
+    pub limits: TransferLimits,
+    /// Optional host-initiated command channel (`SendFile`, custom `Accept`/`Reject`/`Cancel`).
+    pub cmd_rx: Option<mpsc::Receiver<FileTransferCommand>>,
+    /// Optional custom event channel; when `None`, incoming offers are
+    /// automatically accepted into `transfer_dir`.
+    pub event_tx: Option<mpsc::Sender<FileTransferEvent>>,
+}
+
+/// Live video, audio, resize, clipboard, and file-transfer channels consumed by
+/// [`serve_ironrdp_live_session`].
 pub struct LiveSessionStreams {
     /// Initial desktop width in pixels.
     pub width: u16,
@@ -294,6 +317,9 @@ pub struct LiveSessionStreams {
     pub clipboard_rx: Option<mpsc::Receiver<String>>,
     /// Optional sink receiving viewer clipboard UTF-8 text (`CLIPRDR`, Viewer → Host).
     pub clipboard_tx: Option<mpsc::UnboundedSender<String>>,
+    /// Optional `PQPN_FILE_TRANSFER` DVC configuration (honored only when
+    /// `caps.file_transfer != FileTransferPolicy::Disabled`).
+    pub file_transfer: Option<HostFileTransferConfig>,
 }
 
 struct HostChannels<'a> {
@@ -309,6 +335,16 @@ struct HostDvcState {
     defrag: SvcDefragmenter,
     egfx: Arc<EgfxServerState>,
     audio: Arc<AudioDvcServerState>,
+    file_transfer: Option<Arc<FileTransferDvcState>>,
+}
+
+fn effective_host_ft_policy(caps: ScreenshareCaps) -> pqpn_transport::FileTransferPolicy {
+    if caps.view_only {
+        caps.file_transfer
+            .intersect(pqpn_transport::FileTransferPolicy::FromHost)
+    } else {
+        caps.file_transfer
+    }
 }
 
 impl HostDvcState {
@@ -316,7 +352,7 @@ impl HostDvcState {
         channel_id: u16,
         caps: ScreenshareCaps,
         resize_tx: Option<mpsc::UnboundedSender<(u16, u16)>>,
-    ) -> Self {
+    ) -> (Self, Option<mpsc::Receiver<TransferFrame>>) {
         let egfx = Arc::new(EgfxServerState::default());
         let audio = Arc::new(AudioDvcServerState::default());
         let mut server =
@@ -338,14 +374,220 @@ impl HostDvcState {
                 ResizeChannelHandler::new(rtx),
             )));
         }
-        Self {
-            channel_id,
-            server,
-            defrag: SvcDefragmenter::default(),
-            egfx,
-            audio,
+        let ft_policy = effective_host_ft_policy(caps);
+        let (file_transfer, ft_in_rx) = if ActiveFileTransferPolicy::try_from_policy(ft_policy)
+            .is_some()
+        {
+            let (ft_state, rx) = FileTransferDvcState::new();
+            server = server.with_dynamic_channel(FileTransferDvcServer::new(Arc::clone(&ft_state)));
+            (Some(ft_state), Some(rx))
+        } else {
+            (None, None)
+        };
+        (
+            Self {
+                channel_id,
+                server,
+                defrag: SvcDefragmenter::default(),
+                egfx,
+                audio,
+                file_transfer,
+            },
+            ft_in_rx,
+        )
+    }
+
+    fn ft_channel(&self) -> Option<(u16, u32)> {
+        let ft = self.file_transfer.as_ref()?;
+        if !ft.is_open() {
+            return None;
+        }
+        ft.channel_id().map(|cid| (self.channel_id, cid))
+    }
+}
+
+struct HostFileTransferRuntime {
+    wire_out_rx: mpsc::Receiver<TransferFrame>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for HostFileTransferRuntime {
+    fn drop(&mut self) {
+        for task in self.tasks.drain(..) {
+            task.abort();
         }
     }
+}
+
+async fn handle_host_ft_event(
+    ev: FileTransferEvent,
+    session_cmd_tx: &mpsc::Sender<FileTransferCommand>,
+    transfer_dir: &Path,
+) {
+    match ev {
+        FileTransferEvent::IncomingOffer {
+            transfer_id,
+            name,
+            size_bytes,
+        } => {
+            tracing::info!(
+                transfer_id,
+                name = %name,
+                size_bytes,
+                dir = %transfer_dir.display(),
+                "accepting screenshare file upload"
+            );
+            let _ = session_cmd_tx
+                .send(FileTransferCommand::Accept {
+                    transfer_id,
+                    destination: FileTransferDestination::Directory(transfer_dir.to_path_buf()),
+                })
+                .await;
+        }
+        FileTransferEvent::Completed {
+            transfer_id,
+            outbound,
+            name,
+            size_bytes,
+            saved_path,
+            ..
+        } => {
+            tracing::info!(
+                transfer_id,
+                outbound,
+                name = %name,
+                size_bytes,
+                saved_path = ?saved_path,
+                "screenshare file transfer completed"
+            );
+        }
+        FileTransferEvent::Failed {
+            transfer_id,
+            outbound,
+            reason,
+        } => {
+            tracing::warn!(
+                transfer_id,
+                outbound,
+                %reason,
+                "screenshare file transfer failed"
+            );
+        }
+        FileTransferEvent::Progress { .. } => {}
+    }
+}
+
+fn spawn_host_file_transfer_runtime(
+    policy: ActiveFileTransferPolicy,
+    mut inbound_rx: mpsc::Receiver<TransferFrame>,
+    cfg: Option<HostFileTransferConfig>,
+) -> HostFileTransferRuntime {
+    let (wire_out_tx, wire_out_rx) = mpsc::channel::<TransferFrame>(32);
+    let (wire_in_tx, wire_in_rx) = mpsc::channel::<TransferFrame>(32);
+    let (session_cmd_tx, session_cmd_rx) = mpsc::channel::<FileTransferCommand>(32);
+    let (session_ev_tx, mut session_ev_rx) = mpsc::channel::<FileTransferEvent>(64);
+
+    let (transfer_dir, limits, caller_cmd_rx, caller_ev_tx) = match cfg {
+        Some(c) => (c.transfer_dir, c.limits, c.cmd_rx, c.event_tx),
+        None => (
+            default_host_transfer_dir(),
+            TransferLimits::default(),
+            None,
+            None,
+        ),
+    };
+
+    let mut tasks = Vec::new();
+    let session = FileTransferSession::new(
+        TransferRole::Host,
+        policy,
+        limits,
+        wire_out_tx,
+        session_ev_tx,
+    );
+    tasks.push(tokio::spawn(session.run(session_cmd_rx, wire_in_rx)));
+
+    tasks.push(tokio::spawn(async move {
+        while let Some(frame) = inbound_rx.recv().await {
+            if wire_in_tx.send(frame).await.is_err() {
+                break;
+            }
+        }
+    }));
+
+    if let Some(mut cmd_rx) = caller_cmd_rx {
+        let tx = session_cmd_tx.clone();
+        tasks.push(tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                if tx.send(cmd).await.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    tasks.push(tokio::spawn(async move {
+        while let Some(ev) = session_ev_rx.recv().await {
+            if let Some(tx) = &caller_ev_tx {
+                if tx.send(ev).await.is_err() {
+                    break;
+                }
+            } else {
+                handle_host_ft_event(ev, &session_cmd_tx, &transfer_dir).await;
+            }
+        }
+    }));
+
+    HostFileTransferRuntime { wire_out_rx, tasks }
+}
+
+/// Default staging directory for host-side screenshare file transfers.
+#[must_use]
+pub fn default_host_transfer_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("XDG_DOWNLOAD_DIR") {
+        let p = PathBuf::from(dir);
+        if p.is_absolute() {
+            return p.join("pqpn-transfers");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(home);
+        if p.is_absolute() {
+            return p.join("Downloads").join("pqpn-transfers");
+        }
+    }
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let p = PathBuf::from(runtime);
+        if p.is_absolute() {
+            return p.join("pqpn-transfers");
+        }
+    }
+    let user = std::env::var("USER")
+        .ok()
+        .filter(|u| {
+            !u.is_empty()
+                && u.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+        .unwrap_or_else(|| std::process::id().to_string());
+    std::env::temp_dir().join(format!("pqpn-transfers-{user}"))
+}
+
+type StartedLiveChannels = (
+    Option<HostDvcState>,
+    Option<HostAudioChannel>,
+    Option<ClipboardChannel>,
+    Option<mpsc::Receiver<TransferFrame>>,
+);
+
+fn maybe_spawn_host_file_transfer(
+    caps: ScreenshareCaps,
+    ft_in_rx: Option<mpsc::Receiver<TransferFrame>>,
+    cfg: Option<HostFileTransferConfig>,
+) -> Option<HostFileTransferRuntime> {
+    let active_ft = ActiveFileTransferPolicy::try_from_policy(effective_host_ft_policy(caps))?;
+    let in_rx = ft_in_rx?;
+    Some(spawn_host_file_transfer_runtime(active_ft, in_rx, cfg))
 }
 
 async fn start_live_channels<IO: AsyncWrite + Unpin>(
@@ -353,14 +595,14 @@ async fn start_live_channels<IO: AsyncWrite + Unpin>(
     filter: &RdpPolicyFilter,
     caps: ScreenshareCaps,
     resize_tx: Option<mpsc::UnboundedSender<(u16, u16)>>,
-) -> Result<(
-    Option<HostDvcState>,
-    Option<HostAudioChannel>,
-    Option<ClipboardChannel>,
-)> {
-    let mut dvc = filter
-        .drdynvc_channel()
-        .map(|cid| HostDvcState::new(cid, caps, resize_tx));
+) -> Result<StartedLiveChannels> {
+    let (mut dvc, ft_in_rx) = match filter.drdynvc_channel() {
+        Some(cid) => {
+            let (d, rx) = HostDvcState::new(cid, caps, resize_tx);
+            (Some(d), rx)
+        }
+        None => (None, None),
+    };
     if let Some(d) = &mut dvc {
         let start_msgs = d
             .server
@@ -391,7 +633,7 @@ async fn start_live_channels<IO: AsyncWrite + Unpin>(
     } else {
         None
     };
-    Ok((dvc, audio_svc, clip_ch))
+    Ok((dvc, audio_svc, clip_ch, ft_in_rx))
 }
 
 /// Serve one live `IronRDP` session with `MS-RDPEGFX` (`AVC420` H.264 +
@@ -422,8 +664,9 @@ where
     )
     .await?;
 
-    let (mut dvc, mut audio_svc, mut clip_ch) =
+    let (mut dvc, mut audio_svc, mut clip_ch, ft_in_rx) =
         start_live_channels(&mut io, &filter, caps, streams.resize_tx.take()).await?;
+    let mut ft_rt = maybe_spawn_host_file_transfer(caps, ft_in_rx, streams.file_transfer.take());
 
     let mut h264_state = H264StreamState::AwaitingFirstKeyframe;
     let mut audio_rx = caps.audio.then_some(streams.audio_rx);
@@ -431,6 +674,7 @@ where
     let mut clip_rx = streams.clipboard_rx.take();
 
     loop {
+        let ft_channel = dvc.as_ref().and_then(HostDvcState::ft_channel);
         tokio::select! {
             maybe_video = streams.video_rx.recv() => {
                 let Some(vframe) = maybe_video else { break };
@@ -459,15 +703,21 @@ where
                     clip_rx = None;
                     continue;
                 };
-                if let Some(ch) = &mut clip_ch {
-                    let msgs = ch.announce_local_text(text)?;
-                    if !msgs.is_empty()
-                        && send_svc_messages(&mut io, SERVER_SVC_SENDER, ch.channel_id(), msgs)
-                            .await
-                            .is_err()
-                    {
-                        break;
-                    }
+                if let Some(ch) = &mut clip_ch
+                    && send_host_clip_update(&mut io, ch, text).await.is_err()
+                {
+                    break;
+                }
+            }
+            maybe_ft = recv_ft_opt(ft_rt.as_mut()), if ft_rt.is_some() && ft_channel.is_some() => {
+                let Some(frame) = maybe_ft else {
+                    ft_rt = None;
+                    continue;
+                };
+                if let Some(ch) = ft_channel
+                    && send_host_ft_dvc_frame(&mut io, ch, &frame).await.is_err()
+                {
+                    break;
                 }
             }
             pdu_res = read_next_pdu(&mut io, &mut read_buf) => {
@@ -500,6 +750,39 @@ where
         }
     }
     Ok(())
+}
+
+async fn send_host_clip_update<IO: AsyncWrite + Unpin>(
+    io: &mut IO,
+    ch: &mut ClipboardChannel,
+    text: String,
+) -> Result<()> {
+    let msgs = ch.announce_local_text(text)?;
+    if !msgs.is_empty() {
+        send_svc_messages(io, SERVER_SVC_SENDER, ch.channel_id(), msgs).await?;
+    }
+    Ok(())
+}
+
+async fn send_host_ft_dvc_frame<IO: AsyncWrite + Unpin>(
+    io: &mut IO,
+    (svc_cid, dvc_cid): (u16, u32),
+    frame: &TransferFrame,
+) -> Result<()> {
+    let svc_msgs = encode_dvc_messages(
+        dvc_cid,
+        vec![FileTransferDvcState::encode_dvc_message(frame)],
+        ChannelFlags::empty(),
+    )
+    .map_err(|e| Error::Protocol(format!("encode file transfer DVC: {e}")))?;
+    send_svc_messages(io, SERVER_SVC_SENDER, svc_cid, svc_msgs).await
+}
+
+async fn recv_ft_opt(rt: Option<&mut HostFileTransferRuntime>) -> Option<TransferFrame> {
+    match rt {
+        Some(r) => r.wire_out_rx.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn flush_cached_keyframe_if_ready<IO: AsyncWrite + Unpin>(
@@ -685,9 +968,13 @@ where
     let (width, height) = display.dimensions();
     complete_server_handshake(&mut io, &mut read_buf, &mut filter, width, height).await?;
 
+    let dvc_caps = ScreenshareCaps {
+        file_transfer: pqpn_transport::FileTransferPolicy::Disabled,
+        ..caps
+    };
     let mut dvc = filter
         .drdynvc_channel()
-        .map(|cid| HostDvcState::new(cid, caps, None));
+        .map(|cid| HostDvcState::new(cid, dvc_caps, None).0);
     if let Some(d) = &mut dvc {
         let start_msgs = d
             .server

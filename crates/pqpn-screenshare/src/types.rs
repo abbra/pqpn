@@ -6,7 +6,7 @@ use std::num::NonZeroU16;
 use std::str::FromStr;
 
 use pqpn_crypto::PeerId;
-use pqpn_transport::ClipboardPolicy;
+use pqpn_transport::{ClipboardPolicy, FileTransferPolicy};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::{Error, Result};
@@ -779,6 +779,71 @@ pub mod serde_opt_clipboard_policy {
         let raw = Option::<String>::deserialize(deserializer)?;
         raw.map(|s| {
             s.parse::<ClipboardPolicy>()
+                .map_err(serde::de::Error::custom)
+        })
+        .transpose()
+    }
+}
+
+/// Serde adapter for [`FileTransferPolicy`] (which lives in `pqpn-transport` without `serde`).
+pub mod serde_file_transfer_policy {
+    use super::{Deserializer, FileTransferPolicy, Serialize, Serializer};
+    use serde::Deserialize as _;
+
+    /// Serialize [`FileTransferPolicy`] as its canonical lowercase string.
+    ///
+    /// # Errors
+    ///
+    /// Propagates serializer errors.
+    pub fn serialize<S: Serializer>(
+        policy: &FileTransferPolicy,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        policy.as_str().serialize(serializer)
+    }
+
+    /// Strictly deserialize [`FileTransferPolicy`], rejecting unknown values.
+    ///
+    /// # Errors
+    ///
+    /// Returns a serde deserialization error on invalid file transfer policy names.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<FileTransferPolicy, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse::<FileTransferPolicy>()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Serde adapter for `Option<FileTransferPolicy>`.
+pub mod serde_opt_file_transfer_policy {
+    use super::{Deserializer, FileTransferPolicy, Serialize, Serializer};
+    use serde::Deserialize as _;
+
+    /// Serialize `Option<FileTransferPolicy>` as an optional lowercase string.
+    ///
+    /// # Errors
+    ///
+    /// Propagates serializer errors.
+    pub fn serialize<S: Serializer>(
+        policy: &Option<FileTransferPolicy>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        policy.map(FileTransferPolicy::as_str).serialize(serializer)
+    }
+
+    /// Strictly deserialize `Option<FileTransferPolicy>`, rejecting unknown values.
+    ///
+    /// # Errors
+    ///
+    /// Returns a serde deserialization error on invalid file transfer policy names.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Option<FileTransferPolicy>, D::Error> {
+        let raw = Option::<String>::deserialize(deserializer)?;
+        raw.map(|s| {
+            s.parse::<FileTransferPolicy>()
                 .map_err(serde::de::Error::custom)
         })
         .transpose()

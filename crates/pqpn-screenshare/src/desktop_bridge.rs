@@ -717,6 +717,7 @@ impl MutterDesktopBridge {
             resize_tx: Some(resize_tx),
             clipboard_rx: None,
             clipboard_tx: None,
+            file_transfer: None,
         };
         bg_tasks.extend(spawn_host_clipboard_tasks(config.clipboard, &mut streams));
         let bridge = Self {

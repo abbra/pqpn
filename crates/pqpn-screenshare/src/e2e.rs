@@ -24,7 +24,7 @@ use pqpn_proto::{
     Client, ClientFinish, ClientHello, Established, FrameKind, MAX_FRAME_PAYLOAD, PeerAuthorizer,
     PlainFrame, Server, ServerHello, Session,
 };
-use pqpn_transport::{ClipboardPolicy, ScreenshareCaps, TunnelMux};
+use pqpn_transport::{ClipboardPolicy, FileTransferPolicy, ScreenshareCaps, TunnelMux};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -115,6 +115,12 @@ impl E2eHandoff {
     pub const fn clipboard_policy(&self) -> ClipboardPolicy {
         self.caps.clipboard
     }
+
+    /// Effective file transfer policy for this session.
+    #[must_use]
+    pub const fn file_transfer_policy(&self) -> FileTransferPolicy {
+        self.caps.file_transfer
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -131,7 +137,7 @@ struct E2eHandoffWire {
     view_only: bool,
     clipboard: String,
     audio: bool,
-    file_transfer: bool,
+    file_transfer: String,
     max_session_secs: u64,
     rdp_tls_sha256: Option<String>,
     rdp_username: Option<String>,
@@ -168,6 +174,9 @@ impl TryFrom<E2eHandoffWire> for E2eHandoff {
                 .map_err(|e: pqpn_transport::ParseClipboardPolicyError| {
                     Error::Protocol(e.to_string())
                 })?;
+        let file_transfer: FileTransferPolicy = wire.file_transfer.parse().map_err(
+            |e: pqpn_transport::ParseFileTransferPolicyError| Error::Protocol(e.to_string()),
+        )?;
         let transport = match wire.rdp_transport.as_str() {
             "plain-in-e2e" => {
                 if wire.rdp_tls_sha256.is_some()
@@ -208,7 +217,7 @@ impl TryFrom<E2eHandoffWire> for E2eHandoff {
                 view_only: wire.view_only,
                 clipboard,
                 audio: wire.audio,
-                file_transfer: wire.file_transfer,
+                file_transfer,
                 max_session_secs: wire.max_session_secs,
             },
             fleet_attestation: wire.fleet_attestation,
@@ -236,7 +245,7 @@ impl From<E2eHandoff> for E2eHandoffWire {
             view_only: h.caps.view_only,
             clipboard: h.caps.clipboard.as_str().to_owned(),
             audio: h.caps.audio,
-            file_transfer: h.caps.file_transfer,
+            file_transfer: h.caps.file_transfer.as_str().to_owned(),
             max_session_secs: h.caps.max_session_secs,
             rdp_tls_sha256,
             rdp_username,
@@ -448,22 +457,35 @@ impl E2eChannel<Client, AwaitingHandoff> {
         expected_host_peer_id: PeerId,
     ) -> Result<Self> {
         let mut wire = MuxWire::new(mux, stream_id, rx);
-        let (awaiting, hello) =
-            Session::new_client().start_handshake(suite, client_identity, expected_host_peer_id)?;
-        wire.send_msg(&hello.to_bytes()?).await?;
+        let res: Result<Session<Client, Established>> = async {
+            let (awaiting, hello) = Session::new_client().start_handshake(
+                suite,
+                client_identity,
+                expected_host_peer_id,
+            )?;
+            wire.send_msg(&hello.to_bytes()?).await?;
 
-        let sh_bytes = wire.recv_msg().await?.ok_or_else(|| {
-            Error::Protocol("host closed E2E channel before ServerHello".to_owned())
-        })?;
-        let server_hello = ServerHello::from_bytes(&sh_bytes)?;
-        let (established, finish) = awaiting.handle_server_hello(client_identity, &server_hello)?;
-        wire.send_msg(&finish.to_bytes()?).await?;
-
-        Ok(Self {
-            session: established,
-            wire,
-            _state: PhantomData,
-        })
+            let sh_bytes = wire.recv_msg().await?.ok_or_else(|| {
+                Error::Protocol("host closed E2E channel before ServerHello".to_owned())
+            })?;
+            let server_hello = ServerHello::from_bytes(&sh_bytes)?;
+            let (established, finish) =
+                awaiting.handle_server_hello(client_identity, &server_hello)?;
+            wire.send_msg(&finish.to_bytes()?).await?;
+            Ok(established)
+        }
+        .await;
+        match res {
+            Ok(session) => Ok(Self {
+                session,
+                wire,
+                _state: PhantomData,
+            }),
+            Err(err) => {
+                wire.close().await;
+                Err(err)
+            }
+        }
     }
 
     /// Receive the Host's encrypted [`E2eHandoff`] frame, advancing the channel
@@ -544,30 +566,38 @@ impl E2eChannel<Server, AwaitingHandoff> {
         authorizer: &A,
     ) -> Result<Self> {
         let mut wire = MuxWire::new(mux, stream_id, rx);
-        let hello_bytes = wire.recv_msg().await?.ok_or_else(|| {
-            Error::Protocol("viewer closed E2E channel before ClientHello".to_owned())
-        })?;
-        let client_hello = ClientHello::from_bytes(&hello_bytes)?;
-        let suite = client_hello.suite;
-        let (awaiting, server_hello) = Session::new_server().accept_client_hello(
-            host_identity,
-            host_kem,
-            authorizer,
-            &client_hello,
-        )?;
-        wire.send_msg(&server_hello.to_bytes()?).await?;
+        let res: Result<Session<Server, Established>> = async {
+            let hello_bytes = wire.recv_msg().await?.ok_or_else(|| {
+                Error::Protocol("viewer closed E2E channel before ClientHello".to_owned())
+            })?;
+            let client_hello = ClientHello::from_bytes(&hello_bytes)?;
+            let suite = client_hello.suite;
+            let (awaiting, server_hello) = Session::new_server().accept_client_hello(
+                host_identity,
+                host_kem,
+                authorizer,
+                &client_hello,
+            )?;
+            wire.send_msg(&server_hello.to_bytes()?).await?;
 
-        let finish_bytes = wire.recv_msg().await?.ok_or_else(|| {
-            Error::Protocol("viewer closed E2E channel before ClientFinish".to_owned())
-        })?;
-        let client_finish = ClientFinish::from_bytes(&finish_bytes, suite)?;
-        let established = awaiting.handle_client_finish(host_kem, &client_finish)?;
-
-        Ok(Self {
-            session: established,
-            wire,
-            _state: PhantomData,
-        })
+            let finish_bytes = wire.recv_msg().await?.ok_or_else(|| {
+                Error::Protocol("viewer closed E2E channel before ClientFinish".to_owned())
+            })?;
+            let client_finish = ClientFinish::from_bytes(&finish_bytes, suite)?;
+            Ok(awaiting.handle_client_finish(host_kem, &client_finish)?)
+        }
+        .await;
+        match res {
+            Ok(session) => Ok(Self {
+                session,
+                wire,
+                _state: PhantomData,
+            }),
+            Err(err) => {
+                wire.close().await;
+                Err(err)
+            }
+        }
     }
 
     /// Send the encrypted [`E2eHandoff`] frame to the viewer, advancing the
@@ -780,7 +810,7 @@ mod tests {
                 view_only: false,
                 clipboard: ClipboardPolicy::Bidirectional,
                 audio: true,
-                file_transfer: false,
+                file_transfer: FileTransferPolicy::Disabled,
                 max_session_secs: 3600,
             },
             None,
