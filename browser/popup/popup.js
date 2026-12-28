@@ -11,6 +11,7 @@ const openOptionsBtn = document.getElementById("open-options");
 const openIpaBtn = document.getElementById("open-ipa");
 const openLdapBtn = document.getElementById("open-ldap");
 const openSshBtn = document.getElementById("open-ssh");
+const openScreenshareBtn = document.getElementById("open-screenshare");
 const openMgmtBtn = document.getElementById("open-mgmt");
 
 applyAppVisibility(document);
@@ -81,6 +82,10 @@ if (openLdapBtn) {
 
 if (openSshBtn) {
   openSshBtn.onclick = () => openAppTab("ssh/ssh.html");
+}
+
+if (openScreenshareBtn) {
+  openScreenshareBtn.onclick = () => openAppTab("screenshare/screenshare.html");
 }
 
 if (openMgmtBtn) {

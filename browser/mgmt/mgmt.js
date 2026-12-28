@@ -6,12 +6,14 @@ import {
   historyRows,
   peerRows,
   revokeNotice,
+  screenshareHostRows,
+  screenshareSessionRows,
   suspendNotice,
   tokenMintParams,
   tokenRows,
 } from "../lib/mgmt.js";
 import { deviceInviteUri } from "../lib/invite.js";
-import { applyAppVisibility } from "../lib/features.js";
+import { ENABLED_APPS, applyAppVisibility } from "../lib/features.js";
 import { toSvg } from "../lib/qrcode.js";
 
 applyAppVisibility();
@@ -36,7 +38,17 @@ let myPeerId = "";
 let mintedToken = null;
 let mintedInvite = null;
 let loadedGateway = null;
-const cache = { info: null, router: null, sessions: null, peers: null, tokens: null, invites: null, enrollments: [], history: {} };
+const cache = {
+  info: null,
+  router: null,
+  sessions: null,
+  peers: null,
+  tokens: null,
+  invites: null,
+  enrollments: [],
+  history: {},
+  screenshare: null,
+};
 
 function esc(s) {
   return String(s ?? "").replace(
@@ -95,14 +107,15 @@ async function loadAll() {
     const info = await rpc("gateway.info");
     // A member may only create invites; every other method is refused.
     const member = info.result.role === "member";
-    const [router, sessions, peers, tokens, invites] = member
-      ? [null, null, null, null, { enabled: true, count: 0, invites: [] }]
+    const [router, sessions, peers, tokens, invites, screenshare] = member
+      ? [null, null, null, null, { enabled: true, count: 0, invites: [] }, { enabled: false, hosts: [], sessions: [] }]
       : await Promise.all([
           rpc("router.status"),
           rpc("sessions.list"),
           rpc("peers.list"),
           rpc("browser_tokens.list"),
           rpc("invites.list"),
+          rpc("screenshare.list").catch(() => ({ enabled: false, hosts: [], sessions: [] })),
         ]);
     const joining = !member && invites.enabled;
     const [enrollments, history] = joining
@@ -125,6 +138,7 @@ async function loadAll() {
     cache.invites = invites;
     cache.enrollments = enrollments.enrollments || [];
     cache.history = history;
+    cache.screenshare = screenshare || { enabled: false, hosts: [], sessions: [] };
     loadedGateway = gateway;
     currentRole = info.result.role;
     if (member) activeTab = "invites";
@@ -175,6 +189,7 @@ function renderOverview() {
           ${flagPill("PROXY Protocol", i.proxy_protocol)}
           ${flagPill("kuipa Relay", i.kuipa_relay_enabled)}
           ${flagPill("Join", i.join_enabled)}
+          ${flagPill("Screenshare", Boolean(cache.screenshare?.enabled))}
         </div>
       </div>
       <table class="data-table">
@@ -575,12 +590,107 @@ function renderInvites() {
   }
 }
 
+function renderScreenshare() {
+  const state = cache.screenshare;
+  if (!state) {
+    tabPanel.innerHTML = '<div class="card muted">No screenshare data loaded.</div>';
+    return;
+  }
+  const isAdmin = currentRole === "admin";
+  const hosts = screenshareHostRows(state);
+  const sessions = screenshareSessionRows(state);
+  const showConnect = Boolean(ENABLED_APPS.screenshare);
+  const hostRowsHtml = hosts
+    .map(
+      (h) => `
+      <tr>
+        <td>${h.name ? `<strong>${esc(h.name)}</strong><br/>` : ""}<span class="mono" title="${esc(h.peerId)}">${esc(h.shortPeerId)}</span></td>
+        <td class="mono">${esc(h.usage)}</td>
+        <td class="mono">${esc(h.osArch)}</td>
+        <td class="mono">${esc(h.profiles.join(", ") || "—")}</td>
+        <td class="mono">${esc(h.backends.join(", ") || "—")}</td>
+        <td class="mono">${esc(h.uptime)}</td>
+        ${showConnect ? `<td><button class="btn btn-primary connect-ss-btn" data-host="${esc(h.name || h.peerId)}" data-profile="${esc(h.profiles[0] || "desktop")}" type="button">Connect</button></td>` : ""}
+      </tr>`,
+    )
+    .join("");
+  const sessionRowsHtml = sessions
+    .map(
+      (s) => `
+      <tr>
+        <td class="mono" title="${esc(s.sessionId)}">${esc(s.shortSessionId)}</td>
+        <td><strong>${esc(s.hostName)}</strong> / <span class="mono">${esc(s.profile)}</span></td>
+        <td class="mono">${esc(s.viewerName)}</td>
+        <td><span class="pill ${s.state === "active" ? "pill-ok" : "pill-muted"}">${esc(s.state)}</span></td>
+        <td>${esc(s.detail)}</td>
+        <td class="mono">${esc(s.age)}</td>
+        ${isAdmin ? `<td><button class="btn btn-danger kick-ss-btn" data-sid="${esc(s.sessionId)}" type="button">Kick</button></td>` : ""}
+      </tr>`,
+    )
+    .join("");
+
+  tabPanel.innerHTML = `
+    <div class="card stack">
+      <div class="row" style="justify-content:space-between;flex-wrap:wrap">
+        <strong>Registered Screenshare Hosts (${hosts.length})</strong>
+        <span class="pill ${state.enabled ? "pill-ok" : "pill-muted"}">${state.enabled ? "Enabled" : "Disabled"}</span>
+      </div>
+      ${
+        !state.enabled
+          ? '<div class="muted">Screenshare is disabled on this gateway (configure <code>[screenshare]</code> in <code>server.toml</code>).</div>'
+          : hostRowsHtml
+            ? `<table class="data-table">
+                 <thead><tr><th>Host</th><th>Sessions</th><th>Platform</th><th>Profiles</th><th>Backends</th><th>Up</th>${showConnect ? "<th>Action</th>" : ""}</tr></thead>
+                 <tbody>${hostRowsHtml}</tbody>
+               </table>
+               <div class="muted">Click <strong>Connect</strong> to open the in-tab WebCodecs viewer, or run <code>pqpn screenshare connect &lt;host&gt; --session-profile &lt;profile&gt;</code>.</div>`
+            : '<div class="muted">No screenshare hosts currently registered.</div>'
+      }
+    </div>
+    <div class="card stack">
+      <strong>Active &amp; Detached Screenshare Sessions (${sessions.length})</strong>
+      ${
+        sessionRowsHtml
+          ? `<table class="data-table">
+               <thead><tr><th>Session</th><th>Host / Profile</th><th>Viewer</th><th>State</th><th>Details</th><th>Age</th>${isAdmin ? "<th>Action</th>" : ""}</tr></thead>
+               <tbody>${sessionRowsHtml}</tbody>
+             </table>`
+          : '<div class="muted">No active or detached screenshare sessions.</div>'
+      }
+    </div>`;
+
+  for (const btn of tabPanel.querySelectorAll(".connect-ss-btn")) {
+    btn.onclick = () => {
+      const qs = new URLSearchParams({
+        host: btn.dataset.host || "",
+        profile: btn.dataset.profile || "desktop",
+      });
+      const ctx = new URLSearchParams(globalThis.location?.search ?? "").get("ctx")?.trim();
+      if (ctx) qs.set("ctx", ctx);
+      const url = `../screenshare/screenshare.html?${qs.toString()}`;
+      if (api.tabs?.create && api.runtime?.getURL) {
+        void api.tabs.create({ url: api.runtime.getURL(`screenshare/screenshare.html?${qs.toString()}`) });
+      } else {
+        globalThis.location.href = url;
+      }
+    };
+  }
+
+  for (const btn of tabPanel.querySelectorAll(".kick-ss-btn")) {
+    btn.onclick = () => {
+      if (!confirm("Kick this screenshare session? The remote graphics stream is cut immediately and the host is told to stop the session.")) return;
+      void act("screenshare.kick", { session_id: btn.dataset.sid });
+    };
+  }
+}
+
 function renderTab() {
   if (activeTab === "overview") renderOverview();
   else if (activeTab === "sessions") renderSessions();
   else if (activeTab === "peers") renderPeers();
   else if (activeTab === "tokens") renderTokens();
   else if (activeTab === "invites") renderInvites();
+  else if (activeTab === "screenshare") renderScreenshare();
 }
 
 for (const btn of tabBtns) {
