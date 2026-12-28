@@ -408,14 +408,17 @@ def _gateway_line(gateway_routes: list[str] | None, version: int) -> str:
     )
 
 
+_NON_PROFILE_TOMLS = frozenset({"server.toml", "screenshare_seals.toml", "host.toml"})
+
+
 def list_profiles(base_dir: Path | None = None) -> list[ClientProfile]:
-    """Discover all client `.toml` profiles in `config_dir()` (skipping `server.toml`)."""
+    """Discover all client `.toml` profiles in `config_dir()` (skipping non-profile configs)."""
     base = base_dir or config_dir()
     if not base.is_dir():
         return []
     profiles: list[ClientProfile] = []
     for path in sorted(base.glob("*.toml")):
-        if path.name == "server.toml":
+        if path.name in _NON_PROFILE_TOMLS:
             continue
         try:
             profiles.append(ClientProfile.load(path))
@@ -831,6 +834,8 @@ class Scope:
     mode: str = ""  # "tun", "netns" or "proxy" for a `pqpn connect` session, "" for NetworkManager
     latency_ms: int | None = None
     shares: list[dict] | None = None  # `shares.list` rows; None: unknown
+    screenshare_hosts: list[dict] | None = None  # `screenshare.list` hosts; None: unknown
+    screenshare_sessions: list[dict] | None = None  # `screenshare.list` sessions; None: unknown
     looked_up: bool = False  # shares and conflicts were asked for
     conflicts: list[str] = field(default_factory=list)
     note: str = ""  # shown instead of the rest
@@ -1084,6 +1089,66 @@ def shared_services(profile: str) -> list[dict] | None:
     return rows if isinstance(rows, list) else None
 
 
+def screenshare_overview_rows(
+    hosts: object,
+    sessions: object,
+) -> tuple[list[dict], list[dict]]:
+    """Normalize `screenshare.list` hosts and caller sessions for the Overview page."""
+    host_rows: list[dict] = []
+    for h in hosts if isinstance(hosts, list) else []:
+        if not isinstance(h, dict):
+            continue
+        peer_id = str(h.get("peer_id") or "")
+        name = str(h.get("name") or peer_id[:12] or "Host")
+        profiles = [
+            str(p["name"])
+            for p in (h.get("profiles") or [])
+            if isinstance(p, dict) and p.get("name")
+        ]
+        active = int(h.get("active_sessions") or 0)
+        maximum = int(h.get("max_sessions") or 0)
+        host_rows.append({
+            "name": name,
+            "selector": str(h.get("name") or peer_id),
+            "peer_id": peer_id,
+            "profiles": profiles,
+            "default_profile": profiles[0] if profiles else "desktop",
+            "active_sessions": active,
+            "max_sessions": maximum,
+        })
+    session_rows: list[dict] = []
+    for s in sessions if isinstance(sessions, list) else []:
+        if not isinstance(s, dict) or not s.get("session_id"):
+            continue
+        caps = s.get("capabilities") if isinstance(s.get("capabilities"), dict) else {}
+        session_rows.append({
+            "session_id": str(s["session_id"]),
+            "host_name": str(s.get("host_name") or str(s.get("host_peer_id", ""))[:12] or "Host"),
+            "profile": str(s.get("profile") or "desktop"),
+            "state": str(s.get("state") or "detached"),
+            "view_only": bool(s.get("view_only") or caps.get("view_only")),
+            "audio": bool(s.get("audio") or caps.get("audio")),
+        })
+    return host_rows, session_rows
+
+
+def screenshare_list_for_profile(profile: str) -> tuple[list[dict] | None, list[dict] | None]:
+    """Query `pqpn screenshare list --json` for a profile (returns `(None, None)` when unavailable)."""
+    try:
+        res = subprocess.run(
+            [find_pqpn_bin(), "screenshare", "list", "--json", "--profile", profile],
+            capture_output=True, text=True, check=False, timeout=20,
+        )
+        data = json.loads(res.stdout) if res.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None, None
+    if not isinstance(data, dict) or not data.get("enabled"):
+        return [], []
+    hosts = data.get("hosts") if isinstance(data.get("hosts"), list) else []
+    sessions = data.get("sessions") if isinstance(data.get("sessions"), list) else []
+    return hosts, sessions
+
+
 def tunnel_conflicts() -> list[str]:
     """Route/DNS conflicts between simultaneous tunnels, as `pqpn status --conflicts` reports them."""
     try:
@@ -1100,6 +1165,96 @@ def tunnel_conflicts() -> list[str]:
 def cli_down(profile: str) -> tuple[bool, str]:
     """Stop the `pqpn connect` session of a saved profile (`pqpn down`)."""
     return _run([find_pqpn_bin(), "down", profile])
+
+
+def _is_safe_cli_token(value: str) -> bool:
+    """Reject empty strings, leading dashes (option injection), whitespace, and control chars."""
+    if not value or value.startswith("-"):
+        return False
+    return all(ord(ch) >= 0x20 and ord(ch) != 0x7F and not ch.isspace() for ch in value)
+
+
+def screenshare_cmd(
+    profile: ClientProfile,
+    *,
+    host: str = "",
+    session_profile: str = "desktop",
+    session_id: str = "",
+    takeover: bool = False,
+    audio: bool = True,
+    viewer: str = "",
+) -> tuple[list[str] | None, str]:
+    """Build the `pqpn screenshare connect|attach` command and display label."""
+    if not profile.path.is_file():
+        return None, "Save the profile before starting a screenshare session."
+    if viewer and not _is_safe_cli_token(viewer):
+        return None, "Invalid screenshare viewer name."
+    cmd = [find_pqpn_bin(), "screenshare"]
+    if session_id:
+        if not _is_safe_cli_token(session_id):
+            return None, "Invalid screenshare session ID."
+        cmd += ["attach", "--config", str(profile.path)]
+        if takeover:
+            cmd.append("--takeover")
+        if viewer:
+            cmd += ["--viewer", viewer]
+        cmd += ["--", session_id]
+        label = f"session {session_id[:12]}"
+    elif host:
+        prof_name = session_profile or "desktop"
+        if not _is_safe_cli_token(host):
+            return None, "Invalid screenshare host name."
+        if not _is_safe_cli_token(prof_name):
+            return None, "Invalid screenshare profile name."
+        cmd += [
+            "connect",
+            "--session-profile",
+            prof_name,
+            "--config",
+            str(profile.path),
+        ]
+        if not audio:
+            cmd.append("--no-audio")
+        if viewer:
+            cmd += ["--viewer", viewer]
+        cmd += ["--", host]
+        label = f"{host} ({prof_name})"
+    else:
+        return None, "Specify a screenshare host or session ID."
+    return cmd, label
+
+
+def launch_screenshare(
+    profile: ClientProfile,
+    *,
+    host: str = "",
+    session_profile: str = "desktop",
+    session_id: str = "",
+    takeover: bool = False,
+    audio: bool = True,
+) -> tuple[bool, str]:
+    """Start `pqpn screenshare connect` or `attach` detached in the background."""
+    cmd, label = screenshare_cmd(
+        profile,
+        host=host,
+        session_profile=session_profile,
+        session_id=session_id,
+        takeover=takeover,
+        audio=audio,
+    )
+    if cmd is None:
+        return False, label
+    try:
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return False, f"Failed to launch `{cmd[0]}`: {exc}"
+    return True, f"Launching screenshare viewer for {label}…"
 
 
 def cli_session_summary(st: dict) -> tuple[str, Scope, int | None, tuple[int, int] | None]:
@@ -1273,6 +1428,7 @@ class NmStatusPoller:
         self._extras_running = False
         # When an older gateway, which pushes no share list, was last asked for it.
         self._asked: tuple[str, float, list[dict] | None] | None = None
+        self._asked_screenshare: tuple[str, float, list[dict] | None, list[dict] | None] | None = None
 
     def request(self, name: str) -> None:
         with self._lock:
@@ -1302,7 +1458,7 @@ class NmStatusPoller:
             scope = NOT_CONNECTED
             since = None
             traffic = None
-            if status in ("inactive", "not-registered"):
+            if status in ("inactive", "not-registered", "unavailable"):
                 session = cli_session_for(name.removeprefix("pqpn-"))
                 if session:
                     label, scope, since, traffic = cli_session_summary(session)
@@ -1330,7 +1486,7 @@ class NmStatusPoller:
                 result = (generation, name, status, scope, since, traffic)
                 self._connected = result if connected else None
                 if not connected or (self._extras and self._extras[0] != name):
-                    self._extras = self._asked = None
+                    self._extras = self._asked = self._asked_screenshare = None
                 if self._extras:
                     scope = self._with_extras(scope, self._extras[1])
                 if not self._deliver(generation, name, status, scope, since, traffic):
@@ -1370,14 +1526,27 @@ class NmStatusPoller:
         self._asked = (name, time.monotonic(), rows)
         return rows
 
+    def _ask_screenshare(self, name: str) -> tuple[list[dict] | None, list[dict] | None]:
+        """Ask the gateway for authorized screenshare hosts/sessions, at most once a minute."""
+        asked = self._asked_screenshare
+        if asked and asked[0] == name and time.monotonic() - asked[1] < 60:
+            return asked[2], asked[3]
+        hosts, sessions = screenshare_list_for_profile(name.removeprefix("pqpn-"))
+        self._asked_screenshare = (name, time.monotonic(), hosts, sessions)
+        return hosts, sessions
+
     def _run_extras(self, name: str) -> None:
-        """Look up conflicts, and shared services if not known yet, then add them to the status."""
+        """Look up conflicts, shared services, and screenshare hosts, then add them to the status."""
         try:
             with self._lock:
                 pushed = self._connected is not None and self._connected[3].shares is not None
+            shares = None if pushed else self._ask_shares(name)
+            ss_hosts, ss_sessions = self._ask_screenshare(name)
             extras = {
                 "looked_up": True,
-                "shares": None if pushed else self._ask_shares(name),
+                "shares": shares,
+                "screenshare_hosts": ss_hosts,
+                "screenshare_sessions": ss_sessions,
                 "conflicts": tunnel_conflicts(),
             }
         finally:
