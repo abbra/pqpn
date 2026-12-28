@@ -986,6 +986,7 @@ export class PlainRdpClient {
     bdv.setUint16(12, this.width, true);
     bdv.setUint16(14, this.height, true);
     bdv.setUint16(18, 1, true); // desktopResizeFlag
+    bdv.setUint16(20, 1, true); // bitmapCompressionFlag (must be TRUE per MS-RDPBCGR 2.2.7.1.2)
 
     const inpCap = new Uint8Array(88);
     const idv = new DataView(inpCap.buffer);
