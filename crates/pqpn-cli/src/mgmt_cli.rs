@@ -102,6 +102,11 @@ enum MgmtCommand {
     Usage,
     /// List services other devices published to you with `pqpn share`.
     Shares,
+    /// Inspect or kick interactive remote graphics (`pqpn screenshare`) hosts and sessions.
+    Screenshare {
+        #[command(subcommand)]
+        command: ScreenshareMgmtCommand,
+    },
     /// Show recent administrative actions (kicks, suspensions, invites, tokens, ...).
     Events {
         /// How many events to show (1-500).
@@ -503,6 +508,97 @@ pub(crate) async fn run_whoami(args: DirectoryArgs) -> Result<(), CliError> {
 
 pub(crate) async fn run_ping(args: PingArgs) -> Result<(), CliError> {
     run_directory(args.dir, MgmtCommand::Ping { name: args.name }).await
+}
+
+#[derive(Debug, Subcommand)]
+enum ScreenshareMgmtCommand {
+    /// List registered online screenshare hosts.
+    Hosts,
+    /// List active and detached screenshare sessions.
+    Sessions,
+    /// Immediately terminate a screenshare session (admin only).
+    Kick {
+        /// Session ID to terminate.
+        session_id: String,
+    },
+}
+
+fn screenshare_request(command: &ScreenshareMgmtCommand) -> Request {
+    match command {
+        ScreenshareMgmtCommand::Hosts => ("screenshare.list", Map::new(), format_screenshare_hosts),
+        ScreenshareMgmtCommand::Sessions => {
+            ("screenshare.list", Map::new(), format_screenshare_sessions)
+        }
+        ScreenshareMgmtCommand::Kick { session_id } => (
+            "screenshare.kick",
+            one_param("session_id", session_id.clone()),
+            format_screenshare_kick,
+        ),
+    }
+}
+
+fn format_screenshare_hosts(val: &Value) -> String {
+    let hosts = val
+        .get("hosts")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    if hosts.is_empty() {
+        return "No online screenshare hosts.".to_owned();
+    }
+    let mut out = String::new();
+    for h in hosts {
+        let name = h.get("name").and_then(Value::as_str).unwrap_or("(unnamed)");
+        let peer = h.get("peer_id").and_then(Value::as_str).unwrap_or("");
+        let active = h
+            .get("active_sessions")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let max = h.get("max_sessions").and_then(Value::as_u64).unwrap_or(0);
+        let short = peer.get(..12).unwrap_or(peer);
+        let _ = writeln!(out, "{name:<18} {short}  sessions={active}/{max}");
+    }
+    out.trim_end().to_owned()
+}
+
+fn format_screenshare_sessions(val: &Value) -> String {
+    let sessions = val
+        .get("sessions")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    if sessions.is_empty() {
+        return "No active or detached screenshare sessions.".to_owned();
+    }
+    let mut out = String::new();
+    for s in sessions {
+        let sid = s.get("session_id").and_then(Value::as_str).unwrap_or("");
+        let host = s
+            .get("host_name")
+            .and_then(Value::as_str)
+            .or_else(|| s.get("host_peer_id").and_then(Value::as_str))
+            .unwrap_or("");
+        let viewer = s
+            .get("viewer_name")
+            .and_then(Value::as_str)
+            .or_else(|| s.get("viewer_peer_id").and_then(Value::as_str))
+            .unwrap_or("");
+        let prof = s.get("profile").and_then(Value::as_str).unwrap_or("");
+        let state = s.get("state").and_then(Value::as_str).unwrap_or("");
+        let _ = writeln!(
+            out,
+            "{sid}  host={host}  viewer={viewer}  profile={prof}  state={state}"
+        );
+    }
+    out.trim_end().to_owned()
+}
+
+fn format_screenshare_kick(val: &Value) -> String {
+    let kicked = val.get("kicked").and_then(Value::as_bool).unwrap_or(false);
+    let sid = val.get("session_id").and_then(Value::as_str).unwrap_or("");
+    if kicked {
+        format!("Kicked screenshare session {sid}.")
+    } else {
+        format!("No screenshare session `{sid}`.")
+    }
 }
 
 /// A management session kept for several requests, so a sealed key is opened
@@ -933,6 +1029,7 @@ async fn dispatch_command(
         MgmtCommand::Routes => ("routes.list", Map::new(), format_routes),
         MgmtCommand::Usage => ("usage.list", Map::new(), format_usage),
         MgmtCommand::Shares => ("shares.list", Map::new(), format_shares),
+        MgmtCommand::Screenshare { command } => screenshare_request(command),
         MgmtCommand::Events { limit } => {
             let mut p = Map::new();
             p.insert("limit".into(), Value::String(limit.to_string()));
