@@ -20,6 +20,7 @@ mod mgmt;
 mod options;
 mod proxy_protocol;
 mod router;
+mod screenshare;
 mod shares;
 pub mod tls;
 mod tunnel;
@@ -49,6 +50,12 @@ pub use mgmt::{MEMBER_MAX_INVITE_TTL_SECS, MGMT_TARGET, MgmtConfig};
 pub use options::{Liveness, SocketHook};
 pub use router::{
     IpPool, L3Packets, L3Router, PeerPolicy, PeerRouteHandle, RegisterError, RouteOutcome,
+};
+pub use screenshare::{
+    ClipboardPolicy, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_MAX_SESSION_SECS,
+    ParseClipboardPolicyError, SCREENSHARE_CONNECT_PREFIX, SCREENSHARE_HOST_TARGET,
+    SCREENSHARE_SPLICE_PREFIX, ScreenshareAccessQuery, ScreenshareCaps, ScreenshareConfig,
+    ScreenshareResource, ScreenshareVerdict,
 };
 pub use tls::TlsCertPolicy;
 pub use tunnel::{
@@ -1545,13 +1552,40 @@ mod tests {
         let kuipad_task = tokio::spawn(async move {
             while let Ok((mut sock, _)) = kuipad_listener.accept().await {
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let _ = sock.read(&mut buf).await;
+                    let mut req = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    while let Ok(n) = sock.read(&mut tmp).await {
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&req[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && req.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
                     let _ = sock
                         .write_all(
                             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
                         )
                         .await;
+                    let _ = sock.shutdown().await;
                 });
             }
         });
@@ -2578,6 +2612,266 @@ mod tests {
 
         plain_srv.abort();
         obs_srv.abort();
+        admin_srv.abort();
+    }
+
+    fn json_extract_str<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+        let needle = format!("\"{key}\":\"");
+        let rest = json.split_once(&needle)?.1;
+        let end = rest.find('"')?;
+        Some(&rest[..end])
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn screenshare_broker_splices_enforces_single_viewer_and_kicks_live_stream() {
+        use std::time::Duration;
+
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let gw_id = IdentityKeyPair::generate(suite.sig()).expect("gw id");
+        let gw_kem = KemKeyPair::generate(suite.kem()).expect("gw kem");
+        let gw_peer = gw_id.peer_id();
+
+        let host_id = IdentityKeyPair::generate(suite.sig()).expect("host id");
+        let host_peer = host_id.peer_id();
+        let viewer_id = IdentityKeyPair::generate(suite.sig()).expect("viewer id");
+        let viewer_peer = viewer_id.peer_id();
+        let admin_id = IdentityKeyPair::generate(suite.sig()).expect("admin id");
+        let admin_peer = admin_id.peer_id();
+
+        let mut ss_cfg = ScreenshareConfig {
+            enabled: true,
+            ..ScreenshareConfig::default()
+        };
+        ss_cfg.host_peers.insert(host_peer);
+        let mut mgmt_cfg = MgmtConfig::default();
+        mgmt_cfg.admin_peers.insert(admin_peer);
+
+        let gateway = Arc::new(Gateway::with_config(
+            gw_id,
+            gw_kem,
+            PeerAllowlist::AllowAny,
+            GatewayConfig {
+                mgmt: mgmt_cfg,
+                screenshare: ss_cfg,
+                ..GatewayConfig::default()
+            },
+        ));
+        gateway.reload_peer_labels(HashMap::from([
+            (host_peer, "gw-sandbox".to_owned()),
+            (viewer_peer, "laptop".to_owned()),
+        ]));
+        gateway.reload_peer_owners(HashMap::from([
+            (host_peer, "alice@IPA.TEST".to_owned()),
+            (viewer_peer, "alice@IPA.TEST".to_owned()),
+        ]));
+
+        let connect_peer = |id: IdentityKeyPair| {
+            let gw = Arc::clone(&gateway);
+            async move {
+                let (c, s) = tokio::io::duplex(131_072);
+                let srv = tokio::spawn(gw.serve_h2_io(s));
+                let mut mux = Tunnel::new()
+                    .connect_over_io(c, "gw.test")
+                    .await
+                    .expect("h2")
+                    .handshake(suite, &id, gw_peer)
+                    .await
+                    .expect("hs")
+                    .into_multiplexed();
+                mux.wait_route_config().await.expect("route");
+                (mux, srv)
+            }
+        };
+
+        let (host_mux, host_srv) = connect_peer(host_id).await;
+        let (viewer_mux, viewer_srv) = connect_peer(viewer_id).await;
+        let (admin_mux, admin_srv) = connect_peer(admin_id).await;
+
+        let wait = Duration::from_secs(5);
+        // 1. Unauthorized peer (viewer) cannot open @pqpn-screenshare-host.
+        assert!(
+            viewer_mux
+                .open_tcp_stream_checked(SCREENSHARE_HOST_TARGET, wait)
+                .await
+                .is_err(),
+            "non-host peer must be denied @pqpn-screenshare-host"
+        );
+
+        // 2. Authorized host opens @pqpn-screenshare-host and registers a persistent RDP profile.
+        let (ctrl_sid, mut ctrl_rx) = host_mux
+            .open_tcp_stream_checked(SCREENSHARE_HOST_TARGET, wait)
+            .await
+            .expect("host opens control stream");
+        let reg_req = r#"{"id":1,"method":"host.register","params":{"os":"linux","arch":"x86_64","max_sessions":4,"backends":["rdp"],"profiles":[{"name":"desktop","mode":"container","backend":"rdp","persistent":true}]}}"#;
+        host_mux
+            .send_tcp_data(ctrl_sid, format!("{reg_req}\n").into_bytes())
+            .await
+            .expect("send register");
+        let reg_reply = String::from_utf8(
+            tokio::time::timeout(wait, ctrl_rx.recv())
+                .await
+                .expect("reg reply timeout")
+                .expect("reg reply"),
+        )
+        .expect("utf8");
+        assert!(reg_reply.contains("\"ok\":true"), "{reg_reply}");
+
+        // 3. Viewer sees the host in screenshare.list.
+        let list = mgmt_rpc_call(&viewer_mux, "{\"id\":1,\"method\":\"screenshare.list\"}\n")
+            .await
+            .expect("screenshare.list");
+        assert!(
+            list.contains("\"enabled\":true") && list.contains("\"name\":\"gw-sandbox\""),
+            "{list}"
+        );
+
+        // 4. Spawn host control handler to answer session.create and open its splice half.
+        let host_mux_clone = host_mux.clone();
+        let host_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut host_streams = Vec::new();
+            while let Some(chunk) = ctrl_rx.recv().await {
+                buf.extend_from_slice(&chunk);
+                while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=nl).collect();
+                    let text = std::str::from_utf8(&line).expect("utf8");
+                    if text.contains("\"session.create\"") || text.contains("\"session.attach\"") {
+                        let sid = json_extract_str(text, "session_id")
+                            .expect("sid")
+                            .to_owned();
+                        let tok = json_extract_str(text, "splice_token")
+                            .expect("tok")
+                            .to_owned();
+                        let ready = format!(
+                            "{{\"method\":\"session.ready\",\"params\":{{\"session_id\":\"{sid}\",\"backend\":\"rdp\",\"persistent\":true}}}}\n"
+                        );
+                        host_mux_clone
+                            .send_tcp_data(ctrl_sid, ready.into_bytes())
+                            .await
+                            .expect("send ready");
+                        let target = format!("{SCREENSHARE_SPLICE_PREFIX}{tok}");
+                        let (sp_sid, mut sp_rx) = host_mux_clone
+                            .open_tcp_stream_checked(&target, Duration::from_secs(5))
+                            .await
+                            .expect("host splice open");
+                        let hm = host_mux_clone.clone();
+                        let echo = tokio::spawn(async move {
+                            while let Some(data) = sp_rx.recv().await {
+                                if hm.send_tcp_data(sp_sid, data).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        host_streams.push(echo);
+                    }
+                }
+            }
+            host_streams
+        });
+
+        // 5. Viewer starts session and opens its splice half.
+        let start_res = mgmt_rpc_call(
+            &viewer_mux,
+            "{\"id\":2,\"method\":\"screenshare.start\",\"params\":{\"host\":\"gw-sandbox\",\"profile\":\"desktop\"}}\n",
+        )
+        .await
+        .expect("screenshare.start");
+        assert!(start_res.contains("\"ok\":true"), "{start_res}");
+        let session_id = json_extract_str(&start_res, "session_id")
+            .expect("session_id")
+            .to_owned();
+        let connect_target = json_extract_str(&start_res, "connect_target")
+            .expect("connect_target")
+            .to_owned();
+
+        let (v_sid, mut v_rx) = viewer_mux
+            .open_tcp_stream_checked(&connect_target, wait)
+            .await
+            .expect("viewer splice open");
+        viewer_mux
+            .send_tcp_data(v_sid, b"rdp-e2e-payload".to_vec())
+            .await
+            .expect("viewer send");
+        let echoed = tokio::time::timeout(wait, v_rx.recv())
+            .await
+            .expect("echo timeout")
+            .expect("echo data");
+        assert_eq!(echoed, b"rdp-e2e-payload");
+
+        // 6. Single-viewer enforcement: attach without takeover fails while active.
+        let conflict = mgmt_rpc_call(
+            &viewer_mux,
+            &format!("{{\"id\":3,\"method\":\"screenshare.attach\",\"params\":{{\"session_id\":\"{session_id}\"}}}}\n"),
+        )
+        .await
+        .expect("attach conflict");
+        assert!(
+            conflict.contains("\"ok\":false") && conflict.contains("already attached"),
+            "{conflict}"
+        );
+
+        // 7. Owner takeover replaces the active splice and closes the previous viewer stream.
+        let takeover = mgmt_rpc_call(
+            &viewer_mux,
+            &format!("{{\"id\":4,\"method\":\"screenshare.attach\",\"params\":{{\"session_id\":\"{session_id}\",\"takeover\":\"true\"}}}}\n"),
+        )
+        .await
+        .expect("attach takeover");
+        assert!(takeover.contains("\"ok\":true"), "{takeover}");
+        assert!(
+            tokio::time::timeout(wait, v_rx.recv())
+                .await
+                .expect("old viewer closes")
+                .is_none(),
+            "previous viewer splice must close on takeover"
+        );
+        let connect_target2 = json_extract_str(&takeover, "connect_target")
+            .expect("connect_target2")
+            .to_owned();
+        let (v_sid2, mut v_rx2) = viewer_mux
+            .open_tcp_stream_checked(&connect_target2, wait)
+            .await
+            .expect("viewer2 splice open");
+        viewer_mux
+            .send_tcp_data(v_sid2, b"after-takeover".to_vec())
+            .await
+            .expect("viewer2 send");
+        assert_eq!(
+            tokio::time::timeout(wait, v_rx2.recv())
+                .await
+                .expect("echo2 timeout")
+                .expect("echo2 data"),
+            b"after-takeover"
+        );
+
+        // 8. Admin screenshare.kick immediately tears down the active splice and logs an event.
+        let kick = mgmt_rpc_call(
+            &admin_mux,
+            &format!("{{\"id\":5,\"method\":\"screenshare.kick\",\"params\":{{\"session_id\":\"{session_id}\"}}}}\n"),
+        )
+        .await
+        .expect("screenshare.kick");
+        assert!(kick.contains("\"kicked\":true"), "{kick}");
+        assert!(
+            tokio::time::timeout(wait, v_rx2.recv())
+                .await
+                .expect("kicked viewer closes")
+                .is_none(),
+            "kicked splice must close immediately"
+        );
+        let events = mgmt_rpc_call(&admin_mux, "{\"id\":6,\"method\":\"events.list\"}\n")
+            .await
+            .expect("events.list");
+        assert!(
+            events.contains("\"action\":\"screenshare.kick\"")
+                && events.contains("\"action\":\"screenshare.start\""),
+            "{events}"
+        );
+
+        host_task.abort();
+        host_srv.abort();
+        viewer_srv.abort();
         admin_srv.abort();
     }
 }

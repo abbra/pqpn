@@ -66,6 +66,8 @@ pub(crate) trait MgmtRole: private::Sealed + fmt::Debug + Send + Sync + Copy {
     const NAME: &'static str;
     /// Whether the role sees the whole device directory.
     const SEE_ALL: bool;
+    /// Privilege tier exposed to downstream policy checks (e.g. screenshare).
+    const PRIVILEGE: crate::screenshare::CallerPrivilege;
 }
 
 /// Helper trait that pins the `Send` guarantee on the dispatch future.
@@ -200,6 +202,8 @@ impl MgmtConfig {
 pub(crate) struct MgmtContext {
     /// The authenticated peer making the calls.
     pub(crate) caller: PeerId,
+    /// Primary session ID of the caller (for reading live access groups/principals).
+    pub(crate) caller_session: SessionId,
     pub(crate) gateway_peer_id: PeerId,
     pub(crate) started_at: Instant,
     pub(crate) mtu: u16,
@@ -215,6 +219,7 @@ pub(crate) struct MgmtContext {
     pub(crate) suspended: Arc<crate::blocklist::BlockList>,
     pub(crate) revoked: Arc<crate::blocklist::BlockList>,
     pub(crate) shares: Arc<crate::shares::ShareRegistry>,
+    pub(crate) screenshare: Arc<crate::screenshare::ScreenshareRegistry>,
     pub(crate) events: Arc<crate::events::EventLog>,
     pub(crate) tls_not_after: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) client_cert_enabled: bool,
@@ -407,21 +412,29 @@ fn is_admin_action(method: &str) -> bool {
 impl MgmtRole for Peer {
     const NAME: &'static str = "peer";
     const SEE_ALL: bool = false;
+    const PRIVILEGE: crate::screenshare::CallerPrivilege =
+        crate::screenshare::CallerPrivilege::Standard;
 }
 
 impl MgmtRole for Observer {
     const NAME: &'static str = "observer";
     const SEE_ALL: bool = true;
+    const PRIVILEGE: crate::screenshare::CallerPrivilege =
+        crate::screenshare::CallerPrivilege::Observer;
 }
 
 impl MgmtRole for Member {
     const NAME: &'static str = "member";
     const SEE_ALL: bool = false;
+    const PRIVILEGE: crate::screenshare::CallerPrivilege =
+        crate::screenshare::CallerPrivilege::Standard;
 }
 
 impl MgmtRole for Admin {
     const NAME: &'static str = "admin";
     const SEE_ALL: bool = true;
+    const PRIVILEGE: crate::screenshare::CallerPrivilege =
+        crate::screenshare::CallerPrivilege::Admin;
 }
 
 async fn dispatch_peer(req: &RpcRequest, ctx: &MgmtContext) -> Result<String, String> {
@@ -432,6 +445,10 @@ async fn dispatch_peer(req: &RpcRequest, ctx: &MgmtContext) -> Result<String, St
         "shares.publish" => handle_shares_publish(Peer, &req.params, ctx).await,
         "shares.withdraw" => handle_shares_withdraw(&req.params, ctx),
         "shares.list" => Ok(handle_shares_list(Peer, ctx).await),
+        "screenshare.list" => Ok(handle_screenshare_list(Peer, ctx)),
+        "screenshare.start" => handle_screenshare_start(Peer, &req.params, ctx).await,
+        "screenshare.attach" => handle_screenshare_attach(Peer, &req.params, ctx).await,
+        "screenshare.stop" => handle_screenshare_stop(Peer, &req.params, ctx).await,
         "dns.resolve" => handle_dns_resolve(Peer, &req.params, ctx).await,
         _ => Err(format!(
             "forbidden: {} role may not call {}",
@@ -451,6 +468,10 @@ async fn dispatch_observer(req: &RpcRequest, ctx: &MgmtContext) -> Result<String
         "shares.publish" => handle_shares_publish(Observer, &req.params, ctx).await,
         "shares.withdraw" => handle_shares_withdraw(&req.params, ctx),
         "shares.list" => Ok(handle_shares_list(Observer, ctx).await),
+        "screenshare.list" => Ok(handle_screenshare_list(Observer, ctx)),
+        "screenshare.start" => handle_screenshare_start(Observer, &req.params, ctx).await,
+        "screenshare.attach" => handle_screenshare_attach(Observer, &req.params, ctx).await,
+        "screenshare.stop" => handle_screenshare_stop(Observer, &req.params, ctx).await,
         "dns.resolve" => handle_dns_resolve(Observer, &req.params, ctx).await,
         "gateway.info" => Ok(handle_gateway_info(Observer, ctx).await),
         "gateway.stats" => Ok(handle_gateway_stats(ctx).await),
@@ -481,6 +502,10 @@ async fn dispatch_member(req: &RpcRequest, ctx: &MgmtContext) -> Result<String, 
         "shares.publish" => handle_shares_publish(Member, &req.params, ctx).await,
         "shares.withdraw" => handle_shares_withdraw(&req.params, ctx),
         "shares.list" => Ok(handle_shares_list(Member, ctx).await),
+        "screenshare.list" => Ok(handle_screenshare_list(Member, ctx)),
+        "screenshare.start" => handle_screenshare_start(Member, &req.params, ctx).await,
+        "screenshare.attach" => handle_screenshare_attach(Member, &req.params, ctx).await,
+        "screenshare.stop" => handle_screenshare_stop(Member, &req.params, ctx).await,
         "dns.resolve" => handle_dns_resolve(Member, &req.params, ctx).await,
         "gateway.info" => Ok(handle_gateway_info(Member, ctx).await),
         "invites.create" => handle_invites_create::<Member>(&req.params, ctx).await,
@@ -501,6 +526,11 @@ async fn dispatch_admin(req: &RpcRequest, ctx: &MgmtContext) -> Result<String, S
         "shares.publish" => handle_shares_publish(Admin, &req.params, ctx).await,
         "shares.withdraw" => handle_shares_withdraw(&req.params, ctx),
         "shares.list" => Ok(handle_shares_list(Admin, ctx).await),
+        "screenshare.list" => Ok(handle_screenshare_list(Admin, ctx)),
+        "screenshare.start" => handle_screenshare_start(Admin, &req.params, ctx).await,
+        "screenshare.attach" => handle_screenshare_attach(Admin, &req.params, ctx).await,
+        "screenshare.stop" => handle_screenshare_stop(Admin, &req.params, ctx).await,
+        "screenshare.kick" => handle_screenshare_kick(&req.params, ctx).await,
         "dns.resolve" => handle_dns_resolve(Admin, &req.params, ctx).await,
         "gateway.info" => Ok(handle_gateway_info(Admin, ctx).await),
         "gateway.stats" => Ok(handle_gateway_stats(ctx).await),
@@ -1358,11 +1388,231 @@ async fn handle_sessions_kick(
     } else {
         return Err("missing required param: session_id or peer_id".to_owned());
     };
+    if let Some(peer) = peer {
+        let _ = ctx
+            .screenshare
+            .terminate_peer_sessions(peer, "session_kicked")
+            .await;
+    }
     let mut out = String::from("{");
     push_kv_u64(&mut out, "kicked", kicked as u64, true);
     if let Some(peer) = peer {
         push_admission(&mut out, ctx, peer);
     }
+    out.push('}');
+    Ok(out)
+}
+
+fn screenshare_viewer_context<R: MgmtRole>(ctx: &MgmtContext) -> crate::screenshare::ViewerContext {
+    let label = ctx
+        .peer_labels
+        .read()
+        .ok()
+        .and_then(|m| m.get(&ctx.caller).cloned());
+    let owner = ctx
+        .peer_owners
+        .read()
+        .ok()
+        .and_then(|m| m.get(&ctx.caller).cloned());
+    let groups = ctx.router.session_groups(ctx.caller_session);
+    let mut principals = ctx.router.session_principals(ctx.caller_session);
+    if principals.is_empty()
+        && let Some(owner_str) = &owner
+    {
+        principals.push(owner_str.clone());
+    }
+    crate::screenshare::ViewerContext {
+        peer_id: ctx.caller,
+        session_id: ctx.caller_session,
+        label,
+        owner,
+        groups,
+        principals,
+        privilege: R::PRIVILEGE,
+        access_default_allow: ctx.router.access_rules().default_allow,
+    }
+}
+
+fn handle_screenshare_list<R: MgmtRole>(_role: R, ctx: &MgmtContext) -> String {
+    let viewer = screenshare_viewer_context::<R>(ctx);
+    let (hosts, sessions) = ctx.screenshare.list_visible(&viewer);
+    let mut out = String::from("{\"enabled\":");
+    let _ = write!(out, "{}", ctx.screenshare.config().enabled);
+    out.push_str(",\"hosts\":[");
+    for (i, h) in hosts.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        h.push_json(&mut out);
+    }
+    out.push_str("],\"sessions\":[");
+    for (i, s) in sessions.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        s.push_json(&mut out);
+    }
+    out.push_str("]}");
+    out
+}
+
+async fn handle_screenshare_start<R: MgmtRole>(
+    _role: R,
+    params: &HashMap<String, String>,
+    ctx: &MgmtContext,
+) -> Result<String, String> {
+    let host_selector = params
+        .get("host")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "missing required param: host".to_owned())?
+        .clone();
+    let profile = params
+        .get("profile")
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| "desktop".to_owned());
+    let geometry = params
+        .get("geometry")
+        .filter(|s| !s.trim().is_empty())
+        .cloned();
+    let dpi = match params.get("dpi") {
+        Some(v) => Some(v.parse::<u32>().map_err(|_| "invalid dpi".to_owned())?),
+        None => None,
+    };
+    let input = if params
+        .get("view_only")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+    {
+        crate::screenshare::InputPreference::ViewOnly
+    } else {
+        crate::screenshare::InputPreference::PolicyDefault
+    };
+    let audio = if params
+        .get("audio")
+        .is_some_and(|v| v.eq_ignore_ascii_case("false") || v == "0")
+    {
+        crate::screenshare::AudioPreference::Muted
+    } else {
+        crate::screenshare::AudioPreference::PolicyDefault
+    };
+    let viewer = screenshare_viewer_context::<R>(ctx);
+    let started = ctx
+        .screenshare
+        .start_session(
+            crate::screenshare::StartSessionReq {
+                viewer,
+                host_selector,
+                profile,
+                geometry,
+                dpi,
+                input,
+                audio,
+            },
+            &ctx.events,
+        )
+        .await?;
+    let mut out = String::new();
+    started.push_json(&mut out);
+    Ok(out)
+}
+
+async fn handle_screenshare_attach<R: MgmtRole>(
+    _role: R,
+    params: &HashMap<String, String>,
+    ctx: &MgmtContext,
+) -> Result<String, String> {
+    let session_id = params
+        .get("session_id")
+        .ok_or_else(|| "missing required param: session_id".to_owned())
+        .and_then(|s| crate::screenshare::ScreenshareSessionId::parse(s).map_err(str::to_owned))?;
+    let takeover = params
+        .get("takeover")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+    let input = if params
+        .get("view_only")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+    {
+        crate::screenshare::InputPreference::ViewOnly
+    } else {
+        crate::screenshare::InputPreference::PolicyDefault
+    };
+    let shadow = params
+        .get("shadow")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+    if shadow && takeover {
+        return Err("cannot combine shadow=true and takeover=true".to_owned());
+    }
+    let mode = if shadow {
+        crate::screenshare::AttachMode::Shadow
+    } else if takeover {
+        crate::screenshare::AttachMode::Takeover { input }
+    } else {
+        crate::screenshare::AttachMode::Reattach { input }
+    };
+    let viewer = screenshare_viewer_context::<R>(ctx);
+    let started = ctx
+        .screenshare
+        .attach_session(
+            crate::screenshare::AttachSessionReq {
+                session_id,
+                viewer,
+                mode,
+            },
+            &ctx.events,
+        )
+        .await?;
+    let mut out = String::new();
+    started.push_json(&mut out);
+    Ok(out)
+}
+
+async fn handle_screenshare_stop<R: MgmtRole>(
+    _role: R,
+    params: &HashMap<String, String>,
+    ctx: &MgmtContext,
+) -> Result<String, String> {
+    let session_id = params
+        .get("session_id")
+        .ok_or_else(|| "missing required param: session_id".to_owned())
+        .and_then(|s| crate::screenshare::ScreenshareSessionId::parse(s).map_err(str::to_owned))?;
+    let stopped = ctx
+        .screenshare
+        .stop_session(
+            &session_id,
+            ctx.caller,
+            crate::screenshare::StopKind::UserStop {
+                privilege: R::PRIVILEGE,
+            },
+            &ctx.events,
+        )
+        .await?;
+    let mut out = String::from("{");
+    push_kv_bool(&mut out, "stopped", stopped, true);
+    push_kv_str(&mut out, "session_id", session_id.as_str(), false);
+    out.push('}');
+    Ok(out)
+}
+
+async fn handle_screenshare_kick(
+    params: &HashMap<String, String>,
+    ctx: &MgmtContext,
+) -> Result<String, String> {
+    let session_id = params
+        .get("session_id")
+        .ok_or_else(|| "missing required param: session_id".to_owned())
+        .and_then(|s| crate::screenshare::ScreenshareSessionId::parse(s).map_err(str::to_owned))?;
+    let stopped = ctx
+        .screenshare
+        .stop_session(
+            &session_id,
+            ctx.caller,
+            crate::screenshare::StopKind::AdminKick,
+            &ctx.events,
+        )
+        .await?;
+    let mut out = String::from("{");
+    push_kv_bool(&mut out, "kicked", stopped, true);
+    push_kv_str(&mut out, "session_id", session_id.as_str(), false);
     out.push('}');
     Ok(out)
 }
@@ -1471,6 +1721,10 @@ async fn handle_peers_revoke(
         peers.remove(&peer_id);
     }
     let closed = ctx.sessions.kick_peer(peer_id).await;
+    let _ = ctx
+        .screenshare
+        .terminate_peer_sessions(peer_id, "peer_revoked")
+        .await;
     ctx.peers_generation.send_modify(|g| *g += 1);
     let mut invites = 0;
     if let Some(join) = ctx.join.clone() {
@@ -1515,6 +1769,10 @@ async fn handle_peers_suspend(
         ctx.suspended.remove(peer_id)?
     };
     let closed = if suspend {
+        let _ = ctx
+            .screenshare
+            .terminate_peer_sessions(peer_id, "peer_suspended")
+            .await;
         ctx.sessions.kick_peer(peer_id).await
     } else {
         0
@@ -1584,6 +1842,12 @@ async fn handle_peers_remove(
             .map_err(|_| "allowlist lock poisoned".to_owned())?;
         guard.remove(&peer_id)
     };
+    if removed {
+        let _ = ctx
+            .screenshare
+            .terminate_peer_sessions(peer_id, "peer_removed")
+            .await;
+    }
     ctx.peers_generation.send_modify(|g| *g += 1);
     let sessions = ctx
         .sessions
@@ -1813,6 +2077,10 @@ async fn handle_enrollment_approve(
     };
     if let Some(old) = retired {
         ctx.sessions.kick_peer(old).await;
+        let _ = ctx
+            .screenshare
+            .terminate_peer_sessions(old, "peer_retired")
+            .await;
     }
     // Let the reloader and live sessions see the new device now.
     ctx.peers_generation.send_modify(|g| *g += 1);
@@ -2341,6 +2609,7 @@ mod tests {
     ) -> MgmtContext {
         MgmtContext {
             caller: PeerId::from_bytes([0xcc; 32]),
+            caller_session: SessionId::from_bytes([0xcc; 16]),
             gateway_peer_id: PeerId::from_bytes([0xaa; 32]),
             started_at: Instant::now(),
             mtu: 1400,
@@ -2356,6 +2625,9 @@ mod tests {
             suspended: Arc::default(),
             revoked: Arc::default(),
             shares: Arc::default(),
+            screenshare: Arc::new(crate::screenshare::ScreenshareRegistry::new(
+                crate::screenshare::ScreenshareConfig::default(),
+            )),
             events: Arc::new(crate::events::EventLog::load(None, 10)),
             tls_not_after: Arc::default(),
             client_cert_enabled: false,

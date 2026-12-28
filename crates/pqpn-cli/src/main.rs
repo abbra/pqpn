@@ -2030,6 +2030,7 @@ fn build_gateway_config(
         events_keep: args.events_keep,
         names: args.names.clone(),
         dns: args.dns.clone(),
+        screenshare: pqpn_transport::ScreenshareConfig::default(),
         browser_proxy: None,
         mgmt: args.mgmt.clone(),
     }

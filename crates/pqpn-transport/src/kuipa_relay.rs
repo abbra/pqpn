@@ -427,6 +427,19 @@ impl KuipaRelay {
         })
     }
 
+    /// Return `SealId`s from fresh unlock records on this connection that
+    /// satisfy the relay's `fresh_unlock_ttl`, `require_device`,
+    /// `min_ipeq_version`, and `allow_realms` policy (used for `[screenshare]`
+    /// `host_seals` admission).
+    pub(crate) fn fresh_host_seals(&self, unlocked: &UnlockedPrincipals) -> Vec<[u8; 16]> {
+        unlocked
+            .fresh_records(self.fresh_unlock_ttl)
+            .into_iter()
+            .filter(|rec| self.record_matches_base_policy(rec))
+            .map(|rec| rec.seal_id)
+            .collect()
+    }
+
     /// Replace the `PeerId → IPA principal` bindings (used during live
     /// `authorized_peers` reload).
     pub(crate) fn update_peer_principals(&self, bindings: HashMap<PeerId, String>) {
@@ -458,14 +471,11 @@ impl KuipaRelay {
         }
     }
 
-    fn record_matches_policy(&self, rec: &UnlockedRecord) -> bool {
+    fn record_matches_base_policy(&self, rec: &UnlockedRecord) -> bool {
         if self.require_device && rec.device_id.is_none() {
             return false;
         }
         if rec.version < self.min_ipeq_version {
-            return false;
-        }
-        if !self.allow_seals.is_empty() && !self.allow_seals.contains(&rec.seal_id) {
             return false;
         }
         if !self.allow_realms.is_empty() {
@@ -473,6 +483,16 @@ impl KuipaRelay {
             if !self.allow_realms.iter().any(|r| r == realm) {
                 return false;
             }
+        }
+        true
+    }
+
+    fn record_matches_policy(&self, rec: &UnlockedRecord) -> bool {
+        if !self.record_matches_base_policy(rec) {
+            return false;
+        }
+        if !self.allow_seals.is_empty() && !self.allow_seals.contains(&rec.seal_id) {
+            return false;
         }
         true
     }
