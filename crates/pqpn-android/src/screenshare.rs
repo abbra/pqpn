@@ -12,14 +12,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use pqpn_crypto::{CipherSuite, IdentityKeyPair, PeerId};
 use pqpn_screenshare::{
-    ConnectParams, FrameDimensions, HostTrustMode, HostTrustPolicy, RdpTransportMode,
-    ScreenshareSessionId, SealId, SessionStartReply, TofuBackend, TofuDecision, TrustOutcome,
-    TrustedFleetSeal, connect_and_verify, mgmt_call,
+    AudioCodec, ConnectParams, EmbeddedRdpViewer, FrameDimensions, HostTrustMode, HostTrustPolicy,
+    MouseButton, PressState, RdpScancode, RdpTransportMode, ScreenshareSessionId, ScrollAxis,
+    SealId, SessionStartReply, TofuBackend, TofuDecision, TrustOutcome, TrustedFleetSeal,
+    VerifiedViewerSession, ViewerCommand, ViewerEvent, connect_and_verify, mgmt_call,
 };
 use pqpn_transport::{ClipboardPolicy, TunnelMux};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::VpnError;
@@ -130,6 +132,17 @@ impl From<ClipboardPolicy> for ScreenshareClipboardPolicy {
             ClipboardPolicy::ToHost => Self::ToHost,
             ClipboardPolicy::FromHost => Self::FromHost,
             ClipboardPolicy::Bidirectional => Self::Bidirectional,
+        }
+    }
+}
+
+impl From<ScreenshareClipboardPolicy> for ClipboardPolicy {
+    fn from(policy: ScreenshareClipboardPolicy) -> Self {
+        match policy {
+            ScreenshareClipboardPolicy::Disabled => Self::Disabled,
+            ScreenshareClipboardPolicy::ToHost => Self::ToHost,
+            ScreenshareClipboardPolicy::FromHost => Self::FromHost,
+            ScreenshareClipboardPolicy::Bidirectional => Self::Bidirectional,
         }
     }
 }
@@ -316,6 +329,252 @@ impl Drop for BridgeStoppedGuard {
     }
 }
 
+/// Mouse button for built-in [`ScreenshareViewer`] pointer input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ScreenshareMouseButton {
+    /// Primary (left) mouse button.
+    Left,
+    /// Middle mouse button.
+    Middle,
+    /// Secondary (right) mouse button.
+    Right,
+    /// Auxiliary X1 button.
+    X1,
+    /// Auxiliary X2 button.
+    X2,
+}
+
+impl From<ScreenshareMouseButton> for MouseButton {
+    fn from(btn: ScreenshareMouseButton) -> Self {
+        match btn {
+            ScreenshareMouseButton::Left => Self::Left,
+            ScreenshareMouseButton::Middle => Self::Middle,
+            ScreenshareMouseButton::Right => Self::Right,
+            ScreenshareMouseButton::X1 => Self::X1,
+            ScreenshareMouseButton::X2 => Self::X2,
+        }
+    }
+}
+
+/// Audio codec delivered by [`ScreenshareViewerListener::on_audio`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ScreenshareAudioCodec {
+    /// Uncompressed 16-bit little-endian PCM frames.
+    Pcm,
+    /// Raw Opus frames (48 kHz stereo).
+    Opus,
+}
+
+impl From<AudioCodec> for ScreenshareAudioCodec {
+    fn from(codec: AudioCodec) -> Self {
+        match codec {
+            AudioCodec::Pcm => Self::Pcm,
+            AudioCodec::Opus => Self::Opus,
+        }
+    }
+}
+
+/// Callbacks receiving live video, audio, clipboard, and lifecycle events from
+/// the built-in Rust `IronRDP` [`ScreenshareViewer`].
+#[uniffi::export(with_foreign)]
+pub trait ScreenshareViewerListener: Send + Sync {
+    /// The remote framebuffer resized to `width` × `height` pixels.
+    fn on_resize(&self, width: u16, height: u16);
+
+    /// A top-down RGBA8888 bitmap rectangle (`width * height * 4` bytes) arrived.
+    fn on_rgba_rect(&self, x: u16, y: u16, width: u16, height: u16, rgba: Vec<u8>);
+
+    /// An Annex-B H.264 access unit arrived over `MS-RDPEGFX` (`AVC420`).
+    fn on_h264_frame(&self, width: u16, height: u16, nal_data: Vec<u8>);
+
+    /// A remote audio packet arrived (`AUDIO_PLAYBACK_DVC` or `RDPSND`).
+    fn on_audio(
+        &self,
+        codec: ScreenshareAudioCodec,
+        sample_rate: u32,
+        channels: u16,
+        timestamp_ms: u32,
+        data: Vec<u8>,
+    );
+
+    /// Remote UTF-8 clipboard text arrived (when clipboard policy allows `from-host`).
+    fn on_clipboard_text(&self, text: String);
+
+    /// The embedded viewer session ended.
+    fn on_closed(&self, reason: String);
+}
+
+/// Connection metadata for a running built-in [`ScreenshareViewer`].
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ScreenshareViewerInfo {
+    /// Gateway session identifier.
+    pub session_id: String,
+    /// Verified host 64-hex ML-DSA `PeerId`.
+    pub host_peer_id: String,
+    /// Host display name.
+    pub host_name: String,
+    /// Selected profile name.
+    pub profile: String,
+    /// Initial remote framebuffer width in pixels.
+    pub width: u16,
+    /// Initial remote framebuffer height in pixels.
+    pub height: u16,
+    /// Inner RDP transport framing.
+    pub rdp_transport: ScreenshareRdpTransport,
+    /// Effective view-only capability negotiated with gateway and host.
+    pub view_only: bool,
+    /// Effective clipboard policy.
+    pub clipboard: ScreenshareClipboardPolicy,
+    /// Effective audio flag.
+    pub audio: bool,
+    /// How host trust was verified.
+    pub trust_outcome: ScreenshareTrustOutcome,
+}
+
+/// Single authoritative runtime state for [`ScreenshareViewer`].
+enum ViewerState {
+    Running {
+        task: JoinHandle<()>,
+        cmd_tx: mpsc::Sender<ViewerCommand>,
+    },
+    Stopped,
+}
+
+/// Transitions [`ViewerState`] to `Stopped` when the viewer event loop exits.
+struct ViewerStoppedGuard(Arc<Mutex<ViewerState>>);
+
+impl Drop for ViewerStoppedGuard {
+    fn drop(&mut self) {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = ViewerState::Stopped;
+    }
+}
+
+/// Active handle to the built-in Rust `IronRDP` viewer running directly over
+/// the verified nested E2E `pqpn/v1` tunnel (zero local TCP port).
+#[derive(uniffi::Object)]
+pub struct ScreenshareViewer {
+    info: ScreenshareViewerInfo,
+    rt: Handle,
+    state: Arc<Mutex<ViewerState>>,
+}
+
+impl ScreenshareViewer {
+    fn send_cmd(&self, cmd: ViewerCommand) {
+        let tx = {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            match &*guard {
+                ViewerState::Running { cmd_tx, .. } => Some(cmd_tx.clone()),
+                ViewerState::Stopped => None,
+            }
+        };
+        if let Some(tx) = tx {
+            let _ = tx.try_send(cmd);
+        }
+    }
+}
+
+#[uniffi::export]
+impl ScreenshareViewer {
+    /// Verified session metadata, capabilities, and initial framebuffer size.
+    #[must_use]
+    pub fn info(&self) -> ScreenshareViewerInfo {
+        self.info.clone()
+    }
+
+    /// Whether the built-in `IronRDP` viewer loop is still running.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        matches!(
+            *self.state.lock().unwrap_or_else(PoisonError::into_inner),
+            ViewerState::Running { .. }
+        )
+    }
+
+    /// Move the remote pointer to desktop pixel `(x, y)`.
+    pub fn send_mouse_move(&self, x: u16, y: u16) {
+        self.send_cmd(ViewerCommand::MouseMove { x, y });
+    }
+
+    /// Press or release a mouse button.
+    pub fn send_mouse_button(&self, button: ScreenshareMouseButton, pressed: bool) {
+        self.send_cmd(ViewerCommand::MouseButton {
+            button: button.into(),
+            state: if pressed {
+                PressState::Pressed
+            } else {
+                PressState::Released
+            },
+        });
+    }
+
+    /// Send mouse wheel scroll steps (positive = up/right, negative = down/left).
+    pub fn send_wheel(&self, horizontal: bool, steps: i16) {
+        self.send_cmd(ViewerCommand::Wheel {
+            axis: if horizontal {
+                ScrollAxis::Horizontal
+            } else {
+                ScrollAxis::Vertical
+            },
+            steps,
+        });
+    }
+
+    /// Send an XT/AT Set-1 keyboard scancode press or release.
+    pub fn send_key(&self, scancode: u8, extended: bool, pressed: bool) {
+        self.send_cmd(ViewerCommand::Key {
+            scancode: RdpScancode {
+                code: scancode,
+                extended,
+            },
+            state: if pressed {
+                PressState::Pressed
+            } else {
+                PressState::Released
+            },
+        });
+    }
+
+    /// Request a dynamic remote desktop resize via `DisplayControl` (ignored if view-only).
+    pub fn send_resize(&self, width: u16, height: u16) {
+        self.send_cmd(ViewerCommand::ResizeRequest { width, height });
+    }
+
+    /// Push local UTF-8 clipboard text to the remote host (subject to clipboard policy).
+    pub fn send_clipboard_text(&self, text: String) {
+        self.send_cmd(ViewerCommand::SetClipboardText(text));
+    }
+
+    /// Stop the built-in viewer and detach from the remote session.
+    pub fn stop(&self) {
+        let running = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            match std::mem::replace(&mut *guard, ViewerState::Stopped) {
+                ViewerState::Running { task, cmd_tx } => Some((task, cmd_tx)),
+                ViewerState::Stopped => None,
+            }
+        };
+        if let Some((task, cmd_tx)) = running {
+            let _ = cmd_tx.try_send(ViewerCommand::Quit);
+            let abort_handle = task.abort_handle();
+            self.rt.spawn(async move {
+                tokio::select! {
+                    _ = task => {}
+                    () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
+                        abort_handle.abort();
+                    }
+                }
+            });
+        }
+    }
+}
+
+impl Drop for ScreenshareViewer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Active handle to a local loopback screenshare bridge, pumping one RDP
 /// viewer connection through a verified nested E2E `pqpn/v1` tunnel.
 #[derive(uniffi::Object)]
@@ -372,7 +631,7 @@ pub(crate) struct ScreenshareContext {
     rt: Handle,
     mux: TunnelMux,
     suite: CipherSuite,
-    identity: IdentityKeyPair,
+    identity: Arc<IdentityKeyPair>,
 }
 
 #[derive(Deserialize)]
@@ -435,7 +694,7 @@ impl ScreenshareContext {
             rt,
             mux,
             suite,
-            identity,
+            identity: Arc::new(identity),
         }
     }
 
@@ -491,22 +750,9 @@ impl ScreenshareContext {
 
     pub(crate) fn connect(
         &self,
-        req: ScreenshareStartRequest,
+        req: &ScreenshareStartRequest,
     ) -> Result<Arc<ScreenshareBridge>, VpnError> {
-        let mut params = serde_json::json!({
-            "host": req.host,
-            "profile": req.profile,
-            "view_only": req.view_only.to_string(),
-        });
-        if let Some(geom) = req.geometry {
-            let dims: FrameDimensions = geom
-                .parse()
-                .map_err(|e| VpnError::Screenshare(format!("invalid geometry: {e}")))?;
-            params["geometry"] = serde_json::Value::String(dims.to_string());
-        }
-        if let Some(dpi) = req.dpi {
-            params["dpi"] = serde_json::Value::String(dpi.to_string());
-        }
+        let (params, _) = build_start_params(req)?;
         self.open_bridge(
             "screenshare.start",
             params,
@@ -519,22 +765,40 @@ impl ScreenshareContext {
         &self,
         req: &ScreenshareAttachRequest,
     ) -> Result<Arc<ScreenshareBridge>, VpnError> {
-        let session_id: ScreenshareSessionId = req
-            .session_id
-            .parse()
-            .map_err(|e| VpnError::Screenshare(format!("invalid session_id: {e}")))?;
-        let (takeover, shadow, view_only) = match req.mode {
-            ScreenshareAttachMode::Reattach { view_only } => (false, false, view_only),
-            ScreenshareAttachMode::Takeover { view_only } => (true, false, view_only),
-            ScreenshareAttachMode::Shadow => (false, true, true),
-        };
-        let params = serde_json::json!({
-            "session_id": session_id.as_str(),
-            "takeover": takeover.to_string(),
-            "shadow": shadow.to_string(),
-            "view_only": view_only.to_string(),
-        });
+        let params = build_attach_params(req)?;
         self.open_bridge("screenshare.attach", params, &req.trust, None)
+    }
+
+    pub(crate) fn open_viewer(
+        &self,
+        req: &ScreenshareStartRequest,
+        listener: Arc<dyn ScreenshareViewerListener>,
+    ) -> Result<Arc<ScreenshareViewer>, VpnError> {
+        let (params, dims) = build_start_params(req)?;
+        self.start_embedded_viewer(
+            "screenshare.start",
+            params,
+            &req.trust,
+            Some(req.host.as_str()),
+            dims,
+            listener,
+        )
+    }
+
+    pub(crate) fn attach_viewer(
+        &self,
+        req: &ScreenshareAttachRequest,
+        listener: Arc<dyn ScreenshareViewerListener>,
+    ) -> Result<Arc<ScreenshareViewer>, VpnError> {
+        let params = build_attach_params(req)?;
+        self.start_embedded_viewer(
+            "screenshare.attach",
+            params,
+            &req.trust,
+            None,
+            FrameDimensions::DEFAULT_HD,
+            listener,
+        )
     }
 
     pub(crate) fn stop_session(&self, session_id: &str) -> Result<(), VpnError> {
@@ -551,6 +815,60 @@ impl ScreenshareContext {
         Ok(())
     }
 
+    pub(crate) fn start_host(
+        &self,
+        config: &crate::screenshare_host::ScreenshareHostConfig,
+        listener: Arc<dyn crate::screenshare_host::ScreenshareHostListener>,
+    ) -> Result<Arc<crate::screenshare_host::ScreenshareHost>, VpnError> {
+        crate::screenshare_host::start_android_host(
+            &self.rt,
+            self.mux.clone(),
+            Arc::clone(&self.identity),
+            self.suite,
+            config,
+            listener,
+        )
+    }
+
+    async fn open_verified_session(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        trust: &ScreenshareTrust,
+        expected_host_name: Option<&str>,
+    ) -> Result<VerifiedViewerSession, VpnError> {
+        let (trust_mode, seals, pinned_peer_id, tofu_decision) = parse_android_trust(trust)?;
+        let reply_val = mgmt_call(&self.mux, method, params)
+            .await
+            .map_err(|e| VpnError::Screenshare(e.to_string()))?;
+        let start_reply: SessionStartReply =
+            serde_json::from_value(reply_val).map_err(|e| VpnError::Screenshare(e.to_string()))?;
+
+        let policy = HostTrustPolicy::from_mode(
+            trust_mode,
+            &seals,
+            TofuBackend::in_memory(pinned_peer_id, move |_, _| tofu_decision),
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            connect_and_verify(
+                &self.mux,
+                ConnectParams {
+                    suite: self.suite,
+                    client_identity: &self.identity,
+                    expected_host_name,
+                    trust: policy,
+                    start_reply,
+                },
+            ),
+        )
+        .await
+        .map_err(|_| {
+            VpnError::Screenshare("timed out establishing E2E screenshare session".to_owned())
+        })?
+        .map_err(|e| VpnError::Screenshare(e.to_string()))
+    }
+
     fn open_bridge(
         &self,
         method: &str,
@@ -558,38 +876,10 @@ impl ScreenshareContext {
         trust: &ScreenshareTrust,
         expected_host_name: Option<&str>,
     ) -> Result<Arc<ScreenshareBridge>, VpnError> {
-        let (trust_mode, seals, pinned_peer_id, tofu_decision) = parse_android_trust(trust)?;
-
         self.rt.block_on(async {
-            let reply_val = mgmt_call(&self.mux, method, params)
-                .await
-                .map_err(|e| VpnError::Screenshare(e.to_string()))?;
-            let start_reply: SessionStartReply = serde_json::from_value(reply_val)
-                .map_err(|e| VpnError::Screenshare(e.to_string()))?;
-
-            let policy = HostTrustPolicy::from_mode(
-                trust_mode,
-                &seals,
-                TofuBackend::in_memory(pinned_peer_id, move |_, _| tofu_decision),
-            );
-            let verified = tokio::time::timeout(
-                std::time::Duration::from_secs(45),
-                connect_and_verify(
-                    &self.mux,
-                    ConnectParams {
-                        suite: self.suite,
-                        client_identity: &self.identity,
-                        expected_host_name,
-                        trust: policy,
-                        start_reply,
-                    },
-                ),
-            )
-            .await
-            .map_err(|_| {
-                VpnError::Screenshare("timed out establishing E2E screenshare bridge".to_owned())
-            })?
-            .map_err(|e| VpnError::Screenshare(e.to_string()))?;
+            let verified = self
+                .open_verified_session(method, params, trust, expected_host_name)
+                .await?;
 
             let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
                 .await
@@ -621,6 +911,151 @@ impl ScreenshareContext {
             Ok(Arc::new(ScreenshareBridge { info, state }))
         })
     }
+
+    fn start_embedded_viewer(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        trust: &ScreenshareTrust,
+        expected_host_name: Option<&str>,
+        dims: FrameDimensions,
+        listener: Arc<dyn ScreenshareViewerListener>,
+    ) -> Result<Arc<ScreenshareViewer>, VpnError> {
+        self.rt.block_on(async {
+            let verified = self
+                .open_verified_session(method, params, trust, expected_host_name)
+                .await?;
+
+            let meta = verified.meta().clone();
+            let handoff = verified.handoff().clone();
+            let trust_outcome = verified.trust().clone();
+
+            let mut viewer = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                EmbeddedRdpViewer::connect_session(
+                    verified,
+                    dims.width().max(320),
+                    dims.height().max(240),
+                ),
+            )
+            .await
+            .map_err(|_| VpnError::Screenshare("timed out during IronRDP handshake".to_owned()))?
+            .map_err(|e| VpnError::Screenshare(e.to_string()))?;
+
+            let (width, height) = (viewer.frame().width, viewer.frame().height);
+            let info = build_viewer_info(meta, handoff, &trust_outcome, width, height);
+
+            let (cmd_tx, cmd_rx) = mpsc::channel::<ViewerCommand>(256);
+            let (ev_tx, mut ev_rx) = mpsc::channel::<ViewerEvent>(64);
+            let close_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let close_reason_for_loop = Arc::clone(&close_reason);
+
+            let _forwarder = self.rt.spawn_blocking(move || {
+                while let Some(ev) = ev_rx.blocking_recv() {
+                    dispatch_viewer_event(&*listener, ev);
+                }
+                let reason = close_reason
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                    .unwrap_or_else(|| "session ended".to_owned());
+                listener.on_closed(reason);
+            });
+
+            let state = Arc::new(Mutex::new(ViewerState::Stopped));
+            {
+                let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                let task_state = Arc::clone(&state);
+                let task = tokio::spawn(async move {
+                    let _drop_guard = ViewerStoppedGuard(task_state);
+                    // Keep `ev_tx` alive until `close_reason_for_loop` is published so
+                    // `_forwarder` always reads the real error reason before `on_closed`.
+                    let res = viewer.run_event_loop(cmd_rx, ev_tx.clone()).await;
+                    let _ = viewer.shutdown().await;
+                    if let Err(err) = res {
+                        *close_reason_for_loop
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = Some(err.to_string());
+                    }
+                    drop(ev_tx);
+                });
+                *guard = ViewerState::Running { task, cmd_tx };
+            }
+
+            Ok(Arc::new(ScreenshareViewer {
+                info,
+                rt: self.rt.clone(),
+                state,
+            }))
+        })
+    }
+}
+
+fn dispatch_viewer_event(listener: &dyn ScreenshareViewerListener, ev: ViewerEvent) {
+    match ev {
+        ViewerEvent::Resize { width, height } => listener.on_resize(width, height),
+        ViewerEvent::RgbaRect {
+            x,
+            y,
+            width,
+            height,
+            rgba,
+        } => listener.on_rgba_rect(x, y, width, height, rgba),
+        ViewerEvent::H264Frame {
+            width,
+            height,
+            nal_data,
+        } => listener.on_h264_frame(width, height, nal_data),
+        ViewerEvent::Audio(pkt) => listener.on_audio(
+            pkt.codec.into(),
+            pkt.sample_rate,
+            pkt.channels,
+            pkt.timestamp_ms,
+            pkt.data,
+        ),
+        ViewerEvent::ClipboardText(text) => listener.on_clipboard_text(text),
+    }
+}
+
+fn build_start_params(
+    req: &ScreenshareStartRequest,
+) -> Result<(serde_json::Value, FrameDimensions), VpnError> {
+    let mut params = serde_json::json!({
+        "host": req.host,
+        "profile": req.profile,
+        "view_only": req.view_only.to_string(),
+    });
+    let dims = if let Some(geom) = &req.geometry {
+        let parsed: FrameDimensions = geom
+            .parse()
+            .map_err(|e| VpnError::Screenshare(format!("invalid geometry: {e}")))?;
+        params["geometry"] = serde_json::Value::String(parsed.to_string());
+        parsed
+    } else {
+        FrameDimensions::DEFAULT_HD
+    };
+    if let Some(dpi) = req.dpi {
+        params["dpi"] = serde_json::Value::String(dpi.to_string());
+    }
+    Ok((params, dims))
+}
+
+fn build_attach_params(req: &ScreenshareAttachRequest) -> Result<serde_json::Value, VpnError> {
+    let session_id: ScreenshareSessionId = req
+        .session_id
+        .parse()
+        .map_err(|e| VpnError::Screenshare(format!("invalid session_id: {e}")))?;
+    let (takeover, shadow, view_only) = match req.mode {
+        ScreenshareAttachMode::Reattach { view_only } => (false, false, view_only),
+        ScreenshareAttachMode::Takeover { view_only } => (true, false, view_only),
+        ScreenshareAttachMode::Shadow => (false, true, true),
+    };
+    Ok(serde_json::json!({
+        "session_id": session_id.as_str(),
+        "takeover": takeover.to_string(),
+        "shadow": shadow.to_string(),
+        "view_only": view_only.to_string(),
+    }))
 }
 
 fn parse_tofu_policy(
@@ -671,26 +1106,52 @@ fn parse_android_trust(
     }
 }
 
-fn build_bridge_info(
+fn build_viewer_info(
     meta: SessionStartReply,
     handoff: pqpn_screenshare::E2eHandoff,
     trust_outcome: &TrustOutcome,
-    bound: SocketAddr,
-) -> ScreenshareBridgeInfo {
+    width: u16,
+    height: u16,
+) -> ScreenshareViewerInfo {
     let host_name = meta
         .host_name
         .clone()
         .unwrap_or_else(|| meta.host_peer_id.clone());
-    let trust_outcome = match trust_outcome {
+    let trust_outcome = convert_trust_outcome(trust_outcome, &meta.host_peer_id);
+    let rdp_transport = convert_rdp_transport(handoff.transport);
+
+    ScreenshareViewerInfo {
+        session_id: meta.session_id.into(),
+        host_peer_id: meta.host_peer_id,
+        host_name,
+        profile: meta.profile,
+        width,
+        height,
+        rdp_transport,
+        view_only: handoff.caps.view_only,
+        clipboard: handoff.caps.clipboard.into(),
+        audio: handoff.caps.audio,
+        trust_outcome,
+    }
+}
+
+fn convert_trust_outcome(
+    trust_outcome: &TrustOutcome,
+    host_peer_id: &str,
+) -> ScreenshareTrustOutcome {
+    match trust_outcome {
         TrustOutcome::FleetSeal { seal_name } => ScreenshareTrustOutcome::FleetSeal {
             seal_name: seal_name.clone(),
         },
         TrustOutcome::PinnedNew => ScreenshareTrustOutcome::PinnedNew {
-            host_peer_id: meta.host_peer_id.clone(),
+            host_peer_id: host_peer_id.to_owned(),
         },
         _ => ScreenshareTrustOutcome::Pinned,
-    };
-    let rdp_transport = match handoff.transport {
+    }
+}
+
+fn convert_rdp_transport(transport: RdpTransportMode) -> ScreenshareRdpTransport {
+    match transport {
         RdpTransportMode::PlainInE2e => ScreenshareRdpTransport::PlainInE2e,
         RdpTransportMode::RdpTls {
             cert_sha256,
@@ -701,7 +1162,21 @@ fn build_bridge_info(
             username,
             secret,
         },
-    };
+    }
+}
+
+fn build_bridge_info(
+    meta: SessionStartReply,
+    handoff: pqpn_screenshare::E2eHandoff,
+    trust_outcome: &TrustOutcome,
+    bound: SocketAddr,
+) -> ScreenshareBridgeInfo {
+    let host_name = meta
+        .host_name
+        .clone()
+        .unwrap_or_else(|| meta.host_peer_id.clone());
+    let trust_outcome = convert_trust_outcome(trust_outcome, &meta.host_peer_id);
+    let rdp_transport = convert_rdp_transport(handoff.transport);
 
     ScreenshareBridgeInfo {
         session_id: meta.session_id.into(),
@@ -789,6 +1264,16 @@ mod tests {
                 local_target: Some(mock_rdp_addr.to_string()),
                 rdp_tls_sha256: Some("aa".repeat(32).parse().unwrap()),
                 rdp_username: Some("sandbox".to_owned()),
+                ..ProfileConfig::default()
+            },
+        );
+        host_cfg.profiles.insert(
+            "native".to_owned(),
+            ProfileConfig {
+                mode: ProfileMode::IronRdp,
+                backend: DisplayBackend::IronRdp,
+                persistent: false,
+                capture: Some("test-pattern".to_owned()),
                 ..ProfileConfig::default()
             },
         );
@@ -956,7 +1441,7 @@ mod tests {
         assert_eq!(list.hosts[0].profiles[0].name, "gnome");
 
         // Strict kuipa fleet seal mode rejects an unconfigured seal fail-closed.
-        let rejected = ctx.connect(ScreenshareStartRequest {
+        let rejected = ctx.connect(&ScreenshareStartRequest {
             host: "client2-gnome".to_owned(),
             profile: "gnome".to_owned(),
             geometry: None,
@@ -969,7 +1454,7 @@ mod tests {
         assert!(matches!(rejected, Err(VpnError::Screenshare(_))));
 
         // Invalid geometry is rejected before contacting the gateway.
-        let bad_geom = ctx.connect(ScreenshareStartRequest {
+        let bad_geom = ctx.connect(&ScreenshareStartRequest {
             host: "client2-gnome".to_owned(),
             profile: "gnome".to_owned(),
             geometry: Some("0x720".to_owned()),
@@ -983,7 +1468,7 @@ mod tests {
 
         // Strict kuipa fleet seal verification succeeds without TOFU prompt.
         let bridge = ctx
-            .connect(ScreenshareStartRequest {
+            .connect(&ScreenshareStartRequest {
                 host: "client2-gnome".to_owned(),
                 profile: "gnome".to_owned(),
                 geometry: Some("1280x720".to_owned()),
@@ -1027,6 +1512,101 @@ mod tests {
         ctx.stop_session(&info.session_id).unwrap();
         bridge.stop();
         assert!(!bridge.is_running());
+
+        fx.teardown();
+    }
+
+    #[test]
+    fn android_screenshare_embedded_viewer_renders_frames_and_stops() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct RecordingListener {
+            rgba_rects: AtomicUsize,
+            closed: AtomicBool,
+        }
+        impl ScreenshareViewerListener for RecordingListener {
+            fn on_resize(&self, _width: u16, _height: u16) {}
+            fn on_rgba_rect(&self, _x: u16, _y: u16, _w: u16, _h: u16, rgba: Vec<u8>) {
+                if !rgba.is_empty() {
+                    self.rgba_rects.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            fn on_h264_frame(&self, _w: u16, _h: u16, _nal: Vec<u8>) {}
+            fn on_audio(
+                &self,
+                _c: ScreenshareAudioCodec,
+                _sr: u32,
+                _ch: u16,
+                _ts: u32,
+                _d: Vec<u8>,
+            ) {
+            }
+            fn on_clipboard_text(&self, _text: String) {}
+            fn on_closed(&self, _reason: String) {
+                self.closed.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let fx = TestFixture::start();
+        let ctx = fx.engine.screenshare();
+        for _ in 0..50 {
+            if !ctx.list().unwrap().hosts.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let listener = Arc::new(RecordingListener {
+            rgba_rects: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+        });
+        let viewer = ctx
+            .open_viewer(
+                &ScreenshareStartRequest {
+                    host: "client2-gnome".to_owned(),
+                    profile: "native".to_owned(),
+                    geometry: Some("640x360".to_owned()),
+                    dpi: None,
+                    view_only: false,
+                    trust: ScreenshareTrust::KuipaSeal {
+                        fleet_seals: vec![ScreenshareFleetSeal {
+                            name: "corp-hosts".to_owned(),
+                            seal_id: format_seal_id(&fx.seal_id),
+                            pubkey_or_peer_id: fx.fleet_peer.to_string(),
+                        }],
+                    },
+                },
+                listener.clone(),
+            )
+            .unwrap();
+
+        let info = viewer.info();
+        assert_eq!(info.width, 640);
+        assert_eq!(info.height, 360);
+        assert_eq!(info.rdp_transport, ScreenshareRdpTransport::PlainInE2e);
+        assert!(viewer.is_running());
+
+        for _ in 0..100 {
+            if listener.rgba_rects.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(listener.rgba_rects.load(Ordering::Relaxed) > 0);
+
+        viewer.send_mouse_move(100, 100);
+        viewer.send_mouse_button(ScreenshareMouseButton::Left, true);
+        viewer.send_mouse_button(ScreenshareMouseButton::Left, false);
+        viewer.stop();
+        assert!(!viewer.is_running());
+
+        for _ in 0..50 {
+            if listener.closed.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(listener.closed.load(Ordering::Relaxed));
 
         fx.teardown();
     }
