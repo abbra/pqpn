@@ -2,7 +2,7 @@
 
 use std::ffi::CStr;
 
-use native_ossl::digest::DigestAlg;
+use native_ossl::digest::{DigestAlg, DigestCtx};
 use native_ossl::kdf::HkdfBuilder;
 use native_ossl::rand::Rand;
 use native_ossl::util::SecretBuf;
@@ -122,6 +122,55 @@ pub fn sha256(parts: &[&[u8]]) -> Result<[u8; SHA256_LEN]> {
     Ok(out)
 }
 
+/// Incremental OpenSSL-backed SHA-256 hasher for streaming large payloads
+/// (such as chunked file transfers) in constant memory.
+pub struct Sha256Hasher {
+    ctx: DigestCtx,
+}
+
+impl std::fmt::Debug for Sha256Hasher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sha256Hasher").finish_non_exhaustive()
+    }
+}
+
+impl Sha256Hasher {
+    /// Initialize a fresh SHA-256 hashing context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::OpenSsl`](crate::Error::OpenSsl) if OpenSSL fails.
+    pub fn new() -> Result<Self> {
+        let alg = DigestAlg::fetch(SHA256, None)?;
+        let ctx = alg.new_context()?;
+        Ok(Self { ctx })
+    }
+
+    /// Feed `chunk` into the running SHA-256 digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::OpenSsl`](crate::Error::OpenSsl) if OpenSSL fails.
+    pub fn update(&mut self, chunk: &[u8]) -> Result<()> {
+        self.ctx.update(chunk)?;
+        Ok(())
+    }
+
+    /// Finalize and return the 32-byte SHA-256 digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::OpenSsl`](crate::Error::OpenSsl) if OpenSSL fails.
+    pub fn finish(mut self) -> Result<[u8; SHA256_LEN]> {
+        let mut out = [0u8; SHA256_LEN];
+        let n = self.ctx.finish(&mut out)?;
+        if n != SHA256_LEN {
+            return Err(crate::Error::Malformed("sha256 digest length"));
+        }
+        Ok(out)
+    }
+}
+
 /// Fill `buf` with cryptographically secure random bytes from OpenSSL's DRBG.
 ///
 /// # Errors
@@ -141,4 +190,20 @@ pub fn random_secret(n: usize) -> Result<SecretBuf> {
     let mut buf = SecretBuf::with_len(n);
     Rand::fill_private(buf.as_mut_slice())?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_sha256_matches_one_shot() {
+        let mut h = Sha256Hasher::new().expect("hasher");
+        h.update(b"hello ").expect("update 1");
+        h.update(b"post-quantum ").expect("update 2");
+        h.update(b"file transfer").expect("update 3");
+        let streamed = h.finish().expect("finish");
+        let one_shot = sha256(&[b"hello post-quantum file transfer"]).expect("one shot");
+        assert_eq!(streamed, one_shot);
+    }
 }
