@@ -93,6 +93,11 @@ CONFIRM_REVOKE_INVITE = (
     "It can no longer be used to join. Devices that already joined are not affected.",
     "Revoke",
 )
+CONFIRM_KICK_SCREENSHARE = (
+    "Kick this screenshare session?",
+    "The remote graphics stream is cut immediately and the host is told to stop the session.",
+    "Kick",
+)
 
 
 def short_hex(value: str, head: int = 12, tail: int = 6) -> str:
@@ -335,6 +340,108 @@ def token_mint_params(label: str, ttl_minutes: int) -> dict[str, str]:
     if ttl_minutes > 0:
         params["ttl_secs"] = str(ttl_minutes * 60)
     return params
+
+
+def screenshare_host_rows(
+    state: dict[str, Any], now: float | None = None
+) -> list[dict[str, Any]]:
+    """Rows for registered hosts from `screenshare.list`."""
+    now = time.time() if now is None else now
+    rows: list[dict[str, Any]] = []
+    for host in state.get("hosts") or []:
+        if not isinstance(host, dict):
+            continue
+        peer_id = str(host.get("peer_id") or "")
+        name = str(host.get("name") or "")
+        os_name = str(host.get("os") or "unknown")
+        arch = str(host.get("arch") or "")
+        active = int(host.get("active_sessions", 0) or 0)
+        limit = int(host.get("max_sessions", 0) or 0)
+        profiles = [
+            str(p.get("name") or "")
+            for p in (host.get("profiles") or [])
+            if isinstance(p, dict) and p.get("name")
+        ]
+        backends = [str(b) for b in (host.get("backends") or []) if b]
+        parts = [f"{active}/{limit} sessions" if limit else f"{active} sessions"]
+        parts.append(f"{os_name}/{arch}" if arch else os_name)
+        if profiles:
+            parts.append("profiles: " + ", ".join(profiles))
+        if backends:
+            parts.append("backends: " + ", ".join(backends))
+        connected = int(host.get("connected_unix", 0) or 0)
+        if connected > 0 and now >= connected:
+            parts.append(f"up {format_uptime(int(now - connected))}")
+        rows.append(
+            {
+                "peer_id": peer_id,
+                "name": name,
+                "selector": name or peer_id,
+                "title": f"{name} ({short_hex(peer_id, 12, 6)})" if name else short_hex(peer_id, 16, 8),
+                "detail": " · ".join(parts),
+                "profiles": profiles,
+                "active_sessions": active,
+                "max_sessions": limit,
+            }
+        )
+    return rows
+
+
+def screenshare_session_rows(
+    state: dict[str, Any], now: float | None = None
+) -> list[dict[str, Any]]:
+    """Rows for active/detached screenshare sessions from `screenshare.list`."""
+    now = time.time() if now is None else now
+    rows: list[dict[str, Any]] = []
+    for sess in state.get("sessions") or []:
+        if not isinstance(sess, dict):
+            continue
+        sid = str(sess.get("session_id") or "")
+        host_pid = str(sess.get("host_peer_id") or "")
+        host_name = str(sess.get("host_name") or "") or short_hex(host_pid, 12, 6)
+        viewer_pid = str(sess.get("viewer_peer_id") or "")
+        viewer_name = str(sess.get("viewer_name") or "") or short_hex(viewer_pid, 12, 6)
+        profile = str(sess.get("profile") or "desktop")
+        backend_name = str(sess.get("backend") or "rdp")
+        st = str(sess.get("state") or "active")
+        persistent = bool(sess.get("persistent", False))
+        caps = sess.get("capabilities") if isinstance(sess.get("capabilities"), dict) else {}
+        cap_tags: list[str] = []
+        if caps.get("view_only"):
+            cap_tags.append("view-only")
+        clip = str(caps.get("clipboard") or "disabled")
+        if clip != "disabled":
+            cap_tags.append(f"clipboard:{clip}")
+        if caps.get("audio"):
+            cap_tags.append("audio")
+        created = int(sess.get("created_unix", 0) or 0)
+        parts = [
+            f"Session {short_hex(sid, 12, 6)}",
+            st,
+            f"viewer {viewer_name}",
+            backend_name,
+        ]
+        if persistent:
+            parts.append("persistent")
+        if cap_tags:
+            parts.append(", ".join(cap_tags))
+        if created > 0 and now >= created:
+            parts.append(f"age {format_uptime(int(now - created))}")
+        rows.append(
+            {
+                "session_id": sid,
+                "host_peer_id": host_pid,
+                "host_name": host_name,
+                "viewer_peer_id": viewer_pid,
+                "viewer_name": viewer_name,
+                "profile": profile,
+                "state": st,
+                "persistent": persistent,
+                "title": f"{host_name} / {profile}",
+                "detail": " · ".join(parts),
+            }
+        )
+    return rows
 
 
 def build_invite_uri(profile: ClientProfile, token: str) -> str:
@@ -618,6 +725,10 @@ class MgmtBridge:
         joining = bool((invites or {}).get("enabled"))
         enrollments = self.rpc("enrollments.list") if joining else {}
         history = self.rpc("invites.history", {"limit": "50"}) if joining else {}
+        try:
+            screenshare = self.rpc("screenshare.list")
+        except MgmtError:
+            screenshare = {"enabled": False, "hosts": [], "sessions": []}
         return {
             "info": info,
             "stats": stats,
@@ -628,6 +739,7 @@ class MgmtBridge:
             "invites": invites,
             "enrollments": enrollments,
             "history": history,
+            "screenshare": screenshare,
         }
 
     def close(self) -> None:
