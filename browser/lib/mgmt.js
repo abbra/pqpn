@@ -177,3 +177,53 @@ export function formatUptime(secs) {
   if (m > 0) return `${m}m ${s}s`;
   return `${s}s`;
 }
+
+/** Rows for registered hosts from `screenshare.list`. */
+export function screenshareHostRows(state, nowSecs = Date.now() / 1000) {
+  return (state?.hosts || []).map((h) => {
+    const peerId = String(h.peer_id || "");
+    const name = String(h.name || "");
+    const profiles = (h.profiles || []).map((p) => String(p.name || "")).filter(Boolean);
+    const backends = (h.backends || []).map(String).filter(Boolean);
+    const active = Number(h.active_sessions || 0);
+    const limit = Number(h.max_sessions || 0);
+    const connected = Number(h.connected_unix || 0);
+    return {
+      peerId,
+      shortPeerId: shortId(peerId),
+      name,
+      selector: name || peerId,
+      osArch: h.arch ? `${h.os || "unknown"}/${h.arch}` : String(h.os || "unknown"),
+      usage: limit ? `${active}/${limit}` : String(active),
+      profiles,
+      backends,
+      uptime: connected > 0 && nowSecs >= connected ? formatUptime(nowSecs - connected) : "-",
+    };
+  });
+}
+
+/** Rows for active/detached sessions from `screenshare.list`. */
+export function screenshareSessionRows(state, nowSecs = Date.now() / 1000) {
+  return (state?.sessions || []).map((s) => {
+    const sessionId = String(s.session_id || "");
+    const hostPeerId = String(s.host_peer_id || "");
+    const viewerPeerId = String(s.viewer_peer_id || "");
+    const caps = s.capabilities || {};
+    const notes = [String(s.backend || "rdp")];
+    if (s.persistent) notes.push("persistent");
+    if (caps.view_only) notes.push("view-only");
+    if (caps.clipboard && caps.clipboard !== "disabled") notes.push(`clipboard:${caps.clipboard}`);
+    if (caps.audio) notes.push("audio");
+    const created = Number(s.created_unix || 0);
+    return {
+      sessionId,
+      shortSessionId: shortId(sessionId),
+      hostName: String(s.host_name || "") || shortId(hostPeerId),
+      viewerName: String(s.viewer_name || "") || shortId(viewerPeerId),
+      profile: String(s.profile || "desktop"),
+      state: String(s.state || "active"),
+      detail: notes.join(" · "),
+      age: created > 0 && nowSecs >= created ? formatUptime(nowSecs - created) : "-",
+    };
+  });
+}

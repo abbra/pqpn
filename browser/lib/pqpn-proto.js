@@ -28,6 +28,7 @@ export const FRAME_KIND = Object.freeze({
   Keepalive: 0x06,
   Close: 0x09,
   RouteConfig: 0x0a,
+  TcpOpenOk: 0x0d,
 });
 
 const ENC = new TextEncoder();
@@ -38,6 +39,7 @@ const H2_LABEL = ENC.encode("h2");
 const SERVER_CTX = ENC.encode("pqpn/v1/server-hello");
 const CLIENT_CTX = ENC.encode("pqpn/v1/client-finish");
 const INITIAL_TRAFFIC_INFO = ENC.encode("pqpn/v1 initial-traffic");
+export const FLEET_ATTEST_CONTEXT = ENC.encode("pqpn-screenshare/v1/fleet-attest");
 
 export function toHex(bytes) {
   let out = "";
@@ -285,7 +287,7 @@ export class PqpnEstablishedSession {
       this.recvKey,
       ct,
     );
-    this.recvHighest = counter;
+    this.recvHighest = Math.max(this.recvHighest, counter);
     return { kind, streamId, payload: new Uint8Array(pt) };
   }
 }
@@ -364,6 +366,7 @@ export async function startClientHandshake(suite, clientIdentity, pinnedServerPe
     return {
       clientFinishBytes,
       gatewayPeerId: actualPeerId,
+      handshakeHash: h2,
       session: new PqpnEstablishedSession({
         sessionId: sh.sessionId,
         sendKey,
@@ -376,4 +379,66 @@ export async function startClientHandshake(suite, clientIdentity, pinnedServerPe
   }
 
   return { clientHelloBytes, finishHandshake };
+}
+
+function decodeBase64(b64) {
+  const clean = String(b64 ?? "").trim();
+  if (typeof Buffer !== "undefined") {
+    return new Uint8Array(Buffer.from(clean, "base64"));
+  }
+  const bin = atob(clean);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export function normalizeSealId(text) {
+  const clean = String(text ?? "").trim().replace(/-/g, "").toLowerCase();
+  if (clean.length !== 32 || !/^[0-9a-f]{32}$/.test(clean)) {
+    throw new Error(`Invalid kuipa seal_id: ${text}`);
+  }
+  return clean;
+}
+
+export async function verifyFleetAttestation({
+  attestation,
+  trustedSeals,
+  suite = SUITE_768,
+  hostPeerId,
+  handshakeHash,
+}) {
+  if (!attestation || !Array.isArray(trustedSeals) || trustedSeals.length === 0) {
+    throw new Error("Missing fleet seal attestation or trusted seals");
+  }
+  const ops = suiteOps(suite);
+  const sealHex = normalizeSealId(attestation.seal_id);
+  const sealBytes = fromHex(sealHex);
+  const pkBytes = decodeBase64(attestation.pubkey_b64);
+  const sigBytes = decodeBase64(attestation.sig_b64);
+  const pkPeerId = await computePeerId(ops.sigAlgId, pkBytes);
+
+  const matched = trustedSeals.find((entry) => {
+    try {
+      if (normalizeSealId(entry.seal_id) !== sealHex) return false;
+    } catch {
+      return false;
+    }
+    const want = String(entry.pubkey_or_peer_id ?? "").trim();
+    return want === String(attestation.pubkey_b64 ?? "").trim() || want.toLowerCase() === pkPeerId;
+  });
+  if (!matched) {
+    throw new Error(`Untrusted kuipa fleet seal ${sealHex} / key ${pkPeerId.slice(0, 12)}`);
+  }
+
+  const hostBytes = fromHex(String(hostPeerId ?? "").trim());
+  if (hostBytes.length !== 32) {
+    throw new Error("Invalid hostPeerId length");
+  }
+  const msg = concatBytes(sealBytes, hostBytes, handshakeHash);
+  const verifier = await ops.verifier(pkBytes);
+  const ok = await verifier.verify(sigBytes, msg, { context: FLEET_ATTEST_CONTEXT });
+  if (!ok) {
+    throw new Error("Invalid ML-DSA fleet attestation signature");
+  }
+  return matched.name || sealHex;
 }
