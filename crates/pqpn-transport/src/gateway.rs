@@ -39,6 +39,7 @@ use crate::proxy_protocol;
 use crate::router::{
     EgressCache, IpPool, L3Packets, L3Router, PeerPolicy, RegisterError, RouteOutcome, TableCache,
 };
+use crate::screenshare::{ScreenshareConfig, ScreenshareRegistry, SpliceEndpoint};
 use crate::tunnel::TUNNEL_PATH;
 use crate::worker::WorkerPool;
 use crate::ws::WS_TUNNEL_PATH;
@@ -264,6 +265,9 @@ impl SharesPush {
     }
 }
 
+/// Maximum concurrent screenshare control + splice streams per tunnel session.
+const MAX_SCREENSHARE_STREAMS_PER_SESSION: usize = 16;
+
 struct TunnelSessionInit {
     session_id: SessionId,
     peer_id: PeerId,
@@ -274,6 +278,7 @@ struct TunnelSessionInit {
     counters: Arc<SessionCounters>,
     counter_shard: usize,
     tcp_budget: Arc<AtomicUsize>,
+    unlocked_seals: Vec<[u8; 16]>,
     l3_tx: mpsc::Sender<L3Packets>,
     l3_rx: mpsc::Receiver<L3Packets>,
 }
@@ -297,6 +302,8 @@ struct TunnelSessionCtx {
     out_tx: mpsc::Sender<OutFrame>,
     tcp_streams: StreamMap,
     tcp_budget: Arc<AtomicUsize>,
+    screenshare_budget: Arc<AtomicUsize>,
+    unlocked_seals: Vec<[u8; 16]>,
     /// Pushes the share list; none on a data shard.
     shares_push: Option<AbortOnDrop>,
 }
@@ -656,6 +663,8 @@ pub struct GatewayConfig {
     pub names: crate::directory::NameConfig,
     /// DNS stub for device-wide clients (see [`crate::DnsConfig`]).
     pub dns: crate::dns::DnsConfig,
+    /// Interactive remote graphics (`pqpn screenshare`) policy and limits.
+    pub screenshare: ScreenshareConfig,
 }
 
 impl Default for GatewayConfig {
@@ -688,6 +697,7 @@ impl Default for GatewayConfig {
             events_keep: 0,
             names: crate::directory::NameConfig::default(),
             dns: crate::dns::DnsConfig::default(),
+            screenshare: ScreenshareConfig::default(),
         }
     }
 }
@@ -758,6 +768,7 @@ pub struct Gateway {
     suspended: Arc<BlockList>,
     revoked: Arc<BlockList>,
     shares: Arc<crate::shares::ShareRegistry>,
+    screenshare: Arc<ScreenshareRegistry>,
     events: Arc<crate::events::EventLog>,
     /// `notAfter` of the gateway's TLS certificate (Unix seconds); 0 if unknown.
     tls_not_after: Arc<AtomicU64>,
@@ -1095,6 +1106,7 @@ impl Gateway {
             suspended,
             revoked,
             shares: Arc::default(),
+            screenshare: Arc::new(ScreenshareRegistry::new(config.screenshare)),
             events: Arc::new(crate::events::EventLog::load(
                 config.events_file,
                 if config.events_keep == 0 {
@@ -2106,6 +2118,11 @@ impl Gateway {
             "client authenticated"
         );
         let counter_shard = self.counters.alloc_shard();
+        let unlocked_seals: Vec<[u8; 16]> = self
+            .kuipa_relay
+            .as_ref()
+            .map(|relay| relay.fresh_host_seals(&unlocked))
+            .unwrap_or_default();
         self.run_authenticated_session(
             established,
             admitted_by_allowlist,
@@ -2121,11 +2138,30 @@ impl Gateway {
                 counters,
                 counter_shard,
                 tcp_budget,
+                unlocked_seals,
                 l3_tx,
                 l3_rx,
             },
         )
         .await
+    }
+
+    async fn wait_peer_access_ended(&self, peer_id: PeerId, admitted_by_allowlist: bool) {
+        tokio::select! {
+            () = async {
+                if admitted_by_allowlist {
+                    self.wait_revoked(peer_id).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            () = self.wait_blocked(peer_id) => {
+                tracing::info!(%peer_id, "device suspended or revoked");
+            }
+            () = self.wait_expired(peer_id) => {
+                tracing::info!(%peer_id, "time-limited access ended");
+            }
+        }
     }
 
     async fn run_authenticated_session(
@@ -2179,28 +2215,18 @@ impl Gateway {
             out_tx,
             tcp_streams: Arc::new(Mutex::new(HashMap::new())),
             tcp_budget: init.tcp_budget,
+            screenshare_budget: Arc::new(AtomicUsize::new(0)),
+            unlocked_seals: init.unlocked_seals,
             shares_push: Some(AbortOnDrop(tokio::spawn(shares_push.run()))),
         };
         let loop_result = tokio::select! {
             r = self.run_session_loop(&mut reader, &mut ctx) => r,
-            () = async {
-                tokio::select! {
-                    () = async {
-                        if admitted_by_allowlist {
-                            self.wait_revoked(init.peer_id).await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => {}
-                    () = self.wait_blocked(init.peer_id) => {
-                        tracing::info!(peer_id = %init.peer_id, "device suspended or revoked");
-                    }
-                    () = self.wait_expired(init.peer_id) => {
-                        tracing::info!(peer_id = %init.peer_id, "time-limited access ended");
-                    }
-                }
-            } => {
-                tracing::info!(session_id = %init.session_id, peer_id = %init.peer_id, "peer removed from allowlist, closing tunnel");
+            () = self.wait_peer_access_ended(init.peer_id, admitted_by_allowlist) => {
+                tracing::info!(session_id = %init.session_id, peer_id = %init.peer_id, "peer access ended, closing tunnel and screenshare sessions");
+                let _ = self
+                    .screenshare
+                    .terminate_peer_sessions(init.peer_id, "peer_access_ended")
+                    .await;
                 Ok(())
             }
             () = init.kick.notified() => {
@@ -2420,10 +2446,11 @@ impl Gateway {
             send_tcp_close(&ctx.session, stream_id, &ctx.out_tx, None).await;
             return;
         }
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
         ctx.tcp_streams.lock().await.insert(stream_id, tx);
         let mgmt_ctx = MgmtContext {
             caller: ctx.peer_id,
+            caller_session: ctx.sender(),
             gateway_peer_id: self.identity.peer_id(),
             started_at: self.started_at,
             mtu: self.mtu,
@@ -2439,6 +2466,7 @@ impl Gateway {
             suspended: Arc::clone(&self.suspended),
             revoked: Arc::clone(&self.revoked),
             shares: Arc::clone(&self.shares),
+            screenshare: Arc::clone(&self.screenshare),
             events: Arc::clone(&self.events),
             tls_not_after: Arc::clone(&self.tls_not_after),
             client_cert_enabled: self.client_cert.is_some(),
@@ -2503,9 +2531,122 @@ impl Gateway {
         }
     }
 
+    async fn acquire_screenshare_stream_guard(
+        stream_id: u32,
+        ctx: &TunnelSessionCtx,
+    ) -> Option<crate::screenshare::StreamCleanupGuard> {
+        let guard = crate::screenshare::StreamCleanupGuard::try_acquire(
+            stream_id,
+            Arc::clone(&ctx.tcp_streams),
+            Arc::clone(&ctx.screenshare_budget),
+            MAX_SCREENSHARE_STREAMS_PER_SESSION,
+        );
+        if guard.is_none() {
+            send_tcp_close(
+                &ctx.session,
+                stream_id,
+                &ctx.out_tx,
+                Some(OpenFailure::Busy),
+            )
+            .await;
+        }
+        guard
+    }
+
+    async fn handle_screenshare_target(
+        &self,
+        stream_id: u32,
+        target: crate::screenshare::ScreenshareTarget<'_>,
+        ctx: &TunnelSessionCtx,
+    ) {
+        use crate::screenshare::{HostStreamInit, ScreenshareTarget};
+
+        match target {
+            ScreenshareTarget::HostControl => {
+                let groups = self.router.session_groups(ctx.sender());
+                if !self.screenshare.config().can_register_host(
+                    ctx.peer_id,
+                    &groups,
+                    &ctx.unlocked_seals,
+                ) {
+                    tracing::warn!(peer_id = %ctx.peer_id, "denied @pqpn-screenshare-host registration");
+                    send_tcp_close(
+                        &ctx.session,
+                        stream_id,
+                        &ctx.out_tx,
+                        Some(OpenFailure::Denied),
+                    )
+                    .await;
+                    return;
+                }
+                let Some(guard) = Self::acquire_screenshare_stream_guard(stream_id, ctx).await
+                else {
+                    return;
+                };
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                ctx.tcp_streams.lock().await.insert(stream_id, tx);
+                let label = self
+                    .peer_labels
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&ctx.peer_id).cloned());
+                let owner = self
+                    .peer_owners
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&ctx.peer_id).cloned());
+                self.screenshare.spawn_host_stream(HostStreamInit {
+                    peer_id: ctx.peer_id,
+                    host_session_id: ctx.sender(),
+                    label,
+                    owner,
+                    groups,
+                    stream_id,
+                    rx,
+                    session: Arc::clone(&ctx.session),
+                    out_tx: ctx.out_tx.clone(),
+                    tcp_streams: Arc::clone(&ctx.tcp_streams),
+                    guard,
+                    events: Arc::clone(&self.events),
+                });
+            }
+            ScreenshareTarget::Splice { role, token } => {
+                let Some(guard) = Self::acquire_screenshare_stream_guard(stream_id, ctx).await
+                else {
+                    return;
+                };
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
+                ctx.tcp_streams.lock().await.insert(stream_id, tx);
+                let ep = SpliceEndpoint::new(
+                    stream_id,
+                    rx,
+                    Arc::clone(&ctx.session),
+                    ctx.out_tx.clone(),
+                    Arc::clone(&ctx.tcp_streams),
+                    guard,
+                );
+                if let Err(reason) = self.screenshare.attach_splice_endpoint(
+                    role,
+                    token,
+                    ctx.peer_id,
+                    ctx.sender(),
+                    ep,
+                ) {
+                    ctx.tcp_streams.lock().await.remove(&stream_id);
+                    send_tcp_close(&ctx.session, stream_id, &ctx.out_tx, Some(reason)).await;
+                }
+            }
+        }
+    }
+
     async fn handle_tcp_open(&self, stream_id: u32, target: String, ctx: &TunnelSessionCtx) {
         if target == MGMT_TARGET {
             self.spawn_mgmt_stream(stream_id, ctx).await;
+            return;
+        }
+        if let Some(ss_target) = crate::screenshare::ScreenshareTarget::parse(&target) {
+            self.handle_screenshare_target(stream_id, ss_target, ctx)
+                .await;
             return;
         }
         if ctx.tcp_budget.fetch_add(1, Ordering::AcqRel) >= MAX_TCP_STREAMS_PER_SESSION {
@@ -2530,7 +2671,7 @@ impl Gateway {
         };
         // Register before the dial so client data that follows the open is
         // queued instead of dropped.
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
         ctx.tcp_streams.lock().await.insert(stream_id, tx);
         spawn_outbound_tcp(
             OutboundTcp {

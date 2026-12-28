@@ -1007,6 +1007,30 @@ impl L3Router {
         }
     }
 
+    /// Access groups currently matched for `session`.
+    #[must_use]
+    pub(crate) fn session_groups(&self, session: SessionId) -> Vec<String> {
+        self.sessions()
+            .get(&session)
+            .map(|access| access.state().limits.groups().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Verified Kerberos principals attached to `session` at admission (if any).
+    #[must_use]
+    pub(crate) fn session_principals(&self, session: SessionId) -> Vec<String> {
+        self.sessions()
+            .get(&session)
+            .and_then(|access| {
+                access
+                    .state()
+                    .identity
+                    .as_ref()
+                    .map(|id| id.principals.clone())
+            })
+            .unwrap_or_default()
+    }
+
     /// Replace all per-peer policies (applies to live sessions immediately) and
     /// the pool's pinned addresses.
     pub fn set_peer_policies(&self, policies: HashMap<PeerId, PeerPolicy>) {
