@@ -9,7 +9,9 @@
 //! inner handshake hash `h2`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,7 +28,10 @@ use tokio::sync::mpsc;
 
 use crate::attest::sign_fleet_attestation;
 use crate::backend::{BackendTarget, ProfileConfig, RunningBackend, connect_external_endpoint};
-use crate::desktop_bridge::{AudioCapture, DesktopBridgeConfig, start_desktop_bridge};
+use crate::desktop_bridge::{
+    AudioCapture, DesktopBridgeConfig, DesktopBridgeFactory, DesktopBridgeSessionInfo,
+    start_desktop_bridge,
+};
 use crate::e2e::{E2eChannel, E2eHandoff, Ready};
 use crate::error::{Error, Result};
 use crate::types::{
@@ -315,12 +320,29 @@ impl PeerAuthorizer for ExactViewer {
 /// Maximum gateway JSON control line size on `@pqpn-screenshare-host` (128 KiB).
 const MAX_GATEWAY_CTRL_LINE: usize = 128 * 1024;
 
+/// Optional platform-native consent hook for [`HostAgent`] (replaces the
+/// desktop `zenity`/`kdialog`/`osascript` prompt on embedded hosts such as
+/// Android).
+pub trait HostConsentHook: Send + Sync {
+    /// Confirm whether `viewer_peer_id` (with optional `viewer_label`) is
+    /// allowed to attach to `session_id`. Return `Ok(())` to allow or an error
+    /// to deny fail-closed.
+    fn confirm(
+        &self,
+        session_id: &ScreenshareSessionId,
+        viewer_label: Option<&str>,
+        viewer_peer_id: PeerId,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+}
+
 /// Runtime screenshare host agent serving requests over an active [`TunnelMux`].
 pub struct HostAgent {
     config: HostConfig,
     host_identity: Arc<IdentityKeyPair>,
     host_kem: Arc<KemKeyPair>,
     fleet_signer: Option<Arc<FleetAttestSigner>>,
+    desktop_bridge_factory: Option<Arc<dyn DesktopBridgeFactory>>,
+    consent_hook: Option<Arc<dyn HostConsentHook>>,
     runtime_root: PathBuf,
     table: Arc<Mutex<SessionTable>>,
 }
@@ -351,6 +373,22 @@ impl HostAgent {
         host_kem: KemKeyPair,
         fleet_signer: Option<FleetAttestSigner>,
     ) -> Result<Self> {
+        Self::with_shared_identity(config, Arc::new(host_identity), host_kem, fleet_signer)
+    }
+
+    /// Create a new host agent sharing an existing `Arc<IdentityKeyPair>` so
+    /// embedded callers (such as Android) do not duplicate secret key material.
+    ///
+    /// # Errors
+    ///
+    /// Currently infallible once `config` is constructed; returns [`Result`]
+    /// for forward compatibility with runtime path validation.
+    pub fn with_shared_identity(
+        config: HostConfig,
+        host_identity: Arc<IdentityKeyPair>,
+        host_kem: KemKeyPair,
+        fleet_signer: Option<FleetAttestSigner>,
+    ) -> Result<Self> {
         let runtime_root = config.runtime_dir.clone().unwrap_or_else(|| {
             if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
                 PathBuf::from(xdg).join("pqpn-screenshare")
@@ -366,12 +404,30 @@ impl HostAgent {
         });
         Ok(Self {
             config,
-            host_identity: Arc::new(host_identity),
+            host_identity,
             host_kem: Arc::new(host_kem),
             fleet_signer: fleet_signer.map(Arc::new),
+            desktop_bridge_factory: None,
+            consent_hook: None,
             runtime_root,
             table: Arc::new(Mutex::new(SessionTable::default())),
         })
+    }
+
+    /// Attach a custom [`DesktopBridgeFactory`] for live embedded `IronRDP`
+    /// capture profiles (used by the Android host binding).
+    #[must_use]
+    pub fn with_desktop_bridge_factory(mut self, factory: Arc<dyn DesktopBridgeFactory>) -> Self {
+        self.desktop_bridge_factory = Some(factory);
+        self
+    }
+
+    /// Attach a custom [`HostConsentHook`] to confirm incoming viewers inside
+    /// an embedding app instead of spawning desktop prompt binaries.
+    #[must_use]
+    pub fn with_consent_hook(mut self, hook: Arc<dyn HostConsentHook>) -> Self {
+        self.consent_hook = Some(hook);
+        self
     }
 
     async fn register_host(
@@ -412,7 +468,22 @@ impl HostAgent {
     pub async fn run(
         self: Arc<Self>,
         mux: TunnelMux,
+        stop: impl std::future::Future<Output = ()> + Unpin,
+    ) -> Result<()> {
+        self.run_with_registered(mux, stop, None).await
+    }
+
+    /// Like [`Self::run`], signalling `registered` once the gateway accepts
+    /// host registration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if opening `@pqpn-screenshare-host` or registering fails.
+    pub async fn run_with_registered(
+        self: Arc<Self>,
+        mux: TunnelMux,
         mut stop: impl std::future::Future<Output = ()> + Unpin,
+        registered: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<()> {
         let (ctrl_sid, mut ctrl_rx) = mux
             .open_tcp_stream_checked(SCREENSHARE_HOST_TARGET, Duration::from_secs(15))
@@ -431,6 +502,9 @@ impl HostAgent {
         };
 
         if reg_ok {
+            if let Some(tx) = registered {
+                let _ = tx.send(());
+            }
             while let Ok(Some(line)) = read_ctrl_line(&mut ctrl_rx, &mut buf, &mut stop).await {
                 self.handle_gateway_command(&mux, ctrl_sid, &line).await;
             }
@@ -567,6 +641,64 @@ impl HostAgent {
         Ok((profile, reservation))
     }
 
+    async fn maybe_confirm_custom_consent(
+        &self,
+        session_id: &ScreenshareSessionId,
+        viewer_label: Option<&str>,
+        viewer_peer_id: PeerId,
+        profile: &ProfileConfig,
+    ) -> Result<bool> {
+        if !profile_needs_consent(profile) {
+            return Ok(false);
+        }
+        if let Some(hook) = &self.consent_hook {
+            hook.confirm(session_id, viewer_label, viewer_peer_id)
+                .await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn start_session_backend(
+        &self,
+        session_id: &ScreenshareSessionId,
+        req: &CreateParams,
+        profile: &ProfileConfig,
+    ) -> std::result::Result<(ProfileConfig, RunningBackend), String> {
+        let viewer_summary = format_viewer_summary(req.viewer_label.as_deref(), req.viewer_peer_id);
+        let mut effective_profile = profile.clone();
+        if effective_profile.podman_connection.is_none() {
+            effective_profile
+                .podman_connection
+                .clone_from(&self.config.podman_connection);
+        }
+        let custom_confirmed = self
+            .maybe_confirm_custom_consent(
+                session_id,
+                req.viewer_label.as_deref(),
+                req.viewer_peer_id,
+                &effective_profile,
+            )
+            .await
+            .map_err(|e| format!("viewer denied by host user: {e}"))?;
+        // Keep `effective_profile.console_prompt` intact for future shadow-attach
+        // consent checks; suppress only the backend's duplicate prompt for this start.
+        let mut backend_profile = effective_profile.clone();
+        if custom_confirmed {
+            backend_profile.console_prompt = Some(false);
+        }
+        let backend = RunningBackend::start(
+            session_id,
+            &backend_profile,
+            req.geometry,
+            &self.runtime_root,
+            Some(&viewer_summary),
+        )
+        .await
+        .map_err(|e| format!("backend start failed: {e}"))?;
+        Ok((effective_profile, backend))
+    }
+
     async fn handle_session_create(
         self: &Arc<Self>,
         mux: &TunnelMux,
@@ -585,40 +717,21 @@ impl HostAgent {
         let effective_caps = req
             .gw_caps
             .intersect(profile_caps(profile, self.config.local_caps()));
-        let viewer_summary = format_viewer_summary(req.viewer_label.as_deref(), req.viewer_peer_id);
-        let mut effective_profile = profile.clone();
-        if effective_profile.podman_connection.is_none() {
-            effective_profile
-                .podman_connection
-                .clone_from(&self.config.podman_connection);
-        }
-        let backend = match RunningBackend::start(
-            &session_id,
-            &effective_profile,
-            req.geometry,
-            &self.runtime_root,
-            Some(&viewer_summary),
-        )
-        .await
-        {
-            Ok(b) => b,
-            Err(e) => {
-                drop(reservation);
-                send_session_failed(
-                    mux,
-                    ctrl_sid,
-                    session_id.as_str(),
-                    &format!("backend start failed: {e}"),
-                )
-                .await;
-                return;
-            }
-        };
+        let (effective_profile, backend) =
+            match self.start_session_backend(&session_id, &req, profile).await {
+                Ok(pair) => pair,
+                Err(msg) => {
+                    drop(reservation);
+                    send_session_failed(mux, ctrl_sid, session_id.as_str(), &msg).await;
+                    return;
+                }
+            };
 
         let job = SpliceJob {
             session_id: session_id.clone(),
             profile_name: req.profile_name.clone(),
             viewer_peer_id: req.viewer_peer_id,
+            viewer_label: req.viewer_label,
             splice_token: req.splice_token,
             backend_kind: profile.backend,
             role: SpliceRole::Owner {
@@ -709,6 +822,7 @@ impl HostAgent {
                 session_id: att.session_id.clone(),
                 profile_name: s.profile_name.clone(),
                 viewer_peer_id: att.viewer_peer_id,
+                viewer_label: att.viewer_label.clone(),
                 splice_token: att.splice_token.clone(),
                 backend_kind: s.backend_kind,
                 role,
@@ -758,20 +872,41 @@ impl HostAgent {
             }
         };
 
-        if att.shadow
-            && profile_cfg.mode == ProfileMode::Console
-            && profile_cfg.console_prompt.unwrap_or(true)
-        {
-            let viewer_summary =
-                format_viewer_summary(att.viewer_label.as_deref(), att.viewer_peer_id);
-            if let Err(e) =
-                crate::backend::confirm_local_console_consent(&profile_cfg, Some(&viewer_summary))
+        if att.shadow && profile_needs_consent(&profile_cfg) {
+            if let Some(hook) = &self.consent_hook {
+                if let Err(e) = hook
+                    .confirm(
+                        &att.session_id,
+                        att.viewer_label.as_deref(),
+                        att.viewer_peer_id,
+                    )
                     .await
-            {
-                // Dropping `job` automatically releases any held `ShadowLease`.
-                drop(job);
-                send_session_failed(mux, ctrl_sid, att.session_id.as_str(), &e.to_string()).await;
-                return;
+                {
+                    drop(job);
+                    send_session_failed(
+                        mux,
+                        ctrl_sid,
+                        att.session_id.as_str(),
+                        &format!("shadow viewer denied by host user: {e}"),
+                    )
+                    .await;
+                    return;
+                }
+            } else {
+                let viewer_summary =
+                    format_viewer_summary(att.viewer_label.as_deref(), att.viewer_peer_id);
+                if let Err(e) = crate::backend::confirm_local_console_consent(
+                    &profile_cfg,
+                    Some(&viewer_summary),
+                )
+                .await
+                {
+                    // Dropping `job` automatically releases any held `ShadowLease`.
+                    drop(job);
+                    send_session_failed(mux, ctrl_sid, att.session_id.as_str(), &e.to_string())
+                        .await;
+                    return;
+                }
             }
         }
 
@@ -913,9 +1048,16 @@ impl HostAgent {
         };
         if job.caps.max_session_secs > 0 {
             let limit = Duration::from_secs(job.caps.max_session_secs);
-            if tokio::time::timeout(limit, Box::pin(pump_splice_backend(e2e, job)))
-                .await
-                .is_err()
+            if tokio::time::timeout(
+                limit,
+                Box::pin(pump_splice_backend(
+                    e2e,
+                    job,
+                    self.desktop_bridge_factory.as_deref(),
+                )),
+            )
+            .await
+            .is_err()
             {
                 tracing::info!(
                     session_id = %job.session_id,
@@ -924,7 +1066,12 @@ impl HostAgent {
                 );
             }
         } else {
-            Box::pin(pump_splice_backend(e2e, job)).await;
+            Box::pin(pump_splice_backend(
+                e2e,
+                job,
+                self.desktop_bridge_factory.as_deref(),
+            ))
+            .await;
         }
     }
 
@@ -1021,55 +1168,90 @@ async fn read_ctrl_line(
     }
 }
 
-async fn pump_splice_backend(e2e: E2eChannel<pqpn_proto::Server, Ready>, job: &SpliceJob) {
+async fn pump_embedded_ironrdp(
+    e2e: E2eChannel<pqpn_proto::Server, Ready>,
+    job: &SpliceJob,
+    dimensions: FrameDimensions,
+    capture: Option<&crate::desktop_bridge::DesktopCaptureTarget>,
+    desktop_bridge_factory: Option<&dyn DesktopBridgeFactory>,
+) {
+    if let Some(target) = capture {
+        let cfg = DesktopBridgeConfig {
+            target: target.clone(),
+            dimensions,
+            audio: if job.caps.audio {
+                AudioCapture::Enabled
+            } else {
+                AudioCapture::Disabled
+            },
+            clipboard: job.caps.clipboard,
+        };
+        let bridge_res = if let Some(factory) = desktop_bridge_factory {
+            factory
+                .start(
+                    DesktopBridgeSessionInfo {
+                        session_id: job.session_id.clone(),
+                        viewer_label: job.viewer_label.clone(),
+                        viewer_peer_id: job.viewer_peer_id,
+                        view_only: job.caps.view_only,
+                    },
+                    cfg,
+                )
+                .await
+        } else {
+            start_desktop_bridge(cfg).await
+        };
+        match bridge_res {
+            Ok(started) => {
+                let _ = crate::ironrdp_host::serve_ironrdp_live_session(
+                    e2e.into_duplex(),
+                    job.caps,
+                    started.streams,
+                    started.input_sink,
+                )
+                .await;
+                started.bridge.stop().await;
+            }
+            Err(e) => {
+                tracing::error!(
+                    session_id = %job.session_id,
+                    error = %e,
+                    "live desktop bridge failed to start"
+                );
+            }
+        }
+        return;
+    }
+    let display = Arc::new(crate::ironrdp_host::TestPatternDisplay {
+        width: dimensions.width(),
+        height: dimensions.height(),
+    });
+    let input_sink = Arc::new(crate::ironrdp_host::NoopInputSink);
+    let _ = crate::ironrdp_host::serve_ironrdp_session(
+        e2e.into_duplex(),
+        job.caps,
+        display,
+        input_sink,
+    )
+    .await;
+}
+
+async fn pump_splice_backend(
+    e2e: E2eChannel<pqpn_proto::Server, Ready>,
+    job: &SpliceJob,
+    desktop_bridge_factory: Option<&dyn DesktopBridgeFactory>,
+) {
     match &job.target {
         BackendTarget::EmbeddedIronRdp {
             dimensions,
             capture,
         } => {
-            if let Some(target) = capture {
-                let cfg = DesktopBridgeConfig {
-                    target: target.clone(),
-                    dimensions: *dimensions,
-                    audio: if job.caps.audio {
-                        AudioCapture::Enabled
-                    } else {
-                        AudioCapture::Disabled
-                    },
-                    clipboard: job.caps.clipboard,
-                };
-                match start_desktop_bridge(cfg).await {
-                    Ok(started) => {
-                        let _ = crate::ironrdp_host::serve_ironrdp_live_session(
-                            e2e.into_duplex(),
-                            job.caps,
-                            started.streams,
-                            started.input_sink,
-                        )
-                        .await;
-                        started.bridge.stop().await;
-                        return;
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            session_id = %job.session_id,
-                            error = %e,
-                            "live desktop bridge failed to start"
-                        );
-                        return;
-                    }
-                }
-            }
-            let display = Arc::new(crate::ironrdp_host::TestPatternDisplay {
-                width: dimensions.width(),
-                height: dimensions.height(),
-            });
-            let input_sink = Arc::new(crate::ironrdp_host::NoopInputSink);
-            let _ = crate::ironrdp_host::serve_ironrdp_session(
-                e2e.into_duplex(),
-                job.caps,
-                display,
-                input_sink,
+            pump_embedded_ironrdp(
+                e2e,
+                job,
+                *dimensions,
+                capture.as_ref(),
+                desktop_bridge_factory,
             )
             .await;
         }
@@ -1131,6 +1313,7 @@ struct SpliceJob {
     session_id: ScreenshareSessionId,
     profile_name: String,
     viewer_peer_id: PeerId,
+    viewer_label: Option<String>,
     splice_token: String,
     backend_kind: DisplayBackend,
     role: SpliceRole,
@@ -1384,9 +1567,106 @@ fn parse_caps(val: Option<&serde_json::Value>) -> ScreenshareCaps {
     }
 }
 
+fn profile_needs_consent(profile: &ProfileConfig) -> bool {
+    profile.console_prompt.unwrap_or(true)
+        && (profile.mode == ProfileMode::Console
+            || (profile.mode == ProfileMode::IronRdp
+                && profile
+                    .capture
+                    .as_deref()
+                    .is_some_and(|c| c != "test-pattern")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_needs_consent_covers_console_and_live_ironrdp_only() {
+        let live_android = ProfileConfig {
+            mode: ProfileMode::IronRdp,
+            backend: DisplayBackend::IronRdp,
+            capture: Some("android".to_owned()),
+            console_prompt: Some(true),
+            ..ProfileConfig::default()
+        };
+        assert!(profile_needs_consent(&live_android));
+
+        let prompt_disabled = ProfileConfig {
+            console_prompt: Some(false),
+            ..live_android.clone()
+        };
+        assert!(!profile_needs_consent(&prompt_disabled));
+
+        let test_pattern = ProfileConfig {
+            capture: Some("test-pattern".to_owned()),
+            ..live_android
+        };
+        assert!(!profile_needs_consent(&test_pattern));
+
+        let console_default = ProfileConfig {
+            mode: ProfileMode::Console,
+            backend: DisplayBackend::IronRdp,
+            ..ProfileConfig::default()
+        };
+        assert!(profile_needs_consent(&console_default));
+    }
+
+    #[tokio::test]
+    async fn start_session_backend_preserves_consent_flag_for_shadow_attach() {
+        struct CountingConsent(Arc<AtomicUsize>);
+        impl HostConsentHook for CountingConsent {
+            fn confirm(
+                &self,
+                _session_id: &ScreenshareSessionId,
+                _viewer_label: Option<&str>,
+                _viewer_peer_id: PeerId,
+            ) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let suite = pqpn_crypto::CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let host_id = Arc::new(IdentityKeyPair::generate(suite.sig()).expect("host id"));
+        let host_kem = KemKeyPair::generate(suite.kem()).expect("host kem");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let agent = HostAgent::with_shared_identity(
+            HostConfig::default(),
+            Arc::clone(&host_id),
+            host_kem,
+            None,
+        )
+        .expect("agent")
+        .with_consent_hook(Arc::new(CountingConsent(Arc::clone(&calls))));
+
+        let sid: ScreenshareSessionId = "sess_shadow_consent".parse().expect("sid");
+        let profile = ProfileConfig {
+            mode: ProfileMode::IronRdp,
+            backend: DisplayBackend::IronRdp,
+            capture: Some("android".to_owned()),
+            console_prompt: Some(true),
+            ..ProfileConfig::default()
+        };
+        let req = CreateParams {
+            profile_name: "android".to_owned(),
+            viewer_peer_id: host_id.peer_id(),
+            viewer_label: Some("viewer-a".to_owned()),
+            viewer_principals: Vec::new(),
+            geometry: None,
+            splice_token: "tok".to_owned(),
+            gw_caps: ScreenshareCaps::default(),
+        };
+        let (effective, backend) = agent
+            .start_session_backend(&sid, &req, &profile)
+            .await
+            .expect("backend start");
+        backend.stop().await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(effective.console_prompt, Some(true));
+        assert!(profile_needs_consent(&effective));
+    }
 
     #[test]
     fn pending_session_guard_and_shadow_lease_release_on_drop() {

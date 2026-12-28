@@ -31,14 +31,15 @@ pub use backend::{
 #[cfg(target_os = "linux")]
 pub use desktop_bridge::MutterDesktopBridge;
 pub use desktop_bridge::{
-    AudioCapture, DesktopBridge, DesktopBridgeConfig, DesktopCaptureTarget, RdpScancode,
-    StartedDesktopBridge, spawn_host_clipboard_tasks, start_desktop_bridge,
+    AudioCapture, CallbackInputSink, DecodedHostInput, DesktopBridge, DesktopBridgeConfig,
+    DesktopBridgeFactory, DesktopBridgeSessionInfo, DesktopCaptureTarget, RdpScancode,
+    StartedDesktopBridge, decode_fast_path_input, spawn_host_clipboard_tasks, start_desktop_bridge,
 };
 pub use e2e::{
     AwaitingConfirm, AwaitingHandoff, E2eChannel, E2eHandoff, E2eState, E2eViewerConfirm, Ready,
 };
 pub use error::{Error, Result};
-pub use host::{FleetAttestSigner, HostAgent, HostConfig};
+pub use host::{FleetAttestSigner, HostAgent, HostConfig, HostConsentHook};
 pub use ironrdp_audio::{
     AudioChunk, AudioSink, AudioSource, NoopAudioSink, RDPSND_BITS_PER_SAMPLE, RDPSND_CHANNELS,
     RDPSND_SAMPLE_RATE, RecordingAudioSink, SilenceAudioSource, SineToneAudioSource,
