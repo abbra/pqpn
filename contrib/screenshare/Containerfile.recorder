@@ -1,0 +1,21 @@
+# Headless FreeRDP 3 + Xvfb + ffmpeg-free video recorder for `pqpn screenshare`
+# demo and ci-freeipa validation runs.
+#
+# Build:
+#   podman build -f contrib/screenshare/Containerfile.recorder \
+#       -t localhost/pqpn-screenshare-recorder:dev contrib/screenshare
+FROM registry.fedoraproject.org/fedora:45
+
+RUN dnf -y --setopt=install_weak_deps=False install \
+        freerdp \
+        xorg-x11-server-Xvfb \
+        xdotool \
+        ffmpeg-free \
+        mesa-dri-drivers \
+        dejavu-sans-fonts \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf /var/cache/libdnf5
+
+COPY --chmod=0755 record-rdp.sh /usr/local/bin/pqpn-record-rdp
+
+ENTRYPOINT ["/usr/local/bin/pqpn-record-rdp"]

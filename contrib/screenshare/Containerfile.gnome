@@ -1,0 +1,110 @@
+# Hardened rootless Podman GNOME desktop RDP sandbox for `pqpn screenshare`.
+#
+# Runs a real headless GNOME Shell (`gnome-shell --wayland --no-x11 --headless
+# --virtual-monitor`) with `gnome-remote-desktop-daemon --headless` + PipeWire
+# inside a `--read-only --cap-drop=ALL --security-opt=no-new-privileges
+# --network=none` container, exposing RDP strictly via a bind-mounted 0600
+# Unix domain socket bridged to container-local 127.0.0.1:3389.
+#
+# Build:
+#   podman build -f contrib/screenshare/Containerfile.gnome \
+#       -t localhost/pqpn-sandbox-gnome:dev contrib/screenshare
+FROM registry.fedoraproject.org/fedora:45
+
+RUN dnf install -y --setopt=install_weak_deps=False \
+        gnome-shell \
+        gnome-remote-desktop \
+        gnome-settings-daemon \
+        gnome-backgrounds \
+        gnome-console \
+        gnome-calculator \
+        nautilus \
+        firefox \
+        glycin-loaders \
+        ca-certificates \
+        ncurses \
+        adwaita-icon-theme \
+        adwaita-cursor-theme \
+        gsettings-desktop-schemas \
+        dconf \
+        dbus-daemon \
+        pipewire \
+        pipewire-pulse \
+        pipewire-alsa \
+        pipewire-utils \
+        pipewire-gstreamer \
+        wireplumber \
+        sound-theme-freedesktop \
+        gstreamer1 \
+        gstreamer1-plugins-base \
+        gstreamer1-plugins-good \
+        gstreamer1-plugins-bad-free \
+        gstreamer1-plugin-openh264 \
+        mesa-dri-drivers \
+        mesa-libEGL \
+        mesa-libGL \
+        socat \
+        procps-ng \
+        iproute \
+        dejavu-sans-fonts \
+        dejavu-sans-mono-fonts \
+        adwaita-sans-fonts \
+        adwaita-mono-fonts \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf /var/lib/dnf/history*
+
+RUN mkdir -p /usr/lib64/firefox/distribution && cat > /usr/lib64/firefox/distribution/policies.json <<'EOF'
+{
+  "policies": {
+    "DontCheckDefaultBrowser": true,
+    "DisableTelemetry": true,
+    "DisableFirefoxStudies": true,
+    "OverrideFirstRunPage": "",
+    "OverridePostUpdatePage": "",
+    "NoDefaultBookmarks": true,
+    "Permissions": {
+      "Autoplay": {
+        "Default": "allow-audio-video"
+      }
+    },
+    "Preferences": {
+      "browser.aboutwelcome.enabled": { "Value": false, "Status": "default" },
+      "trailhead.firstrun.didSeeAboutWelcome": { "Value": true, "Status": "default" },
+      "media.autoplay.default": { "Value": 0, "Status": "default" },
+      "media.autoplay.blocking_policy": { "Value": 0, "Status": "default" }
+    }
+  }
+}
+EOF
+
+RUN useradd -u 1000 -m -s /bin/sh sandbox \
+    && mkdir -p /run/user/1000 /run/pqpn-ipc /run/pqpn-tls \
+    && chown 1000:1000 /run/user/1000 /run/pqpn-ipc /run/pqpn-tls \
+    && chmod 0700 /run/user/1000 /run/pqpn-ipc
+
+COPY entrypoint-gnome.sh /usr/local/bin/pqpn-sandbox-gnome-entrypoint
+RUN chmod 0755 /usr/local/bin/pqpn-sandbox-gnome-entrypoint
+
+USER 1000:1000
+# Rootless Podman (`--read-only --cap-drop=ALL --security-opt=no-new-privileges`)
+# is the outer isolation boundary, which blocks nested `bwrap`/userns/chroot
+# sandboxes used by glycin image loaders and Firefox child processes.
+ENV HOME=/home/sandbox \
+    XDG_RUNTIME_DIR=/tmp/xdg-runtime \
+    XDG_CONFIG_HOME=/home/sandbox/.config \
+    XDG_DATA_HOME=/home/sandbox/.local/share \
+    XDG_CACHE_HOME=/home/sandbox/.cache \
+    GSETTINGS_BACKEND=keyfile \
+    GLYCIN_DISABLE_SANDBOX=i-know-the-risks \
+    MOZ_ENABLE_WAYLAND=1 \
+    MOZ_DISABLE_CONTENT_SANDBOX=1 \
+    MOZ_DISABLE_RDD_SANDBOX=1 \
+    MOZ_DISABLE_GMP_SANDBOX=1 \
+    MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 \
+    MOZ_DISABLE_UTILITY_SANDBOX=1 \
+    LIBGL_ALWAYS_SOFTWARE=1 \
+    GALLIUM_DRIVER=llvmpipe \
+    MUTTER_DEBUG_DUMMY_MODE_SPECS=1280x720 \
+    CLUTTER_BACKEND=wayland
+
+ENTRYPOINT ["/usr/local/bin/pqpn-sandbox-gnome-entrypoint"]
