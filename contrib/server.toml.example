@@ -55,3 +55,32 @@ mtu = 1400
 # "master1.ipa.test" = "https://master1.ipa.test"
 # # Or, when running co-located on a FreeIPA server:
 # # "master1.ipa.test" = "unix:/run/ipa/kuipad.sock"
+
+# Optional: interactive remote graphics broker (`pqpn screenshare`).
+# Authorized host agents (`pqpn screenshare host`, e.g. from the
+# `pqpn-screenshare-host` package) connect outbound to `@pqpn-screenshare-host`.
+# Viewers open a nested client <-> host E2E pqpn/v1 encrypted stream through a
+# gateway splice; screen pixels and input remain opaque to the gateway.
+#
+# [screenshare]
+# enabled = true
+# max_sessions_total = 32
+# max_sessions_per_host = 8
+# max_sessions_per_user = 4
+# default_idle_timeout_secs = 1800
+# # Restrict which peers may register as screenshare hosts (fail-closed if empty):
+# # host_peers = ["<64-hex ML-DSA PeerId>"]
+# # host_groups = ["screenshare-hosts"]
+# # host_cert_sans = ["sandbox-gw.ipa.test"]
+#
+# [access.screenshare.sandbox]
+# hosts = ["sandbox-gw"]
+# profiles = ["desktop", "app:*"]
+# view_only = false
+# clipboard = "disabled"   # disabled | to-host | from-host | bidirectional
+# audio = false
+# max_session_secs = 28800
+#
+# # Grant a group access to `screenshare:sandbox` under `[access.allow]`:
+# # [access.allow]
+# # engineering = ["screenshare:sandbox"]

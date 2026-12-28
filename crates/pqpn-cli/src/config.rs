@@ -122,6 +122,33 @@ pub struct KuipaServerFile {
     pub allow_enrollment_auth_types: Vec<String>,
 }
 
+/// `[screenshare]` section inside `server.toml`.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ScreenshareServerFile {
+    /// Enable the gateway screenshare broker (`@pqpn-screenshare-host`).
+    pub enabled: bool,
+    /// Global limit on concurrent active + detached sessions (default `64`).
+    pub max_sessions_total: Option<usize>,
+    /// Per-host limit on concurrent sessions (default `16`).
+    pub max_sessions_per_host: Option<usize>,
+    /// Per-user limit on concurrent sessions (default `4`).
+    pub max_sessions_per_user: Option<usize>,
+    /// Default idle timeout for detached persistent sessions (default `1800` s).
+    pub default_idle_timeout_secs: Option<u64>,
+    /// Explicit peer IDs authorized to register as screenshare hosts.
+    pub host_peers: Vec<String>,
+    /// `[access.groups]` names authorized to register as screenshare hosts.
+    pub host_groups: Vec<String>,
+    /// 32-hex `kuipa` `SealId`s whose fresh unlock authorizes host registration.
+    pub host_seals: Vec<String>,
+    /// Allow any authenticated peer to register as a screenshare host (lab/dev only).
+    pub allow_any_host: bool,
+    /// Allow authorized secondary viewers to attach in read-only shadow mode
+    /// (`--shadow`, enforcing `view_only = true` and `clipboard = disabled`).
+    pub allow_shadowing: bool,
+}
+
 /// Contents of `server.toml`. Unknown keys are rejected to catch typos.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -194,6 +221,8 @@ pub struct ServerFile {
     pub dns_zones: std::collections::HashMap<String, Vec<std::net::IpAddr>>,
     /// Named resources and group rules compiled into per-device limits.
     pub access: crate::access::AccessFile,
+    /// Interactive remote graphics (`pqpn screenshare`) gateway configuration.
+    pub screenshare: ScreenshareServerFile,
     /// CRL for `client_ca` certificates (PEM or DER); fail closed.
     pub client_crl: Option<PathBuf>,
     /// Virtual IPv4 pool.
@@ -313,6 +342,10 @@ pub struct ClientFile {
     pub kuipa_voucher_file: Option<PathBuf>,
     /// Ephemeral key written by `kuipa voucher-key`, for vouchers issued with `--binding`.
     pub kuipa_ephemeral_key: Option<PathBuf>,
+    /// Viewer host trust mode for `pqpn screenshare` (`kuipa-seal-or-tofu`, `kuipa-seal`, or `tofu`).
+    pub screenshare_host_trust: Option<String>,
+    /// Trusted shared `kuipa` fleet seal keys for verifying screenshare hosts.
+    pub screenshare_trusted_seals: Vec<pqpn_screenshare::TrustedFleetSeal>,
 }
 
 /// Rebase file-relative paths of a config against the file's directory.
