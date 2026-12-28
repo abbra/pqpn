@@ -220,6 +220,7 @@ pub(crate) struct MgmtContext {
     pub(crate) revoked: Arc<crate::blocklist::BlockList>,
     pub(crate) shares: Arc<crate::shares::ShareRegistry>,
     pub(crate) screenshare: Arc<crate::screenshare::ScreenshareRegistry>,
+    pub(crate) file_drop: Arc<crate::file_drop::FileDropRegistry>,
     pub(crate) events: Arc<crate::events::EventLog>,
     pub(crate) tls_not_after: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) client_cert_enabled: bool,
@@ -449,6 +450,8 @@ async fn dispatch_peer(req: &RpcRequest, ctx: &MgmtContext) -> Result<String, St
         "screenshare.start" => handle_screenshare_start(Peer, &req.params, ctx).await,
         "screenshare.attach" => handle_screenshare_attach(Peer, &req.params, ctx).await,
         "screenshare.stop" => handle_screenshare_stop(Peer, &req.params, ctx).await,
+        "filedrop.list" => Ok(handle_filedrop_list(Peer, ctx)),
+        "filedrop.start" => handle_filedrop_start(Peer, &req.params, ctx).await,
         "dns.resolve" => handle_dns_resolve(Peer, &req.params, ctx).await,
         _ => Err(format!(
             "forbidden: {} role may not call {}",
@@ -472,6 +475,8 @@ async fn dispatch_observer(req: &RpcRequest, ctx: &MgmtContext) -> Result<String
         "screenshare.start" => handle_screenshare_start(Observer, &req.params, ctx).await,
         "screenshare.attach" => handle_screenshare_attach(Observer, &req.params, ctx).await,
         "screenshare.stop" => handle_screenshare_stop(Observer, &req.params, ctx).await,
+        "filedrop.list" => Ok(handle_filedrop_list(Observer, ctx)),
+        "filedrop.start" => handle_filedrop_start(Observer, &req.params, ctx).await,
         "dns.resolve" => handle_dns_resolve(Observer, &req.params, ctx).await,
         "gateway.info" => Ok(handle_gateway_info(Observer, ctx).await),
         "gateway.stats" => Ok(handle_gateway_stats(ctx).await),
@@ -506,6 +511,8 @@ async fn dispatch_member(req: &RpcRequest, ctx: &MgmtContext) -> Result<String, 
         "screenshare.start" => handle_screenshare_start(Member, &req.params, ctx).await,
         "screenshare.attach" => handle_screenshare_attach(Member, &req.params, ctx).await,
         "screenshare.stop" => handle_screenshare_stop(Member, &req.params, ctx).await,
+        "filedrop.list" => Ok(handle_filedrop_list(Member, ctx)),
+        "filedrop.start" => handle_filedrop_start(Member, &req.params, ctx).await,
         "dns.resolve" => handle_dns_resolve(Member, &req.params, ctx).await,
         "gateway.info" => Ok(handle_gateway_info(Member, ctx).await),
         "invites.create" => handle_invites_create::<Member>(&req.params, ctx).await,
@@ -531,6 +538,9 @@ async fn dispatch_admin(req: &RpcRequest, ctx: &MgmtContext) -> Result<String, S
         "screenshare.attach" => handle_screenshare_attach(Admin, &req.params, ctx).await,
         "screenshare.stop" => handle_screenshare_stop(Admin, &req.params, ctx).await,
         "screenshare.kick" => handle_screenshare_kick(&req.params, ctx).await,
+        "filedrop.list" => Ok(handle_filedrop_list(Admin, ctx)),
+        "filedrop.start" => handle_filedrop_start(Admin, &req.params, ctx).await,
+        "filedrop.kick" => handle_filedrop_kick(&req.params, ctx),
         "dns.resolve" => handle_dns_resolve(Admin, &req.params, ctx).await,
         "gateway.info" => Ok(handle_gateway_info(Admin, ctx).await),
         "gateway.stats" => Ok(handle_gateway_stats(ctx).await),
@@ -1393,6 +1403,7 @@ async fn handle_sessions_kick(
             .screenshare
             .terminate_peer_sessions(peer, "session_kicked")
             .await;
+        let _ = ctx.file_drop.terminate_peer_transfers(peer);
     }
     let mut out = String::from("{");
     push_kv_u64(&mut out, "kicked", kicked as u64, true);
@@ -1617,6 +1628,83 @@ async fn handle_screenshare_kick(
     Ok(out)
 }
 
+fn filedrop_caller_context<R: MgmtRole>(
+    ctx: &MgmtContext,
+) -> crate::file_drop::FileDropCallerContext {
+    let label = ctx
+        .peer_labels
+        .read()
+        .ok()
+        .and_then(|m| m.get(&ctx.caller).cloned());
+    let owner = ctx
+        .peer_owners
+        .read()
+        .ok()
+        .and_then(|m| m.get(&ctx.caller).cloned());
+    let groups = ctx.router.session_groups(ctx.caller_session);
+    crate::file_drop::FileDropCallerContext {
+        peer_id: ctx.caller,
+        session_id: ctx.caller_session,
+        label,
+        owner,
+        groups,
+        privilege: R::PRIVILEGE,
+        access_default_allow: ctx.router.access_rules().default_allow,
+    }
+}
+
+fn handle_filedrop_list<R: MgmtRole>(_role: R, ctx: &MgmtContext) -> String {
+    let caller = filedrop_caller_context::<R>(ctx);
+    let receivers = ctx.file_drop.list_visible(&caller);
+    let mut out = String::from("{\"enabled\":");
+    let _ = write!(out, "{}", ctx.file_drop.config().enabled);
+    out.push_str(",\"receivers\":[");
+    for (i, r) in receivers.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        r.push_json(&mut out);
+    }
+    out.push_str("]}");
+    out
+}
+
+async fn handle_filedrop_start<R: MgmtRole>(
+    _role: R,
+    params: &HashMap<String, String>,
+    ctx: &MgmtContext,
+) -> Result<String, String> {
+    let target = params
+        .get("target")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "missing required param: target".to_owned())?;
+    let caller = filedrop_caller_context::<R>(ctx);
+    let started = ctx
+        .file_drop
+        .start_transfer(caller, target, &ctx.events)
+        .await?;
+    let mut out = String::new();
+    started.push_json(&mut out);
+    Ok(out)
+}
+
+fn handle_filedrop_kick(
+    params: &HashMap<String, String>,
+    ctx: &MgmtContext,
+) -> Result<String, String> {
+    let transfer_session_id = params
+        .get("transfer_session_id")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "missing required param: transfer_session_id".to_owned())?;
+    ctx.file_drop
+        .kick_transfer(transfer_session_id, ctx.caller, &ctx.events)?;
+    let mut out = String::from("{");
+    push_kv_bool(&mut out, "kicked", true, true);
+    push_kv_str(&mut out, "transfer_session_id", transfer_session_id, false);
+    out.push('}');
+    Ok(out)
+}
+
 /// Admission state of a peer, centralized so every report agrees on whether
 /// the peer may reconnect. Precedence: revoked, suspended, then expired, then
 /// allowlist, then unlisted.
@@ -1725,6 +1813,7 @@ async fn handle_peers_revoke(
         .screenshare
         .terminate_peer_sessions(peer_id, "peer_revoked")
         .await;
+    let _ = ctx.file_drop.terminate_peer_transfers(peer_id);
     ctx.peers_generation.send_modify(|g| *g += 1);
     let mut invites = 0;
     if let Some(join) = ctx.join.clone() {
@@ -1773,6 +1862,7 @@ async fn handle_peers_suspend(
             .screenshare
             .terminate_peer_sessions(peer_id, "peer_suspended")
             .await;
+        let _ = ctx.file_drop.terminate_peer_transfers(peer_id);
         ctx.sessions.kick_peer(peer_id).await
     } else {
         0
@@ -1847,6 +1937,7 @@ async fn handle_peers_remove(
             .screenshare
             .terminate_peer_sessions(peer_id, "peer_removed")
             .await;
+        let _ = ctx.file_drop.terminate_peer_transfers(peer_id);
     }
     ctx.peers_generation.send_modify(|g| *g += 1);
     let sessions = ctx
@@ -2081,6 +2172,7 @@ async fn handle_enrollment_approve(
             .screenshare
             .terminate_peer_sessions(old, "peer_retired")
             .await;
+        let _ = ctx.file_drop.terminate_peer_transfers(old);
     }
     // Let the reloader and live sessions see the new device now.
     ctx.peers_generation.send_modify(|g| *g += 1);
@@ -2628,6 +2720,9 @@ mod tests {
             screenshare: Arc::new(crate::screenshare::ScreenshareRegistry::new(
                 crate::screenshare::ScreenshareConfig::default(),
             )),
+            file_drop: Arc::new(crate::file_drop::FileDropRegistry::new(
+                crate::file_drop::FileDropConfig::default(),
+            )),
             events: Arc::new(crate::events::EventLog::load(None, 10)),
             tls_not_after: Arc::default(),
             client_cert_enabled: false,
@@ -2956,6 +3051,53 @@ mod tests {
             )
             .await
             .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn filedrop_rpc_enforces_admin_only_kick_and_reports_disabled() {
+        let ctx = invite_ctx(false);
+        let list = dispatch_peer(
+            &RpcRequest {
+                id: 1,
+                method: "filedrop.list".to_owned(),
+                params: HashMap::new(),
+            },
+            &ctx,
+        )
+        .await
+        .expect("peer may list");
+        assert!(list.contains(r#""enabled":false"#), "{list}");
+
+        // filedrop.kick is strictly admin-only across peer, observer, and member roles.
+        let kick_req = RpcRequest {
+            id: 2,
+            method: "filedrop.kick".to_owned(),
+            params: HashMap::from([("transfer_session_id".to_owned(), "ft-1".to_owned())]),
+        };
+        assert!(
+            dispatch_peer(&kick_req, &ctx)
+                .await
+                .unwrap_err()
+                .starts_with("forbidden")
+        );
+        assert!(
+            dispatch_observer(&kick_req, &ctx)
+                .await
+                .unwrap_err()
+                .starts_with("forbidden")
+        );
+        assert!(
+            dispatch_member(&kick_req, &ctx)
+                .await
+                .unwrap_err()
+                .starts_with("forbidden")
+        );
+        // Admin reaches the handler (which reports unknown transfer session rather than forbidden).
+        let admin_err = dispatch_admin(&kick_req, &ctx).await.unwrap_err();
+        assert!(
+            !admin_err.starts_with("forbidden"),
+            "admin must reach filedrop.kick: {admin_err}"
         );
     }
 }

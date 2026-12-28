@@ -11,6 +11,7 @@ mod directory;
 mod dns;
 mod error;
 mod events;
+mod file_drop;
 mod flow;
 mod framing;
 mod gateway;
@@ -37,6 +38,12 @@ pub use directory::NameConfig;
 pub use dns::DnsConfig;
 pub use error::{Error, Result};
 pub use events::Event;
+pub use file_drop::{
+    DEFAULT_FILE_DROP_MAX_BYTES, DEFAULT_FILE_DROP_MAX_CONCURRENT,
+    DEFAULT_FILE_DROP_MAX_SESSION_SECS, FILE_DROP_CONNECT_PREFIX, FILE_DROP_HOST_TARGET,
+    FILE_DROP_SPLICE_PREFIX, FileDropAccessQuery, FileDropConfig, FileDropResource,
+    FileDropVerdict,
+};
 pub use gateway::{
     ClientCertPolicy, DEFAULT_DEAD_PEER_TIMEOUT, Gateway, GatewayConfig, PeerAllowlist,
     SessionInfo, SessionTable,
@@ -52,10 +59,10 @@ pub use router::{
     IpPool, L3Packets, L3Router, PeerPolicy, PeerRouteHandle, RegisterError, RouteOutcome,
 };
 pub use screenshare::{
-    ClipboardPolicy, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_MAX_SESSION_SECS,
-    ParseClipboardPolicyError, SCREENSHARE_CONNECT_PREFIX, SCREENSHARE_HOST_TARGET,
-    SCREENSHARE_SPLICE_PREFIX, ScreenshareAccessQuery, ScreenshareCaps, ScreenshareConfig,
-    ScreenshareResource, ScreenshareVerdict,
+    ClipboardPolicy, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_MAX_SESSION_SECS, FileTransferPolicy,
+    ParseClipboardPolicyError, ParseFileTransferPolicyError, SCREENSHARE_CONNECT_PREFIX,
+    SCREENSHARE_HOST_TARGET, SCREENSHARE_SPLICE_PREFIX, ScreenshareAccessQuery, ScreenshareCaps,
+    ScreenshareConfig, ScreenshareResource, ScreenshareVerdict,
 };
 pub use tls::TlsCertPolicy;
 pub use tunnel::{

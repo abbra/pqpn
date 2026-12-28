@@ -27,6 +27,7 @@ use crate::browser_proxy::{self, BrowserProxyConfig, BrowserProxyState, PROXY_ST
 use crate::buffers::BufferRing;
 use crate::dataplane::{PacketBatch, PacketDevice};
 use crate::error::{Error, Result};
+use crate::file_drop::{FileDropConfig, FileDropRegistry};
 use crate::flow::Packet;
 use crate::framing::{H2FrameReader, H2FrameWriter};
 use crate::join::{self, JOIN_PATH, JoinAuthority};
@@ -665,6 +666,8 @@ pub struct GatewayConfig {
     pub dns: crate::dns::DnsConfig,
     /// Interactive remote graphics (`pqpn screenshare`) policy and limits.
     pub screenshare: ScreenshareConfig,
+    /// Standalone peer-to-peer file drop (`pqpn send` / `pqpn receive`) policy and limits.
+    pub file_drop: FileDropConfig,
 }
 
 impl Default for GatewayConfig {
@@ -698,6 +701,7 @@ impl Default for GatewayConfig {
             names: crate::directory::NameConfig::default(),
             dns: crate::dns::DnsConfig::default(),
             screenshare: ScreenshareConfig::default(),
+            file_drop: FileDropConfig::default(),
         }
     }
 }
@@ -769,6 +773,7 @@ pub struct Gateway {
     revoked: Arc<BlockList>,
     shares: Arc<crate::shares::ShareRegistry>,
     screenshare: Arc<ScreenshareRegistry>,
+    file_drop: Arc<FileDropRegistry>,
     events: Arc<crate::events::EventLog>,
     /// `notAfter` of the gateway's TLS certificate (Unix seconds); 0 if unknown.
     tls_not_after: Arc<AtomicU64>,
@@ -1107,6 +1112,7 @@ impl Gateway {
             revoked,
             shares: Arc::default(),
             screenshare: Arc::new(ScreenshareRegistry::new(config.screenshare)),
+            file_drop: Arc::new(FileDropRegistry::new(config.file_drop)),
             events: Arc::new(crate::events::EventLog::load(
                 config.events_file,
                 if config.events_keep == 0 {
@@ -2227,6 +2233,7 @@ impl Gateway {
                     .screenshare
                     .terminate_peer_sessions(init.peer_id, "peer_access_ended")
                     .await;
+                let _ = self.file_drop.terminate_peer_transfers(init.peer_id);
                 Ok(())
             }
             () = init.kick.notified() => {
@@ -2246,6 +2253,7 @@ impl Gateway {
             self.router.unregister_peer(ctx.assigned_ip).await;
         }
         self.sessions.remove(ctx.session_id).await;
+        self.file_drop.cleanup_session_pending(ctx.session_id);
         self.shares.owner_moved(ctx.peer_id);
         self.directory.add_usage(
             ctx.peer_id,
@@ -2467,6 +2475,7 @@ impl Gateway {
             revoked: Arc::clone(&self.revoked),
             shares: Arc::clone(&self.shares),
             screenshare: Arc::clone(&self.screenshare),
+            file_drop: Arc::clone(&self.file_drop),
             events: Arc::clone(&self.events),
             tls_not_after: Arc::clone(&self.tls_not_after),
             client_cert_enabled: self.client_cert.is_some(),
@@ -2639,6 +2648,92 @@ impl Gateway {
         }
     }
 
+    async fn handle_file_drop_target(
+        &self,
+        stream_id: u32,
+        target: crate::file_drop::FileDropTarget<'_>,
+        ctx: &TunnelSessionCtx,
+    ) {
+        use crate::file_drop::{FileDropTarget, ReceiverStreamInit};
+
+        match target {
+            FileDropTarget::ReceiverControl => {
+                let groups = self.router.session_groups(ctx.sender());
+                if !self
+                    .file_drop
+                    .config()
+                    .can_register_receiver(ctx.peer_id, &groups)
+                {
+                    tracing::warn!(peer_id = %ctx.peer_id, "denied @pqpn-file-host registration");
+                    send_tcp_close(
+                        &ctx.session,
+                        stream_id,
+                        &ctx.out_tx,
+                        Some(OpenFailure::Denied),
+                    )
+                    .await;
+                    return;
+                }
+                let Some(guard) = Self::acquire_screenshare_stream_guard(stream_id, ctx).await
+                else {
+                    return;
+                };
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
+                ctx.tcp_streams.lock().await.insert(stream_id, tx);
+                let label = self
+                    .peer_labels
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&ctx.peer_id).cloned());
+                let owner = self
+                    .peer_owners
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&ctx.peer_id).cloned());
+                self.file_drop.spawn_receiver_stream(ReceiverStreamInit {
+                    peer_id: ctx.peer_id,
+                    session_id: ctx.sender(),
+                    label,
+                    owner,
+                    groups,
+                    stream_id,
+                    rx,
+                    session: Arc::clone(&ctx.session),
+                    out_tx: ctx.out_tx.clone(),
+                    tcp_streams: Arc::clone(&ctx.tcp_streams),
+                    guard,
+                    events: Arc::clone(&self.events),
+                });
+            }
+            FileDropTarget::Splice { role, token } => {
+                let Some(guard) = Self::acquire_screenshare_stream_guard(stream_id, ctx).await
+                else {
+                    return;
+                };
+                let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
+                ctx.tcp_streams.lock().await.insert(stream_id, tx);
+                let ep = SpliceEndpoint::new(
+                    stream_id,
+                    rx,
+                    Arc::clone(&ctx.session),
+                    ctx.out_tx.clone(),
+                    Arc::clone(&ctx.tcp_streams),
+                    guard,
+                );
+                if let Err(reason) = self.file_drop.attach_splice_endpoint(
+                    role,
+                    token,
+                    ctx.peer_id,
+                    ctx.sender(),
+                    ep,
+                ) {
+                    ctx.tcp_streams.lock().await.remove(&stream_id);
+                    send_tcp_close(&ctx.session, stream_id, &ctx.out_tx, Some(reason)).await;
+                }
+            }
+        }
+    }
+
     async fn handle_tcp_open(&self, stream_id: u32, target: String, ctx: &TunnelSessionCtx) {
         if target == MGMT_TARGET {
             self.spawn_mgmt_stream(stream_id, ctx).await;
@@ -2646,6 +2741,11 @@ impl Gateway {
         }
         if let Some(ss_target) = crate::screenshare::ScreenshareTarget::parse(&target) {
             self.handle_screenshare_target(stream_id, ss_target, ctx)
+                .await;
+            return;
+        }
+        if let Some(fd_target) = crate::file_drop::FileDropTarget::parse(&target) {
+            self.handle_file_drop_target(stream_id, fd_target, ctx)
                 .await;
             return;
         }
