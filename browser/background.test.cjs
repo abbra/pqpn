@@ -33,7 +33,7 @@ function setup({
   fetch: fetchImpl,
   securityCertSha256 = null,
   chromeSecurityInfo = false,
-  enabledApps = { ipa: true, ldap: true, ssh: true, mgmt: true },
+  enabledApps = { ipa: true, ldap: true, ssh: true, mgmt: true, screenshare: true },
   extraProfiles = [],
 } = {}) {
   const profiles = new Map([[first.id, { ...first }], [second.id, { ...second }]]);

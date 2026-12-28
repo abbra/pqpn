@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  approveQuestion, formatUptime, historyRows, peerRows, revokeNotice, runMgmtRpc, suspendNotice, tokenMintParams, tokenRows,
+  approveQuestion, formatUptime, historyRows, peerRows, revokeNotice, runMgmtRpc,
+  screenshareHostRows, screenshareSessionRows, suspendNotice, tokenMintParams, tokenRows,
 } from '../lib/mgmt.js';
 import { encodeMatrix, toSvg } from '../lib/qrcode.js';
 
@@ -188,4 +189,50 @@ test('invite history is newest first and keeps unknown events', () => {
   assert.deepEqual(rows.map((r) => r.event), ['constructor', 'Invite revoked', 'Invite created']);
   assert.equal(rows[1].label, '');
   assert.match(rows[2].detail, /^by cccc/);
+});
+
+test('screenshare host and session rows format capabilities and ages', () => {
+  const hostId = 'ab'.repeat(32);
+  const viewerId = 'cd'.repeat(32);
+  const state = {
+    enabled: true,
+    hosts: [{
+      peer_id: hostId,
+      name: 'sandbox-gw',
+      os: 'linux',
+      arch: 'x86_64',
+      max_sessions: 4,
+      active_sessions: 1,
+      connected_unix: 900,
+      backends: ['rdp'],
+      profiles: [{ name: 'desktop' }, { name: 'app:firefox' }],
+    }],
+    sessions: [{
+      session_id: 'ss-0123456789abcdef0123',
+      host_peer_id: hostId,
+      host_name: 'sandbox-gw',
+      viewer_peer_id: viewerId,
+      viewer_name: 'alice-laptop',
+      profile: 'desktop',
+      backend: 'rdp',
+      persistent: true,
+      state: 'active',
+      created_unix: 940,
+      capabilities: { view_only: false, clipboard: 'bidirectional', audio: true },
+    }],
+  };
+  const hosts = screenshareHostRows(state, 1000);
+  assert.equal(hosts.length, 1);
+  assert.equal(hosts[0].selector, 'sandbox-gw');
+  assert.equal(hosts[0].usage, '1/4');
+  assert.equal(hosts[0].osArch, 'linux/x86_64');
+  assert.deepEqual(hosts[0].profiles, ['desktop', 'app:firefox']);
+  assert.equal(hosts[0].uptime, '1m 40s');
+
+  const sessions = screenshareSessionRows(state, 1000);
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].hostName, 'sandbox-gw');
+  assert.equal(sessions[0].viewerName, 'alice-laptop');
+  assert.equal(sessions[0].detail, 'rdp · persistent · clipboard:bidirectional · audio');
+  assert.equal(sessions[0].age, '1m 0s');
 });

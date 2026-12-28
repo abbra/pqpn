@@ -6,10 +6,17 @@ export const ENABLED_APPS = Object.freeze({
   ldap: true,
   ssh: true,
   mgmt: true,
+  screenshare: true,
 });
 
 export function hasAnyNativeApp() {
-  return Boolean(ENABLED_APPS.ipa || ENABLED_APPS.ldap || ENABLED_APPS.ssh || ENABLED_APPS.mgmt);
+  return Boolean(
+    ENABLED_APPS.ipa ||
+    ENABLED_APPS.ldap ||
+    ENABLED_APPS.ssh ||
+    ENABLED_APPS.mgmt ||
+    ENABLED_APPS.screenshare,
+  );
 }
 
 export function applyAppVisibility(root = globalThis.document) {

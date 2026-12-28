@@ -19,6 +19,14 @@ export class PqpnWsClient {
     this.gatewayPeerId = null;
     this.nextStreamId = 1;
     this.streams = new Map();
+    this._recvQueue = Promise.resolve();
+    this._sendQueue = Promise.resolve();
+  }
+
+  _enqueueSend(fn) {
+    const next = this._sendQueue.then(fn, fn);
+    this._sendQueue = next.catch(() => {});
+    return next;
   }
 
   _stopKeepalive() {
@@ -36,16 +44,15 @@ export class PqpnWsClient {
         this._stopKeepalive();
         return;
       }
-      this.session
-        .sealFrame(FRAME_KIND.Keepalive, 0, new Uint8Array(0))
-        .then((wire) => {
-          if (this.ws?.readyState === WebSocket.OPEN) {
-            this.ws.send(wire);
-          }
-        })
-        .catch(() => {
-          this._stopKeepalive();
-        });
+      this._enqueueSend(async () => {
+        if (!this.session || this.ws?.readyState !== WebSocket.OPEN) return;
+        const wire = await this.session.sealFrame(FRAME_KIND.Keepalive, 0, new Uint8Array(0));
+        if (this.ws?.readyState === WebSocket.OPEN) {
+          this.ws.send(wire);
+        }
+      }).catch(() => {
+        this._stopKeepalive();
+      });
     }, this.keepaliveIntervalMs);
   }
 
@@ -89,38 +96,43 @@ export class PqpnWsClient {
         }
       };
 
-      ws.onmessage = async (event) => {
+      ws.onmessage = (event) => {
         const bytes = new Uint8Array(event.data);
-        try {
-          if (phase === "server_hello") {
-            const done = await handshake.finishHandshake(bytes);
-            this.session = done.session;
-            this.gatewayPeerId = done.gatewayPeerId;
-            ws.send(done.clientFinishBytes);
-            phase = "established";
+        this._recvQueue = this._recvQueue.then(async () => {
+          try {
+            if (phase === "server_hello") {
+              const done = await handshake.finishHandshake(bytes);
+              this.session = done.session;
+              this.gatewayPeerId = done.gatewayPeerId;
+              ws.send(done.clientFinishBytes);
+              phase = "established";
+              clearTimeout(timer);
+              this._startKeepalive();
+              resolve({ gatewayPeerId: this.gatewayPeerId });
+              return;
+            }
+            if (!this.session) return;
+            const frame = await this.session.openFrame(bytes);
+            if (frame.kind === FRAME_KIND.Keepalive) {
+              // Incoming keepalive (gateway probe or pong) is a no-op; never echo
+              // it back, because the gateway echoes client probes and echoing
+              // both ways creates an infinite Keepalive storm.
+            } else if (frame.kind === FRAME_KIND.TcpOpenOk) {
+              this.streams.get(frame.streamId)?.onOpenOk?.();
+            } else if (frame.kind === FRAME_KIND.TcpData) {
+              this.streams.get(frame.streamId)?.onData?.(frame.payload);
+            } else if (frame.kind === FRAME_KIND.TcpClose) {
+              const s = this.streams.get(frame.streamId);
+              this.streams.delete(frame.streamId);
+              s?.onClose?.();
+            }
+          } catch (err) {
             clearTimeout(timer);
-            this._startKeepalive();
-            resolve({ gatewayPeerId: this.gatewayPeerId });
-            return;
+            this._stopKeepalive();
+            ws.close();
+            if (phase !== "established") reject(err);
           }
-          const frame = await this.session.openFrame(bytes);
-          if (frame.kind === FRAME_KIND.Keepalive) {
-            // Incoming keepalive (gateway probe or pong) is a no-op; never echo
-            // it back, because the gateway echoes client probes and echoing
-            // both ways creates an infinite Keepalive storm.
-          } else if (frame.kind === FRAME_KIND.TcpData) {
-            this.streams.get(frame.streamId)?.onData?.(frame.payload);
-          } else if (frame.kind === FRAME_KIND.TcpClose) {
-            const s = this.streams.get(frame.streamId);
-            this.streams.delete(frame.streamId);
-            s?.onClose?.();
-          }
-        } catch (err) {
-          clearTimeout(timer);
-          this._stopKeepalive();
-          ws.close();
-          if (phase !== "established") reject(err);
-        }
+        });
       };
     });
   }
@@ -131,30 +143,72 @@ export class PqpnWsClient {
     }
     const streamId = this.nextStreamId++;
     const target = targetHost.startsWith("@") ? targetHost : `${targetHost}:${targetPort}`;
-    const entry = { onData: null, onClose: null };
+    const entry = { onOpenOk: null, onData: null, onClose: null };
     this.streams.set(streamId, entry);
-    const wire = await this.session.sealFrame(FRAME_KIND.TcpOpen, streamId, ENC.encode(target));
-    this.ws.send(wire);
+    await this._enqueueSend(async () => {
+      if (!this.session || this.ws?.readyState !== WebSocket.OPEN) {
+        throw new Error("PQPN WebSocket session is not established");
+      }
+      const wire = await this.session.sealFrame(FRAME_KIND.TcpOpen, streamId, ENC.encode(target));
+      this.ws.send(wire);
+    });
 
     return {
       streamId,
-      setHandlers({ onData, onClose }) {
+      setHandlers({ onOpenOk, onData, onClose }) {
+        if (onOpenOk !== undefined) entry.onOpenOk = onOpenOk;
         entry.onData = onData;
         entry.onClose = onClose;
       },
-      send: async (data) => {
-        const payload = data instanceof Uint8Array ? data : ENC.encode(String(data));
-        const msg = await this.session.sealFrame(FRAME_KIND.TcpData, streamId, payload);
-        this.ws.send(msg);
-      },
-      close: async () => {
-        this.streams.delete(streamId);
-        if (this.ws?.readyState === WebSocket.OPEN) {
-          const msg = await this.session.sealFrame(FRAME_KIND.TcpClose, streamId, new Uint8Array(0));
+      send: (data) =>
+        this._enqueueSend(async () => {
+          if (!this.session || this.ws?.readyState !== WebSocket.OPEN) {
+            throw new Error("PQPN WebSocket session is closed");
+          }
+          const payload = data instanceof Uint8Array ? data : ENC.encode(String(data));
+          const msg = await this.session.sealFrame(FRAME_KIND.TcpData, streamId, payload);
           this.ws.send(msg);
-        }
-      },
+        }),
+      close: () =>
+        this._enqueueSend(async () => {
+          this.streams.delete(streamId);
+          if (this.session && this.ws?.readyState === WebSocket.OPEN) {
+            const msg = await this.session.sealFrame(FRAME_KIND.TcpClose, streamId, new Uint8Array(0));
+            this.ws.send(msg);
+          }
+        }),
     };
+  }
+
+  async openTcpStreamChecked(targetHost, targetPort = 0, timeoutMs = 15_000) {
+    const buffered = [];
+    const stream = await this.openTcpStream(targetHost, targetPort);
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        void stream.close();
+        reject(new Error(`Timed out waiting for TcpOpenOk on ${targetHost}`));
+      }, timeoutMs);
+      stream.setHandlers({
+        onOpenOk: () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve({ stream, buffered });
+        },
+        onData: (chunk) => {
+          buffered.push(chunk);
+        },
+        onClose: () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(`Gateway refused or closed stream ${targetHost}`));
+        },
+      });
+    });
   }
 
   async probeTcpPort(targetHost, targetPort, timeoutMs = 1500) {

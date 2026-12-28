@@ -8,6 +8,8 @@ const SESSION_KEY = "pqpn-session";
 const SESSIONS_KEY = "pqpn-sessions";
 const IDENTITY_KEY = "pqpn-identity";
 const SSH_KEY = "pqpn-ssh-key";
+const SCREENSHARE_KNOWN_HOSTS_KEY = "pqpn-screenshare-known-hosts";
+const SCREENSHARE_SEALS_KEY = "pqpn-screenshare-seals";
 
 function storageArea() {
   if (!api.storage?.local) {
@@ -177,4 +179,46 @@ export async function saveSshKey(sshKey) {
 /** Remove the stored SSH Ed25519 keypair. */
 export async function clearSshKey() {
   await storageArea().set({ [SSH_KEY]: null });
+}
+
+// --- Screenshare TOFU known hosts & trusted kuipa fleet seals (local only) ---
+
+/** Load map of `{ [hostKey]: { hostPeerId, pinnedAt } }`. */
+export async function loadScreenshareKnownHosts() {
+  const data = await storageArea().get(SCREENSHARE_KNOWN_HOSTS_KEY);
+  const raw = data[SCREENSHARE_KNOWN_HOSTS_KEY];
+  return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+}
+
+/** Pin one screenshare host peer ID under `hostKey`. */
+export async function saveScreenshareKnownHost(hostKey, hostPeerId) {
+  const hosts = await loadScreenshareKnownHosts();
+  hosts[hostKey] = {
+    hostPeerId: String(hostPeerId).toLowerCase(),
+    pinnedAt: new Date().toISOString(),
+  };
+  await storageArea().set({ [SCREENSHARE_KNOWN_HOSTS_KEY]: hosts });
+  return hosts;
+}
+
+/** Remove all pinned screenshare host keys. */
+export async function clearScreenshareKnownHosts() {
+  await storageArea().set({ [SCREENSHARE_KNOWN_HOSTS_KEY]: {} });
+}
+
+/** Load list of trusted kuipa fleet seal specs (strings or structured seal entries). */
+export async function loadScreenshareSeals() {
+  const data = await storageArea().get(SCREENSHARE_SEALS_KEY);
+  return Array.isArray(data[SCREENSHARE_SEALS_KEY]) ? data[SCREENSHARE_SEALS_KEY] : [];
+}
+
+/** Persist trusted kuipa fleet seal specs locally. */
+export async function saveScreenshareSeals(seals) {
+  const clean = Array.isArray(seals)
+    ? seals
+        .map((s) => (typeof s === "string" ? s.trim() : s))
+        .filter((s) => (typeof s === "string" ? Boolean(s) : Boolean(s && typeof s === "object")))
+    : [];
+  await storageArea().set({ [SCREENSHARE_SEALS_KEY]: clean });
+  return clean;
 }

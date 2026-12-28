@@ -927,7 +927,13 @@ async function handleMessage(msg, sender = null) {
     case "testProfile":
       return testProfileConnection(msg.profile);
     case "getIdentity": {
-      if (!ENABLED_APPS.ipa && !ENABLED_APPS.ldap && !ENABLED_APPS.ssh && !ENABLED_APPS.mgmt) {
+      if (
+        !ENABLED_APPS.ipa &&
+        !ENABLED_APPS.ldap &&
+        !ENABLED_APPS.ssh &&
+        !ENABLED_APPS.mgmt &&
+        !ENABLED_APPS.screenshare
+      ) {
         return { ok: false, error: "Native apps are not included in this build" };
       }
       const p = await resolveProfileForContext(ctxId);
@@ -939,6 +945,11 @@ async function handleMessage(msg, sender = null) {
         return { ok: false, error: "Gateway management app is not included in this build" };
       }
       return mgmtRpcViaWs(msg, ctxId);
+    case "screenshareList":
+      if (!ENABLED_APPS.screenshare) {
+        return { ok: false, error: "Screenshare viewer is not included in this build" };
+      }
+      return mgmtRpcViaWs({ method: "screenshare.list", params: {} }, ctxId);
     case "probeIpaPorts":
       if (!ENABLED_APPS.ipa) {
         return { ok: false, error: "FreeIPA app is not included in this build" };
@@ -1053,6 +1064,139 @@ if (ENABLED_APPS.ssh) {
         port.postMessage({ type: "opened", gatewayPeerId: wsClient.gatewayPeerId });
       } else if (msg?.type === "data" && tcpStream) {
         await tcpStream.send(new Uint8Array(msg.bytes));
+      } else if (msg?.type === "close") {
+        cleanup();
+      }
+    } catch (err) {
+      try {
+        port.postMessage({ type: "error", error: err instanceof Error ? err.message : String(err) });
+      } catch {
+        // Ignore post errors.
+      }
+      cleanup();
+    }
+  });
+  });
+}
+
+if (ENABLED_APPS.screenshare) {
+  api.runtime.onConnect?.addListener((port) => {
+  if (port.name !== "pqpn-screenshare") return;
+  let wsClient = null;
+  let tcpStream = null;
+
+  const cleanup = () => {
+    const s = tcpStream;
+    const w = wsClient;
+    tcpStream = null;
+    wsClient = null;
+    if (s) void s.close().catch(() => {});
+    w?.close();
+  };
+
+  port.onDisconnect.addListener(cleanup);
+
+  port.onMessage.addListener(async (msg) => {
+    try {
+      if (msg?.type === "open") {
+        const ssCtxId = normalizeContextId(
+          ctxFromUrl(port.sender?.url ?? port.sender?.tab?.url) ?? port.sender?.tab?.cookieStoreId,
+        );
+        const p = await resolveProfileForContext(ssCtxId);
+        if (!p) {
+          throw new Error(
+            ssCtxId === DEFAULT_CONTEXT
+              ? "Not connected; open the PQPN popup and connect to a gateway"
+              : "Not connected in this container; open the PQPN popup in this tab to connect",
+          );
+        }
+        const serverPeerId = String(p.serverPeerId ?? "").trim().toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(serverPeerId)) {
+          throw new Error(
+            "This profile has no Gateway PeerId, which Screenshare needs. Add it in Settings under Advanced security.",
+          );
+        }
+        const identity = await ensureIdentity(p, ssCtxId);
+        const [{ toHex }, { PqpnWsClient }, { runMgmtRpc }] = await Promise.all([
+          loadPqpnProto(),
+          loadPqpnWs(),
+          loadMgmt(),
+        ]);
+        wsClient = new PqpnWsClient({
+          host: bareHost(p.host),
+          port: p.port,
+          identity,
+          serverPeerId,
+        });
+        await wsClient.connect();
+
+        // Call screenshare.start / screenshare.attach on the SAME outer pqpn/v1
+        // session so the single-use connect_target token stays bound to this session.
+        const mgmtStream = await wsClient.openTcpStream("@pqpn-mgmt", 0);
+        let startInfo;
+        try {
+          if (msg.sessionId) {
+            startInfo = await runMgmtRpc(mgmtStream, "screenshare.attach", {
+              session_id: String(msg.sessionId),
+              takeover: String(Boolean(msg.takeover)),
+              shadow: String(Boolean(msg.shadow)),
+              view_only: String(Boolean(msg.viewOnly || msg.shadow)),
+            });
+          } else {
+            const targetHost = String(msg.host ?? "").trim();
+            if (!targetHost) throw new Error("Select or enter a screenshare host");
+            const params = {
+              host: targetHost,
+              profile: String(msg.profile || "desktop"),
+              geometry: String(msg.geometry || "1280x720"),
+              view_only: String(Boolean(msg.viewOnly)),
+              audio: String(msg.audio !== false),
+            };
+            startInfo = await runMgmtRpc(mgmtStream, "screenshare.start", params);
+          }
+        } finally {
+          await mgmtStream.close().catch(() => {});
+        }
+
+        const connectTarget = String(startInfo?.connect_target ?? "").trim();
+        if (!connectTarget) {
+          throw new Error("Gateway did not return a screenshare connect target");
+        }
+        const opened = await wsClient.openTcpStreamChecked(connectTarget, 0);
+        tcpStream = opened.stream;
+        tcpStream.setHandlers({
+          onData: (chunk) => {
+            try {
+              port.postMessage({ type: "data", bytes: Array.from(chunk) });
+            } catch {
+              cleanup();
+            }
+          },
+          onClose: () => {
+            try {
+              port.postMessage({ type: "close" });
+            } catch {
+              // Port already closed.
+            }
+            cleanup();
+          },
+        });
+        port.postMessage({
+          type: "opened",
+          gatewayPeerId: wsClient.gatewayPeerId,
+          startInfo,
+          buffered: opened.buffered.map((chunk) => Array.from(chunk)),
+          identity: {
+            suite: identity.suite,
+            sigAlgId: identity.sigAlgId,
+            pkHex: toHex(identity.pk),
+            skHex: toHex(identity.sk),
+            peerId: identity.peerId,
+          },
+        });
+      } else if (msg?.type === "data" && tcpStream) {
+        const bytes = msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes ?? []);
+        await tcpStream.send(bytes);
       } else if (msg?.type === "close") {
         cleanup();
       }
