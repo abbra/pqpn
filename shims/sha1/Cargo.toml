@@ -1,0 +1,25 @@
+[package]
+name = "sha1"
+# Stays 0.10-compatible so ironrdp-pdu's `sha1 = "0.10"` requirement resolves
+# through the workspace [patch.crates-io] entry onto OpenSSL.
+version = "0.10.7"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Minimal sha1 0.10 API shim backed by system OpenSSL via native-ossl"
+
+[dependencies]
+md-5 = { path = "../md-5" }
+native-ossl = "=0.4.0"
+
+[features]
+default = ["std"]
+std = []
+oid = []
+asm = []
+loongarch64_asm = []
+compress = []
+force-soft = []
+
+[lints]
+workspace = true
