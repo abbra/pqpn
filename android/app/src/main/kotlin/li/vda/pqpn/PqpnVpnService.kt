@@ -17,13 +17,30 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import uniffi.pqpn_android.Host
 import uniffi.pqpn_android.RouteInfo
+import uniffi.pqpn_android.ScreenshareAttachRequest
+import uniffi.pqpn_android.ScreenshareAudioCodec
+import uniffi.pqpn_android.ScreenshareBridge
+import uniffi.pqpn_android.ScreenshareBridgeInfo
+import uniffi.pqpn_android.ScreenshareHost
+import uniffi.pqpn_android.ScreenshareHostConfig
+import uniffi.pqpn_android.ScreenshareHostListener
+import uniffi.pqpn_android.ScreenshareList
+import uniffi.pqpn_android.ScreenshareMouseButton
+import uniffi.pqpn_android.ScreenshareStartRequest
+import uniffi.pqpn_android.ScreenshareViewer
+import uniffi.pqpn_android.ScreenshareViewerInfo
+import uniffi.pqpn_android.ScreenshareViewerListener
 import uniffi.pqpn_android.SharedService
 import uniffi.pqpn_android.State
 import uniffi.pqpn_android.Vpn
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 /** What the UI shows. */
 sealed interface VpnUi {
@@ -39,6 +56,39 @@ sealed interface VpnUi {
 /** Bytes through the tunnel and time up since the connection was started (across reconnects), and the last second's rates. */
 data class Traffic(val rx: Long, val tx: Long, val rxRate: Long, val txRate: Long, val upMs: Long)
 
+private const val MAX_REMOTE_CLIPBOARD_CHARS = 256 * 1024
+
+/** Live built-in `IronRDP` viewer session owned by [PqpnVpnService]. */
+internal class ActiveViewerSession(
+    val info: ScreenshareViewerInfo,
+    val frames: ScreenshareFrameStore,
+    val audio: ScreenshareAudioPlayer,
+    private val viewer: ScreenshareViewer,
+) {
+    private val _remoteClipboard = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val remoteClipboard: SharedFlow<String> = _remoteClipboard
+
+    internal fun emitRemoteClipboard(text: String) {
+        if (text.isEmpty() || text.length > MAX_REMOTE_CLIPBOARD_CHARS) return
+        _remoteClipboard.tryEmit(text)
+    }
+
+    fun isRunning(): Boolean = runCatching { viewer.isRunning() }.getOrDefault(false)
+    fun sendMouseMove(x: UShort, y: UShort) { runCatching { viewer.sendMouseMove(x, y) } }
+    fun sendMouseButton(button: ScreenshareMouseButton, pressed: Boolean) { runCatching { viewer.sendMouseButton(button, pressed) } }
+    fun sendWheel(horizontal: Boolean, steps: Short) { runCatching { viewer.sendWheel(horizontal, steps) } }
+    fun sendKey(scancode: UByte, extended: Boolean, pressed: Boolean) { runCatching { viewer.sendKey(scancode, extended, pressed) } }
+    fun sendResize(width: UShort, height: UShort) { runCatching { viewer.sendResize(width, height) } }
+    fun sendClipboardText(text: String) { runCatching { viewer.sendClipboardText(text) } }
+
+    fun dispose() {
+        runCatching { viewer.stop() }
+        runCatching { viewer.close() }
+        runCatching { audio.close() }
+        runCatching { frames.close() }
+    }
+}
+
 /**
  * Owns the [Vpn] engine. All state is touched on [handler]'s thread only, so
  * the blocking `connect` never stalls the UI and network events queue behind
@@ -51,11 +101,18 @@ data class Traffic(val rx: Long, val tx: Long, val rxRate: Long, val txRate: Lon
 class PqpnVpnService : VpnService() {
     private val worker = HandlerThread("pqpn-worker").apply { start() }
     private val handler = Handler(worker.looper)
+    private val screenshareExec = Executors.newFixedThreadPool(3) { r ->
+        Thread(r, "pqpn-screenshare").apply { isDaemon = true }
+    }
+    private val bridgeLock = Any()
+    private var activeBridge: ScreenshareBridge? = null
+    private var activeBridgeSessionId: String? = null
+    private var activeViewerSession: ActiveViewerSession? = null
     private val cm by lazy { getSystemService(ConnectivityManager::class.java) }
 
     @Volatile private var wanted = false
     @Volatile private var connId: String? = null
-    private var vpn: Vpn? = null
+    @Volatile private var vpn: Vpn? = null
 
     /** The engine of the connect in flight or the running one, for `stop` from any thread. */
     @Volatile private var current: Vpn? = null
@@ -82,6 +139,7 @@ class PqpnVpnService : VpnService() {
                 return
             }
             shared.value = vpn?.shares()
+            pollScreenshareBridge()
             vpn?.stats()?.let { s ->
                 val rx = baseRx + s.rxBytes.toLong()
                 val tx = baseTx + s.txBytes.toLong()
@@ -164,6 +222,9 @@ class PqpnVpnService : VpnService() {
 
     override fun onDestroy() {
         self = null
+        closeScreenshareBridge()
+        closeScreenshareViewer()
+        screenshareExec.shutdownNow()
         current?.cancel()
         handler.post(::teardown)
         worker.quitSafely()
@@ -260,6 +321,7 @@ class PqpnVpnService : VpnService() {
                 if (startedAt == 0L) startedAt = SystemClock.elapsedRealtime()
                 startSampling()
                 ui.value = VpnUi.Connected(route.assignedIpv4 ?: "")
+                if (watching) runScreenshareList {}
                 getSystemService(NotificationManager::class.java).notify(
                     NOTIFICATION_ID,
                     notification(conn.name, "Connected (${route.assignedIpv4}) - ${conn.split.name}"),
@@ -308,16 +370,307 @@ class PqpnVpnService : VpnService() {
     }
 
     private fun stopEngine() {
-        vpn?.let { v ->
+        val oldVpn: Vpn?
+        val oldBridge: ScreenshareBridge?
+        val oldViewer: ActiveViewerSession?
+        synchronized(bridgeLock) {
+            oldVpn = vpn
+            vpn = null
+            oldBridge = activeBridge
+            activeBridge = null
+            activeBridgeSessionId = null
+            oldViewer = activeViewerSession
+            activeViewerSession = null
+            screenshareBridge.value = null
+            screenshareViewer.value = null
+            screenshareSnapshot.value = null
+        }
+        disposeBridge(oldBridge)
+        oldViewer?.dispose()
+        runCatching { ScreenshareHostService.stopIfRunning(this) }
+        oldVpn?.let { v ->
             v.stats()?.let {
                 baseRx += it.rxBytes.toLong()
                 baseTx += it.txBytes.toLong()
             }
             v.stop()
         }
-        vpn = null
         tun?.close()
         tun = null
+    }
+
+    private fun disposeBridge(bridge: ScreenshareBridge?) {
+        if (bridge == null) return
+        runCatching { bridge.stop() }
+        runCatching { bridge.close() }
+    }
+
+    private fun closeScreenshareBridge(onlyIfSessionId: String? = null, offMainThread: Boolean = false) {
+        val old = synchronized(bridgeLock) {
+            if (onlyIfSessionId != null && activeBridgeSessionId != onlyIfSessionId) {
+                return
+            }
+            val prev = activeBridge
+            activeBridge = null
+            activeBridgeSessionId = null
+            screenshareBridge.value = null
+            prev
+        }
+        if (old == null) return
+        if (offMainThread) {
+            try {
+                screenshareExec.execute { disposeBridge(old) }
+            } catch (_: RejectedExecutionException) {
+                Thread({ disposeBridge(old) }, "pqpn-screenshare-close").apply { isDaemon = true }.start()
+            }
+        } else {
+            disposeBridge(old)
+        }
+    }
+
+    private fun pollScreenshareBridge() {
+        val finishedBridge = synchronized(bridgeLock) {
+            val cur = activeBridge
+            if (cur != null && !cur.isRunning()) {
+                activeBridge = null
+                activeBridgeSessionId = null
+                screenshareBridge.value = null
+                cur
+            } else {
+                null
+            }
+        }
+        if (finishedBridge != null) {
+            runCatching { finishedBridge.close() }
+        }
+        val finishedViewer = synchronized(bridgeLock) {
+            val cur = activeViewerSession
+            if (cur != null && !cur.isRunning()) {
+                activeViewerSession = null
+                screenshareViewer.value = null
+                cur
+            } else {
+                null
+            }
+        }
+        finishedViewer?.dispose()
+    }
+
+    private fun closeScreenshareViewer(
+        onlyIfSessionId: String? = null,
+        onlyIfInstance: ActiveViewerSession? = null,
+        offMainThread: Boolean = false,
+    ) {
+        val old = synchronized(bridgeLock) {
+            val cur = activeViewerSession ?: return
+            if (onlyIfSessionId != null && cur.info.sessionId != onlyIfSessionId) return
+            if (onlyIfInstance != null && cur !== onlyIfInstance) return
+            activeViewerSession = null
+            screenshareViewer.value = null
+            cur
+        }
+        if (offMainThread) {
+            try {
+                screenshareExec.execute { old.dispose() }
+            } catch (_: RejectedExecutionException) {
+                Thread({ old.dispose() }, "pqpn-ss-viewer-close").apply { isDaemon = true }.start()
+            }
+        } else {
+            old.dispose()
+        }
+    }
+
+    private fun runOpenViewer(
+        initialWidth: Int,
+        initialHeight: Int,
+        openCall: (Vpn, ScreenshareViewerListener) -> ScreenshareViewer,
+        onResult: (Result<ScreenshareViewerInfo>) -> Unit,
+    ) {
+        submitScreenshare({ onResult(Result.failure(it)) }) {
+            val engine = vpn
+            if (engine == null) {
+                onResult(Result.failure(IllegalStateException("VPN is not connected")))
+                return@submitScreenshare
+            }
+            val frames = ScreenshareFrameStore(initialWidth, initialHeight)
+            val audio = ScreenshareAudioPlayer()
+            val sessionRef = java.util.concurrent.atomic.AtomicReference<ActiveViewerSession?>(null)
+            val listener = object : ScreenshareViewerListener {
+                override fun onResize(width: UShort, height: UShort) {
+                    frames.onResize(width.toInt(), height.toInt())
+                }
+                override fun onRgbaRect(x: UShort, y: UShort, width: UShort, height: UShort, rgba: ByteArray) {
+                    frames.onRgbaRect(x.toInt(), y.toInt(), width.toInt(), height.toInt(), rgba)
+                }
+                override fun onH264Frame(width: UShort, height: UShort, nalData: ByteArray) {
+                    frames.onH264Frame(width.toInt(), height.toInt(), nalData)
+                }
+                override fun onAudio(
+                    codec: ScreenshareAudioCodec,
+                    sampleRate: UInt,
+                    channels: UShort,
+                    timestampMs: UInt,
+                    data: ByteArray,
+                ) {
+                    audio.onAudio(codec, sampleRate.toInt(), channels.toInt(), data)
+                }
+                override fun onClipboardText(text: String) {
+                    sessionRef.get()?.emitRemoteClipboard(text)
+                }
+                override fun onClosed(reason: String) {
+                    sessionRef.get()?.let { s ->
+                        closeScreenshareViewer(onlyIfInstance = s, offMainThread = true)
+                    }
+                    runScreenshareList {}
+                }
+            }
+
+            val result = runCatching {
+                val viewer = openCall(engine, listener)
+                val info = viewer.info()
+                frames.onResize(info.width.toInt(), info.height.toInt())
+                val session = ActiveViewerSession(info, frames, audio, viewer)
+                sessionRef.set(session)
+                var previousViewer: ActiveViewerSession? = null
+                var previousBridge: ScreenshareBridge? = null
+                val stale = synchronized(bridgeLock) {
+                    if (vpn !== engine) {
+                        true
+                    } else {
+                        previousViewer = activeViewerSession
+                        previousBridge = activeBridge
+                        activeBridge = null
+                        activeBridgeSessionId = null
+                        screenshareBridge.value = null
+                        activeViewerSession = session
+                        screenshareViewer.value = session
+                        false
+                    }
+                }
+                if (stale) {
+                    session.dispose()
+                    error("VPN disconnected before screenshare viewer completed")
+                }
+                previousViewer?.dispose()
+                disposeBridge(previousBridge)
+                if (!session.isRunning()) {
+                    closeScreenshareViewer(onlyIfInstance = session)
+                }
+                info
+            }.onFailure {
+                if (sessionRef.get() == null) {
+                    audio.close()
+                    frames.close()
+                }
+            }
+            result.onSuccess { runScreenshareList {} }
+            onResult(result)
+        }
+    }
+
+    private fun installScreenshareBridge(engine: Vpn, bridge: ScreenshareBridge): ScreenshareBridgeInfo {
+        val info = bridge.info()
+        var previous: ScreenshareBridge? = null
+        val stale = synchronized(bridgeLock) {
+            if (vpn !== engine) {
+                true
+            } else {
+                previous = activeBridge
+                activeBridge = bridge
+                activeBridgeSessionId = info.sessionId
+                screenshareBridge.value = info
+                false
+            }
+        }
+        if (stale) {
+            disposeBridge(bridge)
+            error("VPN disconnected before screenshare bridge completed")
+        }
+        disposeBridge(previous)
+        return info
+    }
+
+    private fun submitScreenshare(onRejected: (Throwable) -> Unit, task: () -> Unit) {
+        try {
+            screenshareExec.execute(task)
+        } catch (_: RejectedExecutionException) {
+            onRejected(IllegalStateException("VPN is not connected"))
+        }
+    }
+
+    private fun runScreenshareList(onResult: (Result<ScreenshareList>) -> Unit) {
+        submitScreenshare({ onResult(Result.failure(it)) }) {
+            val engine = vpn
+            if (engine == null) {
+                onResult(Result.failure(IllegalStateException("VPN is not connected")))
+                return@submitScreenshare
+            }
+            val result = runCatching { engine.screenshareList() }
+            result.onSuccess { list ->
+                synchronized(bridgeLock) {
+                    if (vpn === engine) screenshareSnapshot.value = list
+                }
+            }
+            onResult(result)
+        }
+    }
+
+    private fun runScreenshareStart(
+        request: ScreenshareStartRequest,
+        onResult: (Result<ScreenshareBridgeInfo>) -> Unit,
+    ) {
+        submitScreenshare({ onResult(Result.failure(it)) }) {
+            val engine = vpn
+            if (engine == null) {
+                onResult(Result.failure(IllegalStateException("VPN is not connected")))
+                return@submitScreenshare
+            }
+            val result = runCatching {
+                val bridge = engine.screenshareConnect(request)
+                installScreenshareBridge(engine, bridge)
+            }
+            result.onSuccess { runScreenshareList {} }
+            onResult(result)
+        }
+    }
+
+    private fun runScreenshareAttach(
+        request: ScreenshareAttachRequest,
+        onResult: (Result<ScreenshareBridgeInfo>) -> Unit,
+    ) {
+        submitScreenshare({ onResult(Result.failure(it)) }) {
+            val engine = vpn
+            if (engine == null) {
+                onResult(Result.failure(IllegalStateException("VPN is not connected")))
+                return@submitScreenshare
+            }
+            val result = runCatching {
+                val bridge = engine.screenshareAttach(request)
+                installScreenshareBridge(engine, bridge)
+            }
+            result.onSuccess { runScreenshareList {} }
+            onResult(result)
+        }
+    }
+
+    private fun runScreenshareStop(
+        sessionId: String,
+        onResult: (Result<Unit>) -> Unit,
+    ) {
+        submitScreenshare({ onResult(Result.failure(it)) }) {
+            val engine = vpn
+            if (engine == null) {
+                onResult(Result.failure(IllegalStateException("VPN is not connected")))
+                return@submitScreenshare
+            }
+            val result = runCatching {
+                engine.screenshareStop(sessionId)
+                closeScreenshareBridge(onlyIfSessionId = sessionId)
+                closeScreenshareViewer(onlyIfSessionId = sessionId)
+            }
+            result.onSuccess { runScreenshareList {} }
+            onResult(result)
+        }
     }
 
     private fun teardown() {
@@ -376,13 +729,133 @@ class PqpnVpnService : VpnService() {
         /** Services other devices share with this one; null as for [stats], or if the gateway does not tell. */
         val shares: StateFlow<List<SharedService>?> = shared
 
+        private val screenshareSnapshot = MutableStateFlow<ScreenshareList?>(null)
+
+        /** Online screenshare hosts and sessions reported by the gateway while connected. */
+        val screenshareList: StateFlow<ScreenshareList?> = screenshareSnapshot
+
+        private val screenshareBridge = MutableStateFlow<ScreenshareBridgeInfo?>(null)
+
+        /** Active local loopback RDP bridge owned by the foreground service, if any. */
+        val activeScreenshare: StateFlow<ScreenshareBridgeInfo?> = screenshareBridge
+
+        private val screenshareViewer = MutableStateFlow<ActiveViewerSession?>(null)
+
+        /** Active built-in `IronRDP` viewer session owned by the foreground service, if any. */
+        internal val activeViewer: StateFlow<ActiveViewerSession?> = screenshareViewer
+
         @Volatile private var watching = false
         @Volatile private var self: PqpnVpnService? = null
 
         /** Sampling runs only while something (the open UI) watches. */
         fun watch(on: Boolean) {
             watching = on
-            self?.let { s -> s.handler.post { if (on) s.startSampling() } }
+            self?.let { s ->
+                s.handler.post {
+                    if (on) {
+                        s.startSampling()
+                        if (s.vpn != null && screenshareSnapshot.value == null) {
+                            s.runScreenshareList {}
+                        }
+                    }
+                }
+            }
+        }
+
+        fun refreshScreenshare(onResult: (Result<ScreenshareList>) -> Unit = {}) {
+            val s = self
+            if (s == null) {
+                onResult(Result.failure(IllegalStateException("VPN is not connected")))
+                return
+            }
+            s.runScreenshareList(onResult)
+        }
+
+        fun startScreenshare(
+            request: ScreenshareStartRequest,
+            onResult: (Result<ScreenshareBridgeInfo>) -> Unit,
+        ) {
+            val s = self
+            if (s == null) {
+                onResult(Result.failure(IllegalStateException("VPN is not connected")))
+                return
+            }
+            s.runScreenshareStart(request, onResult)
+        }
+
+        fun attachScreenshare(
+            request: ScreenshareAttachRequest,
+            onResult: (Result<ScreenshareBridgeInfo>) -> Unit,
+        ) {
+            val s = self
+            if (s == null) {
+                onResult(Result.failure(IllegalStateException("VPN is not connected")))
+                return
+            }
+            s.runScreenshareAttach(request, onResult)
+        }
+
+        fun stopScreenshareSession(
+            sessionId: String,
+            onResult: (Result<Unit>) -> Unit,
+        ) {
+            val s = self
+            if (s == null) {
+                onResult(Result.failure(IllegalStateException("VPN is not connected")))
+                return
+            }
+            s.runScreenshareStop(sessionId, onResult)
+        }
+
+        fun disconnectScreenshareBridge() {
+            self?.closeScreenshareBridge(offMainThread = true)
+        }
+
+        fun openScreenshareViewer(
+            request: ScreenshareStartRequest,
+            onResult: (Result<ScreenshareViewerInfo>) -> Unit,
+        ) {
+            val s = self
+            if (s == null) {
+                onResult(Result.failure(IllegalStateException("VPN is not connected")))
+                return
+            }
+            s.runOpenViewer(
+                initialWidth = 1280,
+                initialHeight = 720,
+                openCall = { engine, listener -> engine.screenshareOpenViewer(request, listener) },
+                onResult = onResult,
+            )
+        }
+
+        fun attachScreenshareViewer(
+            request: ScreenshareAttachRequest,
+            onResult: (Result<ScreenshareViewerInfo>) -> Unit,
+        ) {
+            val s = self
+            if (s == null) {
+                onResult(Result.failure(IllegalStateException("VPN is not connected")))
+                return
+            }
+            s.runOpenViewer(
+                initialWidth = 1280,
+                initialHeight = 720,
+                openCall = { engine, listener -> engine.screenshareAttachViewer(request, listener) },
+                onResult = onResult,
+            )
+        }
+
+        fun disconnectScreenshareViewer() {
+            self?.closeScreenshareViewer(offMainThread = true)
+        }
+
+        internal fun startScreenshareHostBlocking(
+            config: ScreenshareHostConfig,
+            listener: ScreenshareHostListener,
+        ): Result<ScreenshareHost> {
+            val engine = self?.vpn
+                ?: return Result.failure(IllegalStateException("VPN is not connected"))
+            return runCatching { engine.screenshareStartHost(config, listener) }
         }
 
         /** The connection being brought up or running, if any. */

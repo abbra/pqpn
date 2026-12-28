@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">PQPN</string>
+    <string name="accessibility_service_description">Allows verified PQPN remote viewers to send touch gestures, navigation keys, and text input to this device while you are actively sharing your screen.</string>
 </resources>
