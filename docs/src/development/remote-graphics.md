@@ -203,12 +203,25 @@ inside rootless GNOME 51 containers (`pqpn screenshare serve-desktop --socket`):
 - **Native `IronRDP` (`backend = "ironrdp"`):** Enforced by construction in
   Rust — `view_only` drops input before `MutterDesktopBridge`, `audio = false`
   omits `AUDIO_PLAYBACK_DVC` and never spawns `pulsesrc`, `clipboard` enforces
-  directional `CLIPRDR` rules, and `RDPDR` is never registered
-  (`file_transfer = false`).
-- **Legacy `backend = "rdp"` bridge:** `rdp_filter.rs` parses static virtual
-  channel announcements and input PDUs (`ironrdp-pdu` / `ironrdp-svc` /
-  `ironrdp-cliprdr`) to enforce `view_only` and clipboard policy across
-  external RDP daemons (`weston --backend=rdp`, `gnome-remote-desktop`, `krdp`).
+  directional `CLIPRDR` rules, `RDPDR` is never registered, and file transfer
+  runs exclusively over the dedicated `PQPN_FILE_TRANSFER` DVC (`drdynvc`)
+  subject to directional `FileTransferPolicy` (`disabled | to-host | from-host
+  | bidirectional`).
+- **Legacy `backend = "rdp"` bridge:** `rdp_filter.rs` always strips `rdpdr`
+  and parses static virtual channel announcements and input PDUs (`ironrdp-pdu`
+  / `ironrdp-svc` / `ironrdp-cliprdr`) to enforce `view_only`, clipboard, and
+  file transfer policy across external RDP daemons (`weston --backend=rdp`,
+  `gnome-remote-desktop`, `krdp`).
+- **Shared `pqpn-file-transfer/v1` engine (`file_transfer.rs` & `file_drop.rs`):**
+  Credit-windowed streaming binary protocol (`OFFER`, `ACCEPT`, `REJECT`,
+  `CHUNK`, `CREDIT`, `FINISH`, `COMPLETE`, `CANCEL`) with incremental OpenSSL
+  SHA-256 verification (`pqpn-crypto::kdf::Sha256Hasher`), strict base-filename
+  sanitization (`SanitizedFileName`), and symlink-resistant atomic non-clobbering
+  staging (`StagedFileWriter`). Runs raw inside `PQPN_FILE_TRANSFER` DVC for
+  in-session screenshare transfers and `[len: u32 BE]`-framed over nested E2E
+  `pqpn/v1` (`@pqpn-file-host`, `@pqpn-file-splice/<tok>`,
+  `@pqpn-file-connect/<tok>`, `filedrop.list` / `filedrop.start` /
+  `filedrop.kick`) for standalone `pqpn send` / `pqpn receive`.
 
 ### 3.5 Integrated viewer stdio pipe protocol (`viewer_proto.py`, `viewer_media.py`, `gtk_viewer.py`, `qt_viewer.py`)
 
@@ -218,9 +231,10 @@ Rust and the GTK4 or PyQt6 frontend exchange length-prefixed binary frames over
 stdin/stdout with zero loopback TCP sockets:
 
 - **Rust → UI (`ViewerEvent`):** `Ready`, `H264Frame`, `RgbaFrame`,
-  `AudioFormat`, `AudioData`, `Resize`, `ClipboardText`, `Status`, `Closed`.
+  `AudioFormat`, `AudioData`, `Resize`, `ClipboardText`, `FileEvent`, `Status`,
+  `Closed`.
 - **UI → Rust (`ViewerCommand`):** `Key`, `PointerMove`, `PointerButton`,
-  `Wheel`, `Resize`, `ClipboardText`, `Close`.
+  `Wheel`, `Resize`, `ClipboardText`, `FileCmd`, `Close`.
 - **Shared GStreamer media (`viewer_media.py`):** Probes VA-API hardware
   decoding (`vah264dec`) before falling back to `openh264dec`
   (`appsrc ! h264parse ! <vah264dec|openh264dec> ! videoconvert ! appsink` or

@@ -299,12 +299,12 @@ integrated GTK4/GStreamer viewer, or legacy `backend = "rdp"` bridge). See
 [Interactive remote graphics](../client/screenshare.md).
 
 ```text
-pqpn screenshare host [--host-config FILE] [--check] [PROFILE_OPTS]
+pqpn screenshare host [--host-config FILE] [--file-transfer disabled|to-host|from-host|bidirectional] [--transfer-dir DIR] [--check] [PROFILE_OPTS]
 pqpn screenshare list [--json] [PROFILE_OPTS]
 pqpn screenshare connect <HOST> [--session-profile NAME] [--geometry WxH] [--dpi N] [--view-only] [--no-audio] [--viewer auto|integrated|pipe|embedded|freerdp|connections|none] [--snapshot FILE.ppm] [--listen ADDR] [--trust MODE] [--accept-new] [PROFILE_OPTS]
 pqpn screenshare attach <SESSION_ID> [--takeover] [--shadow] [--view-only] [--viewer ...] [--snapshot FILE.ppm] [PROFILE_OPTS]
 pqpn screenshare stop <SESSION_ID> [PROFILE_OPTS]
-pqpn screenshare serve-desktop --socket PATH [--geometry WxH] [--capture primary|virtual|CONNECTOR] [--no-audio]
+pqpn screenshare serve-desktop --socket PATH [--geometry WxH] [--capture primary|virtual|CONNECTOR] [--no-audio] [--file-transfer POLICY] [--transfer-dir DIR]
 pqpn screenshare trust list | add-seal --name NAME --seal-id HEX32 --pubkey KEY | remove <HOST>
 ```
 
@@ -312,6 +312,18 @@ pqpn screenshare trust list | add-seal --name NAME --seal-id HEX32 --pubkey KEY 
 `IronRDP` viewer attached to `pqpn screenshare connect --viewer pipe` over
 anonymous stdin/stdout pipes (invoked automatically by `--viewer integrated`
 and by default `--viewer auto` on `plain-in-e2e` hosts).
+
+## `pqpn send` and `pqpn receive`
+
+Transfer files directly between VPN devices over nested post-quantum E2E
+`pqpn/v1` (`pqpn-file-transfer/v1`) with SHA-256 verification and `kuipa` fleet
+seal / TOFU receiver verification:
+
+```text
+pqpn send --list [--json] [PROFILE_OPTS]
+pqpn send <TARGET> <FILE>... [--trust MODE] [--accept-new] [PROFILE_OPTS]
+pqpn receive [--dir PATH] [--auto-accept] [--allow-peer PEER_ID]... [--max-file-mb N] [--fleet-attest-key FILE --fleet-seal-id HEX32] [PROFILE_OPTS]
+```
 
 ## `pqpn access check`
 

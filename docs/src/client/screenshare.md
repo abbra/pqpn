@@ -113,7 +113,51 @@ principal, and `PeerId`, and fails closed unless you approve it.
 
 ---
 
-## 4. Verifying host identity (trust & TOFU)
+## 4. File transfer (in-session and standalone P2P)
+
+PQPN supports two end-to-end encrypted, SHA-256 verified file transfer flows
+powered by the same streaming `pqpn-file-transfer/v1` engine:
+
+### In-session screenshare file transfer (`PQPN_FILE_TRANSFER`)
+
+When both the gateway `[access.screenshare]` rule and the host `host.toml`
+enable `file_transfer` (`"to-host"`, `"from-host"`, or `"bidirectional"`):
+
+- **Desktop viewer (`pqpn-editor` GTK4 / PyQt6):** Click **Send file** in the
+  viewer toolbar to upload files to the remote host's `transfer_dir` (default
+  `~/Downloads/pqpn-transfers`). Incoming host-to-viewer offers show a
+  **Save / Decline** prompt and commit atomically without overwriting existing
+  files.
+- **Browser extension viewer:** Click **Send file** or drag-and-drop a file
+  onto the remote desktop canvas; incoming downloads verify SHA-256 in-browser
+  before saving.
+- **Android app viewer:** Tap the upload icon in the viewer rail/dock to pick a
+  file via Android's document picker; incoming offers prompt before saving to
+  `Downloads/PQPN`.
+
+Legacy MS-RDPDR drive redirection is never exposed.
+
+### Standalone P2P file drop (`pqpn send` / `pqpn receive`)
+
+When the gateway enables `[file_transfer]`, devices can send files directly to
+one another over nested post-quantum E2E `pqpn/v1` without starting a graphical
+session:
+
+```sh
+# On the receiving device (prompts interactively per file unless --auto-accept):
+pqpn receive --dir ~/Downloads/pqpn-transfers --profile work
+
+# On the sending device:
+pqpn send --list --profile work
+pqpn send alice-desktop ./report.pdf ./notes.txt --profile work
+```
+
+Receiver identity is verified with the same `kuipa` fleet seal / TOFU trust
+store (`~/.config/pqpn/screenshare_known_hosts`) used by `pqpn screenshare`.
+
+---
+
+## 5. Verifying host identity (trust & TOFU)
 
 Before any pixels or keystrokes cross the tunnel, your client verifies the
 remote host's ML-DSA identity inside the end-to-end handshake so even a
