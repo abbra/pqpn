@@ -106,6 +106,7 @@ pub struct ActiveKeys {
     pub(crate) peer_id: PeerId,
     pub(crate) suite: CipherSuite,
     pub(crate) epoch: u32,
+    pub(crate) handshake_hash: Vec<u8>,
     pub(crate) send_key: TrafficKey,
     pub(crate) recv_key: TrafficKey,
     pub(crate) send_counter: AtomicU64,

@@ -342,6 +342,7 @@ impl Session<Client, HelloSent> {
                     peer_id: server_id_pk.peer_id(),
                     suite: st.suite,
                     epoch: 0,
+                    handshake_hash: h2,
                     send_key: derived.send_key,
                     recv_key: derived.recv_key,
                     send_counter: AtomicU64::new(0),
@@ -489,6 +490,7 @@ impl Session<Server, AwaitingFinish> {
                     peer_id: st.client_identity.peer_id(),
                     suite: st.suite,
                     epoch: 0,
+                    handshake_hash: h2,
                     send_key: derived.send_key,
                     recv_key: derived.recv_key,
                     send_counter: AtomicU64::new(0),
@@ -504,6 +506,13 @@ impl Session<Server, AwaitingFinish> {
 // ── Authenticated data plane (any S: TrafficState) ──────────────────────────
 
 impl<R: Role, S: TrafficState> Session<R, S> {
+    /// Final handshake transcript hash (`h2`) bound to both peers' identities
+    /// and ephemeral ML-KEM exchanges, suitable for channel-bound attestations.
+    #[must_use]
+    pub fn handshake_hash(&self) -> &[u8] {
+        &self.state.keys().handshake_hash
+    }
+
     /// Encrypt and authenticate a [`PlainFrame`] under the current epoch's
     /// send key, advancing the monotonic packet counter.
     ///
@@ -907,6 +916,7 @@ mod in_place_tests {
             session_id,
             peer_id,
             epoch: 0,
+            handshake_hash: Vec::new(),
             send_key,
             send_counter: AtomicU64::new(0),
             recv_key: TrafficKey::try_new(
@@ -923,6 +933,7 @@ mod in_place_tests {
             session_id,
             peer_id,
             epoch: 0,
+            handshake_hash: Vec::new(),
             send_key: TrafficKey::try_new(
                 pqpn_crypto::SecretBuf::from_slice(&[0x33; pqpn_crypto::KEY_LEN]),
                 [5, 6, 7, 8],
