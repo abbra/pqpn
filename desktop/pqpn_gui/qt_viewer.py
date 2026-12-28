@@ -13,6 +13,7 @@ anonymous OS stdin/stdout pipes (zero loopback TCP port, zero external FreeRDP,
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import threading
@@ -22,9 +23,11 @@ from PyQt6.QtCore import QEvent, QObject, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QImage, QKeyEvent, QMouseEvent, QPainter, QPaintEvent, QWheelEvent
 from PyQt6.QtWidgets import (
     QApplication,
+    QFileDialog,
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QStackedWidget,
     QToolBar,
@@ -236,6 +239,11 @@ class QtScreenshareWindow(QMainWindow):
         self._first_frame_shown = False
         self._view_only = False
         self._clipboard_policy = "disabled"
+        self._file_transfer_policy = "disabled"
+        self._next_transfer_id = 1
+        self._offer_queue: list[tuple[int, str, int, str]] = []
+        self._active_offer_tid: int | None = None
+        self._active_offer_box: QMessageBox | None = None
         self._last_remote_clip = ""
         self._last_sent_clip = ""
         self._qt_clipboard = QApplication.clipboard()
@@ -269,6 +277,11 @@ class QtScreenshareWindow(QMainWindow):
         title_col.addWidget(self._title_lbl)
         title_col.addWidget(self._subtitle_lbl)
         hbox.addLayout(title_col, 1)
+
+        self._send_file_btn = QPushButton("Send file")
+        self._send_file_btn.setVisible(False)
+        self._send_file_btn.clicked.connect(self._on_send_file_clicked)
+        hbox.addWidget(self._send_file_btn)
 
         self._mute_btn = QPushButton("Mute")
         self._mute_btn.setCheckable(True)
@@ -337,6 +350,103 @@ class QtScreenshareWindow(QMainWindow):
                 self._write_stream.flush()
             except OSError:
                 pass
+
+    def _on_send_file_clicked(self) -> None:
+        if self._file_transfer_policy not in ("to-host", "bidirectional"):
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Send file to remote host")
+        if not path:
+            return
+        tid = self._next_transfer_id
+        self._next_transfer_id += 1
+        self._subtitle_lbl.setText(f"Uploading {os.path.basename(path)}…")
+        self._send_cmd(vp.encode_file_send(tid, path))
+
+    def _present_next_offer(self) -> None:
+        if self._closed or self._active_offer_box is not None or not self._offer_queue:
+            return
+        tid, name, size, dest_dir = self._offer_queue.pop(0)
+        box = QMessageBox(self)
+        box.setWindowTitle("Receive file from remote host?")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(f"{name} ({size:,} bytes) will be saved to {dest_dir}.")
+        box.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        box.setWindowModality(Qt.WindowModality.WindowModal)
+        self._active_offer_tid = tid
+        self._active_offer_box = box
+        box.finished.connect(
+            lambda result, t=tid, d=dest_dir, b=box: self._on_offer_finished(
+                t, d, b, result
+            )
+        )
+        box.open()
+
+    def _on_offer_finished(
+        self, tid: int, dest_dir: str, box: QMessageBox, result: int
+    ) -> None:
+        if self._active_offer_box is not box:
+            box.deleteLater()
+            return
+        self._active_offer_tid = None
+        self._active_offer_box = None
+        box.deleteLater()
+        if not self._closed:
+            if result == int(QMessageBox.StandardButton.Yes):
+                self._send_cmd(vp.encode_file_accept(tid, dest_dir))
+            else:
+                self._send_cmd(vp.encode_file_reject(tid, "declined by user"))
+        self._present_next_offer()
+
+    def _dismiss_offer(self, tid: int) -> None:
+        self._offer_queue = [item for item in self._offer_queue if item[0] != tid]
+        if self._active_offer_tid == tid and self._active_offer_box is not None:
+            box = self._active_offer_box
+            self._active_offer_tid = None
+            self._active_offer_box = None
+            box.close()
+            box.deleteLater()
+            self._present_next_offer()
+
+    def _clear_offers(self) -> None:
+        self._offer_queue.clear()
+        if self._active_offer_box is not None:
+            box = self._active_offer_box
+            self._active_offer_tid = None
+            self._active_offer_box = None
+            box.close()
+            box.deleteLater()
+
+    def _handle_file_event(self, ev: dict[str, object]) -> None:
+        ftype = str(ev.get("event", ""))
+        tid = int(ev.get("transfer_id", 0))  # type: ignore[arg-type]
+        if ftype == "offer":
+            if tid <= 0 or self._file_transfer_policy not in ("from-host", "bidirectional"):
+                if tid > 0:
+                    self._send_cmd(vp.encode_file_reject(tid, "downloads disabled"))
+                return
+            name = str(ev.get("name", "file"))
+            size = int(ev.get("size_bytes", 0))  # type: ignore[arg-type]
+            dest_dir = os.path.join(os.path.expanduser("~"), "Downloads", "pqpn-transfers")
+            self._offer_queue.append((tid, name, size, dest_dir))
+            self._present_next_offer()
+        elif ftype == "progress":
+            done = int(ev.get("transferred_bytes", 0))  # type: ignore[arg-type]
+            total = max(1, int(ev.get("total_bytes", 1)))  # type: ignore[arg-type]
+            pct = min(100, int(done * 100 / total))
+            arrow = "Uploading" if ev.get("outbound") else "Downloading"
+            self._subtitle_lbl.setText(f"{arrow}… {pct}%")
+        elif ftype == "completed":
+            name = str(ev.get("name", "file"))
+            arrow = "Uploaded" if ev.get("outbound") else "Saved"
+            self._subtitle_lbl.setText(f"{arrow} {name} (SHA-256 verified)")
+        elif ftype == "failed":
+            if not ev.get("outbound") and tid > 0:
+                self._dismiss_offer(tid)
+            reason = str(ev.get("reason", "failed"))
+            self._subtitle_lbl.setText(f"File transfer failed: {reason}")
 
     def _on_mute_toggled(self, muted: bool) -> None:
         self._audio.muted = muted
@@ -424,6 +534,10 @@ class QtScreenshareWindow(QMainWindow):
             trust = str(ev.get("trust", "E2E PQ verified"))
             self._view_only = bool(ev.get("view_only", False))
             self._clipboard_policy = str(ev.get("clipboard", "disabled"))
+            self._file_transfer_policy = str(ev.get("file_transfer", "disabled"))
+            self._send_file_btn.setVisible(
+                self._file_transfer_policy in ("to-host", "bidirectional")
+            )
             self._resize_fb(w, h)
             ro_tag = " · View-only" if self._view_only else ""
             self.setWindowTitle(f"PQPN {host}: {prof}")
@@ -431,6 +545,8 @@ class QtScreenshareWindow(QMainWindow):
             self._subtitle_lbl.setText(f"PQ E2E IronRDP ({trust}){ro_tag}")
         elif kind == "clipboard_text":
             self._apply_remote_clipboard(str(ev.get("text", "")))
+        elif kind == "file_event":
+            self._handle_file_event(ev)
         elif kind == "resize":
             self._resize_fb(int(ev["width"]), int(ev["height"]))  # type: ignore[arg-type]
         elif kind == "rgba_rect":
@@ -518,6 +634,7 @@ class QtScreenshareWindow(QMainWindow):
                     self._qt_clipboard.dataChanged.disconnect(self._on_local_clipboard_changed)
                 except Exception:
                     pass
+            self._clear_offers()
             self._h264_dec.close()
             self._audio.close()
             if self._proc is not None:

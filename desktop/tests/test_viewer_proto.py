@@ -91,6 +91,18 @@ class ViewerProtoTests(unittest.TestCase):
         self.assertEqual(
             vp.encode_clipboard_text("abc"), struct.pack(">BI", vp.CMD_CLIPBOARD_TEXT, 3) + b"abc"
         )
+        send_frame = vp.encode_file_send(3, "/tmp/demo.txt")
+        self.assertEqual(send_frame[0], vp.CMD_FILE_CMD)
+        self.assertEqual(
+            json.loads(send_frame[5:].decode("utf-8")),
+            {"cmd": "send", "transfer_id": 3, "path": "/tmp/demo.txt"},
+        )
+        ft_ev = vp.parse_event(
+            vp.TAG_FILE_EVENT,
+            b'{"event":"offer","transfer_id":7,"name":"doc.pdf","size_bytes":1024}',
+        )
+        self.assertEqual(ft_ev["kind"], "file_event")
+        self.assertEqual(ft_ev["name"], "doc.pdf")
         self.assertEqual(vp.encode_quit(), struct.pack(">BI", vp.CMD_QUIT, 0))
 
         # Truncation of oversized multi-byte UTF-8 must stay valid UTF-8.
@@ -147,6 +159,18 @@ class ViewerProtoTests(unittest.TestCase):
                 self.assertIsNone(bad_cmd)
                 bad_sess, _ = backend.screenshare_cmd(prof, session_id=bad)
                 self.assertIsNone(bad_sess)
+                bad_fd, _ = backend.file_drop_send_cmd(prof, bad, ["/tmp/a.txt"])
+                self.assertIsNone(bad_fd)
+
+            fd_cmd, fd_label = backend.file_drop_send_cmd(
+                prof, "alice-laptop", ["/tmp/a.txt", "/tmp/b.pdf"], trust="kuipa-seal"
+            )
+            self.assertIsNotNone(fd_cmd)
+            assert fd_cmd is not None
+            self.assertIn("send", fd_cmd)
+            self.assertIn("--trust", fd_cmd)
+            self.assertEqual(fd_cmd[-4:], ["--", "alice-laptop", "/tmp/a.txt", "/tmp/b.pdf"])
+            self.assertEqual(fd_label, "alice-laptop")
 
     def test_screenshare_overview_rows_reads_nested_capabilities(self) -> None:
         _, sessions = backend.screenshare_overview_rows(
@@ -256,6 +280,53 @@ class ViewerProtoTests(unittest.TestCase):
             win_b.close()
         self.assertTrue(out_a.getvalue().endswith(vp.encode_quit()))
         self.assertEqual(out_b.getvalue(), vp.encode_quit())
+
+    def test_qt_viewer_queues_file_offers_plaintext_and_dismisses_on_cancel(self) -> None:
+        """PyQt6 file offers are non-blocking, queued FIFO, PlainText, and dismissed on failed."""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        try:
+            from PyQt6.QtCore import Qt
+            from PyQt6.QtWidgets import QApplication
+            from pqpn_gui.qt_viewer import QtScreenshareWindow
+        except Exception:
+            self.skipTest("PyQt6 not installed")
+
+        app = QApplication.instance() or QApplication([])
+        out = io.BytesIO()
+        win = QtScreenshareWindow(write_stream=out, title_hint="PQPN ft-test")
+        try:
+            win._handle_ui_event(
+                {
+                    "kind": "hello",
+                    "width": 64,
+                    "height": 32,
+                    "host": "host-ft",
+                    "profile": "desktop",
+                    "file_transfer": "from-host",
+                }
+            )
+            # Two concurrent offers must queue without blocking or replacing the first dialog.
+            win._handle_file_event(
+                {"event": "offer", "transfer_id": 1, "name": "<b>one.txt</b>", "size_bytes": 10}
+            )
+            win._handle_file_event(
+                {"event": "offer", "transfer_id": 2, "name": "two.txt", "size_bytes": 20}
+            )
+            self.assertEqual(win._active_offer_tid, 1)
+            self.assertIsNotNone(win._active_offer_box)
+            assert win._active_offer_box is not None
+            self.assertEqual(win._active_offer_box.textFormat(), Qt.TextFormat.PlainText)
+            self.assertEqual(len(win._offer_queue), 1)
+
+            # Remote cancel of offer 1 dismisses active dialog and advances to offer 2.
+            win._handle_file_event(
+                {"event": "failed", "transfer_id": 1, "outbound": False, "reason": "cancelled"}
+            )
+            self.assertEqual(win._active_offer_tid, 2)
+            self.assertEqual(len(win._offer_queue), 0)
+            app.processEvents()
+        finally:
+            win.close()
 
 
 if __name__ == "__main__":
