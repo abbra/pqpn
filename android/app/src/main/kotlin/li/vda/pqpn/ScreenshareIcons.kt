@@ -213,6 +213,23 @@ internal object ScreenshareIcons {
         }
     }
 
+    val FileUpload: ImageVector by lazy {
+        icon("FileUpload") {
+            path(
+                stroke = fill,
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                // Up-arrow + bottom tray
+                moveTo(12f, 15.5f); verticalLineTo(4.5f)
+                moveTo(7.5f, 9f); lineTo(12f, 4.5f); lineTo(16.5f, 9f)
+                moveTo(4.5f, 15.5f); verticalLineTo(18f); quadTo(4.5f, 19.5f, 6f, 19.5f)
+                horizontalLineTo(18f); quadTo(19.5f, 19.5f, 19.5f, 18f); verticalLineTo(15.5f)
+            }
+        }
+    }
+
     val RotateScreen: ImageVector by lazy {
         icon("RotateScreen") {
             path(

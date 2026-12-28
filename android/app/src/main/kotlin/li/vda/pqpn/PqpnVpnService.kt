@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.drawable.Icon
@@ -13,10 +14,14 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
+import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.provider.MediaStore
+import android.system.Os
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -27,6 +32,7 @@ import uniffi.pqpn_android.ScreenshareAttachRequest
 import uniffi.pqpn_android.ScreenshareAudioCodec
 import uniffi.pqpn_android.ScreenshareBridge
 import uniffi.pqpn_android.ScreenshareBridgeInfo
+import uniffi.pqpn_android.ScreenshareFileTransferEvent
 import uniffi.pqpn_android.ScreenshareHost
 import uniffi.pqpn_android.ScreenshareHostConfig
 import uniffi.pqpn_android.ScreenshareHostListener
@@ -39,6 +45,8 @@ import uniffi.pqpn_android.ScreenshareViewerListener
 import uniffi.pqpn_android.SharedService
 import uniffi.pqpn_android.State
 import uniffi.pqpn_android.Vpn
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 
@@ -57,6 +65,55 @@ sealed interface VpnUi {
 data class Traffic(val rx: Long, val tx: Long, val rxRate: Long, val txRate: Long, val upMs: Long)
 
 private const val MAX_REMOTE_CLIPBOARD_CHARS = 256 * 1024
+internal const val MAX_ANDROID_UPLOAD_BYTES = 256L * 1024L * 1024L
+
+private val WINDOWS_RESERVED_STEMS = setOf(
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+)
+
+internal fun ensurePrivateTransferDir(baseCacheDir: File, subdir: String): File {
+    val dir = File(baseCacheDir, subdir)
+    dir.mkdirs()
+    // Enforce owner-only 0700 so Rust StagedFileWriter's mode & 0o022 == 0 check always holds.
+    runCatching { Os.chmod(dir.absolutePath, 0x1c0) }
+    return dir
+}
+
+internal fun pruneUploadStagingDir(baseCacheDir: File) {
+    val dir = File(baseCacheDir, "pqpn-upload")
+    if (!dir.isDirectory) return
+    dir.listFiles()?.forEach { child ->
+        if (child.isFile) runCatching { child.delete() }
+    }
+}
+
+internal fun sanitizeTransferDisplayName(raw: String?): String {
+    val base = raw?.substringAfterLast('/')?.substringAfterLast('\\')?.trim().orEmpty()
+    val cleaned = buildString(base.length) {
+        for (ch in base) {
+            val code = ch.code
+            val forbidden = ch == '/' || ch == '\\' || ch == ':' ||
+                ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == '?' || ch == '*' ||
+                code < 0x20 || code == 0x7f || (code in 0x80..0x9f) ||
+                (code in 0x200b..0x200f) || (code in 0x202a..0x202e) ||
+                (code in 0x2066..0x2069) || code == 0xfeff
+            if (!forbidden) append(ch)
+        }
+    }.trim().trimEnd('.')
+    if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") return "upload.bin"
+    val lower = cleaned.lowercase()
+    if (lower.startsWith(".pqpn-xfer-") && lower.endsWith(".part")) return "upload.bin"
+    val stem = cleaned.substringBefore('.').uppercase()
+    if (stem in WINDOWS_RESERVED_STEMS) return "upload.bin"
+    // Truncate on char boundary to <= 255 UTF-8 bytes.
+    var out = cleaned
+    while (out.toByteArray(Charsets.UTF_8).size > 255 && out.isNotEmpty()) {
+        out = out.dropLast(1).trimEnd('.')
+    }
+    return out.ifEmpty { "upload.bin" }
+}
 
 /** Live built-in `IronRDP` viewer session owned by [PqpnVpnService]. */
 internal class ActiveViewerSession(
@@ -68,9 +125,75 @@ internal class ActiveViewerSession(
     private val _remoteClipboard = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val remoteClipboard: SharedFlow<String> = _remoteClipboard
 
+    private val _fileEvents = MutableSharedFlow<ScreenshareFileTransferEvent>(extraBufferCapacity = 32)
+    val fileEvents: SharedFlow<ScreenshareFileTransferEvent> = _fileEvents
+
+    private val offerLock = Any()
+    private val _pendingOffers = MutableStateFlow<List<ScreenshareFileTransferEvent.IncomingOffer>>(emptyList())
+    val pendingOffers: StateFlow<List<ScreenshareFileTransferEvent.IncomingOffer>> = _pendingOffers
+
+    private val _transferProgress = MutableStateFlow<String?>(null)
+    val transferProgress: StateFlow<String?> = _transferProgress
+
+    private val _fileNotices = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val fileNotices: SharedFlow<String> = _fileNotices
+
+    private val uploadStagingFiles = ConcurrentHashMap<UInt, File>()
+    @Volatile private var disposed = false
+
     internal fun emitRemoteClipboard(text: String) {
         if (text.isEmpty() || text.length > MAX_REMOTE_CLIPBOARD_CHARS) return
         _remoteClipboard.tryEmit(text)
+    }
+
+    internal fun emitFileNotice(msg: String) {
+        _fileNotices.tryEmit(msg)
+    }
+
+    internal fun handleFileEvent(
+        event: ScreenshareFileTransferEvent,
+        onDownloadReady: (String, String?) -> Unit,
+    ) {
+        when (event) {
+            is ScreenshareFileTransferEvent.IncomingOffer -> {
+                synchronized(offerLock) {
+                    if (disposed) {
+                        runCatching { viewer.rejectFile(event.transferId, "viewer closed") }
+                    } else if (_pendingOffers.value.none { it.transferId == event.transferId }) {
+                        _pendingOffers.value = _pendingOffers.value + event
+                    }
+                }
+            }
+            is ScreenshareFileTransferEvent.Progress -> {
+                val pct = if (event.totalBytes > 0u) {
+                    ((event.transferredBytes * 100u) / event.totalBytes).toInt().coerceIn(0, 100)
+                } else {
+                    100
+                }
+                _transferProgress.value = "${if (event.outbound) "Sending" else "Receiving"} $pct%"
+            }
+            is ScreenshareFileTransferEvent.Completed -> {
+                _transferProgress.value = null
+                if (event.outbound) {
+                    uploadStagingFiles.remove(event.transferId)?.let { runCatching { it.delete() } }
+                    _fileNotices.tryEmit("Sent ${event.name}")
+                } else {
+                    onDownloadReady(event.name, event.savedPath)
+                }
+            }
+            is ScreenshareFileTransferEvent.Failed -> {
+                _transferProgress.value = null
+                if (event.outbound) {
+                    uploadStagingFiles.remove(event.transferId)?.let { runCatching { it.delete() } }
+                } else {
+                    synchronized(offerLock) {
+                        _pendingOffers.value = _pendingOffers.value.filterNot { it.transferId == event.transferId }
+                    }
+                }
+                _fileNotices.tryEmit("File transfer failed: ${event.reason}")
+            }
+        }
+        _fileEvents.tryEmit(event)
     }
 
     fun isRunning(): Boolean = runCatching { viewer.isRunning() }.getOrDefault(false)
@@ -80,8 +203,69 @@ internal class ActiveViewerSession(
     fun sendKey(scancode: UByte, extended: Boolean, pressed: Boolean) { runCatching { viewer.sendKey(scancode, extended, pressed) } }
     fun sendResize(width: UShort, height: UShort) { runCatching { viewer.sendResize(width, height) } }
     fun sendClipboardText(text: String) { runCatching { viewer.sendClipboardText(text) } }
+    fun sendFilePath(name: String, path: String): Result<UInt> = runCatching { viewer.sendFilePath(name, path) }
+    fun sendFileBytes(name: String, data: ByteArray): Result<UInt> = runCatching { viewer.sendFileBytes(name, data) }
+
+    fun sendFileFromTemp(name: String, tempFile: File): Result<UInt> {
+        if (disposed) {
+            runCatching { tempFile.delete() }
+            return Result.failure(IllegalStateException("Viewer session is closed"))
+        }
+        val res = sendFilePath(name, tempFile.absolutePath)
+        res.onSuccess { tid ->
+            uploadStagingFiles[tid] = tempFile
+            if (disposed) {
+                uploadStagingFiles.remove(tid)?.let { runCatching { it.delete() } }
+            }
+        }.onFailure {
+            runCatching { tempFile.delete() }
+        }
+        return res
+    }
+
+    fun acceptPendingOffer(transferId: UInt, destinationDir: String) {
+        val removed = synchronized(offerLock) {
+            val cur = _pendingOffers.value
+            val next = cur.filterNot { it.transferId == transferId }
+            _pendingOffers.value = next
+            next.size != cur.size
+        }
+        if (removed) {
+            acceptFile(transferId, destinationDir)
+        }
+    }
+
+    fun rejectPendingOffer(transferId: UInt, reason: String = "declined by user") {
+        val removed = synchronized(offerLock) {
+            val cur = _pendingOffers.value
+            val next = cur.filterNot { it.transferId == transferId }
+            _pendingOffers.value = next
+            next.size != cur.size
+        }
+        if (removed) {
+            rejectFile(transferId, reason)
+        }
+    }
+
+    fun acceptFile(transferId: UInt, destinationDir: String) { runCatching { viewer.acceptFile(transferId, destinationDir) } }
+    fun rejectFile(transferId: UInt, reason: String) { runCatching { viewer.rejectFile(transferId, reason) } }
+    fun cancelFile(transferId: UInt, reason: String) { runCatching { viewer.cancelFile(transferId, reason) } }
 
     fun dispose() {
+        val remaining = synchronized(offerLock) {
+            disposed = true
+            val list = _pendingOffers.value
+            _pendingOffers.value = emptyList()
+            list
+        }
+        for (offer in remaining) {
+            runCatching { viewer.rejectFile(offer.transferId, "viewer closed") }
+        }
+        val files = uploadStagingFiles.values.toList()
+        uploadStagingFiles.clear()
+        for (f in files) {
+            runCatching { f.delete() }
+        }
         runCatching { viewer.stop() }
         runCatching { viewer.close() }
         runCatching { audio.close() }
@@ -211,6 +395,7 @@ class PqpnVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         self = this
+        pruneUploadStagingDir(cacheDir)
     }
 
     override fun onRevoke() {
@@ -480,6 +665,54 @@ class PqpnVpnService : VpnService() {
         }
     }
 
+    private fun exportDownloadedFile(session: ActiveViewerSession, name: String, savedPath: String?) {
+        if (savedPath == null) {
+            session.emitFileNotice("Saved $name")
+            return
+        }
+        val task = Runnable {
+            val stagingCanonical = ensurePrivateTransferDir(cacheDir, "pqpn-downloads").canonicalFile
+            val src = File(savedPath)
+            val published = runCatching {
+                val srcCanonical = src.canonicalFile
+                if (!srcCanonical.isFile || srcCanonical.parentFile != stagingCanonical) {
+                    error("downloaded file is outside staging directory")
+                }
+                if (Build.VERSION.SDK_INT >= 29) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, sanitizeTransferDisplayName(name))
+                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/PQPN")
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val destUri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: error("MediaStore insert failed")
+                    try {
+                        contentResolver.openOutputStream(destUri)?.use { out ->
+                            srcCanonical.inputStream().use { input -> input.copyTo(out) }
+                        } ?: error("MediaStore openOutputStream failed")
+                        values.clear()
+                        values.put(MediaStore.Downloads.IS_PENDING, 0)
+                        contentResolver.update(destUri, values, null, null)
+                    } catch (e: Throwable) {
+                        runCatching { contentResolver.delete(destUri, null, null) }
+                        throw e
+                    }
+                    runCatching { srcCanonical.delete() }
+                    "Downloads/PQPN/${sanitizeTransferDisplayName(name)}"
+                } else {
+                    savedPath
+                }
+            }
+            published.onSuccess { dest -> session.emitFileNotice("Saved $dest") }
+                .onFailure { session.emitFileNotice("Saved $name in app storage") }
+        }
+        try {
+            screenshareExec.execute(task)
+        } catch (_: RejectedExecutionException) {
+            Thread(task, "pqpn-file-export").apply { isDaemon = true }.start()
+        }
+    }
+
     private fun runOpenViewer(
         initialWidth: Int,
         initialHeight: Int,
@@ -516,6 +749,12 @@ class PqpnVpnService : VpnService() {
                 }
                 override fun onClipboardText(text: String) {
                     sessionRef.get()?.emitRemoteClipboard(text)
+                }
+                override fun onFileEvent(event: ScreenshareFileTransferEvent) {
+                    val s = sessionRef.get() ?: return
+                    s.handleFileEvent(event) { name, savedPath ->
+                        exportDownloadedFile(s, name, savedPath)
+                    }
                 }
                 override fun onClosed(reason: String) {
                     sessionRef.get()?.let { s ->

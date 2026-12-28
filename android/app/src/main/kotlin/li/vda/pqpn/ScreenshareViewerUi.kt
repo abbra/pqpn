@@ -70,6 +70,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import uniffi.pqpn_android.ScreenshareClipboardPolicy
+import uniffi.pqpn_android.ScreenshareFileTransferPolicy
 import uniffi.pqpn_android.ScreenshareMouseButton
 import kotlin.math.roundToInt
 
@@ -97,6 +98,9 @@ internal fun ScreenshareViewerScreen(
     session: ActiveViewerSession,
     onPasteClipboard: () -> Unit,
     onRemoteClipboard: (String) -> Unit,
+    onSendFile: () -> Unit,
+    onAcceptIncomingFile: (transferId: UInt) -> Unit,
+    onFileNotice: (String) -> Unit,
     onToggleOrientation: (isCurrentlyLandscape: Boolean) -> Unit,
     onDetach: () -> Unit,
     onStopRemote: (String) -> Unit,
@@ -105,6 +109,8 @@ internal fun ScreenshareViewerScreen(
     val dims by session.frames.dimensions.collectAsState()
     val renderMode by session.frames.renderMode.collectAsState()
     val frameVersion by session.frames.frameVersion.collectAsState()
+    val pendingOffers by session.pendingOffers.collectAsState()
+    val fileProgressLabel by session.transferProgress.collectAsState()
     val config = LocalConfiguration.current
     val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
 
@@ -120,6 +126,9 @@ internal fun ScreenshareViewerScreen(
     LaunchedEffect(session) {
         session.remoteClipboard.collect { text -> onRemoteClipboard(text) }
     }
+    LaunchedEffect(session) {
+        session.fileNotices.collect { msg -> onFileNotice(msg) }
+    }
     LaunchedEffect(showKeyboard, info.sessionId, info.viewOnly) {
         if (!showKeyboard) {
             sentTextRef[0] = ""
@@ -132,6 +141,8 @@ internal fun ScreenshareViewerScreen(
 
     val canSendClipboard = info.clipboard == ScreenshareClipboardPolicy.TO_HOST ||
         info.clipboard == ScreenshareClipboardPolicy.BIDIRECTIONAL
+    val canSendFile = info.fileTransfer == ScreenshareFileTransferPolicy.TO_HOST ||
+        info.fileTransfer == ScreenshareFileTransferPolicy.BIDIRECTIONAL
     val codecBadge = when (renderMode) {
         VideoRenderMode.RGBA -> "RGBA"
         VideoRenderMode.H264 -> "H.264"
@@ -323,6 +334,14 @@ internal fun ScreenshareViewerScreen(
                         onClick = onPasteClipboard,
                     )
                 }
+                if (canSendFile) {
+                    ViewerIconButton(
+                        icon = ScreenshareIcons.FileUpload,
+                        contentDescription = "Send file",
+                        compact = true,
+                        onClick = onSendFile,
+                    )
+                }
             }
         }
     } else {
@@ -446,6 +465,21 @@ internal fun ScreenshareViewerScreen(
                         onClick = onPasteClipboard,
                     )
                 }
+                if (canSendFile) {
+                    ViewerIconButton(
+                        icon = ScreenshareIcons.FileUpload,
+                        contentDescription = "Send file",
+                        onClick = onSendFile,
+                    )
+                }
+                fileProgressLabel?.let { label ->
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ViewerAccent,
+                        maxLines = 1,
+                    )
+                }
             }
 
             if (showKeyboard && !info.viewOnly) {
@@ -481,6 +515,27 @@ internal fun ScreenshareViewerScreen(
                 }) { Text("Stop session", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = { TextButton(onClick = { confirmStop = false }) { Text("Cancel") } },
+        )
+    }
+
+    pendingOffers.firstOrNull()?.let { offer ->
+        val extra = if (pendingOffers.size > 1) " (+${pendingOffers.size - 1} more queued)" else ""
+        AlertDialog(
+            onDismissRequest = {
+                session.rejectPendingOffer(offer.transferId, "declined by user")
+            },
+            title = { Text("Incoming file from ${info.hostName}$extra") },
+            text = { Text("Save \"${offer.name}\" (${offer.sizeBytes} bytes) to Downloads?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onAcceptIncomingFile(offer.transferId)
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    session.rejectPendingOffer(offer.transferId, "declined by user")
+                }) { Text("Decline") }
+            },
         )
     }
 }

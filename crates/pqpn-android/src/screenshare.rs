@@ -8,16 +8,19 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use pqpn_crypto::{CipherSuite, IdentityKeyPair, PeerId};
 use pqpn_screenshare::{
-    AudioCodec, ConnectParams, EmbeddedRdpViewer, FrameDimensions, HostTrustMode, HostTrustPolicy,
-    MouseButton, PressState, RdpScancode, RdpTransportMode, ScreenshareSessionId, ScrollAxis,
-    SealId, SessionStartReply, TofuBackend, TofuDecision, TrustOutcome, TrustedFleetSeal,
-    VerifiedViewerSession, ViewerCommand, ViewerEvent, connect_and_verify, mgmt_call,
+    AudioCodec, ConnectParams, EmbeddedRdpViewer, FileDropOutboundItem, FileTransferCommand,
+    FileTransferDestination, FileTransferEvent, FileTransferSource, FrameDimensions, HostTrustMode,
+    HostTrustPolicy, MouseButton, PressState, RdpScancode, RdpTransportMode, SanitizedFileName,
+    ScreenshareSessionId, ScrollAxis, SealId, SendFilesParams, SessionStartReply, TofuBackend,
+    TofuDecision, TrustOutcome, TrustedFleetSeal, VerifiedViewerSession, ViewerCommand,
+    ViewerEvent, connect_and_verify, list_file_drop_receivers, mgmt_call, send_files_e2e,
 };
-use pqpn_transport::{ClipboardPolicy, TunnelMux};
+use pqpn_transport::{ClipboardPolicy, FileTransferPolicy, TunnelMux};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
@@ -145,6 +148,88 @@ impl From<ScreenshareClipboardPolicy> for ClipboardPolicy {
             ScreenshareClipboardPolicy::Bidirectional => Self::Bidirectional,
         }
     }
+}
+
+/// Effective directional file transfer policy negotiated for a screenshare session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ScreenshareFileTransferPolicy {
+    /// File transfer disabled.
+    Disabled,
+    /// Client to host uploads only.
+    ToHost,
+    /// Host to client downloads only.
+    FromHost,
+    /// Bidirectional file transfer.
+    Bidirectional,
+}
+
+impl From<FileTransferPolicy> for ScreenshareFileTransferPolicy {
+    fn from(policy: FileTransferPolicy) -> Self {
+        match policy {
+            FileTransferPolicy::Disabled => Self::Disabled,
+            FileTransferPolicy::ToHost => Self::ToHost,
+            FileTransferPolicy::FromHost => Self::FromHost,
+            FileTransferPolicy::Bidirectional => Self::Bidirectional,
+        }
+    }
+}
+
+impl From<ScreenshareFileTransferPolicy> for FileTransferPolicy {
+    fn from(policy: ScreenshareFileTransferPolicy) -> Self {
+        match policy {
+            ScreenshareFileTransferPolicy::Disabled => Self::Disabled,
+            ScreenshareFileTransferPolicy::ToHost => Self::ToHost,
+            ScreenshareFileTransferPolicy::FromHost => Self::FromHost,
+            ScreenshareFileTransferPolicy::Bidirectional => Self::Bidirectional,
+        }
+    }
+}
+
+/// File transfer lifecycle event emitted by [`ScreenshareViewerListener::on_file_event`].
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum ScreenshareFileTransferEvent {
+    /// Remote host offered a file for download; call `accept_file` or `reject_file`.
+    IncomingOffer {
+        /// Per-session transfer identifier.
+        transfer_id: u32,
+        /// Sanitized base filename.
+        name: String,
+        /// Total byte length advertised by the sender.
+        size_bytes: u64,
+    },
+    /// Transfer progress update.
+    Progress {
+        /// Per-session transfer identifier.
+        transfer_id: u32,
+        /// `true` for viewer → host upload, `false` for host → viewer download.
+        outbound: bool,
+        /// Bytes transferred so far.
+        transferred_bytes: u64,
+        /// Total byte length.
+        total_bytes: u64,
+    },
+    /// Transfer finished and passed SHA-256 verification.
+    Completed {
+        /// Per-session transfer identifier.
+        transfer_id: u32,
+        /// `true` for viewer → host upload, `false` for host → viewer download.
+        outbound: bool,
+        /// Sanitized base filename.
+        name: String,
+        /// Verified byte length.
+        size_bytes: u64,
+        /// Final saved filesystem path (set for directory-backed downloads).
+        saved_path: Option<String>,
+    },
+    /// Transfer was rejected, cancelled, or failed integrity verification.
+    Failed {
+        /// Per-session transfer identifier.
+        transfer_id: u32,
+        /// `true` for viewer → host upload, `false` for host → viewer download.
+        outbound: bool,
+        /// Human-readable error reason.
+        reason: String,
+    },
 }
 
 /// Inner RDP transport framing delivered inside the nested E2E `pqpn/v1` tunnel.
@@ -287,6 +372,43 @@ pub struct ScreenshareAttachRequest {
     pub trust: ScreenshareTrust,
 }
 
+/// One online standalone file-drop receiver returned by [`Vpn::file_drop_list`](crate::Vpn::file_drop_list).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FileDropReceiver {
+    /// Device display label.
+    pub name: String,
+    /// Full 64-hex ML-DSA `PeerId`.
+    pub peer_id: String,
+    /// Optional owner principal.
+    pub owner: Option<String>,
+    /// Effective max single-file byte limit advertised for this receiver.
+    pub max_file_bytes: u64,
+    /// Number of currently active file transfers on this receiver.
+    pub active_transfers: u64,
+}
+
+/// Snapshot returned by [`Vpn::file_drop_list`](crate::Vpn::file_drop_list).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FileDropList {
+    /// Whether standalone file transfer is enabled on the gateway.
+    pub enabled: bool,
+    /// Online receivers the caller is authorized to send files to.
+    pub receivers: Vec<FileDropReceiver>,
+}
+
+/// Result of a completed standalone E2E P2P file drop.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FileDropSendResult {
+    /// Receiver display name.
+    pub receiver_name: String,
+    /// Verified receiver 64-hex ML-DSA `PeerId`.
+    pub receiver_peer_id: String,
+    /// How receiver identity was verified.
+    pub trust_outcome: ScreenshareTrustOutcome,
+    /// Verified filenames transmitted cleanly.
+    pub sent_files: Vec<String>,
+}
+
 /// Connection details for an Android RDP viewer connecting to a running
 /// [`ScreenshareBridge`].
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -307,6 +429,8 @@ pub struct ScreenshareBridgeInfo {
     pub view_only: bool,
     /// Effective clipboard policy.
     pub clipboard: ScreenshareClipboardPolicy,
+    /// Effective file transfer policy.
+    pub file_transfer: ScreenshareFileTransferPolicy,
     /// Effective audio flag.
     pub audio: bool,
     /// How host trust was verified (and whether a new TOFU pin should be persisted).
@@ -400,6 +524,9 @@ pub trait ScreenshareViewerListener: Send + Sync {
     /// Remote UTF-8 clipboard text arrived (when clipboard policy allows `from-host`).
     fn on_clipboard_text(&self, text: String);
 
+    /// A `PQPN_FILE_TRANSFER` lifecycle event arrived.
+    fn on_file_event(&self, event: ScreenshareFileTransferEvent);
+
     /// The embedded viewer session ended.
     fn on_closed(&self, reason: String);
 }
@@ -425,6 +552,8 @@ pub struct ScreenshareViewerInfo {
     pub view_only: bool,
     /// Effective clipboard policy.
     pub clipboard: ScreenshareClipboardPolicy,
+    /// Effective file transfer policy.
+    pub file_transfer: ScreenshareFileTransferPolicy,
     /// Effective audio flag.
     pub audio: bool,
     /// How host trust was verified.
@@ -457,10 +586,15 @@ pub struct ScreenshareViewer {
     info: ScreenshareViewerInfo,
     rt: Handle,
     state: Arc<Mutex<ViewerState>>,
+    next_transfer_id: AtomicU32,
 }
 
 impl ScreenshareViewer {
     fn send_cmd(&self, cmd: ViewerCommand) {
+        let _ = self.send_cmd_checked(cmd);
+    }
+
+    fn send_cmd_checked(&self, cmd: ViewerCommand) -> Result<(), VpnError> {
         let tx = {
             let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             match &*guard {
@@ -468,9 +602,37 @@ impl ScreenshareViewer {
                 ViewerState::Stopped => None,
             }
         };
-        if let Some(tx) = tx {
-            let _ = tx.try_send(cmd);
+        let Some(tx) = tx else {
+            return Err(VpnError::Screenshare(
+                "screenshare viewer is not running".to_owned(),
+            ));
+        };
+        tx.try_send(cmd)
+            .map_err(|_| VpnError::Screenshare("viewer command queue is full or closed".to_owned()))
+    }
+
+    fn alloc_transfer_id(&self) -> u32 {
+        loop {
+            let id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
         }
+    }
+
+    fn ensure_upload_allowed(&self) -> Result<(), VpnError> {
+        if self.info.view_only
+            || !matches!(
+                self.info.file_transfer,
+                ScreenshareFileTransferPolicy::ToHost
+                    | ScreenshareFileTransferPolicy::Bidirectional
+            )
+        {
+            return Err(VpnError::Screenshare(
+                "file upload is disabled by session policy".to_owned(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -543,6 +705,70 @@ impl ScreenshareViewer {
     /// Push local UTF-8 clipboard text to the remote host (subject to clipboard policy).
     pub fn send_clipboard_text(&self, text: String) {
         self.send_cmd(ViewerCommand::SetClipboardText(text));
+    }
+
+    /// Upload a local file from `path` with display filename `name` to the remote
+    /// host over `PQPN_FILE_TRANSFER`. Returns the allocated `transfer_id`.
+    ///
+    /// # Errors
+    /// Returns [`VpnError::Screenshare`] if `name` is not a valid base filename,
+    /// uploads are disabled by session policy, or the viewer is stopped/full.
+    pub fn send_file_path(&self, name: &str, path: String) -> Result<u32, VpnError> {
+        self.ensure_upload_allowed()?;
+        let name = SanitizedFileName::try_new(name)
+            .map_err(|e| VpnError::Screenshare(format!("invalid file name: {e}")))?;
+        let transfer_id = self.alloc_transfer_id();
+        self.send_cmd_checked(ViewerCommand::FileTransfer(FileTransferCommand::SendFile {
+            transfer_id,
+            name,
+            source: FileTransferSource::Path(std::path::PathBuf::from(path)),
+        }))?;
+        Ok(transfer_id)
+    }
+
+    /// Upload in-memory bytes as `name` to the remote host over `PQPN_FILE_TRANSFER`.
+    /// Returns the allocated `transfer_id`.
+    ///
+    /// # Errors
+    /// Returns [`VpnError::Screenshare`] if `name` is not a valid base filename,
+    /// uploads are disabled by session policy, or the viewer is stopped/full.
+    pub fn send_file_bytes(&self, name: &str, data: Vec<u8>) -> Result<u32, VpnError> {
+        self.ensure_upload_allowed()?;
+        let name = SanitizedFileName::try_new(name)
+            .map_err(|e| VpnError::Screenshare(format!("invalid file name: {e}")))?;
+        let transfer_id = self.alloc_transfer_id();
+        self.send_cmd_checked(ViewerCommand::FileTransfer(FileTransferCommand::SendFile {
+            transfer_id,
+            name,
+            source: FileTransferSource::Bytes(data),
+        }))?;
+        Ok(transfer_id)
+    }
+
+    /// Accept a pending incoming file offer and save it atomically inside `destination_dir`.
+    pub fn accept_file(&self, transfer_id: u32, destination_dir: String) {
+        self.send_cmd(ViewerCommand::FileTransfer(FileTransferCommand::Accept {
+            transfer_id,
+            destination: FileTransferDestination::Directory(std::path::PathBuf::from(
+                destination_dir,
+            )),
+        }));
+    }
+
+    /// Reject a pending incoming file offer.
+    pub fn reject_file(&self, transfer_id: u32, reason: String) {
+        self.send_cmd(ViewerCommand::FileTransfer(FileTransferCommand::Reject {
+            transfer_id,
+            reason,
+        }));
+    }
+
+    /// Cancel an active upload or download.
+    pub fn cancel_file(&self, transfer_id: u32, reason: String) {
+        self.send_cmd(ViewerCommand::FileTransfer(FileTransferCommand::Cancel {
+            transfer_id,
+            reason,
+        }));
     }
 
     /// Stop the built-in viewer and detach from the remote session.
@@ -830,6 +1056,77 @@ impl ScreenshareContext {
         )
     }
 
+    pub(crate) fn file_drop_list(&self) -> Result<FileDropList, VpnError> {
+        let reply = self
+            .rt
+            .block_on(list_file_drop_receivers(&self.mux))
+            .map_err(|e| VpnError::Screenshare(e.to_string()))?;
+        Ok(FileDropList {
+            enabled: reply.enabled,
+            receivers: reply
+                .receivers
+                .into_iter()
+                .map(|r| FileDropReceiver {
+                    name: r.name,
+                    peer_id: r.peer_id,
+                    owner: r.owner,
+                    max_file_bytes: r.max_file_bytes,
+                    active_transfers: r.active_transfers,
+                })
+                .collect(),
+        })
+    }
+
+    pub(crate) fn file_drop_send(
+        &self,
+        target: &str,
+        name: &str,
+        source: FileTransferSource,
+        trust: &ScreenshareTrust,
+    ) -> Result<FileDropSendResult, VpnError> {
+        let sanitized = SanitizedFileName::try_new(name)
+            .map_err(|e| VpnError::Screenshare(format!("invalid file name: {e}")))?;
+        let (trust_mode, seals, pinned_peer_id, tofu_decision) = parse_android_trust(trust)?;
+        let policy = HostTrustPolicy::from_mode(
+            trust_mode,
+            &seals,
+            TofuBackend::in_memory(pinned_peer_id, move |_, _| tofu_decision),
+        );
+        let report = self
+            .rt
+            .block_on(tokio::time::timeout(
+                std::time::Duration::from_secs(300),
+                send_files_e2e(
+                    &self.mux,
+                    SendFilesParams {
+                        suite: self.suite,
+                        sender_identity: &self.identity,
+                        target,
+                        trust: policy,
+                        items: vec![FileDropOutboundItem {
+                            name: sanitized,
+                            source,
+                        }],
+                        progress_tx: None,
+                    },
+                ),
+            ))
+            .map_err(|_| VpnError::Screenshare("timed out sending file".to_owned()))?
+            .map_err(|e| VpnError::Screenshare(e.to_string()))?;
+        let peer_hex = report.receiver_peer_id.to_string();
+        let trust_outcome = convert_trust_outcome(&report.trust_outcome, &peer_hex);
+        Ok(FileDropSendResult {
+            receiver_name: report.receiver_name,
+            receiver_peer_id: peer_hex,
+            trust_outcome,
+            sent_files: report
+                .sent_files
+                .into_iter()
+                .map(|(n, _)| n.to_string())
+                .collect(),
+        })
+    }
+
     async fn open_verified_session(
         &self,
         method: &str,
@@ -986,6 +1283,7 @@ impl ScreenshareContext {
                 info,
                 rt: self.rt.clone(),
                 state,
+                next_transfer_id: AtomicU32::new(1),
             }))
         })
     }
@@ -1014,6 +1312,55 @@ fn dispatch_viewer_event(listener: &dyn ScreenshareViewerListener, ev: ViewerEve
             pkt.data,
         ),
         ViewerEvent::ClipboardText(text) => listener.on_clipboard_text(text),
+        ViewerEvent::FileTransfer(ft) => {
+            let mapped = match ft {
+                FileTransferEvent::IncomingOffer {
+                    transfer_id,
+                    name,
+                    size_bytes,
+                } => ScreenshareFileTransferEvent::IncomingOffer {
+                    transfer_id,
+                    name: name.to_string(),
+                    size_bytes,
+                },
+                FileTransferEvent::Progress {
+                    transfer_id,
+                    outbound,
+                    transferred_bytes,
+                    total_bytes,
+                } => ScreenshareFileTransferEvent::Progress {
+                    transfer_id,
+                    outbound,
+                    transferred_bytes,
+                    total_bytes,
+                },
+                FileTransferEvent::Completed {
+                    transfer_id,
+                    outbound,
+                    name,
+                    size_bytes,
+                    saved_path,
+                    ..
+                } => ScreenshareFileTransferEvent::Completed {
+                    transfer_id,
+                    outbound,
+                    name: name.to_string(),
+                    size_bytes,
+                    saved_path: saved_path.map(|p| p.display().to_string()),
+                },
+                FileTransferEvent::Failed {
+                    transfer_id,
+                    outbound,
+                    reason,
+                } => ScreenshareFileTransferEvent::Failed {
+                    transfer_id,
+                    outbound,
+                    reason,
+                },
+                _ => return,
+            };
+            listener.on_file_event(mapped);
+        }
     }
 }
 
@@ -1130,6 +1477,7 @@ fn build_viewer_info(
         rdp_transport,
         view_only: handoff.caps.view_only,
         clipboard: handoff.caps.clipboard.into(),
+        file_transfer: handoff.caps.file_transfer.into(),
         audio: handoff.caps.audio,
         trust_outcome,
     }
@@ -1187,6 +1535,7 @@ fn build_bridge_info(
         rdp_transport,
         view_only: handoff.caps.view_only,
         clipboard: handoff.caps.clipboard.into(),
+        file_transfer: handoff.caps.file_transfer.into(),
         audio: handoff.caps.audio,
         trust_outcome,
     }
@@ -1542,6 +1891,7 @@ mod tests {
             ) {
             }
             fn on_clipboard_text(&self, _text: String) {}
+            fn on_file_event(&self, _event: ScreenshareFileTransferEvent) {}
             fn on_closed(&self, _reason: String) {
                 self.closed.store(true, Ordering::Relaxed);
             }
