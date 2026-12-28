@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use ironrdp_core::{Decode, ReadCursor, decode, encode_vec};
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_displaycontrol::pdu::MonitorLayoutEntry;
-use ironrdp_dvc::DrdynvcClient;
+use ironrdp_dvc::{DrdynvcClient, encode_dvc_messages};
 use ironrdp_graphics::rle::{RlePixelFormat, decompress as rle_decompress};
 use ironrdp_input::{
     Database as InputDatabase, MouseButton, MousePosition, Operation, Scancode, WheelRotations,
@@ -52,6 +52,7 @@ use ironrdp_pdu::rdp::headers::{
 };
 use ironrdp_pdu::x224::{X224, X224Data};
 use ironrdp_pdu::{Action, find_size};
+use ironrdp_svc::ChannelFlags;
 use ironrdp_svc::SvcProcessor as _;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -63,6 +64,10 @@ use tokio_rustls::TlsConnector;
 use crate::desktop_bridge::RdpScancode;
 use crate::e2e::E2eHandoff;
 use crate::error::{Error, Result};
+use crate::file_transfer::{
+    ActiveFileTransferPolicy, FileTransferCommand, FileTransferDvcClient, FileTransferDvcState,
+    FileTransferEvent, FileTransferSession, TransferFrame, TransferLimits, TransferRole,
+};
 use crate::ironrdp_audio::{
     AudioSink, NoopAudioSink, RDPSND_CHANNELS, RDPSND_SAMPLE_RATE, SvcDefragmenter, SvcSender,
     ViewerAudioChannel, send_svc_messages,
@@ -185,6 +190,8 @@ pub enum ViewerEvent {
     Audio(AudioPacket),
     /// UTF-8 text received from the remote host's clipboard (`CLIPRDR`).
     ClipboardText(String),
+    /// File transfer lifecycle event (`PQPN_FILE_TRANSFER` DVC).
+    FileTransfer(FileTransferEvent),
 }
 
 /// Key or mouse button transition state.
@@ -235,6 +242,8 @@ pub struct ViewerConnectOptions {
     pub audio: ViewerAudioConfig,
     /// Directional clipboard policy.
     pub clipboard: pqpn_transport::ClipboardPolicy,
+    /// Directional file transfer policy (`PQPN_FILE_TRANSFER` DVC).
+    pub file_transfer: pqpn_transport::FileTransferPolicy,
 }
 
 impl Default for ViewerConnectOptions {
@@ -244,6 +253,7 @@ impl Default for ViewerConnectOptions {
             input: ViewerInputMode::Interactive,
             audio: ViewerAudioConfig::Disabled,
             clipboard: pqpn_transport::ClipboardPolicy::Disabled,
+            file_transfer: pqpn_transport::FileTransferPolicy::Disabled,
         }
     }
 }
@@ -298,6 +308,8 @@ pub enum ViewerCommand {
     },
     /// Announce new local UTF-8 clipboard text to the remote host (`CLIPRDR`).
     SetClipboardText(String),
+    /// Issue a file transfer command (`SendFile`, `Accept`, `Reject`, `Cancel`).
+    FileTransfer(FileTransferCommand),
     /// Gracefully disconnect the session.
     Quit,
 }
@@ -312,12 +324,29 @@ struct ViewerAudioState {
     queue: Arc<Mutex<Vec<AudioPacket>>>,
 }
 
+struct ViewerFileTransferState {
+    dvc_state: Arc<FileTransferDvcState>,
+    cmd_tx: mpsc::Sender<FileTransferCommand>,
+    wire_out_rx: mpsc::Receiver<TransferFrame>,
+    event_rx: mpsc::Receiver<FileTransferEvent>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for ViewerFileTransferState {
+    fn drop(&mut self) {
+        for t in self.tasks.drain(..) {
+            t.abort();
+        }
+    }
+}
+
 struct ViewerDvcState {
     channel_id: u16,
     client: DrdynvcClient,
     defrag: SvcDefragmenter,
     egfx_events: Arc<Mutex<Vec<EgfxEvent>>>,
     audio_packets: Arc<Mutex<Vec<AudioPacket>>>,
+    file_transfer: Option<ViewerFileTransferState>,
 }
 
 /// Audio sink adapter that mirrors static `rdpsnd` PCM frames into both an
@@ -459,6 +488,14 @@ impl EmbeddedRdpViewer<Box<dyn crate::backend::AsyncDuplex + Send + Unpin>> {
             ViewerAudioConfig::Disabled
         };
 
+        let effective_ft = if handoff.caps.view_only {
+            handoff
+                .file_transfer_policy()
+                .intersect(pqpn_transport::FileTransferPolicy::FromHost)
+        } else {
+            handoff.file_transfer_policy()
+        };
+
         Self::finish_handshake(
             boxed,
             buf,
@@ -467,9 +504,29 @@ impl EmbeddedRdpViewer<Box<dyn crate::backend::AsyncDuplex + Send + Unpin>> {
                 input,
                 audio,
                 clipboard: handoff.clipboard_policy(),
+                file_transfer: effective_ft,
             },
         )
         .await
+    }
+
+    /// Connect to a verified screenshare session in non-interactive headless
+    /// mode (disabling `PQPN_FILE_TRANSFER` DVC so unpolled file transfer
+    /// queues cannot accumulate).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the RDP handshake fails.
+    pub async fn connect_session_headless(
+        verified: VerifiedViewerSession,
+        width: u16,
+        height: u16,
+    ) -> Result<Self> {
+        let mut viewer = Self::connect_session(verified, width, height).await?;
+        if let Some(dvc) = &mut viewer.dvc {
+            dvc.file_transfer = None;
+        }
+        Ok(viewer)
     }
 }
 
@@ -512,6 +569,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> EmbeddedRdpViewer<IO> {
             input,
             audio,
             clipboard,
+            file_transfer,
         } = opts;
         let width = dimensions.width();
         let height = dimensions.height();
@@ -577,7 +635,8 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> EmbeddedRdpViewer<IO> {
         let confirm_active = build_client_confirm_active(srv_dims.width(), srv_dims.height());
         send_client_finalization(&mut io, user_id, io_channel, share_id, confirm_active).await?;
 
-        let (audio_state, dvc) = build_viewer_channels(input, audio, rdpsnd_cid, drdynvc_cid);
+        let (audio_state, dvc) =
+            build_viewer_channels(input, audio, file_transfer, rdpsnd_cid, drdynvc_cid);
         let clip = active_clip
             .and_then(|policy| cliprdr_cid.map(|cid| ClipboardChannel::client(cid, policy)));
         let input_state = match input {
@@ -881,6 +940,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> EmbeddedRdpViewer<IO> {
                     }
                 }
             }
+            ViewerCommand::FileTransfer(cmd) => {
+                if let Some(ft) = self.dvc.as_ref().and_then(|d| d.file_transfer.as_ref()) {
+                    let _ = ft.cmd_tx.send(cmd).await;
+                }
+            }
             ViewerCommand::MouseMove { x, y } => {
                 let _ = self
                     .send_input([Operation::MouseMove(MousePosition { x, y })])
@@ -925,16 +989,37 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> EmbeddedRdpViewer<IO> {
         mut cmd_rx: mpsc::Receiver<ViewerCommand>,
         event_tx: mpsc::Sender<ViewerEvent>,
     ) -> Result<()> {
+        // Only cancel-safe reads and channel receives live inside select!;
+        // PDU processing and outbound writes run to completion afterward.
+        enum Step {
+            Pdu(Result<Vec<u8>>),
+            Cmd(Option<ViewerCommand>),
+            FtWireOut(Option<TransferFrame>),
+            FtEvent(Option<FileTransferEvent>),
+        }
         loop {
-            // Only cancel-safe read_next_pdu and cmd_rx.recv() live inside select!;
-            // PDU processing and outbound ACK writes run to completion afterward.
-            enum Step {
-                Pdu(Result<Vec<u8>>),
-                Cmd(Option<ViewerCommand>),
-            }
-            let step = tokio::select! {
-                pdu = read_next_pdu(&mut self.io, &mut self.buf) => Step::Pdu(pdu),
-                cmd = cmd_rx.recv() => Step::Cmd(cmd),
+            let ft_open_channel = self.dvc.as_ref().and_then(|d| {
+                let ft = d.file_transfer.as_ref()?;
+                if ft.dvc_state.is_open() {
+                    ft.dvc_state.channel_id().map(|cid| (d.channel_id, cid))
+                } else {
+                    None
+                }
+            });
+            let has_ft = self.dvc.as_ref().is_some_and(|d| d.file_transfer.is_some());
+
+            let step = {
+                let ft_ref = self.dvc.as_mut().and_then(|d| d.file_transfer.as_mut());
+                let (ft_wire_rx, ft_ev_rx) = match ft_ref {
+                    Some(ft) => (Some(&mut ft.wire_out_rx), Some(&mut ft.event_rx)),
+                    None => (None, None),
+                };
+                tokio::select! {
+                    pdu = read_next_pdu(&mut self.io, &mut self.buf) => Step::Pdu(pdu),
+                    cmd = cmd_rx.recv() => Step::Cmd(cmd),
+                    wire = recv_opt_ref(ft_wire_rx), if ft_open_channel.is_some() => Step::FtWireOut(wire),
+                    ev = recv_opt_ref(ft_ev_rx), if has_ft => Step::FtEvent(ev),
+                }
             };
             match step {
                 Step::Pdu(pdu_res) => {
@@ -946,11 +1031,46 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> EmbeddedRdpViewer<IO> {
                     }
                 }
                 Step::Cmd(Some(cmd)) => {
+                    if !has_ft && let ViewerCommand::FileTransfer(ref ft_cmd) = cmd {
+                        let _ = event_tx.send(disabled_ft_event(ft_cmd)).await;
+                        continue;
+                    }
                     if self.apply_command(cmd).await? == ViewerSessionControl::Quit {
                         return Ok(());
                     }
                 }
                 Step::Cmd(None) => return Ok(()),
+                Step::FtWireOut(Some(frame)) => {
+                    if let Some((svc_cid, dvc_cid)) = ft_open_channel {
+                        let svc_msgs = encode_dvc_messages(
+                            dvc_cid,
+                            vec![FileTransferDvcState::encode_dvc_message(&frame)],
+                            ChannelFlags::empty(),
+                        )
+                        .map_err(|e| {
+                            Error::Protocol(format!("encode viewer file transfer DVC: {e}"))
+                        })?;
+                        send_svc_messages(
+                            &mut self.io,
+                            SvcSender::Client {
+                                user_id: self.user_id,
+                            },
+                            svc_cid,
+                            svc_msgs,
+                        )
+                        .await?;
+                    }
+                }
+                Step::FtWireOut(None) | Step::FtEvent(None) => {
+                    if let Some(d) = &mut self.dvc {
+                        d.file_transfer = None;
+                    }
+                }
+                Step::FtEvent(Some(ev)) => {
+                    if event_tx.send(ViewerEvent::FileTransfer(ev)).await.is_err() {
+                        return Ok(());
+                    }
+                }
             }
         }
     }
@@ -1044,9 +1164,31 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> EmbeddedRdpViewer<IO> {
     }
 }
 
+fn disabled_ft_event(cmd: &FileTransferCommand) -> ViewerEvent {
+    let (transfer_id, outbound) = match cmd {
+        FileTransferCommand::SendFile { transfer_id, .. } => (*transfer_id, true),
+        FileTransferCommand::Accept { transfer_id, .. }
+        | FileTransferCommand::Reject { transfer_id, .. }
+        | FileTransferCommand::Cancel { transfer_id, .. } => (*transfer_id, false),
+    };
+    ViewerEvent::FileTransfer(FileTransferEvent::Failed {
+        transfer_id,
+        outbound,
+        reason: "file transfer is disabled for this session".to_owned(),
+    })
+}
+
+async fn recv_opt_ref<T>(rx: Option<&mut mpsc::Receiver<T>>) -> Option<T> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 fn build_viewer_channels(
     input: ViewerInputMode,
     audio: ViewerAudioConfig,
+    file_transfer: pqpn_transport::FileTransferPolicy,
     rdpsnd_cid: Option<u16>,
     drdynvc_cid: Option<u16>,
 ) -> (Option<ViewerAudioState>, Option<ViewerDvcState>) {
@@ -1077,12 +1219,52 @@ fn build_viewer_channels(
         if enable_audio {
             client = client.with_dynamic_channel(AudioDvcClient::new(Arc::clone(&audio_packets)));
         }
+        let effective_ft = if input == ViewerInputMode::ViewOnly {
+            file_transfer.intersect(pqpn_transport::FileTransferPolicy::FromHost)
+        } else {
+            file_transfer
+        };
+        let ft_state = if let Some(policy) = ActiveFileTransferPolicy::try_from_policy(effective_ft)
+        {
+            let (dvc_state, mut dvc_in_rx) = FileTransferDvcState::new();
+            client =
+                client.with_dynamic_channel(FileTransferDvcClient::new(Arc::clone(&dvc_state)));
+            let (cmd_tx, cmd_rx) = mpsc::channel::<FileTransferCommand>(32);
+            let (wire_out_tx, wire_out_rx) = mpsc::channel::<TransferFrame>(32);
+            let (wire_in_tx, wire_in_rx) = mpsc::channel::<TransferFrame>(32);
+            let (event_tx, event_rx) = mpsc::channel::<FileTransferEvent>(64);
+            let session = FileTransferSession::new(
+                TransferRole::Viewer,
+                policy,
+                TransferLimits::default(),
+                wire_out_tx,
+                event_tx,
+            );
+            let t_sess = tokio::spawn(session.run(cmd_rx, wire_in_rx));
+            let t_in = tokio::spawn(async move {
+                while let Some(frame) = dvc_in_rx.recv().await {
+                    if wire_in_tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Some(ViewerFileTransferState {
+                dvc_state,
+                cmd_tx,
+                wire_out_rx,
+                event_rx,
+                tasks: vec![t_sess, t_in],
+            })
+        } else {
+            None
+        };
         ViewerDvcState {
             channel_id: cid,
             client,
             defrag: SvcDefragmenter::default(),
             egfx_events,
             audio_packets,
+            file_transfer: ft_state,
         }
     });
     (audio_state, dvc)
@@ -1776,6 +1958,7 @@ mod tests {
                 resize_tx: Some(resize_tx),
                 clipboard_rx: None,
                 clipboard_tx: None,
+                file_transfer: None,
             },
             Arc::clone(&input_sink) as Arc<dyn crate::ironrdp_host::InputSink>,
         ));
@@ -1885,6 +2068,7 @@ mod tests {
                 resize_tx: None,
                 clipboard_rx: Some(clip_host_rx),
                 clipboard_tx: Some(clip_sink_tx),
+                file_transfer: None,
             },
             input_sink as Arc<dyn crate::ironrdp_host::InputSink>,
         ));
@@ -1972,6 +2156,7 @@ mod tests {
                 resize_tx: Some(resize_tx),
                 clipboard_rx: None,
                 clipboard_tx: None,
+                file_transfer: None,
             },
             Arc::clone(&input_sink) as Arc<dyn crate::ironrdp_host::InputSink>,
         ));
@@ -2007,5 +2192,157 @@ mod tests {
 
         viewer.shutdown().await.expect("shutdown");
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn live_ironrdp_session_transfers_files_bidirectionally_over_dvc() {
+        use crate::file_transfer::{
+            FileTransferCommand, FileTransferDestination, FileTransferEvent, FileTransferSource,
+            SanitizedFileName, TransferLimits,
+        };
+        use crate::ironrdp_host::{
+            HostFileTransferConfig, LiveSessionStreams, serve_ironrdp_live_session,
+        };
+        use pqpn_transport::FileTransferPolicy;
+
+        let dir = std::env::temp_dir().join(format!("pqpn-dvc-ft-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (client_io, server_io) = tokio::io::duplex(262_144);
+        let (_video_tx, video_rx) = mpsc::channel(4);
+        let (_audio_tx, audio_rx) = mpsc::channel(4);
+        let (host_cmd_tx, host_cmd_rx) = mpsc::channel(16);
+        let input_sink = Arc::new(RecordingInputSink::default());
+
+        let srv = tokio::spawn(serve_ironrdp_live_session(
+            server_io,
+            ScreenshareCaps {
+                file_transfer: FileTransferPolicy::Bidirectional,
+                ..ScreenshareCaps::default()
+            },
+            LiveSessionStreams {
+                width: 640,
+                height: 360,
+                video_rx,
+                audio_rx,
+                resize_tx: None,
+                clipboard_rx: None,
+                clipboard_tx: None,
+                file_transfer: Some(HostFileTransferConfig {
+                    transfer_dir: dir.clone(),
+                    limits: TransferLimits::default(),
+                    cmd_rx: Some(host_cmd_rx),
+                    event_tx: None,
+                }),
+            },
+            input_sink as Arc<dyn crate::ironrdp_host::InputSink>,
+        ));
+
+        let mut viewer = EmbeddedRdpViewer::connect_plain_with_options(
+            client_io,
+            ViewerConnectOptions {
+                dimensions: FrameDimensions::try_new(640, 360).unwrap(),
+                file_transfer: FileTransferPolicy::Bidirectional,
+                ..ViewerConnectOptions::default()
+            },
+        )
+        .await
+        .expect("connect file transfer viewer");
+
+        let (v_cmd_tx, v_cmd_rx) = mpsc::channel(32);
+        let (v_ev_tx, mut v_ev_rx) = mpsc::channel(64);
+        let viewer_loop = tokio::spawn(async move {
+            let res = viewer.run_event_loop(v_cmd_rx, v_ev_tx).await;
+            let _ = viewer.shutdown().await;
+            res
+        });
+
+        // 1. Viewer uploads 120 KiB file to host over PQPN_FILE_TRANSFER DVC.
+        let upload_bytes: Vec<u8> = (0..120_000usize).map(|i| (i % 199) as u8).collect();
+        let upload_sha = pqpn_crypto::kdf::sha256(&[&upload_bytes]).expect("sha");
+        v_cmd_tx
+            .send(ViewerCommand::FileTransfer(FileTransferCommand::SendFile {
+                transfer_id: 1,
+                name: SanitizedFileName::try_new("upload.bin").expect("name"),
+                source: FileTransferSource::Bytes(upload_bytes.clone()),
+            }))
+            .await
+            .expect("send upload");
+
+        let mut upload_ok = false;
+        while let Some(ev) = tokio::time::timeout(std::time::Duration::from_secs(5), v_ev_rx.recv())
+            .await
+            .expect("upload timeout")
+        {
+            if let ViewerEvent::FileTransfer(FileTransferEvent::Completed {
+                transfer_id: 1,
+                outbound: true,
+                sha256,
+                ..
+            }) = ev
+            {
+                assert_eq!(sha256, upload_sha);
+                upload_ok = true;
+                break;
+            }
+        }
+        assert!(upload_ok);
+        assert_eq!(
+            std::fs::read(dir.join("upload.bin")).expect("read uploaded"),
+            upload_bytes
+        );
+
+        // 2. Host pushes 90 KiB file down to viewer over the same DVC.
+        let download_bytes: Vec<u8> = (0..90_000usize).map(|i| (i % 173) as u8).collect();
+        let download_sha = pqpn_crypto::kdf::sha256(&[&download_bytes]).expect("sha");
+        host_cmd_tx
+            .send(FileTransferCommand::SendFile {
+                transfer_id: 2,
+                name: SanitizedFileName::try_new("from-host.bin").expect("name"),
+                source: FileTransferSource::Bytes(download_bytes.clone()),
+            })
+            .await
+            .expect("send download");
+
+        let mut downloaded: Option<Vec<u8>> = None;
+        while let Some(ev) = tokio::time::timeout(std::time::Duration::from_secs(5), v_ev_rx.recv())
+            .await
+            .expect("download timeout")
+        {
+            match ev {
+                ViewerEvent::FileTransfer(FileTransferEvent::IncomingOffer {
+                    transfer_id: 2,
+                    size_bytes: 90_000,
+                    ..
+                }) => {
+                    v_cmd_tx
+                        .send(ViewerCommand::FileTransfer(FileTransferCommand::Accept {
+                            transfer_id: 2,
+                            destination: FileTransferDestination::InMemory,
+                        }))
+                        .await
+                        .expect("accept download");
+                }
+                ViewerEvent::FileTransfer(FileTransferEvent::Completed {
+                    transfer_id: 2,
+                    outbound: false,
+                    sha256,
+                    bytes,
+                    ..
+                }) => {
+                    assert_eq!(sha256, download_sha);
+                    downloaded = bytes;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(downloaded.as_deref(), Some(download_bytes.as_slice()));
+
+        let _ = v_cmd_tx.send(ViewerCommand::Quit).await;
+        let _ = viewer_loop.await;
+        drop(host_cmd_tx);
+        let _ = srv.await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

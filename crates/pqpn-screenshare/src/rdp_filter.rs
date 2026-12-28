@@ -25,7 +25,7 @@ use ironrdp_pdu::rdp::headers::{ShareControlHeader, ShareControlPdu, ShareDataPd
 use ironrdp_pdu::rdp::vc::{ChannelControlFlags, ChannelPduHeader};
 use ironrdp_pdu::x224::{X224, X224Data};
 use ironrdp_pdu::{Action, find_size};
-use pqpn_transport::{ClipboardPolicy, ScreenshareCaps};
+use pqpn_transport::{ClipboardPolicy, FileTransferPolicy, ScreenshareCaps};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::error::{Error, Result};
@@ -76,6 +76,7 @@ enum FragmentDecision {
 enum BlockedDvcReason {
     Audio,
     Input,
+    FileTransfer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +110,8 @@ enum DrdynvcCmd {
     DataFirst,
     Data,
     Close,
+    DataFirstCompressed,
+    DataCompressed,
     Other,
 }
 
@@ -119,18 +122,20 @@ impl DrdynvcCmd {
             0x02 => Self::DataFirst,
             0x03 => Self::Data,
             0x04 => Self::Close,
+            0x06 => Self::DataFirstCompressed,
+            0x07 => Self::DataCompressed,
             _ => Self::Other,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct BoundMcsChannels {
     io_channel: u16,
-    cliprdr: Option<u16>,
-    rdpdr: Option<u16>,
-    rdpsnd: Option<u16>,
-    drdynvc: Option<u16>,
+    cliprdr: Vec<u16>,
+    rdpdr: Vec<u16>,
+    rdpsnd: Vec<u16>,
+    drdynvc: Vec<u16>,
 }
 
 /// Phase of GCC MCS channel binding (`ConnectInitial` -> `ConnectResponse` -> `Bound`).
@@ -185,9 +190,14 @@ impl RdpPolicyFilter {
 
     /// MCS channel IDs learned from GCC `ConnectInitial` / `ConnectResponse`.
     #[must_use]
-    pub const fn learned_channels(&self) -> (Option<u16>, Option<u16>, Option<u16>, Option<u16>) {
+    pub fn learned_channels(&self) -> (Option<u16>, Option<u16>, Option<u16>, Option<u16>) {
         match &self.binding {
-            McsBindingState::Bound(b) => (Some(b.io_channel), b.cliprdr, b.rdpdr, b.rdpsnd),
+            McsBindingState::Bound(b) => (
+                Some(b.io_channel),
+                b.cliprdr.first().copied(),
+                b.rdpdr.first().copied(),
+                b.rdpsnd.first().copied(),
+            ),
             McsBindingState::AwaitingConnectInitial
             | McsBindingState::AwaitingConnectResponse { .. } => (None, None, None, None),
         }
@@ -195,9 +205,9 @@ impl RdpPolicyFilter {
 
     /// Learned `drdynvc` static virtual channel ID, if requested by the client.
     #[must_use]
-    pub const fn drdynvc_channel(&self) -> Option<u16> {
+    pub fn drdynvc_channel(&self) -> Option<u16> {
         match &self.binding {
-            McsBindingState::Bound(b) => b.drdynvc,
+            McsBindingState::Bound(b) => b.drdynvc.first().copied(),
             McsBindingState::AwaitingConnectInitial
             | McsBindingState::AwaitingConnectResponse { .. } => None,
         }
@@ -275,17 +285,17 @@ impl RdpPolicyFilter {
             };
             let mut bound = BoundMcsChannels {
                 io_channel: cr.global_channel_id(),
-                cliprdr: None,
-                rdpdr: None,
-                rdpsnd: None,
-                drdynvc: None,
+                cliprdr: Vec::new(),
+                rdpdr: Vec::new(),
+                rdpsnd: Vec::new(),
+                drdynvc: Vec::new(),
             };
             for (name, id) in requested_channels.iter().zip(cr.channel_ids()) {
                 match name.as_deref() {
-                    Some("cliprdr") => bound.cliprdr = Some(id),
-                    Some("rdpdr") => bound.rdpdr = Some(id),
-                    Some("rdpsnd") => bound.rdpsnd = Some(id),
-                    Some("drdynvc") => bound.drdynvc = Some(id),
+                    Some("cliprdr") => bound.cliprdr.push(id),
+                    Some("rdpdr") => bound.rdpdr.push(id),
+                    Some("rdpsnd") => bound.rdpsnd.push(id),
+                    Some("drdynvc") => bound.drdynvc.push(id),
                     _ => {}
                 }
             }
@@ -300,13 +310,21 @@ impl RdpPolicyFilter {
         user_data: &[u8],
         dir: Direction,
     ) -> FilterDecision {
-        let McsBindingState::Bound(bound) = self.binding else {
-            return FilterDecision::Allow;
+        let McsBindingState::Bound(bound) = &self.binding else {
+            return FilterDecision::Drop {
+                reason: "MCS channel data before GCC channel binding",
+            };
         };
+
+        let is_io = bound.io_channel == channel_id;
+        let is_rdpdr = bound.rdpdr.contains(&channel_id);
+        let is_rdpsnd = bound.rdpsnd.contains(&channel_id);
+        let is_cliprdr = bound.cliprdr.contains(&channel_id);
+        let is_drdynvc = bound.drdynvc.contains(&channel_id);
 
         if dir == Direction::ClientToHost
             && self.caps.view_only
-            && bound.io_channel == channel_id
+            && is_io
             && let Ok(hdr) = decode::<ShareControlHeader>(user_data)
             && let ShareControlPdu::Data(data) = hdr.share_control_pdu
             && matches!(data.share_data_pdu, ShareDataPdu::Input(_))
@@ -317,25 +335,27 @@ impl RdpPolicyFilter {
             };
         }
 
-        if bound.rdpdr == Some(channel_id) && !self.caps.file_transfer {
+        // MS-RDPDR drive redirection is never permitted in PQPN; file transfer
+        // uses PQPN's scoped DVC protocol instead.
+        if is_rdpdr {
             self.stats.dropped_file_transfer += 1;
             return FilterDecision::Drop {
-                reason: "rdpdr drive redirection blocked by file_transfer=false",
+                reason: "rdpdr drive redirection is disabled in PQPN",
             };
         }
 
-        if bound.rdpsnd == Some(channel_id) && !self.caps.audio {
+        if is_rdpsnd && !self.caps.audio {
             self.stats.dropped_audio += 1;
             return FilterDecision::Drop {
                 reason: "rdpsnd audio channel blocked by audio=false",
             };
         }
 
-        if bound.cliprdr == Some(channel_id) {
+        if is_cliprdr {
             return self.filter_cliprdr(user_data, dir);
         }
 
-        if bound.drdynvc == Some(channel_id) {
+        if is_drdynvc {
             return self.filter_drdynvc(user_data, dir);
         }
 
@@ -356,6 +376,12 @@ impl RdpPolicyFilter {
                 reason: "malformed cliprdr SVC header",
             };
         };
+        if hdr.flags.contains(ChannelControlFlags::PACKET_COMPRESSED) {
+            self.stats.dropped_clipboard += 1;
+            return FilterDecision::Drop {
+                reason: "compressed cliprdr SVC payload blocked",
+            };
+        }
         let is_first = hdr.flags.contains(ChannelControlFlags::FLAG_FIRST);
         let is_last = hdr.flags.contains(ChannelControlFlags::FLAG_LAST);
 
@@ -408,17 +434,18 @@ impl RdpPolicyFilter {
         msg_type: CliprdrMsgType,
         dir: Direction,
     ) -> FilterDecision {
-        if !self.caps.file_transfer
-            && matches!(
-                msg_type,
-                CliprdrMsgType::TemporaryDirectory
-                    | CliprdrMsgType::FileContentsRequest
-                    | CliprdrMsgType::FileContentsResponse
-            )
-        {
+        // PQPN routes file transfers exclusively over PQPN_FILE_TRANSFER DVC;
+        // CLIPRDR file transfer PDUs are always blocked to preserve text-only
+        // clipboard DLP and directional/size/SHA-256 invariants.
+        if matches!(
+            msg_type,
+            CliprdrMsgType::TemporaryDirectory
+                | CliprdrMsgType::FileContentsRequest
+                | CliprdrMsgType::FileContentsResponse
+        ) {
             self.stats.dropped_file_transfer += 1;
             return FilterDecision::Drop {
-                reason: "clipboard file transfer blocked by file_transfer=false",
+                reason: "clipboard file transfer PDUs are disabled in PQPN",
             };
         }
         let is_paste_payload = matches!(
@@ -456,7 +483,10 @@ impl RdpPolicyFilter {
     }
 
     fn filter_drdynvc(&mut self, svc_payload: &[u8], dir: Direction) -> FilterDecision {
-        if self.caps.audio && !self.caps.view_only {
+        if self.caps.audio
+            && !self.caps.view_only
+            && self.caps.file_transfer != FileTransferPolicy::Disabled
+        {
             return FilterDecision::Allow;
         }
         let mut cursor = ironrdp_core::ReadCursor::new(svc_payload);
@@ -465,10 +495,15 @@ impl RdpPolicyFilter {
                 reason: "malformed drdynvc SVC header",
             };
         };
+        if hdr.flags.contains(ChannelControlFlags::PACKET_COMPRESSED) {
+            return FilterDecision::Drop {
+                reason: "compressed drdynvc SVC payload blocked",
+            };
+        }
         let is_first = hdr.flags.contains(ChannelControlFlags::FLAG_FIRST);
         let is_last = hdr.flags.contains(ChannelControlFlags::FLAG_LAST);
         let decision = if is_first {
-            let d = self.inspect_drdynvc_first(cursor.remaining(), dir);
+            let d = self.inspect_drdynvc_first(cursor.remaining(), dir, is_last);
             let next_frag = if matches!(d, FilterDecision::Allow) {
                 FragmentDecision::AllowContinuation
             } else {
@@ -501,7 +536,12 @@ impl RdpPolicyFilter {
         decision
     }
 
-    fn inspect_drdynvc_first(&mut self, body: &[u8], dir: Direction) -> FilterDecision {
+    fn inspect_drdynvc_first(
+        &mut self,
+        body: &[u8],
+        dir: Direction,
+        is_last: bool,
+    ) -> FilterDecision {
         let Some(&first) = body.first() else {
             return FilterDecision::Drop {
                 reason: "empty drdynvc PDU",
@@ -518,6 +558,14 @@ impl RdpPolicyFilter {
             };
         };
         if cmd == DrdynvcCmd::Create && dir == Direction::HostToClient {
+            if !is_last {
+                self.blocked_dvcs
+                    .insert(dvc_id, BlockedDvcReason::FileTransfer);
+                self.stats.dropped_file_transfer += 1;
+                return FilterDecision::Drop {
+                    reason: "fragmented drdynvc CreateRequest blocked fail-closed",
+                };
+            }
             let name_bytes = &body[1 + id_len..];
             let end = name_bytes
                 .iter()
@@ -541,8 +589,20 @@ impl RdpPolicyFilter {
                     reason: "drdynvc control/input channel blocked by view_only",
                 };
             }
+            if self.caps.file_transfer == FileTransferPolicy::Disabled
+                && name.contains("PQPN_FILE_TRANSFER")
+            {
+                self.blocked_dvcs
+                    .insert(dvc_id, BlockedDvcReason::FileTransfer);
+                self.stats.dropped_file_transfer += 1;
+                return FilterDecision::Drop {
+                    reason: "drdynvc file transfer channel blocked by file_transfer=disabled",
+                };
+            }
         }
-        let reason = if cmd == DrdynvcCmd::Close {
+        // Only the Host may close and recycle a blocked DVC ID; a client-sent
+        // Close must never clear `blocked_dvcs` (prevents Close + CreateRsp bypass).
+        let reason = if cmd == DrdynvcCmd::Close && dir == Direction::HostToClient {
             self.blocked_dvcs.remove(&dvc_id)
         } else {
             self.blocked_dvcs.get(&dvc_id).copied()
@@ -558,6 +618,12 @@ impl RdpPolicyFilter {
                 self.stats.dropped_input += 1;
                 FilterDecision::Drop {
                     reason: "drdynvc control/input traffic blocked by view_only",
+                }
+            }
+            Some(BlockedDvcReason::FileTransfer) => {
+                self.stats.dropped_file_transfer += 1;
+                FilterDecision::Drop {
+                    reason: "drdynvc file transfer traffic blocked by file_transfer=disabled",
                 }
             }
             None => FilterDecision::Allow,
@@ -578,12 +644,11 @@ fn read_dvc_channel_id(slice: &[u8], cb_id: u8) -> Option<(u32, usize)> {
 }
 
 /// Whether `caps` restricts any RDP capability that [`RdpPolicyFilter`] enforces.
+///
+/// Always `true` because `rdpdr` drive redirection is unconditionally blocked.
 #[must_use]
-pub const fn needs_rdp_policy_filter(caps: ScreenshareCaps) -> bool {
-    caps.view_only
-        || !matches!(caps.clipboard, ClipboardPolicy::Bidirectional)
-        || !caps.audio
-        || !caps.file_transfer
+pub const fn needs_rdp_policy_filter(_caps: ScreenshareCaps) -> bool {
+    true
 }
 
 /// Pump two plaintext RDP async streams through [`RdpPolicyFilter`] until
@@ -879,7 +944,7 @@ mod tests {
             view_only: true,
             clipboard: ClipboardPolicy::Bidirectional,
             audio: true,
-            file_transfer: true,
+            file_transfer: FileTransferPolicy::Bidirectional,
             ..ScreenshareCaps::default()
         });
         // Prime io_channel = 1003 via GCC handshake.
@@ -945,7 +1010,7 @@ mod tests {
             view_only: false,
             clipboard: ClipboardPolicy::ToHost,
             audio: false,
-            file_transfer: false,
+            file_transfer: FileTransferPolicy::Disabled,
             ..ScreenshareCaps::default()
         });
         let ci = encode_connect_initial(&["cliprdr", "rdpdr", "rdpsnd"]);
@@ -996,7 +1061,7 @@ mod tests {
             view_only: true,
             clipboard: ClipboardPolicy::Disabled,
             audio: false,
-            file_transfer: false,
+            file_transfer: FileTransferPolicy::Disabled,
             ..ScreenshareCaps::default()
         };
         let proxy = tokio::spawn(pump_rdp_with_policy(proxy_client, proxy_server, caps));
@@ -1019,5 +1084,133 @@ mod tests {
 
         let stats = proxy.await.expect("join").expect("proxy ok");
         assert_eq!(stats.dropped_input, 1);
+    }
+
+    fn encode_svc_pdu(flags: ChannelControlFlags, body: &[u8]) -> Vec<u8> {
+        let hdr = ChannelPduHeader {
+            length: u32::try_from(body.len()).expect("len"),
+            flags,
+        };
+        let mut out = encode_vec(&hdr).expect("vc hdr");
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn duplicate_rdpdr_prebinding_and_dvc_evasions_are_blocked_fail_closed() {
+        let mut filter = RdpPolicyFilter::new(ScreenshareCaps {
+            view_only: false,
+            clipboard: ClipboardPolicy::Bidirectional,
+            audio: true,
+            file_transfer: FileTransferPolicy::Disabled,
+            ..ScreenshareCaps::default()
+        });
+
+        // 1. Pre-binding MCS channel data is dropped fail-closed (H6).
+        assert!(matches!(
+            filter.filter_client_pdu(&encode_send_data_req(1004, vec![1, 2, 3, 4])),
+            FilterDecision::Drop { .. }
+        ));
+
+        // 2. Duplicate rdpdr channels are BOTH blocked (H6).
+        let ci = encode_connect_initial(&["rdpdr", "rdpdr", "drdynvc", "cliprdr"]);
+        let cr = encode_connect_response(1003, vec![1004, 1005, 1006, 1007]);
+        assert_eq!(filter.filter_client_pdu(&ci), FilterDecision::Allow);
+        assert_eq!(filter.filter_server_pdu(&cr), FilterDecision::Allow);
+        assert!(matches!(
+            filter.filter_client_pdu(&encode_send_data_req(1004, vec![9, 9])),
+            FilterDecision::Drop { .. }
+        ));
+        assert!(matches!(
+            filter.filter_client_pdu(&encode_send_data_req(1005, vec![9, 9])),
+            FilterDecision::Drop { .. }
+        ));
+
+        // 3. Host creates blocked PQPN_FILE_TRANSFER DVC (id=42); client Close spoof must NOT unblock it (H5).
+        let mut create_req = vec![0x10u8, 42]; // cmd=1 (Create), cb_id=0 (u8), id=42
+        create_req.extend_from_slice(b"PQPN_FILE_TRANSFER\0");
+        let create_pdu = encode_send_data_ind(
+            1006,
+            encode_svc_pdu(
+                ChannelControlFlags::FLAG_FIRST | ChannelControlFlags::FLAG_LAST,
+                &create_req,
+            ),
+        );
+        assert!(matches!(
+            filter.filter_server_pdu(&create_pdu),
+            FilterDecision::Drop { .. }
+        ));
+
+        // Client sends forged DYNVC_CLOSE(42) -> dropped AND must not clear blocked_dvcs!
+        let client_close = encode_send_data_req(
+            1006,
+            encode_svc_pdu(
+                ChannelControlFlags::FLAG_FIRST | ChannelControlFlags::FLAG_LAST,
+                &[0x40, 42],
+            ),
+        );
+        assert!(matches!(
+            filter.filter_client_pdu(&client_close),
+            FilterDecision::Drop { .. }
+        ));
+        // Subsequent client CreateRsp / Data / CompressedData (0x06) on id=42 stays blocked!
+        let client_data_compressed = encode_send_data_req(
+            1006,
+            encode_svc_pdu(
+                ChannelControlFlags::FLAG_FIRST | ChannelControlFlags::FLAG_LAST,
+                &[0x60, 42, 0xaa, 0xbb],
+            ),
+        );
+        assert!(matches!(
+            filter.filter_client_pdu(&client_data_compressed),
+            FilterDecision::Drop { .. }
+        ));
+
+        // 4. Fragmented DYNVC_CREATE_REQ (!FLAG_LAST) is dropped fail-closed (H5).
+        let frag_create = encode_send_data_ind(
+            1006,
+            encode_svc_pdu(ChannelControlFlags::FLAG_FIRST, &[0x10, 99, b'P', b'Q']),
+        );
+        assert!(matches!(
+            filter.filter_server_pdu(&frag_create),
+            FilterDecision::Drop { .. }
+        ));
+
+        // 5. SVC PACKET_COMPRESSED on cliprdr/drdynvc is dropped fail-closed (H5).
+        let compressed_svc = encode_send_data_req(
+            1006,
+            encode_svc_pdu(
+                ChannelControlFlags::FLAG_FIRST
+                    | ChannelControlFlags::FLAG_LAST
+                    | ChannelControlFlags::PACKET_COMPRESSED,
+                &[0x50, 0x00, 0x02, 0x00],
+            ),
+        );
+        assert!(matches!(
+            filter.filter_client_pdu(&compressed_svc),
+            FilterDecision::Drop { .. }
+        ));
+
+        // 6. CLIPRDR file transfer is dropped unconditionally even when file_transfer = ToHost (H7).
+        let mut filter_to_host = RdpPolicyFilter::new(ScreenshareCaps {
+            view_only: false,
+            clipboard: ClipboardPolicy::Bidirectional,
+            audio: true,
+            file_transfer: FileTransferPolicy::ToHost,
+            ..ScreenshareCaps::default()
+        });
+        assert_eq!(
+            filter_to_host.filter_client_pdu(&encode_connect_initial(&["cliprdr"])),
+            FilterDecision::Allow
+        );
+        assert_eq!(
+            filter_to_host.filter_server_pdu(&encode_connect_response(1003, vec![1004])),
+            FilterDecision::Allow
+        );
+        assert!(matches!(
+            filter_to_host
+                .filter_client_pdu(&encode_send_data_req(1004, encode_cliprdr_file_request())),
+            FilterDecision::Drop { .. }
+        ));
     }
 }

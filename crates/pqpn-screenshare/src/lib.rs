@@ -7,6 +7,8 @@ pub mod backend;
 pub mod desktop_bridge;
 pub mod e2e;
 pub mod error;
+pub mod file_drop;
+pub mod file_transfer;
 pub mod host;
 pub mod ironrdp_audio;
 pub mod ironrdp_clip;
@@ -39,6 +41,21 @@ pub use e2e::{
     AwaitingConfirm, AwaitingHandoff, E2eChannel, E2eHandoff, E2eState, E2eViewerConfirm, Ready,
 };
 pub use error::{Error, Result};
+pub use file_drop::{
+    AutoAcceptConsent, FileDropConsentHook, FileDropListReply, FileDropOutboundItem,
+    FileDropReceiveEvent, FileDropReceiverAgent, FileDropReceiverConfig, FileDropReceiverInfo,
+    FileDropSendReport, FileDropStartReply, IncomingFileDropOffer, SendFilesParams,
+    list_file_drop_receivers, send_files_e2e,
+};
+pub use file_transfer::{
+    ActiveFileTransferPolicy, DEFAULT_CHUNK_BYTES, DEFAULT_MAX_FILE_BYTES,
+    DEFAULT_MAX_SESSION_BYTES, DEFAULT_WINDOW_CHUNKS, FILE_TRANSFER_DVC_NAME,
+    FILE_TRANSFER_PROTO_VERSION, FileTransferCommand, FileTransferDestination,
+    FileTransferDvcClient, FileTransferDvcServer, FileTransferDvcState, FileTransferEvent,
+    FileTransferSession, FileTransferSource, MAX_CHUNK_BYTES, MAX_CONCURRENT_TRANSFERS,
+    MAX_IN_MEMORY_FILE_BYTES, SanitizedFileName, StagedFileWriter, TransferFrame, TransferLimits,
+    TransferRole, read_stream_frame, run_file_transfer_over_stream, write_stream_frame,
+};
 pub use host::{FleetAttestSigner, HostAgent, HostConfig, HostConsentHook};
 pub use ironrdp_audio::{
     AudioChunk, AudioSink, AudioSource, NoopAudioSink, RDPSND_BITS_PER_SAMPLE, RDPSND_CHANNELS,
@@ -48,9 +65,10 @@ pub use ironrdp_audio::{
 pub use ironrdp_clip::ActiveClipboardPolicy;
 pub use ironrdp_dvc::{AudioCodec, AudioPacket, EgfxCodecSupport, EgfxEvent, PreparedEgfxFrame};
 pub use ironrdp_host::{
-    DisplayFrame, DisplaySource, InputSink, LiveSessionStreams, NoopInputSink, RecordingInputSink,
-    SharedFramebuffer, TestPatternDisplay, VideoFrame, serve_ironrdp_live_session,
-    serve_ironrdp_session, serve_ironrdp_session_with_audio,
+    DisplayFrame, DisplaySource, HostFileTransferConfig, InputSink, LiveSessionStreams,
+    NoopInputSink, RecordingInputSink, SharedFramebuffer, TestPatternDisplay, VideoFrame,
+    default_host_transfer_dir, serve_ironrdp_live_session, serve_ironrdp_session,
+    serve_ironrdp_session_with_audio,
 };
 pub use ironrdp_input::MouseButton;
 pub use ironrdp_viewer::{

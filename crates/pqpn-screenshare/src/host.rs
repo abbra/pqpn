@@ -21,7 +21,8 @@ use base64::engine::general_purpose::STANDARD as B64;
 use pqpn_crypto::{IdentityKeyPair, KemKeyPair, PeerId};
 use pqpn_proto::PeerAuthorizer;
 use pqpn_transport::{
-    ClipboardPolicy, SCREENSHARE_HOST_TARGET, SCREENSHARE_SPLICE_PREFIX, ScreenshareCaps, TunnelMux,
+    ClipboardPolicy, FileTransferPolicy, SCREENSHARE_HOST_TARGET, SCREENSHARE_SPLICE_PREFIX,
+    ScreenshareCaps, TunnelMux,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -63,6 +64,13 @@ pub struct HostConfig {
     /// Local clipboard policy ceiling (`disabled`, `to-host`, `from-host`, `bidirectional`).
     #[serde(with = "crate::types::serde_clipboard_policy")]
     pub clipboard: ClipboardPolicy,
+    /// Local file transfer policy ceiling (`disabled`, `to-host`, `from-host`, `bidirectional`).
+    #[serde(with = "crate::types::serde_file_transfer_policy")]
+    pub file_transfer: FileTransferPolicy,
+    /// Optional maximum single-file transfer size in bytes (default 256 MiB).
+    pub max_file_bytes: Option<u64>,
+    /// Default directory where incoming/outgoing host file transfers are staged.
+    pub transfer_dir: Option<PathBuf>,
     /// Local audio permission.
     pub audio: bool,
     /// Local hard cap on session duration in seconds.
@@ -92,6 +100,9 @@ impl Default for HostConfig {
             max_shadow_viewers: 0,
             view_only: false,
             clipboard: ClipboardPolicy::Disabled,
+            file_transfer: FileTransferPolicy::Disabled,
+            max_file_bytes: None,
+            transfer_dir: None,
             audio: false,
             max_session_secs: pqpn_transport::DEFAULT_MAX_SESSION_SECS,
             fleet_attest_key: None,
@@ -111,7 +122,7 @@ impl HostConfig {
             view_only: self.view_only,
             clipboard: self.clipboard,
             audio: self.audio,
-            file_transfer: false,
+            file_transfer: self.file_transfer,
             max_session_secs: self.max_session_secs,
         }
     }
@@ -738,6 +749,14 @@ impl HostAgent {
                 persistent: profile.persistent,
             },
             caps: effective_caps,
+            transfer_dir: effective_profile
+                .transfer_dir
+                .clone()
+                .or_else(|| self.config.transfer_dir.clone()),
+            max_file_bytes: clamp_max_file_bytes(
+                effective_profile.max_file_bytes,
+                self.config.max_file_bytes,
+            ),
             target: backend.target().clone(),
         };
         let live = Box::new(LiveSession {
@@ -803,7 +822,7 @@ impl HostAgent {
                 view_only: true,
                 clipboard: ClipboardPolicy::Disabled,
                 audio: false,
-                file_transfer: false,
+                file_transfer: FileTransferPolicy::Disabled,
                 max_session_secs: s.caps.max_session_secs,
             };
             (caps, SpliceRole::Shadow(lease))
@@ -827,6 +846,15 @@ impl HostAgent {
                 backend_kind: s.backend_kind,
                 role,
                 caps: effective_caps,
+                transfer_dir: s
+                    .profile_cfg
+                    .transfer_dir
+                    .clone()
+                    .or_else(|| self.config.transfer_dir.clone()),
+                max_file_bytes: clamp_max_file_bytes(
+                    s.profile_cfg.max_file_bytes,
+                    self.config.max_file_bytes,
+                ),
                 target: s.backend.target().clone(),
             },
         ))
@@ -1168,6 +1196,27 @@ async fn read_ctrl_line(
     }
 }
 
+fn host_ft_config_for_job(job: &SpliceJob) -> Option<crate::ironrdp_host::HostFileTransferConfig> {
+    if job.caps.file_transfer == FileTransferPolicy::Disabled {
+        return None;
+    }
+    let mut limits = crate::file_transfer::TransferLimits::default();
+    if let Some(max_bytes) = job.max_file_bytes {
+        limits.max_file_bytes = max_bytes;
+        limits.max_session_bytes = limits.max_session_bytes.max(max_bytes);
+    }
+    let transfer_dir = job
+        .transfer_dir
+        .clone()
+        .unwrap_or_else(crate::ironrdp_host::default_host_transfer_dir);
+    Some(crate::ironrdp_host::HostFileTransferConfig {
+        transfer_dir,
+        limits,
+        cmd_rx: None,
+        event_tx: None,
+    })
+}
+
 async fn pump_embedded_ironrdp(
     e2e: E2eChannel<pqpn_proto::Server, Ready>,
     job: &SpliceJob,
@@ -1202,7 +1251,10 @@ async fn pump_embedded_ironrdp(
             start_desktop_bridge(cfg).await
         };
         match bridge_res {
-            Ok(started) => {
+            Ok(mut started) => {
+                if started.streams.file_transfer.is_none() {
+                    started.streams.file_transfer = host_ft_config_for_job(job);
+                }
                 let _ = crate::ironrdp_host::serve_ironrdp_live_session(
                     e2e.into_duplex(),
                     job.caps,
@@ -1222,18 +1274,53 @@ async fn pump_embedded_ironrdp(
         }
         return;
     }
-    let display = Arc::new(crate::ironrdp_host::TestPatternDisplay {
+    let display = crate::ironrdp_host::TestPatternDisplay {
         width: dimensions.width(),
         height: dimensions.height(),
+    };
+    let (video_tx, video_rx) = mpsc::channel(4);
+    let (_audio_tx, audio_rx) = mpsc::channel(4);
+    let feeder = tokio::spawn(async move {
+        use crate::ironrdp_host::DisplaySource as _;
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tick.tick().await;
+            let frame = display.capture_frame();
+            if video_tx
+                .send(crate::ironrdp_host::VideoFrame::Bgra(frame))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
     });
+    let file_transfer = host_ft_config_for_job(job);
     let input_sink = Arc::new(crate::ironrdp_host::NoopInputSink);
-    let _ = crate::ironrdp_host::serve_ironrdp_session(
+    if let Err(e) = crate::ironrdp_host::serve_ironrdp_live_session(
         e2e.into_duplex(),
         job.caps,
-        display,
+        crate::ironrdp_host::LiveSessionStreams {
+            width: dimensions.width(),
+            height: dimensions.height(),
+            video_rx,
+            audio_rx,
+            resize_tx: None,
+            clipboard_rx: None,
+            clipboard_tx: None,
+            file_transfer,
+        },
         input_sink,
     )
-    .await;
+    .await
+    {
+        tracing::warn!(
+            session_id = %job.session_id,
+            error = %e,
+            "embedded IronRDP test-pattern session ended with error"
+        );
+    }
+    feeder.abort();
 }
 
 async fn pump_splice_backend(
@@ -1318,6 +1405,8 @@ struct SpliceJob {
     backend_kind: DisplayBackend,
     role: SpliceRole,
     caps: ScreenshareCaps,
+    transfer_dir: Option<PathBuf>,
+    max_file_bytes: Option<u64>,
     target: BackendTarget,
 }
 
@@ -1524,6 +1613,13 @@ async fn send_session_failed(mux: &TunnelMux, ctrl_sid: u32, session_id: &str, e
     let _ = mux.send_tcp_data(ctrl_sid, err_line.into_bytes()).await;
 }
 
+fn clamp_max_file_bytes(profile: Option<u64>, host: Option<u64>) -> Option<u64> {
+    match (profile, host) {
+        (Some(p), Some(h)) => Some(p.min(h)),
+        (p, h) => p.or(h),
+    }
+}
+
 fn profile_caps(profile: &ProfileConfig, base: ScreenshareCaps) -> ScreenshareCaps {
     let mut c = base;
     if let Some(vo) = profile.view_only {
@@ -1531,6 +1627,17 @@ fn profile_caps(profile: &ProfileConfig, base: ScreenshareCaps) -> ScreenshareCa
     }
     if let Some(cb) = profile.clipboard {
         c.clipboard = c.clipboard.intersect(cb);
+    }
+    if let Some(ft) = profile.file_transfer {
+        c.file_transfer = c.file_transfer.intersect(ft);
+    }
+    if c.view_only {
+        c.file_transfer = c.file_transfer.intersect(FileTransferPolicy::FromHost);
+    }
+    if profile.mode == ProfileMode::Container {
+        // Container sandboxes do not yet mount a dedicated transfer dropbox;
+        // fail closed so E2eHandoff never advertises unsupported uploads.
+        c.file_transfer = FileTransferPolicy::Disabled;
     }
     if let Some(audio) = profile.audio {
         c.audio = c.audio && audio;
@@ -1558,8 +1665,9 @@ fn parse_caps(val: Option<&serde_json::Value>) -> ScreenshareCaps {
             .unwrap_or(false),
         file_transfer: v
             .get("file_transfer")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(FileTransferPolicy::Disabled),
         max_session_secs: v
             .get("max_session_secs")
             .and_then(serde_json::Value::as_u64)

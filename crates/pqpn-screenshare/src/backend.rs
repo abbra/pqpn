@@ -22,7 +22,7 @@ use std::process::Stdio;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use pqpn_transport::ClipboardPolicy;
+use pqpn_transport::{ClipboardPolicy, FileTransferPolicy};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UnixStream};
@@ -232,6 +232,13 @@ pub struct ProfileConfig {
     /// Per-profile clipboard ceiling (`disabled`, `to-host`, `from-host`, `bidirectional`).
     #[serde(default, with = "crate::types::serde_opt_clipboard_policy")]
     pub clipboard: Option<ClipboardPolicy>,
+    /// Per-profile file transfer ceiling (`disabled`, `to-host`, `from-host`, `bidirectional`).
+    #[serde(default, with = "crate::types::serde_opt_file_transfer_policy")]
+    pub file_transfer: Option<FileTransferPolicy>,
+    /// Per-profile maximum single file size in bytes (falls back to host default).
+    pub max_file_bytes: Option<u64>,
+    /// Per-profile staging directory for incoming/outgoing file transfers.
+    pub transfer_dir: Option<PathBuf>,
     /// Per-profile audio flag.
     pub audio: Option<bool>,
     /// Per-profile view-only lock.
@@ -285,6 +292,9 @@ impl Default for ProfileConfig {
             rdp_username: None,
             rdp_secret_file: None,
             clipboard: None,
+            file_transfer: None,
+            max_file_bytes: None,
+            transfer_dir: None,
             audio: None,
             view_only: None,
             console_prompt: None,
@@ -623,7 +633,15 @@ pub(crate) async fn confirm_local_console_consent(
     } else {
         viewer
     };
-    let prompt_text = format!("Allow {viewer} to attach to your desktop session?");
+    let ft_notice = match profile.file_transfer {
+        Some(pqpn_transport::FileTransferPolicy::ToHost) => " (file uploads to host enabled)",
+        Some(pqpn_transport::FileTransferPolicy::FromHost) => " (file downloads from host enabled)",
+        Some(pqpn_transport::FileTransferPolicy::Bidirectional) => {
+            " (bidirectional file transfer enabled)"
+        }
+        _ => "",
+    };
+    let prompt_text = format!("Allow {viewer} to attach to your desktop session?{ft_notice}");
     let mut cmd = if let Some(custom) = &profile.console_prompt_command {
         let (bin, args) = custom.split_first().ok_or_else(|| {
             Error::Protocol("console_prompt_command must not be empty".to_owned())
