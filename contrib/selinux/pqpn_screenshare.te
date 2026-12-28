@@ -1,0 +1,168 @@
+policy_module(pqpn_screenshare, 0.1.0)
+
+########################################
+#
+# Declarations
+#
+
+type pqpn_screenshare_t;
+type pqpn_screenshare_exec_t;
+init_daemon_domain(pqpn_screenshare_t, pqpn_screenshare_exec_t)
+
+# Configuration and keys under /etc/pqpn-screenshare (strictly separate from pqpn_etc_t)
+type pqpn_screenshare_etc_t;
+files_config_file(pqpn_screenshare_etc_t)
+
+# Persistent state and container storage under /var/lib/pqpn-screenshare
+type pqpn_screenshare_var_lib_t;
+files_type(pqpn_screenshare_var_lib_t)
+
+# Runtime IPC and per-session private 0700 Unix sockets under /run/pqpn-screenshare
+type pqpn_screenshare_var_run_t;
+files_pid_file(pqpn_screenshare_var_run_t)
+
+# Private temporary files (e.g. kuipa / openssl scratch)
+type pqpn_screenshare_tmp_t;
+files_tmp_file(pqpn_screenshare_tmp_t)
+
+########################################
+#
+# pqpn_screenshare_t local policy
+#
+
+# /usr/libexec/pqpn-screenshare-host is a shell wrapper that execs /usr/bin/pqpn
+# and spawns openssl (ephemeral per-session TLS certs) and rootless podman.
+corecmd_exec_shell(pqpn_screenshare_t)
+corecmd_exec_bin(pqpn_screenshare_t)
+
+# Allow connecting to non-standard gateway/local RDP unreserved ports (off by default).
+gen_tunable(pqpn_screenshare_connect_unreserved, false)
+
+# Read /etc/pqpn-screenshare configuration and client identity keys.
+list_dirs_pattern(pqpn_screenshare_t, pqpn_screenshare_etc_t, pqpn_screenshare_etc_t)
+read_files_pattern(pqpn_screenshare_t, pqpn_screenshare_etc_t, pqpn_screenshare_etc_t)
+read_lnk_files_pattern(pqpn_screenshare_t, pqpn_screenshare_etc_t, pqpn_screenshare_etc_t)
+
+# Manage /var/lib/pqpn-screenshare and /run/pqpn-screenshare
+manage_dirs_pattern(pqpn_screenshare_t, pqpn_screenshare_var_lib_t, pqpn_screenshare_var_lib_t)
+manage_files_pattern(pqpn_screenshare_t, pqpn_screenshare_var_lib_t, pqpn_screenshare_var_lib_t)
+manage_lnk_files_pattern(pqpn_screenshare_t, pqpn_screenshare_var_lib_t, pqpn_screenshare_var_lib_t)
+manage_sock_files_pattern(pqpn_screenshare_t, pqpn_screenshare_var_lib_t, pqpn_screenshare_var_lib_t)
+
+manage_dirs_pattern(pqpn_screenshare_t, pqpn_screenshare_var_run_t, pqpn_screenshare_var_run_t)
+manage_files_pattern(pqpn_screenshare_t, pqpn_screenshare_var_run_t, pqpn_screenshare_var_run_t)
+manage_lnk_files_pattern(pqpn_screenshare_t, pqpn_screenshare_var_run_t, pqpn_screenshare_var_run_t)
+manage_sock_files_pattern(pqpn_screenshare_t, pqpn_screenshare_var_run_t, pqpn_screenshare_var_run_t)
+files_pid_filetrans(pqpn_screenshare_t, pqpn_screenshare_var_run_t, { dir file sock_file })
+
+manage_dirs_pattern(pqpn_screenshare_t, pqpn_screenshare_tmp_t, pqpn_screenshare_tmp_t)
+manage_files_pattern(pqpn_screenshare_t, pqpn_screenshare_tmp_t, pqpn_screenshare_tmp_t)
+files_tmp_filetrans(pqpn_screenshare_t, pqpn_screenshare_tmp_t, { dir file })
+
+# Outbound HTTPS/2 client sockets to the pqpn gateway plus loopback ephemeral
+# listener for the kuipa pre-auth recovery shim (127.0.0.1:0).
+allow pqpn_screenshare_t self:tcp_socket create_stream_socket_perms;
+allow pqpn_screenshare_t self:udp_socket create_socket_perms;
+allow pqpn_screenshare_t self:unix_dgram_socket create_socket_perms;
+allow pqpn_screenshare_t self:unix_stream_socket create_stream_socket_perms;
+allow pqpn_screenshare_t self:process { setpgid signal_perms };
+
+corenet_tcp_bind_generic_node(pqpn_screenshare_t)
+corenet_tcp_sendrecv_generic_node(pqpn_screenshare_t)
+corenet_tcp_bind_all_ephemeral_ports(pqpn_screenshare_t)
+corenet_tcp_connect_all_ephemeral_ports(pqpn_screenshare_t)
+corenet_tcp_connect_http_port(pqpn_screenshare_t)
+tunable_policy(`pqpn_screenshare_connect_unreserved',`
+    corenet_tcp_connect_all_unreserved_ports(pqpn_screenshare_t)
+')
+optional_policy(`
+    gen_require(`
+        type pqpn_port_t;
+    ')
+    allow pqpn_screenshare_t pqpn_port_t:tcp_socket name_connect;
+')
+
+# System configuration, DNS resolution, TLS trust store, OpenSSL/Tokio runtime
+sysnet_dns_name_resolve(pqpn_screenshare_t)
+sysnet_read_config(pqpn_screenshare_t)
+kerberos_read_config(pqpn_screenshare_t)
+miscfiles_read_generic_certs(pqpn_screenshare_t)
+files_read_etc_files(pqpn_screenshare_t)
+auth_read_passwd(pqpn_screenshare_t)
+logging_send_syslog_msg(pqpn_screenshare_t)
+dev_read_urand(pqpn_screenshare_t)
+kernel_read_crypto_sysctls(pqpn_screenshare_t)
+kernel_read_system_state(pqpn_screenshare_t)
+init_rw_stream_sockets(pqpn_screenshare_t)
+init_stream_connect(pqpn_screenshare_t)
+
+# kuipa seal unlock (shared fleet attestation key): read host enrollment state
+# under /var/lib/ipa-client/ku (realmd_var_lib_t) and optional TPM 2.0 device.
+optional_policy(`
+    dev_rw_tpm(pqpn_screenshare_t)
+')
+optional_policy(`
+    gen_require(`
+        type realmd_var_lib_t;
+    ')
+    realmd_read_var_lib(pqpn_screenshare_t)
+    dontaudit pqpn_screenshare_t realmd_var_lib_t:dir { write add_name remove_name };
+    dontaudit pqpn_screenshare_t realmd_var_lib_t:file { create write unlink };
+')
+optional_policy(`
+    gen_require(`
+        type krb5_keytab_t;
+    ')
+    allow pqpn_screenshare_t krb5_keytab_t:dir search_dir_perms;
+')
+optional_policy(`
+    gen_require(`
+        type sssd_t, sssd_var_run_t;
+    ')
+    sssd_stream_connect(pqpn_screenshare_t)
+    allow pqpn_screenshare_t sssd_var_run_t:sock_file write;
+    allow pqpn_screenshare_t sssd_t:unix_stream_socket connectto;
+')
+
+gen_require(`
+    type cgroup_t;
+    type fs_t;
+')
+allow pqpn_screenshare_t cgroup_t:dir search;
+allow pqpn_screenshare_t cgroup_t:file { getattr open read };
+allow pqpn_screenshare_t fs_t:filesystem getattr;
+
+########################################
+#
+# Rootless Podman container integration (optional)
+#
+
+optional_policy(`
+    gen_require(`
+        type container_runtime_t, container_t, container_file_t;
+    ')
+    container_runtime_run(pqpn_screenshare_t, system_r)
+    # Allow host agent to connect to per-session rdp.sock and clean up
+    # per-session :Z bind-mounted ipc/tls directories while containers stay
+    # MCS-isolated from each other.
+    manage_dirs_pattern(pqpn_screenshare_t, container_file_t, container_file_t)
+    manage_files_pattern(pqpn_screenshare_t, container_file_t, container_file_t)
+    manage_sock_files_pattern(pqpn_screenshare_t, container_file_t, container_file_t)
+    delete_lnk_files_pattern(pqpn_screenshare_t, container_file_t, container_file_t)
+    delete_fifo_files_pattern(pqpn_screenshare_t, container_file_t, container_file_t)
+    # Rootless podman stores overlayfs state in /var/lib/pqpn-screenshare and
+    # runtime sockets/configs in /run/pqpn-screenshare.
+    manage_dirs_pattern(container_runtime_t, pqpn_screenshare_var_lib_t, pqpn_screenshare_var_lib_t)
+    manage_files_pattern(container_runtime_t, pqpn_screenshare_var_lib_t, pqpn_screenshare_var_lib_t)
+    manage_lnk_files_pattern(container_runtime_t, pqpn_screenshare_var_lib_t, pqpn_screenshare_var_lib_t)
+    manage_sock_files_pattern(container_runtime_t, pqpn_screenshare_var_lib_t, pqpn_screenshare_var_lib_t)
+    manage_fifo_files_pattern(container_runtime_t, pqpn_screenshare_var_lib_t, pqpn_screenshare_var_lib_t)
+    manage_dirs_pattern(container_runtime_t, pqpn_screenshare_var_run_t, pqpn_screenshare_var_run_t)
+    manage_files_pattern(container_runtime_t, pqpn_screenshare_var_run_t, pqpn_screenshare_var_run_t)
+    manage_lnk_files_pattern(container_runtime_t, pqpn_screenshare_var_run_t, pqpn_screenshare_var_run_t)
+    manage_sock_files_pattern(container_runtime_t, pqpn_screenshare_var_run_t, pqpn_screenshare_var_run_t)
+    manage_fifo_files_pattern(container_runtime_t, pqpn_screenshare_var_run_t, pqpn_screenshare_var_run_t)
+    # Connect to the per-session 0600 RDP Unix socket created inside the sandbox
+    # (session bind mounts use :Z / container_file_t:s0:cX,cY for MCS isolation).
+    allow pqpn_screenshare_t container_t:unix_stream_socket connectto;
+')

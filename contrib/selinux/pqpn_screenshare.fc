@@ -1,0 +1,8 @@
+# SELinux file contexts for the pqpn screenshare host agent.
+# Install with: semodule -i pqpn_screenshare.pp
+# Relabel with: restorecon -R /usr/libexec/pqpn-screenshare-host /etc/pqpn-screenshare /var/lib/pqpn-screenshare /run/pqpn-screenshare
+
+/usr/libexec/pqpn-screenshare-host	--	gen_context(system_u:object_r:pqpn_screenshare_exec_t,s0)
+/etc/pqpn-screenshare(/.*)?			gen_context(system_u:object_r:pqpn_screenshare_etc_t,s0)
+/var/lib/pqpn-screenshare(/.*)?			gen_context(system_u:object_r:pqpn_screenshare_var_lib_t,s0)
+/run/pqpn-screenshare(/.*)?			gen_context(system_u:object_r:pqpn_screenshare_var_run_t,s0)
