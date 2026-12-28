@@ -93,6 +93,12 @@ struct HostArgs {
     /// `podman --connection` / `podman machine` VM name (or `"auto"`) for container profiles.
     #[arg(long)]
     podman_connection: Option<PodmanConnection>,
+    /// File transfer policy (`disabled`, `to-host`, `from-host`, or `bidirectional`).
+    #[arg(long, value_parser = parse_file_transfer_policy)]
+    file_transfer: Option<pqpn_transport::FileTransferPolicy>,
+    /// Directory where incoming transferred files are stored on the host.
+    #[arg(long)]
+    transfer_dir: Option<PathBuf>,
     #[command(flatten)]
     dir: DirectoryArgs,
 }
@@ -129,6 +135,12 @@ struct ServeDesktopArgs {
     /// Disable desktop audio capture.
     #[arg(long)]
     no_audio: bool,
+    /// File transfer policy (`disabled`, `to-host`, `from-host`, or `bidirectional`).
+    #[arg(long, value_parser = parse_file_transfer_policy, default_value = "disabled")]
+    file_transfer: pqpn_transport::FileTransferPolicy,
+    /// Directory where incoming transferred files are staged and committed.
+    #[arg(long)]
+    transfer_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -250,12 +262,17 @@ enum TrustCommand {
     },
 }
 
-fn parse_trust_mode(s: &str) -> Result<HostTrustMode, String> {
+pub(crate) fn parse_trust_mode(s: &str) -> Result<HostTrustMode, String> {
     s.parse()
         .map_err(|e: pqpn_screenshare::Error| e.to_string())
 }
 
-fn known_hosts_path() -> PathBuf {
+fn parse_file_transfer_policy(s: &str) -> Result<pqpn_transport::FileTransferPolicy, String> {
+    s.parse()
+        .map_err(|e: pqpn_transport::ParseFileTransferPolicyError| e.to_string())
+}
+
+pub(crate) fn known_hosts_path() -> PathBuf {
     config::config_dir().join("screenshare_known_hosts")
 }
 
@@ -269,7 +286,7 @@ struct SealsFile {
     seals: Vec<TrustedFleetSeal>,
 }
 
-fn load_saved_seals() -> Result<Vec<TrustedFleetSeal>, CliError> {
+pub(crate) fn load_saved_seals() -> Result<Vec<TrustedFleetSeal>, CliError> {
     let path = seals_store_path();
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
@@ -326,6 +343,12 @@ fn load_host_config(args: &HostArgs) -> Result<HostConfig, CliError> {
     }
     if let Some(conn) = &args.podman_connection {
         cfg.podman_connection = Some(conn.clone());
+    }
+    if let Some(ft) = args.file_transfer {
+        cfg.file_transfer = ft;
+    }
+    if let Some(dir) = &args.transfer_dir {
+        cfg.transfer_dir = Some(dir.clone());
     }
     if cfg.profiles.is_empty() {
         let mut profiles = BTreeMap::new();
@@ -829,7 +852,7 @@ async fn run_embedded_viewer(
     snapshot: Option<&std::path::Path>,
 ) -> Result<(), CliError> {
     let (w, h) = viewer_initial_dims(geometry);
-    let mut viewer = EmbeddedRdpViewer::connect_session(verified, w, h).await?;
+    let mut viewer = EmbeddedRdpViewer::connect_session_headless(verified, w, h).await?;
     let frame = viewer.capture_complete_frame().await?;
     println!(
         "Embedded IronRDP viewer connected (zero loopback port): {}x{} RGBA frame received.",
@@ -1016,6 +1039,7 @@ enum PipeEventTag {
     Audio = 0x05,
     Closed = 0x06,
     ClipboardText = 0x07,
+    FileEvent = 0x08,
 }
 
 #[repr(u8)]
@@ -1028,6 +1052,7 @@ enum PipeCmdTag {
     ResizeReq = 0x14,
     Quit = 0x15,
     ClipboardText = 0x16,
+    FileCmd = 0x17,
 }
 
 impl TryFrom<u8> for PipeCmdTag {
@@ -1042,6 +1067,7 @@ impl TryFrom<u8> for PipeCmdTag {
             0x14 => Ok(Self::ResizeReq),
             0x15 => Ok(Self::Quit),
             0x16 => Ok(Self::ClipboardText),
+            0x17 => Ok(Self::FileCmd),
             other => Err(other),
         }
     }
@@ -1058,6 +1084,7 @@ struct PipeHello<'a> {
     view_only: bool,
     audio: bool,
     clipboard: &'a str,
+    file_transfer: &'a str,
     transport: &'a str,
 }
 
@@ -1187,6 +1214,11 @@ where
     let view_only = verified.handoff().caps.view_only;
     let audio = verified.handoff().caps.audio;
     let clipboard = verified.handoff().clipboard_policy().as_str().to_owned();
+    let file_transfer = verified
+        .handoff()
+        .file_transfer_policy()
+        .as_str()
+        .to_owned();
     let transport = verified.handoff().transport.as_wire_str().to_owned();
 
     let mut viewer = EmbeddedRdpViewer::connect_session(verified, w, h).await?;
@@ -1202,6 +1234,7 @@ where
         view_only,
         audio,
         clipboard: &clipboard,
+        file_transfer: &file_transfer,
         transport: &transport,
     };
     let mut writer = PipeWriter::new(ev_out).send_hello(&hello).await?;
@@ -1209,13 +1242,39 @@ where
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<ViewerCommand>(128);
     let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<ViewerEvent>(64);
 
+    let ev_tx_for_reader = ev_tx.clone();
     let reader_task = tokio::spawn(async move {
-        while let Ok(Some(cmd)) = read_pipe_command(&mut cmd_in).await {
-            let is_quit = cmd == ViewerCommand::Quit;
-            if cmd_tx.send(cmd).await.is_err() || is_quit {
-                break;
+        loop {
+            match read_pipe_command(&mut cmd_in).await {
+                Ok(Some(ParsedPipeCmd::Command(cmd))) => {
+                    let is_quit = cmd == ViewerCommand::Quit;
+                    if cmd_tx.send(cmd).await.is_err() || is_quit {
+                        break;
+                    }
+                }
+                Ok(Some(ParsedPipeCmd::RejectedFile {
+                    transfer_id,
+                    outbound,
+                    reason,
+                })) => {
+                    let _ = ev_tx_for_reader
+                        .send(ViewerEvent::FileTransfer(
+                            pqpn_screenshare::FileTransferEvent::Failed {
+                                transfer_id,
+                                outbound,
+                                reason,
+                            },
+                        ))
+                        .await;
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!(error = %e, "viewer pipe command reader closed with error");
+                    break;
+                }
             }
         }
+        drop(ev_tx_for_reader);
     });
 
     let writer_task = tokio::spawn(async move {
@@ -1306,12 +1365,267 @@ async fn write_viewer_event_frame<W: tokio::io::AsyncWrite + Unpin>(
         ViewerEvent::ClipboardText(text) => {
             write_pipe_frame(w, PipeEventTag::ClipboardText, text.as_bytes()).await
         }
+        ViewerEvent::FileTransfer(ft_ev) => {
+            let json = encode_pipe_file_event(ft_ev);
+            write_pipe_frame(w, PipeEventTag::FileEvent, json.as_bytes()).await
+        }
     }
+}
+
+fn hex_sha256(digest: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn encode_pipe_file_event(ev: &pqpn_screenshare::FileTransferEvent) -> String {
+    let val = match ev {
+        pqpn_screenshare::FileTransferEvent::IncomingOffer {
+            transfer_id,
+            name,
+            size_bytes,
+        } => serde_json::json!({
+            "event": "offer",
+            "transfer_id": transfer_id,
+            "name": name.as_str(),
+            "size_bytes": size_bytes,
+        }),
+        pqpn_screenshare::FileTransferEvent::Progress {
+            transfer_id,
+            outbound,
+            transferred_bytes,
+            total_bytes,
+        } => serde_json::json!({
+            "event": "progress",
+            "transfer_id": transfer_id,
+            "outbound": outbound,
+            "transferred_bytes": transferred_bytes,
+            "total_bytes": total_bytes,
+        }),
+        pqpn_screenshare::FileTransferEvent::Completed {
+            transfer_id,
+            outbound,
+            name,
+            size_bytes,
+            sha256,
+            saved_path,
+            ..
+        } => serde_json::json!({
+            "event": "completed",
+            "transfer_id": transfer_id,
+            "outbound": outbound,
+            "name": name.as_str(),
+            "size_bytes": size_bytes,
+            "sha256": hex_sha256(sha256),
+            "saved_path": saved_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        }),
+        pqpn_screenshare::FileTransferEvent::Failed {
+            transfer_id,
+            outbound,
+            reason,
+        } => serde_json::json!({
+            "event": "failed",
+            "transfer_id": transfer_id,
+            "outbound": outbound,
+            "reason": reason,
+        }),
+        _ => serde_json::json!({ "event": "unknown" }),
+    };
+    val.to_string()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedPipeCmd {
+    Command(ViewerCommand),
+    RejectedFile {
+        transfer_id: u32,
+        outbound: bool,
+        reason: String,
+    },
+}
+
+fn parse_pipe_file_cmd(payload: &[u8]) -> Option<ParsedPipeCmd> {
+    let val: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    let cmd = val.get("cmd")?.as_str()?;
+    let transfer_id = u32::try_from(val.get("transfer_id")?.as_u64()?).ok()?;
+    if transfer_id == 0 {
+        return None;
+    }
+    match cmd {
+        "send" => {
+            let Some(raw_path) = val.get("path").and_then(serde_json::Value::as_str) else {
+                return Some(ParsedPipeCmd::RejectedFile {
+                    transfer_id,
+                    outbound: true,
+                    reason: "missing file path".to_owned(),
+                });
+            };
+            let path = PathBuf::from(raw_path);
+            if !path.is_absolute() {
+                return Some(ParsedPipeCmd::RejectedFile {
+                    transfer_id,
+                    outbound: true,
+                    reason: "file path must be absolute".to_owned(),
+                });
+            }
+            let name = match pqpn_screenshare::SanitizedFileName::from_path(&path) {
+                Ok(n) => n,
+                Err(e) => {
+                    return Some(ParsedPipeCmd::RejectedFile {
+                        transfer_id,
+                        outbound: true,
+                        reason: format!("invalid file name: {e}"),
+                    });
+                }
+            };
+            Some(ParsedPipeCmd::Command(ViewerCommand::FileTransfer(
+                pqpn_screenshare::FileTransferCommand::SendFile {
+                    transfer_id,
+                    name,
+                    source: pqpn_screenshare::FileTransferSource::Path(path),
+                },
+            )))
+        }
+        "accept" => {
+            let Some(raw_dir) = val.get("dir").and_then(serde_json::Value::as_str) else {
+                return Some(ParsedPipeCmd::RejectedFile {
+                    transfer_id,
+                    outbound: false,
+                    reason: "missing destination directory".to_owned(),
+                });
+            };
+            let dir = PathBuf::from(raw_dir);
+            if !dir.is_absolute() {
+                return Some(ParsedPipeCmd::RejectedFile {
+                    transfer_id,
+                    outbound: false,
+                    reason: "destination directory must be absolute".to_owned(),
+                });
+            }
+            Some(ParsedPipeCmd::Command(ViewerCommand::FileTransfer(
+                pqpn_screenshare::FileTransferCommand::Accept {
+                    transfer_id,
+                    destination: pqpn_screenshare::FileTransferDestination::Directory(dir),
+                },
+            )))
+        }
+        "reject" => {
+            let reason = val
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("declined by user")
+                .to_owned();
+            Some(ParsedPipeCmd::Command(ViewerCommand::FileTransfer(
+                pqpn_screenshare::FileTransferCommand::Reject {
+                    transfer_id,
+                    reason,
+                },
+            )))
+        }
+        "cancel" => {
+            let reason = val
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("cancelled by user")
+                .to_owned();
+            Some(ParsedPipeCmd::Command(ViewerCommand::FileTransfer(
+                pqpn_screenshare::FileTransferCommand::Cancel {
+                    transfer_id,
+                    reason,
+                },
+            )))
+        }
+        _ => None,
+    }
+}
+
+fn decode_pipe_command(tag: PipeCmdTag, payload: Vec<u8>) -> io::Result<Option<ParsedPipeCmd>> {
+    let cmd = match tag {
+        PipeCmdTag::MouseMove if payload.len() >= 4 => {
+            ParsedPipeCmd::Command(ViewerCommand::MouseMove {
+                x: u16::from_be_bytes([payload[0], payload[1]]),
+                y: u16::from_be_bytes([payload[2], payload[3]]),
+            })
+        }
+        PipeCmdTag::MouseButton if payload.len() >= 2 => {
+            let button = match payload[0] {
+                1 => MouseButton::Left,
+                2 => MouseButton::Middle,
+                3 => MouseButton::Right,
+                4 => MouseButton::X1,
+                5 => MouseButton::X2,
+                _ => return Ok(None),
+            };
+            ParsedPipeCmd::Command(ViewerCommand::MouseButton {
+                button,
+                state: if payload[1] != 0 {
+                    PressState::Pressed
+                } else {
+                    PressState::Released
+                },
+            })
+        }
+        PipeCmdTag::Wheel if payload.len() >= 3 => ParsedPipeCmd::Command(ViewerCommand::Wheel {
+            axis: if payload[0] != 0 {
+                ScrollAxis::Horizontal
+            } else {
+                ScrollAxis::Vertical
+            },
+            steps: i16::from_be_bytes([payload[1], payload[2]]),
+        }),
+        PipeCmdTag::Key if payload.len() >= 3 => ParsedPipeCmd::Command(ViewerCommand::Key {
+            scancode: RdpScancode {
+                code: payload[0],
+                extended: payload[1] != 0,
+            },
+            state: if payload[2] != 0 {
+                PressState::Pressed
+            } else {
+                PressState::Released
+            },
+        }),
+        PipeCmdTag::ResizeReq if payload.len() >= 4 => {
+            ParsedPipeCmd::Command(ViewerCommand::ResizeRequest {
+                width: u16::from_be_bytes([payload[0], payload[1]]),
+                height: u16::from_be_bytes([payload[2], payload[3]]),
+            })
+        }
+        PipeCmdTag::ClipboardText => {
+            if let Ok(text) = String::from_utf8(payload) {
+                ParsedPipeCmd::Command(ViewerCommand::SetClipboardText(text))
+            } else {
+                tracing::warn!("ignoring non-UTF-8 clipboard frame from viewer pipe");
+                return Ok(None);
+            }
+        }
+        PipeCmdTag::FileCmd => {
+            if let Some(cmd) = parse_pipe_file_cmd(&payload) {
+                cmd
+            } else {
+                tracing::warn!("ignoring malformed file transfer command from viewer pipe");
+                return Ok(None);
+            }
+        }
+        PipeCmdTag::Quit => ParsedPipeCmd::Command(ViewerCommand::Quit),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "truncated viewer pipe command {tag:?} ({} bytes)",
+                    payload.len()
+                ),
+            ));
+        }
+    };
+    Ok(Some(cmd))
 }
 
 async fn read_pipe_command<R: tokio::io::AsyncRead + Unpin>(
     r: &mut R,
-) -> io::Result<Option<ViewerCommand>> {
+) -> io::Result<Option<ParsedPipeCmd>> {
     loop {
         let mut hdr = [0u8; 5];
         match r.read_exact(&mut hdr).await {
@@ -1337,72 +1651,9 @@ async fn read_pipe_command<R: tokio::io::AsyncRead + Unpin>(
         if len > 0 {
             r.read_exact(&mut payload).await?;
         }
-        let cmd = match tag {
-            PipeCmdTag::MouseMove if payload.len() >= 4 => ViewerCommand::MouseMove {
-                x: u16::from_be_bytes([payload[0], payload[1]]),
-                y: u16::from_be_bytes([payload[2], payload[3]]),
-            },
-            PipeCmdTag::MouseButton if payload.len() >= 2 => {
-                let button = match payload[0] {
-                    1 => MouseButton::Left,
-                    2 => MouseButton::Middle,
-                    3 => MouseButton::Right,
-                    4 => MouseButton::X1,
-                    5 => MouseButton::X2,
-                    _ => continue,
-                };
-                ViewerCommand::MouseButton {
-                    button,
-                    state: if payload[1] != 0 {
-                        PressState::Pressed
-                    } else {
-                        PressState::Released
-                    },
-                }
-            }
-            PipeCmdTag::Wheel if payload.len() >= 3 => ViewerCommand::Wheel {
-                axis: if payload[0] != 0 {
-                    ScrollAxis::Horizontal
-                } else {
-                    ScrollAxis::Vertical
-                },
-                steps: i16::from_be_bytes([payload[1], payload[2]]),
-            },
-            PipeCmdTag::Key if payload.len() >= 3 => ViewerCommand::Key {
-                scancode: RdpScancode {
-                    code: payload[0],
-                    extended: payload[1] != 0,
-                },
-                state: if payload[2] != 0 {
-                    PressState::Pressed
-                } else {
-                    PressState::Released
-                },
-            },
-            PipeCmdTag::ResizeReq if payload.len() >= 4 => ViewerCommand::ResizeRequest {
-                width: u16::from_be_bytes([payload[0], payload[1]]),
-                height: u16::from_be_bytes([payload[2], payload[3]]),
-            },
-            PipeCmdTag::ClipboardText => {
-                if let Ok(text) = String::from_utf8(payload) {
-                    ViewerCommand::SetClipboardText(text)
-                } else {
-                    tracing::warn!("ignoring non-UTF-8 clipboard frame from viewer pipe");
-                    continue;
-                }
-            }
-            PipeCmdTag::Quit => ViewerCommand::Quit,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "truncated viewer pipe command {tag:?} ({} bytes)",
-                        payload.len()
-                    ),
-                ));
-            }
-        };
-        return Ok(Some(cmd));
+        if let Some(cmd) = decode_pipe_command(tag, payload)? {
+            return Ok(Some(cmd));
+        }
     }
 }
 
@@ -1431,8 +1682,13 @@ async fn run_serve_desktop(args: ServeDesktopArgs) -> Result<(), CliError> {
     let caps = pqpn_transport::ScreenshareCaps {
         audio: !args.no_audio,
         clipboard: pqpn_transport::ClipboardPolicy::Bidirectional,
+        file_transfer: args.file_transfer,
         ..pqpn_transport::ScreenshareCaps::default()
     };
+    let transfer_dir = args
+        .transfer_dir
+        .clone()
+        .unwrap_or_else(pqpn_screenshare::default_host_transfer_dir);
     loop {
         let accepted = tokio::select! {
             r = listener.accept() => r,
@@ -1450,7 +1706,15 @@ async fn run_serve_desktop(args: ServeDesktopArgs) -> Result<(), CliError> {
             clipboard: caps.clipboard,
         };
         match pqpn_screenshare::start_desktop_bridge(cfg).await {
-            Ok(started) => {
+            Ok(mut started) => {
+                started.streams.file_transfer =
+                    pqpn_screenshare::ActiveFileTransferPolicy::try_from_policy(caps.file_transfer)
+                        .map(|_| pqpn_screenshare::HostFileTransferConfig {
+                            limits: pqpn_screenshare::TransferLimits::default(),
+                            transfer_dir: transfer_dir.clone(),
+                            event_tx: None,
+                            cmd_rx: None,
+                        });
                 if let Err(e) =
                     serve_ironrdp_live_session(stream, caps, started.streams, started.input_sink)
                         .await
@@ -1594,6 +1858,7 @@ mod tests {
             view_only: false,
             audio: true,
             clipboard: "bidirectional",
+            file_transfer: "to-host",
             transport: "plain-in-e2e",
         };
         let mut active = PipeWriter::new(&mut wire).send_hello(&hello).await.unwrap();
@@ -1626,24 +1891,36 @@ mod tests {
         assert_eq!(wire[off2], PipeEventTag::Closed as u8);
         assert_eq!(&wire[off2 + 5..], b"done");
 
-        // Command reader decodes key + quit frames cleanly.
+        // Command reader decodes key + rejected relative file send + quit frames cleanly.
         let mut cmds = Vec::new();
         cmds.extend_from_slice(&[PipeCmdTag::Key as u8, 0, 0, 0, 3, 0x1e, 0, 1]);
+        let bad_file = br#"{"cmd":"send","transfer_id":7,"path":"relative/secret.txt"}"#;
+        cmds.push(PipeCmdTag::FileCmd as u8);
+        cmds.extend_from_slice(&(bad_file.len() as u32).to_be_bytes());
+        cmds.extend_from_slice(bad_file);
         cmds.extend_from_slice(&[PipeCmdTag::Quit as u8, 0, 0, 0, 0]);
         let mut cursor = std::io::Cursor::new(cmds);
         assert_eq!(
             read_pipe_command(&mut cursor).await.unwrap(),
-            Some(ViewerCommand::Key {
+            Some(ParsedPipeCmd::Command(ViewerCommand::Key {
                 scancode: RdpScancode {
                     code: 0x1e,
                     extended: false,
                 },
                 state: PressState::Pressed,
-            })
+            }))
         );
+        assert!(matches!(
+            read_pipe_command(&mut cursor).await.unwrap(),
+            Some(ParsedPipeCmd::RejectedFile {
+                transfer_id: 7,
+                outbound: true,
+                ..
+            })
+        ));
         assert_eq!(
             read_pipe_command(&mut cursor).await.unwrap(),
-            Some(ViewerCommand::Quit)
+            Some(ParsedPipeCmd::Command(ViewerCommand::Quit))
         );
         assert_eq!(read_pipe_command(&mut cursor).await.unwrap(), None);
     }
