@@ -16,6 +16,21 @@ dedicated gateway, `RUSTFLAGS="-C target-cpu=native"` lets the compiler use all
 CPU features of the build host. [Testing](ci.md) describes the checks a change
 must pass.
 
+### Coding conventions & typestate rule
+
+New Rust code follows the rules in `AGENTS.md` at the repository root:
+
+- **Typestate pattern (mandatory):** Model protocol handshakes, transfer
+  lifecycles, broker phases, and consuming finalizers with compile-time
+  typestates (`PhantomData<S>` + sealed state traits or disjoint phase enums)
+  and validated newtypes so invalid states cannot be represented.
+- **Fail-closed & `#![forbid(unsafe_code)]`:** Intersect capabilities with
+  gateway ceilings, use bounded channels on network paths, and never recover
+  poisoned locks across coupled state.
+- **Zero clippy suppressions:** Fix pedantic lints directly rather than adding
+  `#[allow(clippy::...)]` / `#[expect(clippy::...)]`.
+- **Minimal atomic signed-off commits (`git commit -s`).**
+
 ## NetworkManager plugin
 
 Run once as root to register the service for `nmcli`:
