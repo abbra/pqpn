@@ -131,6 +131,8 @@
           <input id="fit-resize-chk" type="checkbox" checked />
           Fit window
         </label>
+        <input id="send-file-input" type="file" hidden />
+        <button id="send-file-btn" class="btn" type="button" hidden>Send file</button>
         <button id="mute-btn" class="btn" type="button">Mute</button>
         <button id="fullscreen-btn" class="btn" type="button">Fullscreen</button>
         <button id="disconnect-btn" class="btn btn-danger" type="button">Disconnect</button>
@@ -188,6 +190,18 @@
       <div class="row" style="gap:8px">
         <button id="tofu-accept-btn" class="btn btn-primary" type="button">Trust &amp; Pin Host</button>
         <button id="tofu-reject-btn" class="btn btn-danger" type="button">Reject</button>
+      </div>
+    </div>
+
+    <div id="file-offer-card" class="card stack tofu-card" hidden>
+      <div class="row" style="justify-content:space-between;flex-wrap:wrap">
+        <strong>Incoming File from Remote Host</strong>
+        <span id="file-offer-queue" class="pill pill-warn">Pending</span>
+      </div>
+      <div id="file-offer-detail" class="muted" style="font-size:12px"></div>
+      <div class="row" style="gap:8px">
+        <button id="file-offer-accept-btn" class="btn btn-primary" type="button">Save File</button>
+        <button id="file-offer-reject-btn" class="btn btn-danger" type="button">Decline</button>
       </div>
     </div>
 

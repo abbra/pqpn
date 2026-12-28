@@ -12,6 +12,7 @@ import {
 
 const ENC = new TextEncoder();
 const DEC = new TextDecoder();
+const FT_DEC = new TextDecoder("utf-8", { fatal: true });
 
 const MAX_WIRE_MSG = 131_072;
 const INNER_CHUNK_MAX = 65_280;
@@ -481,6 +482,372 @@ export function encodeFastPathWheel(horizontal, steps, x, y) {
 const EGFX_NAME = "Microsoft::Windows::RDS::Graphics";
 const AUDIO_DVC_NAME = "AUDIO_PLAYBACK_DVC";
 const DISP_DVC_NAME = "Microsoft::Windows::RDS::DisplayControl";
+export const FILE_TRANSFER_DVC_NAME = "PQPN_FILE_TRANSFER";
+export const FILE_DROP_CONNECT_PREFIX = "@pqpn-file-connect/";
+
+const FT_PROTO_VERSION = 1;
+const FT_TAG_OFFER = 0x01;
+const FT_TAG_ACCEPT = 0x02;
+const FT_TAG_REJECT = 0x03;
+const FT_TAG_CHUNK = 0x04;
+const FT_TAG_CREDIT = 0x05;
+const FT_TAG_FINISH = 0x06;
+const FT_TAG_COMPLETE = 0x07;
+const FT_TAG_CANCEL = 0x08;
+const FT_DEFAULT_CHUNK = 48 * 1024;
+const FT_MAX_CHUNK = 256 * 1024;
+const FT_DEFAULT_WINDOW = 8;
+const FT_MAX_REASON_BYTES = 512;
+const FT_MAX_CONCURRENT = 4;
+export const FT_MAX_BROWSER_FILE = 64 * 1024 * 1024;
+export const FT_MAX_BROWSER_SESSION = 256 * 1024 * 1024;
+
+const FT_VALID_POLICIES = new Set(["disabled", "to-host", "from-host", "bidirectional"]);
+
+/**
+ * Intersect two directional file transfer policies (e.g. gateway DLP ceiling
+ * and host handoff). Unknown or missing values fail closed to `"disabled"`.
+ */
+export function intersectFileTransferPolicy(a, b) {
+  const pa = FT_VALID_POLICIES.has(a) ? a : "disabled";
+  const pb = FT_VALID_POLICIES.has(b) ? b : "disabled";
+  const toHost =
+    (pa === "to-host" || pa === "bidirectional") &&
+    (pb === "to-host" || pb === "bidirectional");
+  const fromHost =
+    (pa === "from-host" || pa === "bidirectional") &&
+    (pb === "from-host" || pb === "bidirectional");
+  if (toHost && fromHost) return "bidirectional";
+  if (toHost) return "to-host";
+  if (fromHost) return "from-host";
+  return "disabled";
+}
+
+function truncateUtf8(str, maxBytes) {
+  const s = String(str ?? "");
+  const full = ENC.encode(s);
+  if (full.length <= maxBytes) return full;
+  let out = "";
+  let used = 0;
+  for (const ch of s) {
+    const chBytes = ENC.encode(ch).length;
+    if (used + chBytes > maxBytes) break;
+    out += ch;
+    used += chBytes;
+  }
+  return ENC.encode(out);
+}
+
+const WINDOWS_RESERVED_STEMS = new Set([
+  "CON",
+  "PRN",
+  "AUX",
+  "NUL",
+  "COM1",
+  "COM2",
+  "COM3",
+  "COM4",
+  "COM5",
+  "COM6",
+  "COM7",
+  "COM8",
+  "COM9",
+  "LPT1",
+  "LPT2",
+  "LPT3",
+  "LPT4",
+  "LPT5",
+  "LPT6",
+  "LPT7",
+  "LPT8",
+  "LPT9",
+]);
+
+export function sanitizeFileName(raw) {
+  const s = String(raw ?? "");
+  const bytes = ENC.encode(s);
+  if (bytes.length === 0 || bytes.length > 255) {
+    throw new Error("File name must be 1..=255 UTF-8 bytes");
+  }
+  if (s === "." || s === ".." || s.trim() !== s || s.endsWith(".")) {
+    throw new Error(`Unsafe file name "${s}"`);
+  }
+  const lower = s.toLowerCase();
+  if (lower.startsWith(".pqpn-xfer-") && lower.endsWith(".part")) {
+    throw new Error(`Reserved staging file name "${s}"`);
+  }
+  const stem = s.split(".", 1)[0].toUpperCase();
+  if (WINDOWS_RESERVED_STEMS.has(stem)) {
+    throw new Error(`Reserved device file name "${s}"`);
+  }
+  for (const ch of s) {
+    const cp = ch.codePointAt(0);
+    if (
+      ch === "/" ||
+      ch === "\\" ||
+      ch === ":" ||
+      ch === "<" ||
+      ch === ">" ||
+      ch === '"' ||
+      ch === "|" ||
+      ch === "?" ||
+      ch === "*" ||
+      cp < 0x20 ||
+      cp === 0x7f ||
+      (cp >= 0x80 && cp <= 0x9f) ||
+      (cp >= 0x200b && cp <= 0x200f) ||
+      (cp >= 0x202a && cp <= 0x202e) ||
+      (cp >= 0x2066 && cp <= 0x2069) ||
+      cp === 0xfeff
+    ) {
+      throw new Error(`File name "${s}" contains forbidden characters`);
+    }
+  }
+  return s;
+}
+
+function u64BE(val) {
+  const big = BigInt(val);
+  if (big < 0n || big > 0xffffffffffffffffn) {
+    throw new Error("u64 value out of range");
+  }
+  const b = new Uint8Array(8);
+  for (let i = 7; i >= 0; i--) {
+    b[i] = Number((big >> BigInt((7 - i) * 8)) & 0xffn);
+  }
+  return b;
+}
+
+function readU64BE(bytes, off) {
+  let v = 0n;
+  for (let i = 0; i < 8; i++) {
+    v = (v << 8n) | BigInt(bytes[off + i]);
+  }
+  if (v > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error("File size exceeds safe JavaScript integer range");
+  }
+  return Number(v);
+}
+
+export function encodeTransferFrame(frame) {
+  const tid = frame.transferId >>> 0;
+  if (tid === 0) throw new Error("transferId must be non-zero");
+  const hdr = (tag) => concatBytes(new Uint8Array([FT_PROTO_VERSION, tag]), u32BE(tid));
+  switch (frame.kind) {
+    case "offer": {
+      const name = sanitizeFileName(frame.name);
+      const nb = ENC.encode(name);
+      return concatBytes(hdr(FT_TAG_OFFER), u64BE(frame.sizeBytes), u16BE(nb.length), nb);
+    }
+    case "accept":
+      return concatBytes(hdr(FT_TAG_ACCEPT), u32BE(frame.chunkBytes ?? FT_DEFAULT_CHUNK), u16BE(frame.windowChunks ?? FT_DEFAULT_WINDOW));
+    case "reject": {
+      const rb = truncateUtf8(frame.reason, FT_MAX_REASON_BYTES);
+      return concatBytes(hdr(FT_TAG_REJECT), u16BE(rb.length), rb);
+    }
+    case "chunk": {
+      if (!frame.data || frame.data.length === 0 || frame.data.length > FT_MAX_CHUNK) {
+        throw new Error(`Invalid chunk length ${frame.data?.length ?? 0}`);
+      }
+      return concatBytes(hdr(FT_TAG_CHUNK), u32BE(frame.seq >>> 0), frame.data);
+    }
+    case "credit":
+      return concatBytes(hdr(FT_TAG_CREDIT), u16BE(frame.grantedChunks));
+    case "finish":
+      return concatBytes(hdr(FT_TAG_FINISH), frame.sha256);
+    case "complete":
+      return hdr(FT_TAG_COMPLETE);
+    case "cancel": {
+      const rb = truncateUtf8(frame.reason, FT_MAX_REASON_BYTES);
+      return concatBytes(hdr(FT_TAG_CANCEL), u16BE(rb.length), rb);
+    }
+    default:
+      throw new Error(`Unknown transfer frame kind: ${frame.kind}`);
+  }
+}
+
+export function decodeTransferFrame(bytes) {
+  if (bytes.length < 6) throw new Error("Truncated file transfer frame");
+  if (bytes[0] !== FT_PROTO_VERSION) {
+    throw new Error(`Unsupported file transfer version ${bytes[0]}`);
+  }
+  const tag = bytes[1];
+  const transferId = readU32BE(bytes, 2);
+  if (transferId === 0) throw new Error("Invalid file transfer ID 0");
+  const body = bytes.subarray(6);
+  switch (tag) {
+    case FT_TAG_OFFER: {
+      if (body.length < 10) throw new Error("Truncated Offer frame");
+      const sizeBytes = readU64BE(body, 0);
+      const nlen = readU16BE(body, 8);
+      if (body.length !== 10 + nlen) throw new Error("Offer frame length mismatch");
+      const name = sanitizeFileName(FT_DEC.decode(body.subarray(10)));
+      return { kind: "offer", transferId, sizeBytes, name };
+    }
+    case FT_TAG_ACCEPT: {
+      if (body.length !== 6) throw new Error("Invalid Accept frame length");
+      const chunkBytes = readU32BE(body, 0);
+      const windowChunks = readU16BE(body, 4);
+      if (windowChunks === 0 || chunkBytes < 4096 || chunkBytes > FT_MAX_CHUNK) {
+        throw new Error("Invalid Accept parameters");
+      }
+      return { kind: "accept", transferId, chunkBytes, windowChunks };
+    }
+    case FT_TAG_REJECT: {
+      if (body.length < 2) throw new Error("Truncated Reject frame");
+      const len = readU16BE(body, 0);
+      if (len > FT_MAX_REASON_BYTES || body.length !== 2 + len) {
+        throw new Error("Reject length mismatch");
+      }
+      return { kind: "reject", transferId, reason: FT_DEC.decode(body.subarray(2)) };
+    }
+    case FT_TAG_CHUNK: {
+      if (body.length < 4) throw new Error("Truncated Chunk frame");
+      const seq = readU32BE(body, 0);
+      const dataLen = body.length - 4;
+      if (dataLen === 0 || dataLen > FT_MAX_CHUNK) {
+        throw new Error(`Invalid Chunk payload length ${dataLen}`);
+      }
+      return { kind: "chunk", transferId, seq, data: body.slice(4) };
+    }
+    case FT_TAG_CREDIT: {
+      if (body.length !== 2) throw new Error("Invalid Credit frame");
+      const grantedChunks = readU16BE(body, 0);
+      if (grantedChunks === 0) throw new Error("Zero Credit grant");
+      return { kind: "credit", transferId, grantedChunks };
+    }
+    case FT_TAG_FINISH: {
+      if (body.length !== 32) throw new Error("Invalid Finish digest length");
+      return { kind: "finish", transferId, sha256: body.slice(0, 32) };
+    }
+    case FT_TAG_COMPLETE:
+      if (body.length !== 0) throw new Error("Unexpected Complete payload");
+      return { kind: "complete", transferId };
+    case FT_TAG_CANCEL: {
+      if (body.length < 2) throw new Error("Truncated Cancel frame");
+      const len = readU16BE(body, 0);
+      if (len > FT_MAX_REASON_BYTES || body.length !== 2 + len) {
+        throw new Error("Cancel length mismatch");
+      }
+      return { kind: "cancel", transferId, reason: FT_DEC.decode(body.subarray(2)) };
+    }
+    default:
+      throw new Error(`Unknown file transfer tag 0x${tag.toString(16)}`);
+  }
+}
+
+async function sha256Bytes(data) {
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", data);
+  return new Uint8Array(digest);
+}
+
+function ctEqBytes(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+export function encodeStreamTransferFrame(frame) {
+  const raw = encodeTransferFrame(frame);
+  return concatBytes(u32BE(raw.length), raw);
+}
+
+export function decodeStreamTransferFrame(buf) {
+  if (buf.length < 4) return null;
+  const len = readU32BE(buf, 0);
+  if (len === 0 || len > 512 * 1024) {
+    throw new Error(`Invalid file transfer stream frame length ${len}`);
+  }
+  if (buf.length < 4 + len) return null;
+  const frame = decodeTransferFrame(buf.subarray(4, 4 + len));
+  return { frame, consumed: 4 + len };
+}
+
+export async function sendFileDropOverE2e({
+  e2e,
+  name: rawName,
+  bytes,
+  maxFileBytes = FT_MAX_BROWSER_FILE,
+  onProgress,
+}) {
+  const name = sanitizeFileName(rawName);
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (data.length > maxFileBytes) {
+    throw new Error(`File exceeds ${maxFileBytes}-byte transfer limit`);
+  }
+  const transferId = 1;
+  await e2e.sendData(
+    encodeStreamTransferFrame({ kind: "offer", transferId, sizeBytes: data.length, name }),
+  );
+
+  let rxBuf = new Uint8Array(0);
+  const nextFrame = async () => {
+    while (true) {
+      const parsed = decodeStreamTransferFrame(rxBuf);
+      if (parsed) {
+        rxBuf = rxBuf.subarray(parsed.consumed);
+        return parsed.frame;
+      }
+      const chunk = await e2e.recvData();
+      if (!chunk) return null;
+      rxBuf = concatBytes(rxBuf, chunk);
+    }
+  };
+
+  // Explicit state machine: "awaiting_accept" -> "streaming" -> "awaiting_complete"
+  let phase = "awaiting_accept";
+  let offset = 0;
+  let seq = 0;
+  let chunkBytes = FT_DEFAULT_CHUNK;
+  let credits = 0;
+  const maxCredits = FT_DEFAULT_WINDOW * 2;
+
+  const pump = async () => {
+    if (phase !== "streaming") return;
+    while (offset < data.length && credits > 0) {
+      const end = Math.min(data.length, offset + chunkBytes);
+      const slice = data.subarray(offset, end);
+      await e2e.sendData(
+        encodeStreamTransferFrame({ kind: "chunk", transferId, seq: seq++, data: slice }),
+      );
+      offset = end;
+      credits--;
+      onProgress?.({ transferId, outbound: true, transferredBytes: offset, totalBytes: data.length });
+    }
+    if (offset >= data.length && phase === "streaming") {
+      phase = "awaiting_complete";
+      const sha256 = await sha256Bytes(data);
+      await e2e.sendData(encodeStreamTransferFrame({ kind: "finish", transferId, sha256 }));
+    }
+  };
+
+  while (true) {
+    const frame = await nextFrame();
+    if (!frame) throw new Error("Peer closed file-drop channel before completion");
+    if (frame.transferId !== transferId) continue;
+    if (frame.kind === "accept") {
+      if (phase !== "awaiting_accept") continue;
+      phase = "streaming";
+      chunkBytes = Math.min(FT_DEFAULT_CHUNK, Math.max(4096, frame.chunkBytes));
+      credits = Math.min(maxCredits, frame.windowChunks);
+      await pump();
+    } else if (frame.kind === "credit") {
+      if (phase !== "streaming") {
+        throw new Error("Peer sent unexpected Credit before Accept or after Finish");
+      }
+      credits = Math.min(maxCredits, credits + frame.grantedChunks);
+      await pump();
+    } else if (frame.kind === "complete") {
+      if (phase !== "awaiting_complete") {
+        throw new Error("Peer sent premature Complete before Finish");
+      }
+      return { name, sizeBytes: data.length };
+    } else if (frame.kind === "reject" || frame.kind === "cancel") {
+      throw new Error(frame.reason || `transfer ${frame.kind}`);
+    }
+  }
+}
 
 const CMD_WIRE_TO_SURFACE_1 = 0x0001;
 const CMD_CREATE_SURFACE = 0x0009;
@@ -621,10 +988,26 @@ function encodeMcsSendDataRequest(initiator, channelId, payload) {
   return tpktX224Data(concatBytes(hdr, payload));
 }
 
+const SVC_MAX_CHUNK = 1600;
+
 function encodeSvcChunk(initiator, channelId, payload) {
-  // Single-chunk SVC: length (u32le) + flags (FIRST|LAST = 0x03)
-  const svc = concatBytes(u32LE(payload.length), u32LE(0x00000003), payload);
-  return encodeMcsSendDataRequest(initiator, channelId, svc);
+  if (payload.length <= SVC_MAX_CHUNK) {
+    // Single-chunk SVC: length (u32le) + flags (FIRST|LAST = 0x03)
+    const svc = concatBytes(u32LE(payload.length), u32LE(0x00000003), payload);
+    return encodeMcsSendDataRequest(initiator, channelId, svc);
+  }
+  // Fragment large DVC payloads into standard 1600-byte MS-RDPBCGR SVC chunks
+  // so MCS PER length (14-bit max 16,383 bytes) never wraps.
+  const pdus = [];
+  for (let off = 0; off < payload.length; off += SVC_MAX_CHUNK) {
+    const end = Math.min(payload.length, off + SVC_MAX_CHUNK);
+    let flags = 0;
+    if (off === 0) flags |= 0x00000001; // CHANNEL_FLAG_FIRST
+    if (end >= payload.length) flags |= 0x00000002; // CHANNEL_FLAG_LAST
+    const svc = concatBytes(u32LE(payload.length), u32LE(flags), payload.subarray(off, end));
+    pdus.push(encodeMcsSendDataRequest(initiator, channelId, svc));
+  }
+  return concatBytes(...pdus);
 }
 
 function encodeDvcVarUint(val) {
@@ -843,15 +1226,42 @@ export function processAudioDvcPayload(payload, state) {
  * Live plain-in-e2e IronRDP client operating over an E2eInnerChannel.
  */
 export class PlainRdpClient {
-  constructor(e2e, { width = 1280, height = 720, viewOnly = false, onResize, onRgbaRect, onH264Frame, onAudio, onClose } = {}) {
+  constructor(
+    e2e,
+    {
+      width = 1280,
+      height = 720,
+      viewOnly = false,
+      fileTransferPolicy = "disabled",
+      onResize,
+      onRgbaRect,
+      onH264Frame,
+      onAudio,
+      onFileOffer,
+      onFileProgress,
+      onFileCompleted,
+      onFileFailed,
+      onClose,
+    } = {},
+  ) {
     this.e2e = e2e;
     this.width = width;
     this.height = height;
     this.viewOnly = viewOnly;
+    this.fileTransferPolicy = FT_VALID_POLICIES.has(fileTransferPolicy)
+      ? fileTransferPolicy
+      : "disabled";
+    if (this.viewOnly) {
+      this.fileTransferPolicy = intersectFileTransferPolicy(this.fileTransferPolicy, "from-host");
+    }
     this.onResize = onResize;
     this.onRgbaRect = onRgbaRect;
     this.onH264Frame = onH264Frame;
     this.onAudio = onAudio;
+    this.onFileOffer = onFileOffer;
+    this.onFileProgress = onFileProgress;
+    this.onFileCompleted = onFileCompleted;
+    this.onFileFailed = onFileFailed;
     this.onClose = onClose;
 
     this.rdpBuf = new Uint8Array(0);
@@ -865,6 +1275,12 @@ export class PlainRdpClient {
     this.egfxDvcId = null;
     this.audioDvcId = null;
     this.dispDvcId = null;
+    this.ftDvcId = null;
+    this.ftNextId = 1;
+    this.ftSessionBytes = 0;
+    this.ftOutbound = new Map(); // transferId -> { name, data, offset, seq, chunkBytes, credits, phase }
+    this.ftPendingIn = new Map(); // transferId -> { name, sizeBytes }
+    this.ftActiveIn = new Map(); // transferId -> { name, sizeBytes, buf, received, nextSeq, sinceCredit, chunkBytes, windowChunks }
     this.egfxState = { surfaces: new Map(), totalFramesDecoded: 0 };
     this.audioState = { formats: [] };
     this.running = false;
@@ -1066,9 +1482,23 @@ export class PlainRdpClient {
       const nameBytes = dvcPdu.subarray(1 + id.len);
       const zero = nameBytes.indexOf(0);
       const name = DEC.decode(zero >= 0 ? nameBytes.subarray(0, zero) : nameBytes);
-      this.dvcChannels.set(id.val, name);
 
       const idEnc = encodeDvcVarUint(id.val);
+      if (
+        name === FILE_TRANSFER_DVC_NAME &&
+        (this.fileTransferPolicy === "disabled" || this.ftDvcId !== null)
+      ) {
+        // STATUS_UNSUCCESSFUL (0xC0000001): reject disallowed or duplicate file transfer DVC.
+        const rejectResp = concatBytes(
+          new Uint8Array([(0x01 << 4) | idEnc.cb]),
+          idEnc.bytes,
+          u32LE(0xc0000001),
+        );
+        await this.e2e.sendData(encodeSvcChunk(this.userId, this.drdynvcChannel, rejectResp));
+        return;
+      }
+
+      this.dvcChannels.set(id.val, name);
       const createResp = concatBytes(new Uint8Array([(0x01 << 4) | idEnc.cb]), idEnc.bytes, u32LE(0));
       await this.e2e.sendData(encodeSvcChunk(this.userId, this.drdynvcChannel, createResp));
 
@@ -1079,6 +1509,8 @@ export class PlainRdpClient {
         this.audioDvcId = id.val;
       } else if (name === DISP_DVC_NAME) {
         this.dispDvcId = id.val;
+      } else if (name === FILE_TRANSFER_DVC_NAME) {
+        this.ftDvcId = id.val;
       }
     } else if (cmd === 0x02 || cmd === 0x03) {
       // DataFirst (0x02) or Data (0x03)
@@ -1130,7 +1562,33 @@ export class PlainRdpClient {
       if (this.egfxDvcId === id.val) this.egfxDvcId = null;
       if (this.audioDvcId === id.val) this.audioDvcId = null;
       if (this.dispDvcId === id.val) this.dispDvcId = null;
+      if (this.ftDvcId === id.val) {
+        this.ftDvcId = null;
+        this._failAllFileTransfers("file transfer channel closed");
+      }
     }
+  }
+
+  _failAllFileTransfers(reason) {
+    for (const tid of Array.from(this.ftOutbound.keys())) {
+      this.ftOutbound.delete(tid);
+      this.onFileFailed?.({ transferId: tid, outbound: true, reason });
+    }
+    for (const tid of Array.from(this.ftPendingIn.keys())) {
+      this.ftPendingIn.delete(tid);
+      this.onFileFailed?.({ transferId: tid, outbound: false, reason });
+    }
+    for (const tid of Array.from(this.ftActiveIn.keys())) {
+      this.ftActiveIn.delete(tid);
+      this.onFileFailed?.({ transferId: tid, outbound: false, reason });
+    }
+  }
+
+  _inFlightInboundBytes() {
+    let total = 0;
+    for (const o of this.ftPendingIn.values()) total += o.sizeBytes;
+    for (const a of this.ftActiveIn.values()) total += Math.max(0, a.sizeBytes - a.received);
+    return total;
   }
 
   async _dispatchDvcMessage(dvcId, payload) {
@@ -1152,6 +1610,226 @@ export class PlainRdpClient {
       const { packets, replies } = processAudioDvcPayload(payload, this.audioState);
       for (const r of replies) await this._sendDvcData(dvcId, r);
       for (const pkt of packets) this.onAudio?.(pkt);
+    } else if (dvcId === this.ftDvcId) {
+      await this._handleFileTransferFrame(decodeTransferFrame(payload));
+    }
+  }
+
+  async _sendFtFrame(frame) {
+    if (this.ftDvcId === null || !this.running) return;
+    await this._sendDvcData(this.ftDvcId, encodeTransferFrame(frame));
+  }
+
+  async sendFile(rawName, bytes) {
+    if (this.fileTransferPolicy !== "to-host" && this.fileTransferPolicy !== "bidirectional") {
+      throw new Error("File upload is disabled by session policy");
+    }
+    if (this.ftDvcId === null) {
+      throw new Error("Host did not open PQPN_FILE_TRANSFER channel");
+    }
+    if (this.ftOutbound.size >= FT_MAX_CONCURRENT) {
+      throw new Error("Too many concurrent file uploads");
+    }
+    const name = sanitizeFileName(rawName);
+    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (data.length > FT_MAX_BROWSER_FILE) {
+      throw new Error(`File exceeds ${FT_MAX_BROWSER_FILE / (1024 * 1024)} MiB browser upload limit`);
+    }
+    if (this.ftNextId === 0 || this.ftNextId > 0xffffffff) this.ftNextId = 1;
+    const transferId = this.ftNextId++;
+    this.ftOutbound.set(transferId, {
+      name,
+      data,
+      offset: 0,
+      seq: 0,
+      chunkBytes: FT_DEFAULT_CHUNK,
+      credits: 0,
+      phase: "awaiting_accept",
+    });
+    await this._sendFtFrame({ kind: "offer", transferId, sizeBytes: data.length, name });
+    return transferId;
+  }
+
+  async acceptFile(transferId) {
+    const pending = this.ftPendingIn.get(transferId);
+    if (!pending) return;
+    this.ftPendingIn.delete(transferId);
+    this.ftActiveIn.set(transferId, {
+      name: pending.name,
+      sizeBytes: pending.sizeBytes,
+      buf: new Uint8Array(pending.sizeBytes),
+      received: 0,
+      nextSeq: 0,
+      sinceCredit: 0,
+      chunkBytes: FT_DEFAULT_CHUNK,
+      windowChunks: FT_DEFAULT_WINDOW,
+    });
+    await this._sendFtFrame({
+      kind: "accept",
+      transferId,
+      chunkBytes: FT_DEFAULT_CHUNK,
+      windowChunks: FT_DEFAULT_WINDOW,
+    });
+  }
+
+  async rejectFile(transferId, reason = "declined by user") {
+    if (!this.ftPendingIn.delete(transferId)) return;
+    await this._sendFtFrame({ kind: "reject", transferId, reason });
+  }
+
+  async _pumpFtOutbound(transferId) {
+    const st = this.ftOutbound.get(transferId);
+    if (!st || st.phase !== "streaming") return;
+    while (st.offset < st.data.length && st.credits > 0) {
+      const end = Math.min(st.data.length, st.offset + st.chunkBytes);
+      const slice = st.data.subarray(st.offset, end);
+      const seq = st.seq++;
+      st.offset = end;
+      st.credits--;
+      await this._sendFtFrame({ kind: "chunk", transferId, seq, data: slice });
+      this.onFileProgress?.({
+        transferId,
+        outbound: true,
+        transferredBytes: st.offset,
+        totalBytes: st.data.length,
+      });
+    }
+    if (st.offset >= st.data.length && st.phase === "streaming") {
+      st.phase = "awaiting_complete";
+      const sha256 = await sha256Bytes(st.data);
+      await this._sendFtFrame({ kind: "finish", transferId, sha256 });
+    }
+  }
+
+  async _handleFileTransferFrame(frame) {
+    const tid = frame.transferId;
+    const maxCredits = FT_DEFAULT_WINDOW * 2;
+    if (frame.kind === "offer") {
+      if (this.fileTransferPolicy !== "from-host" && this.fileTransferPolicy !== "bidirectional") {
+        await this._sendFtFrame({ kind: "reject", transferId: tid, reason: "downloads disabled" });
+        return;
+      }
+      if (this.ftPendingIn.has(tid) || this.ftActiveIn.has(tid)) {
+        await this._sendFtFrame({ kind: "reject", transferId: tid, reason: "duplicate transfer id" });
+        return;
+      }
+      if (this.ftPendingIn.size + this.ftActiveIn.size >= FT_MAX_CONCURRENT) {
+        await this._sendFtFrame({ kind: "reject", transferId: tid, reason: "too many concurrent transfers" });
+        return;
+      }
+      if (frame.sizeBytes > FT_MAX_BROWSER_FILE) {
+        await this._sendFtFrame({ kind: "reject", transferId: tid, reason: "file too large for browser" });
+        return;
+      }
+      if (this.ftSessionBytes + this._inFlightInboundBytes() + frame.sizeBytes > FT_MAX_BROWSER_SESSION) {
+        await this._sendFtFrame({ kind: "reject", transferId: tid, reason: "session byte quota exceeded" });
+        return;
+      }
+      this.ftPendingIn.set(tid, { name: frame.name, sizeBytes: frame.sizeBytes });
+      this.onFileOffer?.({
+        transferId: tid,
+        name: frame.name,
+        sizeBytes: frame.sizeBytes,
+        accept: () => this.acceptFile(tid),
+        reject: (reason) => this.rejectFile(tid, reason),
+      });
+    } else if (frame.kind === "accept") {
+      const st = this.ftOutbound.get(tid);
+      if (st && st.phase === "awaiting_accept") {
+        st.phase = "streaming";
+        st.chunkBytes = Math.min(FT_DEFAULT_CHUNK, Math.max(4096, frame.chunkBytes));
+        st.credits = Math.min(maxCredits, frame.windowChunks);
+        await this._pumpFtOutbound(tid);
+      }
+    } else if (frame.kind === "credit") {
+      const st = this.ftOutbound.get(tid);
+      if (st && st.phase === "streaming") {
+        st.credits = Math.min(maxCredits, st.credits + frame.grantedChunks);
+        await this._pumpFtOutbound(tid);
+      }
+    } else if (frame.kind === "chunk") {
+      const st = this.ftActiveIn.get(tid);
+      if (!st) return;
+      if (
+        frame.data.length === 0 ||
+        frame.data.length > st.chunkBytes ||
+        frame.seq !== st.nextSeq ||
+        st.received + frame.data.length > st.sizeBytes ||
+        this.ftSessionBytes + frame.data.length > FT_MAX_BROWSER_SESSION
+      ) {
+        this.ftActiveIn.delete(tid);
+        await this._sendFtFrame({ kind: "cancel", transferId: tid, reason: "invalid chunk sequence or size" });
+        this.onFileFailed?.({ transferId: tid, outbound: false, reason: "invalid chunk sequence or size" });
+        return;
+      }
+      st.buf.set(frame.data, st.received);
+      st.received += frame.data.length;
+      this.ftSessionBytes += frame.data.length;
+      st.nextSeq++;
+      st.sinceCredit++;
+      if (st.sinceCredit >= Math.max(1, st.windowChunks >> 1)) {
+        const grant = st.sinceCredit;
+        st.sinceCredit = 0;
+        await this._sendFtFrame({ kind: "credit", transferId: tid, grantedChunks: grant });
+      }
+      this.onFileProgress?.({
+        transferId: tid,
+        outbound: false,
+        transferredBytes: st.received,
+        totalBytes: st.sizeBytes,
+      });
+    } else if (frame.kind === "finish") {
+      const st = this.ftActiveIn.get(tid);
+      this.ftActiveIn.delete(tid);
+      if (!st) return;
+      if (st.received !== st.sizeBytes) {
+        await this._sendFtFrame({ kind: "cancel", transferId: tid, reason: "incomplete file transfer" });
+        this.onFileFailed?.({ transferId: tid, outbound: false, reason: "incomplete file transfer" });
+        return;
+      }
+      const actual = await sha256Bytes(st.buf);
+      if (!ctEqBytes(actual, frame.sha256)) {
+        await this._sendFtFrame({ kind: "cancel", transferId: tid, reason: "SHA-256 verification failed" });
+        this.onFileFailed?.({ transferId: tid, outbound: false, reason: "SHA-256 verification failed" });
+        return;
+      }
+      await this._sendFtFrame({ kind: "complete", transferId: tid });
+      this.onFileCompleted?.({
+        transferId: tid,
+        outbound: false,
+        name: st.name,
+        sizeBytes: st.sizeBytes,
+        bytes: st.buf,
+      });
+    } else if (frame.kind === "complete") {
+      const st = this.ftOutbound.get(tid);
+      if (!st) return;
+      this.ftOutbound.delete(tid);
+      if (st.phase !== "awaiting_complete") {
+        await this._sendFtFrame({ kind: "cancel", transferId: tid, reason: "premature complete" });
+        this.onFileFailed?.({ transferId: tid, outbound: true, reason: "premature complete" });
+        return;
+      }
+      this.onFileCompleted?.({
+        transferId: tid,
+        outbound: true,
+        name: st.name,
+        sizeBytes: st.data.length,
+      });
+    } else if (frame.kind === "reject") {
+      if (this.ftOutbound.delete(tid)) {
+        this.onFileFailed?.({ transferId: tid, outbound: true, reason: frame.reason || "rejected" });
+      }
+    } else if (frame.kind === "cancel") {
+      const wasOut = this.ftOutbound.delete(tid);
+      const wasIn = this.ftPendingIn.delete(tid) || this.ftActiveIn.delete(tid);
+      const reason = frame.reason || "cancelled";
+      if (wasOut) {
+        this.onFileFailed?.({ transferId: tid, outbound: true, reason });
+      }
+      if (wasIn) {
+        this.onFileFailed?.({ transferId: tid, outbound: false, reason });
+      }
     }
   }
 
@@ -1243,6 +1921,7 @@ export class PlainRdpClient {
       }
     } finally {
       this.running = false;
+      this._failAllFileTransfers("session closed");
       this.onClose?.();
     }
   }

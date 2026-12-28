@@ -6,8 +6,10 @@
 import { fromHex } from "../lib/pqpn-proto.js";
 import {
   E2eInnerChannel,
+  FT_MAX_BROWSER_FILE,
   PlainRdpClient,
   domCodeToRdpScancode,
+  intersectFileTransferPolicy,
   parseTrustedSealsInput,
   shortPeerFingerprint,
   verifyHandoffBinding,
@@ -39,6 +41,8 @@ const sessionBar = document.getElementById("session-bar");
 const sessionTarget = document.getElementById("session-target");
 const trustChip = document.getElementById("trust-chip");
 const fitResizeChk = document.getElementById("fit-resize-chk");
+const sendFileInput = document.getElementById("send-file-input");
+const sendFileBtn = document.getElementById("send-file-btn");
 const muteBtn = document.getElementById("mute-btn");
 const fullscreenBtn = document.getElementById("fullscreen-btn");
 const disconnectBtn = document.getElementById("disconnect-btn");
@@ -49,6 +53,11 @@ const tofuDetail = document.getElementById("tofu-detail");
 const tofuPeerIdEl = document.getElementById("tofu-peer-id");
 const tofuAcceptBtn = document.getElementById("tofu-accept-btn");
 const tofuRejectBtn = document.getElementById("tofu-reject-btn");
+const fileOfferCard = document.getElementById("file-offer-card");
+const fileOfferQueue = document.getElementById("file-offer-queue");
+const fileOfferDetail = document.getElementById("file-offer-detail");
+const fileOfferAcceptBtn = document.getElementById("file-offer-accept-btn");
+const fileOfferRejectBtn = document.getElementById("file-offer-reject-btn");
 const stageShell = document.getElementById("stage-shell");
 const stageViewport = document.getElementById("stage-viewport");
 const stageIdle = document.getElementById("stage-idle");
@@ -80,6 +89,7 @@ let audioCodecLabel = "";
 let lastMoveTs = 0;
 let resizeTimer = null;
 let pendingTofuResolve = null;
+let pendingFileOffers = [];
 
 function setError(msg) {
   errEl.hidden = !msg;
@@ -494,6 +504,34 @@ function finishTofuPrompt(accepted) {
 tofuAcceptBtn.onclick = () => finishTofuPrompt(true);
 tofuRejectBtn.onclick = () => finishTofuPrompt(false);
 
+function renderFileOfferCard() {
+  if (!fileOfferCard) return;
+  const head = pendingFileOffers[0];
+  if (!head) {
+    fileOfferCard.hidden = true;
+    return;
+  }
+  fileOfferDetail.textContent = `Receive file "${head.name}" (${head.sizeBytes.toLocaleString()} bytes) from remote host?`;
+  fileOfferQueue.textContent =
+    pendingFileOffers.length > 1 ? `1 of ${pendingFileOffers.length}` : "Pending";
+  fileOfferCard.hidden = false;
+}
+
+if (fileOfferAcceptBtn) {
+  fileOfferAcceptBtn.onclick = () => {
+    const head = pendingFileOffers.shift();
+    renderFileOfferCard();
+    if (head) void head.accept();
+  };
+}
+if (fileOfferRejectBtn) {
+  fileOfferRejectBtn.onclick = () => {
+    const head = pendingFileOffers.shift();
+    renderFileOfferCard();
+    if (head) void head.reject("declined by user");
+  };
+}
+
 trustChip.onclick = () => {
   if (!connectedHostPeerId) return;
   void navigator.clipboard?.writeText(connectedHostPeerId);
@@ -523,6 +561,9 @@ fullscreenBtn.onclick = () => {
 
 function cleanupConnection() {
   finishTofuPrompt(false);
+  pendingFileOffers = [];
+  renderFileOfferCard();
+  if (sendFileBtn) sendFileBtn.hidden = true;
   clearTimeout(resizeTimer);
   resizeTimer = null;
   const curRdp = rdp;
@@ -726,10 +767,21 @@ async function connectScreenshare(params) {
     ctx.fillRect(0, 0, width, height);
 
     setStatus("pill-warn", "Starting RDP…");
+    let fileTransferPolicy = intersectFileTransferPolicy(
+      startInfo.capabilities?.file_transfer,
+      handoff.file_transfer,
+    );
+    if (viewOnlyMode) {
+      fileTransferPolicy = intersectFileTransferPolicy(fileTransferPolicy, "from-host");
+    }
+    const canUpload = fileTransferPolicy === "to-host" || fileTransferPolicy === "bidirectional";
+    if (sendFileBtn) sendFileBtn.hidden = !canUpload;
+
     rdp = new PlainRdpClient(e2e, {
       width,
       height,
       viewOnly: viewOnlyMode,
+      fileTransferPolicy,
       onResize: (w, h) => {
         if (w > 0 && h > 0) {
           canvas.width = w;
@@ -740,6 +792,34 @@ async function connectScreenshare(params) {
       onRgbaRect: handleRgbaRect,
       onH264Frame: handleH264Frame,
       onAudio: handleAudioPacket,
+      onFileOffer: (offer) => {
+        pendingFileOffers.push(offer);
+        renderFileOfferCard();
+      },
+      onFileProgress: ({ outbound, transferredBytes, totalBytes }) => {
+        const pct = totalBytes > 0 ? Math.min(100, Math.round((transferredBytes * 100) / totalBytes)) : 100;
+        setStatus("pill-ok", `${outbound ? "Uploading" : "Downloading"} ${pct}%`);
+      },
+      onFileCompleted: ({ outbound, name, bytes }) => {
+        setStatus("pill-ok", "Connected");
+        if (!outbound && bytes) {
+          const blob = new Blob([bytes]);
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = name;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 10_000);
+        }
+      },
+      onFileFailed: ({ transferId, outbound, reason }) => {
+        if (!outbound) {
+          pendingFileOffers = pendingFileOffers.filter((o) => o.transferId !== transferId);
+          renderFileOfferCard();
+        }
+        setError(`File transfer failed: ${reason}`);
+        setStatus("pill-ok", "Connected");
+      },
       onClose: () => {
         if (rdp) cleanupConnection();
       },
@@ -780,6 +860,41 @@ form.addEventListener("submit", (e) => {
 });
 
 disconnectBtn.onclick = () => cleanupConnection();
+
+async function uploadBrowserFile(file) {
+  if (!file || !rdp) return;
+  if (file.size > FT_MAX_BROWSER_FILE) {
+    setError(`File exceeds ${FT_MAX_BROWSER_FILE / (1024 * 1024)} MiB browser upload limit`);
+    return;
+  }
+  try {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    await rdp.sendFile(file.name, buf);
+  } catch (err) {
+    setError(`File upload failed: ${err instanceof Error ? err.message : err}`);
+  }
+}
+
+if (sendFileBtn && sendFileInput) {
+  sendFileBtn.onclick = () => sendFileInput.click();
+  sendFileInput.onchange = async () => {
+    const file = sendFileInput.files?.[0];
+    sendFileInput.value = "";
+    await uploadBrowserFile(file);
+  };
+}
+
+canvas.addEventListener("dragover", (e) => {
+  if (rdp && sendFileBtn && !sendFileBtn.hidden) {
+    e.preventDefault();
+  }
+});
+canvas.addEventListener("drop", async (e) => {
+  if (!rdp || !sendFileBtn || sendFileBtn.hidden) return;
+  e.preventDefault();
+  const file = e.dataTransfer?.files?.[0];
+  await uploadBrowserFile(file);
+});
 
 // ── Canvas Pointer, Keyboard & Dynamic Resize Forwarding ────────────────────
 
