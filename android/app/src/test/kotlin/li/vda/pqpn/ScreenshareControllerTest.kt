@@ -9,6 +9,7 @@ import org.junit.Test
 import uniffi.pqpn_android.ScreenshareAttachMode
 import uniffi.pqpn_android.ScreenshareAttachRequest
 import uniffi.pqpn_android.ScreenshareClipboardPolicy
+import uniffi.pqpn_android.ScreenshareFileTransferPolicy
 import uniffi.pqpn_android.ScreenshareFleetSeal
 import uniffi.pqpn_android.ScreenshareRdpTransport
 import uniffi.pqpn_android.ScreenshareStartRequest
@@ -68,6 +69,7 @@ class ScreenshareControllerTest {
         height = 720u,
         viewOnly = false,
         clipboard = ScreenshareClipboardPolicy.BIDIRECTIONAL,
+        fileTransfer = ScreenshareFileTransferPolicy.DISABLED,
         audio = true,
         trustOutcome = outcome,
     )

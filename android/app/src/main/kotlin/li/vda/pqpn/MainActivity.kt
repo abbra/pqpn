@@ -12,7 +12,9 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
+import android.provider.OpenableColumns
 import android.provider.Settings
+import java.io.File
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.enableEdgeToEdge
@@ -253,6 +255,61 @@ class MainActivity : ComponentActivity() {
         launchScreenCapturePrompt()
     }
 
+    private val pickFileToSend = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val viewer = PqpnVpnService.activeViewer.value ?: return@registerForActivityResult
+        if (uri == null) return@registerForActivityResult
+        uploadPickedFile(viewer, uri)
+    }
+
+    private fun uploadPickedFile(viewer: ActiveViewerSession, uri: Uri) {
+        thread(name = "pqpn-file-upload") {
+            val res = runCatching {
+                val displayName = sanitizeTransferDisplayName(resolveDisplayName(uri))
+                val stagingDir = ensurePrivateTransferDir(cacheDir, "pqpn-upload")
+                val tmp = File.createTempFile("send-", ".bin", stagingDir)
+                try {
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        tmp.outputStream().use { output ->
+                            val buf = ByteArray(64 * 1024)
+                            var total = 0L
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                total += n
+                                if (total > MAX_ANDROID_UPLOAD_BYTES) {
+                                    error("File exceeds 256 MiB upload limit")
+                                }
+                                output.write(buf, 0, n)
+                            }
+                        }
+                    } ?: error("cannot open selected file")
+                } catch (e: Throwable) {
+                    runCatching { tmp.delete() }
+                    throw e
+                }
+                viewer.sendFileFromTemp(displayName, tmp).getOrThrow()
+                displayName
+            }
+            runOnUiThread {
+                res.onSuccess { name -> toast("Uploading $name…") }
+                    .onFailure { err -> toast(failureText(err)) }
+            }
+        }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String? {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) return c.getString(idx)?.takeIf { it.isNotBlank() }
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+    }
+
+    private fun incomingTransferStagingDir(): File =
+        ensurePrivateTransferDir(cacheDir, "pqpn-downloads")
+
     private fun startHostingScreen() {
         if (hostShareAudio && Build.VERSION.SDK_INT >= 29 &&
             checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -420,6 +477,13 @@ class MainActivity : ComponentActivity() {
                                     copy("Remote clipboard", text, sensitive = true)
                                 }
                             },
+                            onSendFile = {
+                                pickFileToSend.launch(arrayOf("*/*"))
+                            },
+                            onAcceptIncomingFile = { transferId ->
+                                viewer.acceptPendingOffer(transferId, incomingTransferStagingDir().absolutePath)
+                            },
+                            onFileNotice = { msg -> toast(msg) },
                             onToggleOrientation = { isLandscape ->
                                 requestedOrientation = if (isLandscape) {
                                     ActivityInfo.SCREEN_ORIENTATION_PORTRAIT

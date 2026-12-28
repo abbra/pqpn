@@ -21,11 +21,13 @@ mod screenshare;
 mod screenshare_host;
 
 pub use screenshare::{
-    ScreenshareAttachMode, ScreenshareAttachRequest, ScreenshareAudioCodec, ScreenshareBridge,
-    ScreenshareBridgeInfo, ScreenshareClipboardPolicy, ScreenshareFleetSeal, ScreenshareHostInfo,
-    ScreenshareList, ScreenshareMouseButton, ScreenshareProfileInfo, ScreenshareRdpTransport,
-    ScreenshareSessionInfo, ScreenshareStartRequest, ScreenshareTofuPolicy, ScreenshareTrust,
-    ScreenshareTrustOutcome, ScreenshareViewer, ScreenshareViewerInfo, ScreenshareViewerListener,
+    FileDropList, FileDropReceiver, FileDropSendResult, ScreenshareAttachMode,
+    ScreenshareAttachRequest, ScreenshareAudioCodec, ScreenshareBridge, ScreenshareBridgeInfo,
+    ScreenshareClipboardPolicy, ScreenshareFileTransferEvent, ScreenshareFileTransferPolicy,
+    ScreenshareFleetSeal, ScreenshareHostInfo, ScreenshareList, ScreenshareMouseButton,
+    ScreenshareProfileInfo, ScreenshareRdpTransport, ScreenshareSessionInfo,
+    ScreenshareStartRequest, ScreenshareTofuPolicy, ScreenshareTrust, ScreenshareTrustOutcome,
+    ScreenshareViewer, ScreenshareViewerInfo, ScreenshareViewerListener,
 };
 pub use screenshare_host::{
     ScreenshareHost, ScreenshareHostAccess, ScreenshareHostConfig, ScreenshareHostInputEvent,
@@ -555,6 +557,60 @@ impl Vpn {
         listener: Arc<dyn ScreenshareHostListener>,
     ) -> Result<Arc<ScreenshareHost>, VpnError> {
         self.running_screenshare()?.start_host(config, listener)
+    }
+
+    /// List online standalone file-drop receivers (`pqpn receive` peers)
+    /// authorized for this device.
+    ///
+    /// # Errors
+    ///
+    /// [`VpnError::State`] unless running; [`VpnError::Screenshare`] if the
+    /// management RPC fails.
+    pub fn file_drop_list(&self) -> Result<FileDropList, VpnError> {
+        self.running_screenshare()?.file_drop_list()
+    }
+
+    /// Send a local file at `path` (presented as `name`) end-to-end encrypted
+    /// to `target` over standalone `pqpn send` / `pqpn-file-transfer/v1`.
+    ///
+    /// # Errors
+    ///
+    /// [`VpnError::State`] unless running; [`VpnError::Screenshare`] if
+    /// authorization, E2E trust verification, or transfer fails.
+    pub fn file_drop_send_path(
+        &self,
+        target: &str,
+        name: &str,
+        path: String,
+        trust: &ScreenshareTrust,
+    ) -> Result<FileDropSendResult, VpnError> {
+        self.running_screenshare()?.file_drop_send(
+            target,
+            name,
+            pqpn_screenshare::FileTransferSource::Path(std::path::PathBuf::from(path)),
+            trust,
+        )
+    }
+
+    /// Send in-memory bytes as `name` end-to-end encrypted to `target`.
+    ///
+    /// # Errors
+    ///
+    /// [`VpnError::State`] unless running; [`VpnError::Screenshare`] if
+    /// authorization, E2E trust verification, or transfer fails.
+    pub fn file_drop_send_bytes(
+        &self,
+        target: &str,
+        name: &str,
+        data: Vec<u8>,
+        trust: &ScreenshareTrust,
+    ) -> Result<FileDropSendResult, VpnError> {
+        self.running_screenshare()?.file_drop_send(
+            target,
+            name,
+            pqpn_screenshare::FileTransferSource::Bytes(data),
+            trust,
+        )
     }
 
     /// Interrupt a blocking call in flight (a `connect` returns promptly with
