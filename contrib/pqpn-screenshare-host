@@ -1,0 +1,5 @@
+#!/bin/sh
+# Wrapper installed to /usr/libexec/pqpn-screenshare-host so SELinux
+# transitions pqpn-screenshare.service into the confined pqpn_screenshare_t
+# domain while leaving pqpn_t (pqpn-server.service) and /usr/bin/pqpn untouched.
+exec /usr/bin/pqpn screenshare host "$@"
