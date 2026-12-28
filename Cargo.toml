@@ -26,6 +26,7 @@ pqpn-crypto = { path = "crates/pqpn-crypto" }
 pqpn-proto = { path = "crates/pqpn-proto" }
 pqpn-transport = { path = "crates/pqpn-transport" }
 pqpn-client = { path = "crates/pqpn-client" }
+pqpn-screenshare = { path = "crates/pqpn-screenshare" }
 pqpn-tun = { path = "crates/pqpn-tun" }
 
 # OpenSSL-backed cryptography & TLS (matching kuipa's dependency policy)

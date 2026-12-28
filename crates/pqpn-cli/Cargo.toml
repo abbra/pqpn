@@ -17,9 +17,10 @@ pqpn-crypto.workspace = true
 pqpn-proto.workspace = true
 pqpn-transport.workspace = true
 pqpn-client.workspace = true
+pqpn-screenshare.workspace = true
 clap.workspace = true
 http.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-std", "process"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 serde.workspace = true

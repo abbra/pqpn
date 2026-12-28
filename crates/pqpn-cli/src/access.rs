@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use pqpn_crypto::PeerId;
 use pqpn_proto::{DestinationAcl, IpNet, RouteAction};
 use pqpn_transport::{
-    AccessGroup, AccessRules, Grant, Identity, Limits, PeerPolicy, PortRange, Traffic, Verdict,
+    AccessGroup, AccessRules, ClipboardPolicy, Grant, Identity, Limits, PeerPolicy, PortRange,
+    ScreenshareCaps, ScreenshareConfig, ScreenshareResource, Traffic, Verdict,
 };
 use serde::Deserialize;
 
@@ -61,6 +62,32 @@ impl ResourceFile {
     }
 }
 
+/// One `[access.screenshare.<name>]` resource entry in `server.toml`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenshareResourceFile {
+    /// Host selectors: host label, peer-ID prefix, `"*"`, or `"group:<name>"`.
+    pub hosts: Vec<String>,
+    /// Profile patterns (e.g. `["desktop", "app:*"]`). Empty allows any profile.
+    #[serde(default)]
+    pub profiles: Vec<String>,
+    /// Restrict viewer to view-only mode (default `false`).
+    #[serde(default)]
+    pub view_only: bool,
+    /// Allowed clipboard direction (`"disabled"`, `"to-host"`, `"from-host"`, `"bidirectional"`).
+    #[serde(default)]
+    pub clipboard: Option<String>,
+    /// Allow audio redirection (default `false`).
+    #[serde(default)]
+    pub audio: bool,
+    /// Allow file transfer (default `false`).
+    #[serde(default)]
+    pub file_transfer: bool,
+    /// Hard maximum session duration in seconds.
+    #[serde(default)]
+    pub max_session_secs: Option<u64>,
+}
+
 /// `[access]`: which groups of people may reach which named resources.
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -69,9 +96,11 @@ pub struct AccessFile {
     pub default: Option<DefaultAccess>,
     /// Resource name -> networks and ports.
     pub resources: HashMap<String, ResourceFile>,
+    /// Screenshare resource name -> host/profile/capability bounds.
+    pub screenshare: HashMap<String, ScreenshareResourceFile>,
     /// Group name -> members: principals (`alice@CORP.EXAMPLE`) or names in client certificates.
     pub groups: HashMap<String, Vec<String>>,
-    /// Group name -> resources its members may reach.
+    /// Group name -> resources its members may reach (`<name>` or `screenshare:<name>`).
     pub allow: HashMap<String, Vec<String>>,
 }
 
@@ -84,7 +113,14 @@ impl AccessFile {
                 return Err(format!("access.allow: unknown group `{group}`").into());
             }
             for r in resources {
-                if !self.resources.contains_key(r) {
+                if let Some(ss_name) = r.strip_prefix("screenshare:") {
+                    if !self.screenshare.contains_key(ss_name) {
+                        return Err(format!(
+                            "access.allow.{group}: unknown screenshare resource `{ss_name}`"
+                        )
+                        .into());
+                    }
+                } else if !self.resources.contains_key(r) {
                     return Err(format!("access.allow.{group}: unknown resource `{r}`").into());
                 }
             }
@@ -97,7 +133,88 @@ impl AccessFile {
                 .ports()
                 .map_err(|e| format!("access.resources.{name}: {e}"))?;
         }
+        for (name, ss) in &self.screenshare {
+            if ss.hosts.is_empty() {
+                return Err(format!("access.screenshare.{name}: no hosts").into());
+            }
+            if let Some(cb) = &ss.clipboard {
+                cb.parse::<ClipboardPolicy>()
+                    .map_err(|e| format!("access.screenshare.{name}: {e}"))?;
+            }
+        }
         Ok(())
+    }
+
+    /// Build the gateway [`ScreenshareConfig`] by combining `[screenshare]`
+    /// with `[access.screenshare]` and `[access.allow]` grants.
+    pub fn screenshare_config(
+        &self,
+        ss: &config::ScreenshareServerFile,
+    ) -> Result<ScreenshareConfig, CliError> {
+        let mut cfg = ScreenshareConfig {
+            enabled: ss.enabled,
+            host_groups: ss.host_groups.clone(),
+            allow_any_host: ss.allow_any_host,
+            allow_shadowing: ss.allow_shadowing,
+            ..ScreenshareConfig::default()
+        };
+        if let Some(v) = ss.max_sessions_total {
+            cfg.max_sessions_total = v.max(1);
+        }
+        if let Some(v) = ss.max_sessions_per_host {
+            cfg.max_sessions_per_host = v.max(1);
+        }
+        if let Some(v) = ss.max_sessions_per_user {
+            cfg.max_sessions_per_user = v.max(1);
+        }
+        if let Some(v) = ss.default_idle_timeout_secs {
+            cfg.default_idle_timeout_secs = v.max(1);
+        }
+        for raw in &ss.host_peers {
+            cfg.host_peers
+                .insert(config::parse_peer(raw, "screenshare.host_peers")?);
+        }
+        for raw in &ss.host_seals {
+            cfg.host_seals.insert(
+                pqpn_screenshare::parse_seal_id(raw)
+                    .map_err(|e| format!("screenshare.host_seals: {e}"))?,
+            );
+        }
+        for (name, res) in &self.screenshare {
+            let clipboard = match &res.clipboard {
+                Some(s) => s
+                    .parse::<ClipboardPolicy>()
+                    .map_err(|e| format!("access.screenshare.{name}: {e}"))?,
+                None => ClipboardPolicy::Disabled,
+            };
+            cfg.resources.insert(
+                name.clone(),
+                ScreenshareResource {
+                    name: name.clone(),
+                    hosts: res.hosts.clone(),
+                    profiles: res.profiles.clone(),
+                    caps: ScreenshareCaps {
+                        view_only: res.view_only,
+                        clipboard,
+                        audio: res.audio,
+                        file_transfer: res.file_transfer,
+                        max_session_secs: res
+                            .max_session_secs
+                            .unwrap_or(pqpn_transport::DEFAULT_MAX_SESSION_SECS),
+                    },
+                },
+            );
+        }
+        for (group, grants) in &self.allow {
+            let ss_grants: Vec<String> = grants
+                .iter()
+                .filter_map(|r| r.strip_prefix("screenshare:").map(ToOwned::to_owned))
+                .collect();
+            if !ss_grants.is_empty() {
+                cfg.group_grants.insert(group.clone(), ss_grants);
+            }
+        }
+        Ok(cfg)
     }
 
     /// Whether a device in no group may reach everything. Rules without
@@ -182,11 +299,17 @@ struct CheckArgs {
     #[arg(long, conflicts_with_all = ["peer", "principal"])]
     group: Vec<String>,
     /// Destination address to test.
-    #[arg(long)]
-    dest: IpAddr,
+    #[arg(long, required_unless_present = "screenshare")]
+    dest: Option<IpAddr>,
     /// Port to test, e.g. `5432` (TCP) or `udp/53`. Without it, says which ports are allowed.
     #[arg(long, value_name = "PORT", value_parser = parse_port)]
     port: Option<Traffic>,
+    /// Screenshare host name or peer ID to test against `[access.screenshare]`.
+    #[arg(long, conflicts_with = "dest", value_name = "HOST")]
+    screenshare: Option<String>,
+    /// Screenshare profile to test with `--screenshare` (e.g. `desktop` or `app:firefox`).
+    #[arg(long, requires = "screenshare", value_name = "PROFILE")]
+    profile: Option<String>,
     /// Server config (default: the first existing server.toml).
     #[arg(short, long)]
     config: Option<PathBuf>,
@@ -213,31 +336,89 @@ pub fn run(args: &AccessArgs) -> Result<(), CliError> {
     let cfg: config::ServerFile = config::load(&cfg_path)?;
     cfg.access.validate()?;
     let rules = cfg.access.rules();
-    let (who, limits) = if let Some(device) = &a.peer {
-        let (name, policy) = find_device(&cfg, device)?;
+    let (who, viewer_peer_id, viewer_policy, limits) = if let Some(device) = &a.peer {
+        let (name, peer_id, policy) = find_device(&cfg, device)?;
         let identity = Identity {
             principals: policy.principal.iter().cloned().collect(),
             cert: None,
         };
-        (name, rules.device_limits(&policy, &identity))
+        let limits = rules.device_limits(&policy, &identity);
+        (name, Some(peer_id), Some(policy), limits)
     } else if let Some(principal) = &a.principal {
         // The bare name of a certificate matches as a principal would.
         let identity = Identity::principal(principal.clone());
         let limits = rules.device_limits(&PeerPolicy::default(), &identity);
-        (principal.clone(), limits)
+        (principal.clone(), None, None, limits)
     } else {
         if let Some(unknown) = a.group.iter().find(|g| !rules.groups.contains_key(*g)) {
             return Err(format!("unknown group `{unknown}`").into());
         }
-        (a.group.join(", "), rules.group_limits(a.group.clone()))
+        (
+            a.group.join(", "),
+            None,
+            None,
+            rules.group_limits(a.group.clone()),
+        )
     };
+    if let Some(host_sel) = &a.screenshare {
+        let ss_cfg = cfg.access.screenshare_config(&cfg.screenshare)?;
+        let viewer_owner = a
+            .principal
+            .clone()
+            .or_else(|| viewer_policy.and_then(|p| p.principal));
+        let viewer_is_admin = viewer_peer_id.is_some_and(|pid| {
+            cfg.admin_peers
+                .iter()
+                .filter_map(|p| p.parse::<PeerId>().ok())
+                .any(|admin| admin == pid)
+        });
+        let (host_peer_id, host_owner, host_groups) = match find_device(&cfg, host_sel) {
+            Ok((_, pid, policy)) => {
+                let id = Identity {
+                    principals: policy.principal.iter().cloned().collect(),
+                    cert: None,
+                };
+                let host_limits = rules.device_limits(&policy, &id);
+                (pid, policy.principal, host_limits.groups().to_vec())
+            }
+            Err(_) => (PeerId::from_bytes([0xffu8; 32]), None, Vec::new()),
+        };
+        let verdict = ss_cfg.check_access(&pqpn_transport::ScreenshareAccessQuery {
+            viewer_peer_id: viewer_peer_id.unwrap_or_else(|| PeerId::from_bytes([0u8; 32])),
+            viewer_owner: viewer_owner.as_deref(),
+            viewer_groups: limits.groups(),
+            viewer_is_admin,
+            access_default_allow: cfg.access.default_allow(),
+            host_peer_id,
+            host_label: Some(host_sel),
+            host_owner: host_owner.as_deref(),
+            host_groups: &host_groups,
+            profile: a.profile.as_deref(),
+        });
+        match verdict {
+            pqpn_transport::ScreenshareVerdict::Allowed { caps, reason } => {
+                println!(
+                    "ALLOWED: {who} may use screenshare host `{host_sel}` ({reason}; view_only={}, clipboard={}, audio={}, max={}s)",
+                    caps.view_only, caps.clipboard, caps.audio, caps.max_session_secs
+                );
+            }
+            pqpn_transport::ScreenshareVerdict::Denied(reason) => {
+                println!("DENIED: {who} may not use screenshare host `{host_sel}` ({reason})");
+            }
+        }
+        return Ok(());
+    }
+    let dest = a.dest.ok_or("pass --dest <IP> or --screenshare <HOST>")?;
     let acl = crate::build_destination_acl(cfg.deny_cidrs, cfg.allow_cidrs);
-    println!("{}", explain(&who, &acl, &limits, a.dest, a.port));
+    println!("{}", explain(&who, &acl, &limits, dest, a.port));
     Ok(())
 }
 
-/// The one device that `wanted` names, and its policy.
-fn find_device(cfg: &config::ServerFile, wanted: &str) -> Result<(String, PeerPolicy), CliError> {
+/// The one device that `wanted` names, its peer ID, and its policy.
+fn find_device(
+    cfg: &config::ServerFile,
+    wanted: &str,
+) -> Result<(String, PeerId, PeerPolicy), CliError> {
     let mut entries: Vec<AuthorizedPeerEntry> = Vec::new();
     let joined = cfg.join_dir.as_deref().map(crate::join::peers_file);
     for file in cfg.allow_peers_file.iter().chain(joined.iter()) {
@@ -270,7 +451,7 @@ fn find_device(cfg: &config::ServerFile, wanted: &str) -> Result<(String, PeerPo
         (None, _) => return Err(format!("the gateway lists no device `{wanted}`").into()),
     };
     let policy = config::merge_policies(&entries).remove(&peer);
-    Ok((wanted.to_owned(), policy.unwrap_or_default()))
+    Ok((wanted.to_owned(), peer, policy.unwrap_or_default()))
 }
 
 /// The decision for `dest` and the rule behind it.
@@ -419,11 +600,11 @@ mod tests {
             ..Default::default()
         };
         for wanted in ["laptop", "joined laptop", "aaa", a.as_str()] {
-            let (_, policy) = find_device(&cfg, wanted).unwrap();
+            let (_, _, policy) = find_device(&cfg, wanted).unwrap();
             assert_eq!(policy.principal.as_deref(), Some("alice@X"), "{wanted}");
             assert_eq!(policy.deny_cidrs.len(), 1, "{wanted}");
         }
-        assert_eq!(find_device(&cfg, "cc").unwrap().1, PeerPolicy::default());
+        assert_eq!(find_device(&cfg, "cc").unwrap().2, PeerPolicy::default());
         for wanted in ["desk", "a", "nobody"] {
             assert!(find_device(&cfg, wanted).is_err(), "{wanted}");
         }
