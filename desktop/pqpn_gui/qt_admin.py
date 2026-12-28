@@ -29,10 +29,11 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from .backend import ClientProfile, failure_advice
+from .backend import ClientProfile, failure_advice, launch_screenshare, screenshare_cmd
 from .mgmt_client import (
     CONFIRM_DENY,
     CONFIRM_KICK,
+    CONFIRM_KICK_SCREENSHARE,
     CONFIRM_REVOKE_PEER,
     CONFIRM_REVOKE_INVITE,
     CONFIRM_REVOKE_TOKEN,
@@ -51,6 +52,8 @@ from .mgmt_client import (
     invite_qr_svg,
     token_mint_params,
     peer_rows,
+    screenshare_host_rows,
+    screenshare_session_rows,
     token_rows,
     short_hex,
     revoke_result,
@@ -246,6 +249,7 @@ class QtAdminPane(QWidget):
         self._tabs.addTab(self._build_peers_tab(), "Peers && Routes")
         self._tabs.addTab(self._build_tokens_tab(), "Browser Tokens")
         self._tabs.addTab(self._build_invites_tab(), "Invites")
+        self._tabs.addTab(self._build_screenshare_tab(), "Screenshare")
 
     def _build_overview_tab(self) -> QWidget:
         inner = QWidget()
@@ -423,6 +427,24 @@ class QtAdminPane(QWidget):
         layout.addWidget(scrolled(lists), 1)
         return w
 
+    def _build_screenshare_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+
+        self._screenshare_status_lbl = QLabel("Screenshare: —")
+        layout.addWidget(self._screenshare_status_lbl)
+
+        self._screenshare_hosts_card = Card()
+        self._screenshare_sessions_card = Card()
+        lists = self._top(
+            text_label("Registered Hosts", bold=True),
+            self._screenshare_hosts_card,
+            text_label("Active && Detached Sessions", bold=True),
+            self._screenshare_sessions_card,
+        )
+        layout.addWidget(scrolled(lists), 1)
+        return w
+
     def set_profile(self, profile: ClientProfile | None) -> None:
         """Bind the pane to `profile`, disconnecting any previous gateway session."""
         if self._profile is not None and profile is not None and self._profile.path == profile.path:
@@ -471,7 +493,7 @@ class QtAdminPane(QWidget):
     def _apply_member_view(self) -> None:
         """A member sees only the invite tab, with the 24-hour lifetime cap."""
         member = self._role == "member"
-        for idx in range(4):
+        for idx in (0, 1, 2, 3, 5):
             self._tabs.setTabVisible(idx, not member)
         if member:
             self._tabs.setCurrentIndex(4)
@@ -573,6 +595,7 @@ class QtAdminPane(QWidget):
         self._render_peers()
         self._render_tokens()
         self._render_invites()
+        self._render_screenshare()
         self._chart.set_history(self._history)
 
     def _on_interval_changed(self, _idx: int) -> None:
@@ -669,11 +692,13 @@ class QtAdminPane(QWidget):
         self._cfg_labels["dead_peer_timeout_secs"].setText(
             f"{info.get('dead_peer_timeout_secs', '—')}s"
         )
+        ss_state = snap.get("screenshare") or {}
         flags = [
             f"Browser Proxy: {'on' if info.get('browser_proxy_enabled') else 'off'}",
             f"PROXY Protocol: {'on' if info.get('proxy_protocol') else 'off'}",
             f"kuipa Relay: {'on' if info.get('kuipa_relay_enabled') else 'off'}",
             f"Join: {'on' if info.get('join_enabled') else 'off'}",
+            f"Screenshare: {'on' if ss_state.get('enabled') else 'off'}",
         ]
         self._cfg_labels["flags"].setText(" · ".join(flags))
 
@@ -681,6 +706,7 @@ class QtAdminPane(QWidget):
         self._render_peers()
         self._render_tokens()
         self._render_invites()
+        self._render_screenshare()
 
     def _render_sessions(self) -> None:
         rows = session_rows(
@@ -984,4 +1010,128 @@ class QtAdminPane(QWidget):
             "invites.revoke",
             {"hash": inv_hash},
             lambda _res: self._status_cb(f"Revoked invite sha256:{short_hex(inv_hash)}"),
+        )
+
+    def _render_screenshare(self) -> None:
+        state = self._snapshot.get("screenshare") or {}
+        enabled = bool(state.get("enabled", False))
+        hosts = screenshare_host_rows(state)
+        sessions = screenshare_session_rows(state)
+        self._screenshare_status_lbl.setText(
+            "Screenshare: —"
+            if not self._snapshot
+            else f"Screenshare: enabled ({len(hosts)} host(s), {len(sessions)} session(s))"
+            if enabled
+            else "Screenshare: disabled (enable [screenshare] in server.toml)"
+        )
+        host_rows: list[Row] = []
+        for item in hosts:
+            buttons: tuple = ()
+            if self._profile is not None and item["profiles"]:
+                buttons = (
+                    (
+                        "Connect",
+                        partial(
+                            self._on_launch_screenshare,
+                            host=item["selector"],
+                            session_profile=item["profiles"][0],
+                        ),
+                    ),
+                )
+            host_rows.append(
+                Row(
+                    item["title"],
+                    item["detail"],
+                    buttons,
+                    key=item["peer_id"],
+                    tooltip=item["peer_id"],
+                )
+            )
+        self._screenshare_hosts_card.set_rows(host_rows, "No registered screenshare hosts")
+
+        sess_rows: list[Row] = []
+        for item in sessions:
+            btns: list[tuple[str, Callable[[], object]]] = []
+            if self._profile is not None:
+                btns.append(
+                    (
+                        "Attach",
+                        partial(
+                            self._on_launch_screenshare,
+                            session_id=item["session_id"],
+                            takeover=True,
+                        ),
+                    )
+                )
+            if self._role == "admin":
+                btns.append(("Kick", partial(self._on_kick_screenshare, item["session_id"])))
+            sess_rows.append(
+                Row(
+                    item["title"],
+                    item["detail"],
+                    tuple(btns),
+                    key=item["session_id"],
+                    tooltip=item["session_id"],
+                )
+            )
+        self._screenshare_sessions_card.set_rows(
+            sess_rows, "No active or detached screenshare sessions"
+        )
+
+    def _on_launch_screenshare(
+        self,
+        *,
+        host: str = "",
+        session_profile: str = "desktop",
+        session_id: str = "",
+        takeover: bool = False,
+    ) -> None:
+        if self._profile is None:
+            return
+        cmd, label = screenshare_cmd(
+            self._profile,
+            host=host,
+            session_profile=session_profile,
+            session_id=session_id,
+            takeover=takeover,
+            audio=True,
+            viewer="pipe",
+        )
+        if cmd is not None:
+            try:
+                from .qt_viewer import QtScreenshareWindow
+
+                windows = getattr(self, "_viewer_windows", None)
+                if windows is None:
+                    windows = []
+                    self._viewer_windows = windows
+                win = QtScreenshareWindow(cmd=cmd, title_hint=f"PQPN {label}")
+                windows.append(win)
+                win.closed_window.connect(
+                    lambda w: windows.remove(w) if w in windows else None
+                )
+                win.show()
+                self._status_cb(f"Opening integrated PQPN IronRDP viewer for {label}…")
+                return
+            except Exception:
+                pass
+        ok, msg = launch_screenshare(
+            self._profile,
+            host=host,
+            session_profile=session_profile,
+            session_id=session_id,
+            takeover=takeover,
+        )
+        if ok:
+            self._status_cb(msg)
+        else:
+            self._set_error(msg)
+
+    def _on_kick_screenshare(self, session_id: str) -> None:
+        if not self._confirm(CONFIRM_KICK_SCREENSHARE):
+            return
+        self._run_admin_rpc(
+            "screenshare.kick",
+            {"session_id": session_id},
+            lambda _res: self._status_cb(f"Kicked screenshare session {short_hex(session_id)}"),
         )

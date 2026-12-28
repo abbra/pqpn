@@ -131,6 +131,7 @@ class Card(QFrame):
         self.rows: list[Row] = []
         self._labels: list[tuple[QLabel, QLabel, QLabel]] = []
         self.buttons: dict[tuple[str, str], QPushButton] = {}
+        self._callbacks: dict[tuple[str, str], Callable[[], object]] = {}
 
     def set_rows(self, rows: list[Row], empty: str = "") -> None:
         """Show ``rows``, or the text ``empty`` without any. Keeps focus and scrolling if possible."""
@@ -146,11 +147,17 @@ class Card(QFrame):
             title.setToolTip(row.tooltip)
             detail.setText(row.detail)
             note.setText(row.note)
+            for label, clicked in row.buttons:
+                btn_key = (row.key or row.title, label)
+                self._callbacks[btn_key] = clicked
+                if btn_key in self.buttons:
+                    self.buttons[btn_key].setAccessibleName(f"{label} {row.title}")
 
     def _rebuild(self, rows: list[Row]) -> None:
         clear_layout(self._layout)
         self._labels.clear()
         self.buttons.clear()
+        self._callbacks.clear()
         for index, row in enumerate(rows):
             if index:
                 line = QFrame()
@@ -173,11 +180,13 @@ class Card(QFrame):
             note.setVisible(bool(row.note))
             across.addWidget(note)
             for label, clicked in row.buttons:
+                btn_key = (row.key or row.title, label)
+                self._callbacks[btn_key] = clicked
                 button = QPushButton(label)
                 button.setAccessibleName(f"{label} {row.title}")
-                button.clicked.connect(lambda _checked=False, run=clicked: run())
+                button.clicked.connect(lambda _checked=False, k=btn_key: self._callbacks[k]())
                 across.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
-                self.buttons[(row.key or row.title, label)] = button
+                self.buttons[btn_key] = button
             self._labels.append((title, detail, note))
             self._layout.addWidget(widget)
 

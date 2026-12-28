@@ -1937,6 +1937,232 @@ class BackendTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("Invalid", msg)
 
+    def test_screenshare_rows_and_launch(self) -> None:
+        host_pid = "ab" * 32
+        viewer_pid = "cd" * 32
+        state = {
+            "enabled": True,
+            "hosts": [
+                {
+                    "peer_id": host_pid,
+                    "name": "sandbox-gw",
+                    "os": "linux",
+                    "arch": "x86_64",
+                    "max_sessions": 4,
+                    "active_sessions": 1,
+                    "connected_unix": 900,
+                    "backends": ["rdp"],
+                    "profiles": [
+                        {"name": "desktop", "mode": "sandbox", "backend": "rdp", "persistent": False},
+                        {"name": "app:firefox", "mode": "sandbox", "backend": "rdp", "persistent": False},
+                    ],
+                }
+            ],
+            "sessions": [
+                {
+                    "session_id": "ss-0123456789abcdef0123",
+                    "host_peer_id": host_pid,
+                    "host_name": "sandbox-gw",
+                    "viewer_peer_id": viewer_pid,
+                    "viewer_name": "alice-laptop",
+                    "profile": "desktop",
+                    "backend": "rdp",
+                    "persistent": True,
+                    "state": "active",
+                    "created_unix": 940,
+                    "expires_unix": 9999,
+                    "capabilities": {"view_only": False, "clipboard": "bidirectional", "audio": True},
+                }
+            ],
+        }
+        hosts = mgmt_client.screenshare_host_rows(state, now=1000)
+        self.assertEqual(len(hosts), 1)
+        self.assertEqual(hosts[0]["selector"], "sandbox-gw")
+        self.assertEqual(hosts[0]["profiles"], ["desktop", "app:firefox"])
+        self.assertIn("1/4 sessions", hosts[0]["detail"])
+        self.assertIn("profiles: desktop, app:firefox", hosts[0]["detail"])
+        self.assertIn("up 1m 40s", hosts[0]["detail"])
+
+        sessions = mgmt_client.screenshare_session_rows(state, now=1000)
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0]["title"], "sandbox-gw / desktop")
+        self.assertIn("viewer alice-laptop", sessions[0]["detail"])
+        self.assertIn("persistent", sessions[0]["detail"])
+        self.assertIn("clipboard:bidirectional, audio", sessions[0]["detail"])
+        self.assertIn("age 1m 0s", sessions[0]["detail"])
+
+        unsaved = ClientProfile.new_default("unsaved", self.cfg_dir)
+        self.assertFalse(backend.launch_screenshare(unsaved, host="sandbox-gw")[0])
+
+        prof = ClientProfile.new_default("work", self.cfg_dir)
+        prof.server, prof.server_peer_id = "vpn.example:443", "a" * 64
+        prof.save()
+        # Non-profile TOML files (screenshare_seals.toml, host.toml, server.toml) must not appear as VPN profiles.
+        (self.cfg_dir / "screenshare_seals.toml").write_text("[[seals]]\nname = 'corp'\n", encoding="utf-8")
+        (self.cfg_dir / "host.toml").write_text("audio = true\n", encoding="utf-8")
+        self.assertEqual([p.name for p in backend.list_profiles(self.cfg_dir)], ["work"])
+
+        # Unprivileged CLI sessions must be detected even when NetworkManager is unavailable.
+        callbacks = []
+        update = Mock()
+        poller = backend.NmStatusPoller(callbacks.append, update)
+        fake_session = {"pid": 4242, "profile": str(prof.path), "mode": "proxy", "gateway_routes": ["10.100.0.0/16"]}
+        with patch.object(backend.threading, "Thread"), \
+             patch.object(backend, "nm_connection_status", return_value="unavailable"), \
+             patch.object(backend, "cli_session_for", return_value=fake_session):
+            poller.request("pqpn-work")
+            poller._run()
+        callbacks[0]()
+        self.assertEqual(update.call_args.args[1], "cli:pqpn connect (PID 4242)")
+        with patch.object(backend.subprocess, "Popen") as popen:
+            ok, msg = backend.launch_screenshare(prof, host="sandbox-gw", session_profile="app:firefox")
+            self.assertTrue(ok, msg)
+            cmd = popen.call_args.args[0]
+            self.assertEqual(
+                cmd[1:],
+                ["screenshare", "connect", "--session-profile", "app:firefox", "--config", str(prof.path), "--", "sandbox-gw"],
+            )
+            ok, msg = backend.launch_screenshare(prof, host="sandbox-gw", session_profile="desktop", audio=False)
+            self.assertTrue(ok, msg)
+            cmd = popen.call_args.args[0]
+            self.assertEqual(
+                cmd[1:],
+                ["screenshare", "connect", "--session-profile", "desktop", "--config", str(prof.path), "--no-audio", "--", "sandbox-gw"],
+            )
+            ok, msg = backend.launch_screenshare(prof, session_id="ss-1234", takeover=True)
+            self.assertTrue(ok, msg)
+            cmd = popen.call_args.args[0]
+            self.assertEqual(
+                cmd[1:],
+                ["screenshare", "attach", "--config", str(prof.path), "--takeover", "--", "ss-1234"],
+            )
+
+    def test_qt6_admin_pane_screenshare_tab(self) -> None:
+        app, win = self._qt_window("client")
+        pane = win._admin_pane
+        host_pid = "11" * 32
+        viewer_pid = "22" * 32
+        snap = {
+            "info": {"peer_id": "b" * 64, "role": "admin", "version": "0.1.0", "uptime_secs": 10},
+            "stats": {},
+            "router": {},
+            "sessions": [],
+            "peers": {"mode": "static", "peers": []},
+            "tokens": {"enabled": False, "count": 0, "digests": []},
+            "invites": {"enabled": False, "count": 0, "invites": []},
+            "screenshare": {
+                "enabled": True,
+                "hosts": [
+                    {
+                        "peer_id": host_pid,
+                        "name": "sandbox-gw",
+                        "os": "linux",
+                        "arch": "x86_64",
+                        "max_sessions": 4,
+                        "active_sessions": 1,
+                        "backends": ["rdp"],
+                        "profiles": [{"name": "desktop", "mode": "sandbox", "backend": "rdp", "persistent": False}],
+                    }
+                ],
+                "sessions": [
+                    {
+                        "session_id": "ss-abcdef0123456789",
+                        "host_peer_id": host_pid,
+                        "host_name": "sandbox-gw",
+                        "viewer_peer_id": viewer_pid,
+                        "viewer_name": "alice",
+                        "profile": "desktop",
+                        "backend": "rdp",
+                        "persistent": False,
+                        "state": "active",
+                        "created_unix": 0,
+                        "expires_unix": 0,
+                        "capabilities": {"view_only": False, "clipboard": "disabled", "audio": False},
+                    }
+                ],
+            },
+        }
+        pane.apply_snapshot(snap)
+        self.assertEqual(pane._tabs.tabText(5), "Screenshare")
+        self.assertIn("enabled (1 host(s), 1 session(s))", pane._screenshare_status_lbl.text())
+        self.assertIn("Screenshare: on", pane._cfg_labels["flags"].text())
+        self.assertEqual(len(pane._screenshare_hosts_card.rows), 1)
+        self.assertEqual(len(pane._screenshare_sessions_card.rows), 1)
+
+        with patch("pqpn_gui.qt_viewer.QtScreenshareWindow") as viewer_cls:
+            pane._screenshare_hosts_card.buttons[(host_pid, "Connect")].click()
+            cmd = viewer_cls.call_args.kwargs["cmd"]
+            self.assertIn("connect", cmd)
+            self.assertIn("sandbox-gw", cmd)
+            self.assertIn("--session-profile", cmd)
+            self.assertIn("desktop", cmd)
+            self.assertIn("pipe", cmd)
+            pane._screenshare_sessions_card.buttons[("ss-abcdef0123456789", "Attach")].click()
+            cmd = viewer_cls.call_args.kwargs["cmd"]
+            self.assertIn("attach", cmd)
+            self.assertIn("ss-abcdef0123456789", cmd)
+            self.assertIn("--takeover", cmd)
+            self.assertIn("pipe", cmd)
+
+        with patch.object(pane, "_confirm", return_value=True), patch.object(pane, "_run_admin_rpc") as rpc:
+            pane._screenshare_sessions_card.buttons[("ss-abcdef0123456789", "Kick")].click()
+        self.assertEqual(rpc.call_args.args[:2], ("screenshare.kick", {"session_id": "ss-abcdef0123456789"}))
+
+        pane.apply_snapshot({"info": {"peer_id": "b" * 64, "role": "member"}, "invites": {"enabled": True, "count": 0, "invites": []}})
+        self.assertFalse(pane._tabs.isTabVisible(5))
+        win.close()
+        app.processEvents()
+
+    def test_qt6_overview_remote_graphics_rows(self) -> None:
+        app, win = self._qt_window("client")
+        prof = ClientProfile.new_default("work", self.cfg_dir)
+        prof.server, prof.server_peer_id = "vpn.example:443", "a" * 64
+        prof.save()
+        host_pid = "33" * 32
+        scope = backend.Scope(
+            routes4=["10.100.0.0/24"],
+            screenshare_hosts=[
+                {
+                    "peer_id": host_pid,
+                    "name": "client2-gnome",
+                    "active_sessions": 0,
+                    "max_sessions": 4,
+                    "profiles": [{"name": "gnome"}, {"name": "desktop"}],
+                }
+            ],
+            screenshare_sessions=[
+                {
+                    "session_id": "ss-778899aabbcc",
+                    "host_name": "client2-gnome",
+                    "profile": "gnome",
+                    "state": "detached",
+                    "view_only": False,
+                }
+            ],
+        )
+        win._overview.show_details(prof, "11" * 32, scope, "")
+        card = win._overview.cards["screenshare"]
+        self.assertEqual(len(card.rows), 2)
+        with patch("pqpn_gui.qt_viewer.QtScreenshareWindow") as viewer_cls:
+            card.buttons[(f"host:{host_pid}", "Connect")].click()
+            cmd = viewer_cls.call_args.kwargs["cmd"]
+            self.assertIn("connect", cmd)
+            self.assertIn("client2-gnome", cmd)
+            self.assertIn("gnome", cmd)
+            self.assertIn("pipe", cmd)
+            self.assertNotIn("--no-audio", cmd)
+            win._overview._sound_check.setChecked(False)
+            card.buttons[(f"host:{host_pid}", "Connect")].click()
+            cmd = viewer_cls.call_args.kwargs["cmd"]
+            self.assertIn("--no-audio", cmd)
+            card.buttons[("sess:ss-778899aabbcc", "Reattach")].click()
+            cmd = viewer_cls.call_args.kwargs["cmd"]
+            self.assertIn("attach", cmd)
+            self.assertIn("ss-778899aabbcc", cmd)
+            self.assertNotIn("--takeover", cmd)
+        win.close()
+        app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
