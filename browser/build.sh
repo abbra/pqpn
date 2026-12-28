@@ -54,7 +54,7 @@ Stage a self-contained PQPN browser extension build with optional native apps.
 Options:
   --target <firefox|chrome>          Target browser manifest (default: firefox)
   --out-dir <path>                   Output directory (default: /tmp/pqpn-browser-<target>)
-  --apps <all|none|ipa,ldap,ssh,mgmt> Comma-separated native apps to include (default: all)
+  --apps <all|none|ipa,ldap,ssh,mgmt,screenshare> Comma-separated native apps to include (default: all)
   --seed-profile <path>              Stage a pre-configured demo-profile.json
   -h, --help                      Show this help
 
@@ -87,6 +87,7 @@ APP_IPA=false
 APP_LDAP=false
 APP_SSH=false
 APP_MGMT=false
+APP_SCREENSHARE=false
 
 case "$APPS" in
   all)
@@ -94,6 +95,7 @@ case "$APPS" in
     APP_LDAP=true
     APP_SSH=true
     APP_MGMT=true
+    APP_SCREENSHARE=true
     ;;
   none|"")
     ;;
@@ -105,9 +107,10 @@ case "$APPS" in
         ldap) APP_LDAP=true ;;
         ssh) APP_SSH=true ;;
         mgmt) APP_MGMT=true ;;
+        screenshare) APP_SCREENSHARE=true ;;
         "") ;;
         *)
-          echo "Unknown app in --apps: '$item' (expected ipa, ldap, ssh, mgmt, all, or none)" >&2
+          echo "Unknown app in --apps: '$item' (expected ipa, ldap, ssh, mgmt, screenshare, all, or none)" >&2
           exit 1
           ;;
       esac
@@ -150,7 +153,12 @@ if $APP_MGMT; then
   cp "$SCRIPT_DIR/lib/mgmt.js" "$SCRIPT_DIR/lib/qrcode.js" "$OUT_DIR/lib/"
 fi
 
-if $APP_IPA || $APP_LDAP || $APP_SSH || $APP_MGMT; then
+if $APP_SCREENSHARE; then
+  cp -r "$SCRIPT_DIR/screenshare" "$OUT_DIR/"
+  cp "$SCRIPT_DIR/lib/pqpn-screenshare.js" "$SCRIPT_DIR/lib/mgmt.js" "$OUT_DIR/lib/"
+fi
+
+if $APP_IPA || $APP_LDAP || $APP_SSH || $APP_MGMT || $APP_SCREENSHARE; then
   cp "$SCRIPT_DIR/lib/pqc.bundle.js" "$SCRIPT_DIR/lib/pqpn-proto.js" "$SCRIPT_DIR/lib/pqpn-ws.js" "$OUT_DIR/lib/"
 fi
 
@@ -161,10 +169,11 @@ export const ENABLED_APPS = Object.freeze({
   ldap: $APP_LDAP,
   ssh: $APP_SSH,
   mgmt: $APP_MGMT,
+  screenshare: $APP_SCREENSHARE,
 });
 
 export function hasAnyNativeApp() {
-  return Boolean(ENABLED_APPS.ipa || ENABLED_APPS.ldap || ENABLED_APPS.ssh || ENABLED_APPS.mgmt);
+  return Boolean(ENABLED_APPS.ipa || ENABLED_APPS.ldap || ENABLED_APPS.ssh || ENABLED_APPS.mgmt || ENABLED_APPS.screenshare);
 }
 
 export function applyAppVisibility(root = globalThis.document) {

@@ -1,0 +1,212 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>PQPN Screenshare</title>
+    <link rel="stylesheet" href="../ui.css" />
+    <style>
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+      body {
+        display: flex;
+        flex-direction: column;
+        padding: 14px 16px;
+        gap: 10px;
+      }
+      .ss-form {
+        display: grid;
+        grid-template-columns: 1.5fr 1.1fr 130px auto auto auto;
+        gap: 8px;
+        align-items: end;
+      }
+      .ss-advanced {
+        grid-column: 1 / -1;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        align-items: center;
+      }
+      .ss-check {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 12px;
+        color: var(--text);
+        cursor: pointer;
+        user-select: none;
+      }
+      .stage-shell {
+        flex: 1;
+        min-height: 360px;
+        display: flex;
+        flex-direction: column;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        overflow: hidden;
+        background: #0a1014;
+        box-shadow: var(--shadow);
+      }
+      .stage-chrome {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 6px 12px;
+        background: #141e25;
+        border-bottom: 1px solid #2b3d48;
+        color: #9db0ba;
+        font-size: 11px;
+      }
+      .stage-viewport {
+        position: relative;
+        flex: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        overflow: hidden;
+        background: #05080a;
+      }
+      #screen-canvas {
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+        outline: none;
+        display: block;
+      }
+      .stage-idle {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        color: #94a3b8;
+        text-align: center;
+        padding: 24px;
+        pointer-events: none;
+      }
+      .stage-idle[hidden] {
+        display: none;
+      }
+      .tofu-card {
+        border-left: 4px solid #d97706;
+      }
+      @media (max-width: 960px) {
+        .ss-form {
+          grid-template-columns: 1fr 1fr;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <nav class="app-nav">
+      <div class="row" style="gap:14px">
+        <div class="brand">
+          <img src="../icons/icon48.png" alt="PQPN" />
+          <strong style="font-size:14px">PQPN Admin</strong>
+        </div>
+        <div class="nav-links">
+          <a class="nav-link" data-app="ipa" href="../ipa/ipa.html">FreeIPA</a>
+          <a class="nav-link" data-app="ldap" href="../ldap/ldap.html">LDAP</a>
+          <a class="nav-link" data-app="ssh" href="../ssh/ssh.html">SSH</a>
+          <a class="nav-link active" data-app="screenshare" href="../screenshare/screenshare.html">Screenshare</a>
+          <a class="nav-link" data-app="mgmt" href="../mgmt/mgmt.html">Gateway</a>
+          <button id="open-options" class="nav-link" type="button">Settings</button>
+        </div>
+      </div>
+      <span id="ss-pill" class="pill pill-muted"><span class="pill-dot"></span>Disconnected</span>
+    </nav>
+
+    <div id="session-bar" class="session-bar" hidden>
+      <div class="row" style="gap:8px;flex-wrap:wrap">
+        <span id="session-target" class="mono"></span>
+        <button id="trust-chip" class="code-chip" type="button" title="Click to copy host PeerId" hidden></button>
+      </div>
+      <div class="row" style="gap:8px;flex-wrap:wrap">
+        <label class="ss-check" style="margin-right:4px">
+          <input id="fit-resize-chk" type="checkbox" checked />
+          Fit window
+        </label>
+        <button id="mute-btn" class="btn" type="button">Mute</button>
+        <button id="fullscreen-btn" class="btn" type="button">Fullscreen</button>
+        <button id="disconnect-btn" class="btn btn-danger" type="button">Disconnect</button>
+      </div>
+    </div>
+
+    <form id="ss-form" class="card ss-form">
+      <label class="field">
+        <span class="field-label">Host</span>
+        <input id="host-input" name="host" list="host-list" required placeholder="Select or enter host name / PeerId" />
+        <datalist id="host-list"></datalist>
+      </label>
+      <label class="field">
+        <span class="field-label">Profile</span>
+        <input id="profile-input" name="profile" list="profile-list" value="desktop" required placeholder="desktop" />
+        <datalist id="profile-list"></datalist>
+      </label>
+      <label class="field">
+        <span class="field-label">Geometry</span>
+        <select name="geometry">
+          <option value="1280x720" selected>1280×720</option>
+          <option value="1440x900">1440×900</option>
+          <option value="1920x1080">1920×1080</option>
+          <option value="1024x768">1024×768</option>
+        </select>
+      </label>
+      <button id="refresh-hosts-btn" class="btn" type="button">Refresh</button>
+      <button id="connect-btn" class="btn btn-primary" type="submit">Connect</button>
+      <button id="clear-pins-btn" class="btn" type="button" title="Clear all locally pinned screenshare host keys">Clear Pins</button>
+
+      <div class="ss-advanced">
+        <label class="ss-check">
+          <input name="viewOnly" type="checkbox" />
+          View-only
+        </label>
+        <label class="ss-check">
+          <input name="audio" type="checkbox" checked />
+          Audio
+        </label>
+        <label class="field" style="flex:1;min-width:240px">
+          <span class="field-label">Trusted kuipa fleet seals (optional, comma-separated <code>name:seal_id:pubkey_or_peer_id</code>)</span>
+          <input id="seals-input" name="seals" class="mono" placeholder="e.g. corp:a1b2c3d4...:deadbeef..." />
+        </label>
+        <span id="host-summary" class="muted" style="font-size:11px"></span>
+      </div>
+    </form>
+
+    <div id="tofu-card" class="card stack tofu-card" hidden>
+      <div class="row" style="justify-content:space-between;flex-wrap:wrap">
+        <strong>Verify New Screenshare Host Identity (TOFU)</strong>
+        <span class="pill pill-warn">First connection</span>
+      </div>
+      <div id="tofu-detail" class="muted" style="font-size:12px"></div>
+      <div class="mono" id="tofu-peer-id" style="font-size:11px;word-break:break-all"></div>
+      <div class="row" style="gap:8px">
+        <button id="tofu-accept-btn" class="btn btn-primary" type="button">Trust &amp; Pin Host</button>
+        <button id="tofu-reject-btn" class="btn btn-danger" type="button">Reject</button>
+      </div>
+    </div>
+
+    <div id="ss-error" class="alert alert-err" hidden></div>
+
+    <div id="stage-shell" class="stage-shell">
+      <div class="stage-chrome">
+        <span id="stream-crypto" class="mono">Nested E2E pqpn/v1 (ML-KEM + ML-DSA + AES-256-GCM) · IronRDP plain-in-e2e</span>
+        <span id="stream-meta" class="mono">Idle</span>
+      </div>
+      <div id="stage-viewport" class="stage-viewport">
+        <canvas id="screen-canvas" width="1280" height="720" tabindex="0"></canvas>
+        <div id="stage-idle" class="stage-idle">
+          <strong>Remote Desktop Ready</strong>
+          <span style="font-size:12px">Choose a registered host above and click Connect to start an end-to-end encrypted graphical session.</span>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="screenshare.js"></script>
+  </body>
+</html>
