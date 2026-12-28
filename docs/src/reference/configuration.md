@@ -215,4 +215,21 @@ command = ["ssh", "10.100.0.7"]
 # kuipa_enroll_hostname = "host1.ipa.test"
 # kuipa_voucher_file = "/root/voucher.txt"
 # kuipa_ephemeral_key = "/root/voucher-key.pem"   # passed as `kuipa enroll --ephemeral-key`
+
+# Interactive remote graphics viewer trust mode:
+# screenshare_host_trust = "kuipa-seal-or-tofu"   # "kuipa-seal-or-tofu" | "kuipa-seal" | "tofu"
 ```
+
+## Screenshare host configuration (`host.toml`)
+
+See [Remote graphics hosting](../gateway/screenshare.md),
+[Interactive remote graphics](../client/screenshare.md), and
+`contrib/screenshare/host.toml.example` for the full host agent configuration
+(`/etc/pqpn-screenshare/host.toml`), including `fleet_attest_key`,
+`fleet_seal_id`, `allow_peers` / `allow_principals` / `allow_any_gateway_viewer`,
+`max_shadow_viewers`, local capability ceilings (`view_only`, `clipboard`,
+`audio`, `max_session_secs`), and `[profiles.<name>]` definitions across
+`mode = "console"`, `"container"`, `"ironrdp"`, or `"local"` with
+`backend = "ironrdp"` (native pure-PQC `plain-in-e2e`, optional
+`capture = "mutter" | "virtual" | "test-pattern"`, `console_prompt`) or legacy
+`backend = "rdp"`.

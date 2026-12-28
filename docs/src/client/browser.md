@@ -2,11 +2,11 @@
 
 The PQPN extension for Chrome and Firefox sends the browser's web traffic
 through a gateway. It needs no other PQPN software on the computer. It also has
-built-in tools for FreeIPA, LDAP, SSH and managing the gateway.
+built-in tools for FreeIPA, LDAP, SSH, Screenshare and managing the gateway.
 
 Web traffic is protected by post-quantum TLS 1.3 (`X25519MLKEM768`), which
-current Chrome and Firefox negotiate with the gateway. The LDAP, SSH and gateway
-tools use a full PQPN tunnel inside that connection.
+current Chrome and Firefox negotiate with the gateway. The LDAP, SSH,
+Screenshare and gateway tools use a full PQPN tunnel inside that connection.
 
 ## Install
 
@@ -73,6 +73,12 @@ SSH and Gateway.
 - **SSH:** a terminal that logs in with an Ed25519 key, a password or
   keyboard-interactive. It remembers host keys (Ed25519 only) and prefers a
   post-quantum key exchange.
+- **Screenshare:** an in-tab remote desktop viewer for native `IronRDP`
+  (`plain-in-e2e`) hosts over a nested end-to-end encrypted `pqpn/v1` channel.
+  Verifies hosts with `kuipa` fleet seals or local TOFU pinning, renders H.264
+  (`MS-RDPEGFX` `AVC420`) and 48 kHz Opus (`AUDIO_PLAYBACK_DVC`) using
+  browser-native WebCodecs and WebAudio, and forwards keyboard, pointer, wheel,
+  and dynamic window resize events.
 - **Gateway:** watch and manage the gateway. The header shows this browser's
   `PeerId` (click to copy) and your role.
   - **Overview:** version, uptime, subnets, routes, DNS servers and enabled
@@ -86,6 +92,9 @@ SSH and Gateway.
     them; a new token is shown only once.
   - **Connect another device:** create and revoke invites, as described next,
     approve or deny devices waiting for approval, and see the history.
+  - **Screenshare:** list registered screenshare hosts and active/detached
+    sessions, launch the in-tab viewer with **Connect**, or terminate sessions
+    with **Kick**.
 
 ### Connect another device
 

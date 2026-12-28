@@ -286,13 +286,38 @@ pqpn manage [OPTIONS] <SUBCOMMAND>
 | `enrollments list` | observer | Devices that redeemed an invite and wait for approval (`join_approval = true`). |
 | `enrollments approve\|deny <PEER_ID>` | admin | Let a waiting device connect, or turn it away. `pqpn join` tells the invitee when approval is pending. |
 | `invites revoke <HASH>` | admin | Revoke a pending invite by SHA-256 hash (optional `sha256:` prefix). |
+| `screenshare hosts` | observer | List online screenshare host agents, profiles, and session counts. |
+| `screenshare sessions` | observer | List active and detached screenshare sessions across the gateway. |
+| `screenshare kick <SESSION_ID>` | admin | Force-terminate a screenshare session and abort its active splice. |
 | `raw <METHOD> [KEY=VALUE]...` | varies | Send a raw `pqpn-mgmt/v1` RPC call and print pretty JSON. |
+
+## `pqpn screenshare`
+
+Start, attach to, list, trust, or host interactive remote graphical sessions
+over mandatory nested E2E `pqpn/v1` tunnels (`IronRDP` `plain-in-e2e` with
+integrated GTK4/GStreamer viewer, or legacy `backend = "rdp"` bridge). See
+[Interactive remote graphics](../client/screenshare.md).
+
+```text
+pqpn screenshare host [--host-config FILE] [--check] [PROFILE_OPTS]
+pqpn screenshare list [--json] [PROFILE_OPTS]
+pqpn screenshare connect <HOST> [--session-profile NAME] [--geometry WxH] [--dpi N] [--view-only] [--no-audio] [--viewer auto|integrated|pipe|embedded|freerdp|connections|none] [--snapshot FILE.ppm] [--listen ADDR] [--trust MODE] [--accept-new] [PROFILE_OPTS]
+pqpn screenshare attach <SESSION_ID> [--takeover] [--shadow] [--view-only] [--viewer ...] [--snapshot FILE.ppm] [PROFILE_OPTS]
+pqpn screenshare stop <SESSION_ID> [PROFILE_OPTS]
+pqpn screenshare serve-desktop --socket PATH [--geometry WxH] [--capture primary|virtual|CONNECTOR] [--no-audio]
+pqpn screenshare trust list | add-seal --name NAME --seal-id HEX32 --pubkey KEY | remove <HOST>
+```
+
+`pqpn-editor --viewer-stdio` runs the integrated GTK4/Libadwaita + GStreamer
+`IronRDP` viewer attached to `pqpn screenshare connect --viewer pipe` over
+anonymous stdin/stdout pipes (invoked automatically by `--viewer integrated`
+and by default `--viewer auto` on `plain-in-e2e` hosts).
 
 ## `pqpn access check`
 
-`pqpn access check (--peer DEVICE | --principal USER@REALM | --group NAME) --dest IP [--port PORT] [--config server.toml]`
-says whether a device, a person, or a browser token in a group may reach an address, and
-which rule decides:
+`pqpn access check (--peer DEVICE | --principal USER@REALM | --group NAME) (--dest IP [--port PORT] | --screenshare HOST [--profile NAME]) [--config server.toml]`
+says whether a device, a person, or a browser token in a group may reach an address or
+screenshare host/profile, and which rule decides:
 
 ```console
 $ pqpn access check --principal alice@CORP.EXAMPLE --dest 10.0.5.10 --port 5432

@@ -64,7 +64,12 @@ The ⋮ menu (**More** in the Qt editor) has the rest:
 The overview shows the saved connection, not unsaved edits: its state, the routes
 and DNS server the gateway set, connection time and traffic. `all traffic` stands
 for a default route. **Shared with You** lists services other devices published to
-you, with their owner and the time left.
+you, with their owner and the time left. **Remote Graphics** lists authorized
+`pqpn screenshare` hosts and your active or detached sessions, with a **Forward
+Sound** toggle and one-click **Connect** / **Reattach** buttons; on GTK4,
+connecting to a native `IronRDP` host opens the remote desktop directly in
+`pqpn-editor`'s integrated GTK4/GStreamer viewer (zero loopback TCP ports). See
+[Interactive remote graphics](screenshare.md).
 
 - The routes are those NetworkManager reports for the VPN. Other routes on the
   computer can still take precedence.
@@ -100,8 +105,9 @@ device's key to the computer's TPM, a security key or a passphrase; see
 
 **Manage Gateway** connects to the gateway with the
 selected profile, also when the VPN is off. Its device must be listed in `admin_peers` (or `observer_peers`
-for read-only access). It shows live stats, sessions, the peer allowlist and
-one-time invites.
+for read-only access). It shows live stats, sessions, the peer allowlist,
+one-time invites, and registered **Screenshare** hosts and sessions (with live
+**Connect**, **Attach**, and **Kick** actions).
 
 | | |
 |---|---|
