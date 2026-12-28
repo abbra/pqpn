@@ -6,6 +6,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -230,3 +231,68 @@ jobs:
         with:
           name: pqpn-android-unsigned
           path: android/app/build/outputs/apk/release/*.apk
+
+  macos:
+    name: macOS (Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install OpenSSL 3.5+ and GStreamer via Homebrew
+        run: |
+          brew update
+          brew install openssl@3 pkg-config gstreamer
+          brew upgrade openssl@3 || true
+          OPENSSL_DIR="$(brew --prefix openssl@3)"
+          echo "OPENSSL_DIR=$OPENSSL_DIR" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$OPENSSL_DIR/lib/pkgconfig" >> "$GITHUB_ENV"
+          "$OPENSSL_DIR/bin/openssl" version
+      - name: Ensure Rust toolchain and clippy are available
+        run: |
+          rustup update stable --no-self-update
+          rustup component add clippy
+          rustc --version
+          cargo --version
+      - name: Verify macOS GStreamer plugins
+        run: |
+          for plugin in avfvideosrc vtenc_h264 vtdec osxaudiosrc opusenc opusdec; do
+            gst-inspect-1.0 "$plugin" >/dev/null
+            echo "ok: $plugin"
+          done
+      - name: Restore cargo registry cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/registry
+          key: cargo-registry-macos-arm64-v1-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-registry-macos-arm64-v1-
+      - name: Restore macOS build cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            target/debug/.fingerprint
+            target/debug/deps
+            target/debug/build
+          key: cargo-target-macos-arm64-v1-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-target-macos-arm64-v1-
+      - name: Run clippy on macOS
+        run: cargo clippy --workspace --lib --bins -- -D warnings
+      - name: Run workspace unit tests on macOS
+        run: cargo test --workspace --lib --bins
+      - name: Build release CLI and CoreGraphics input helper
+        run: ./contrib/macos/build-macos.sh
+      - name: Smoke-test macOS binaries and viewer protocol tests
+        run: |
+          ./target/release/pqpn --version
+          dims="$(./target/release/pqpn-macos-input < /dev/null)"
+          echo "pqpn-macos-input: $dims"
+          [[ "$dims" =~ ^dims\ [0-9]+\ [0-9]+$ ]]
+          python3 -m unittest discover -s desktop/tests -p 'test_viewer_proto.py' -v
+      - name: Prune incremental artifacts before caching
+        run: rm -rf target/debug/incremental
+      - name: Upload macOS Apple Silicon binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: pqpn-macos-arm64
+          path: |
+            target/release/pqpn
+            target/release/pqpn-macos-input
