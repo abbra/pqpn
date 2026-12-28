@@ -56,7 +56,15 @@ class OverviewPage(Adw.PreferencesPage):
         self._error = Adw.PreferencesGroup()
         self._reach = Adw.PreferencesGroup(title="You Can Reach")
         self._shares = Adw.PreferencesGroup(title="Shared with You")
-        for group in (self._error, self._reach, self._shares):
+        self._screenshare = Adw.PreferencesGroup(title="Remote Graphics")
+        self._sound_row = Adw.SwitchRow(
+            title="Forward Sound",
+            subtitle="Play remote desktop audio over RDP when policy allows",
+            active=True,
+        )
+        self._sound_row.set_visible(False)
+        self._screenshare.add(self._sound_row)
+        for group in (self._error, self._reach, self._shares, self._screenshare):
             self.add(group)
         self._rows: list[tuple[Adw.PreferencesGroup, Gtk.Widget]] = []
 
@@ -71,7 +79,7 @@ class OverviewPage(Adw.PreferencesPage):
         self.protection.add_suffix(self._protect_arrow)
         self.protection.connect("activated", lambda *_: on_protect())
         more.add(self.protection)
-        manage = info_row("Manage Gateway", "Sessions, devices and invites, for administrators")
+        manage = info_row("Manage Gateway", "Sessions, devices, screenshare and invites")
         manage.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
         manage.set_activatable(True)
         manage.connect("activated", lambda *_: on_manage())
@@ -111,13 +119,26 @@ class OverviewPage(Adw.PreferencesPage):
     ) -> None:
         """Show the rows below the state; ``scope`` is None unless connected."""
         shares = backend.share_rows(scope.shares) if scope else []
+        ss_hosts, ss_sessions = (
+            backend.screenshare_overview_rows(scope.screenshare_hosts, scope.screenshare_sessions)
+            if scope
+            else ([], [])
+        )
         latency = scope.latency_ms if scope else None
         if latency is not None:
             self._latency.set_subtitle(f"{latency} ms")
         # Rebuild only on a change, so that a status refresh does not take the focus away.
         shown = (
             prof.name, prof.server, prof.server_peer_id, prof.suite, device_id, error, shares,
-            scope and replace(scope, latency_ms=None, shares=None), latency is None,
+            ss_hosts, ss_sessions,
+            scope and replace(
+                scope,
+                latency_ms=None,
+                shares=None,
+                screenshare_hosts=None,
+                screenshare_sessions=None,
+            ),
+            latency is None,
             bool(scope and scope.looked_up and scope.shares is None),
         )
         if shown == self._shown:
@@ -143,7 +164,40 @@ class OverviewPage(Adw.PreferencesPage):
             self._add(self._shares, row)
         if scope and scope.looked_up and scope.shares is None:
             self._add(self._shares, info_row("Unknown", "The gateway did not say what is shared with you."))
-        for group in (self._error, self._reach, self._shares):
+        self._sound_row.set_visible(bool(ss_hosts))
+        for host in ss_hosts:
+            profs_txt = ", ".join(host["profiles"]) if host["profiles"] else "desktop"
+            sub = f"Profiles: {profs_txt}  \u00b7  {host['active_sessions']}/{host['max_sessions']} sessions"
+            row = info_row(host["name"], sub, "video-display-symbolic")
+            btn = Gtk.Button(label="Connect", valign=Gtk.Align.CENTER)
+            btn.connect(
+                "clicked",
+                lambda *_a, p=prof, h=host: self._launch_screenshare(
+                    p,
+                    host=h["selector"],
+                    session_profile=h["default_profile"],
+                    audio=self._sound_row.get_active(),
+                ),
+            )
+            row.add_suffix(btn)
+            self._add(self._screenshare, row)
+        for sess in ss_sessions:
+            sub = f"State: {sess['state']}"
+            if sess["view_only"]:
+                sub += "  \u00b7  view-only"
+            if sess.get("audio"):
+                sub += "  \u00b7  audio"
+            row = info_row(f"{sess['host_name']} \u2014 {sess['profile']}", sub, "video-display-symbolic")
+            btn = Gtk.Button(label="Reattach", valign=Gtk.Align.CENTER)
+            btn.connect(
+                "clicked",
+                lambda *_a, p=prof, s=sess: self._launch_screenshare(
+                    p, session_id=s["session_id"], takeover=(s["state"] == "active")
+                ),
+            )
+            row.add_suffix(btn)
+            self._add(self._screenshare, row)
+        for group in (self._error, self._reach, self._shares, self._screenshare):
             group.set_visible(any(g is group for g, _ in self._rows))
         self._show_connection_details(prof, device_id, scope)
 
@@ -174,3 +228,48 @@ class OverviewPage(Adw.PreferencesPage):
     def _open(self, url: str) -> None:
         root = self.get_root()
         Gtk.UriLauncher(uri=url).launch(root if isinstance(root, Gtk.Window) else None, None, None)
+
+    def _launch_screenshare(
+        self,
+        prof: ClientProfile,
+        *,
+        host: str = "",
+        session_profile: str = "desktop",
+        session_id: str = "",
+        takeover: bool = False,
+        audio: bool = True,
+    ) -> None:
+        cmd, label = backend.screenshare_cmd(
+            prof,
+            host=host,
+            session_profile=session_profile,
+            session_id=session_id,
+            takeover=takeover,
+            audio=audio,
+            viewer="pipe",
+        )
+        if cmd is None:
+            self._toast(label)
+            return
+        try:
+            from .gtk_viewer import ScreenshareWindow
+
+            root = self.get_root()
+            app = root.get_application() if isinstance(root, Gtk.Window) else None
+            win = ScreenshareWindow(
+                application=app,
+                cmd=cmd,
+                title_hint=f"PQPN {label}",
+            )
+            win.present()
+            self._toast(f"Opening integrated PQPN IronRDP viewer for {label}…")
+        except Exception:
+            _ok, msg = backend.launch_screenshare(
+                prof,
+                host=host,
+                session_profile=session_profile,
+                session_id=session_id,
+                takeover=takeover,
+                audio=audio,
+            )
+            self._toast(msg)
