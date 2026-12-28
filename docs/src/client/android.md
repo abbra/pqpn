@@ -64,6 +64,21 @@ the home screen opens the same screen later.
   **Open** opens it in the browser as a web page (`http://`), which needs a browser
   that the active split profile sends through the VPN. An older gateway does not send
   the list.
+- **Remote graphics** on the home screen lists authorized
+  [screenshare](screenshare.md) hosts and sessions while connected, establishes
+  the mandatory nested E2E `pqpn/v1` tunnel, and renders remote desktops
+  directly inside the app's built-in native `IronRDP` viewer (RGBA bitmap and
+  `MediaCodec` H.264 `AVC420` video, `AudioTrack` PCM/Opus audio, touch pointer
+  and drag input, on-screen and hardware keyboard, portrait and landscape
+  rotation with a side control rail in landscape, and clipboard sync) with zero
+  loopback TCP ports and no external RDP app required. **Share this screen**
+  also lets the Android device act as a `pqpn screenshare` host using
+  `MediaProjection` + hardware H.264 encoding, optional Android 10+ app audio
+  capture, per-viewer approval prompts, and optional remote touch/navigation
+  control via the opt-in **PQPN Remote Control** Accessibility service.
+  **Host trust** (also available from each connection's **Manage** menu)
+  manages shared `kuipa` fleet seals, trust mode, and pinned TOFU host
+  identities.
 - A Quick Settings tile connects the last-used connection.
 - The tunnel follows the active network: it reconnects after Wi-Fi/mobile
   changes, with backoff when the gateway is lost.
