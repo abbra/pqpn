@@ -43,7 +43,12 @@ systemctl is-active kuipad.socket kuipad.service >/dev/null || systemctl is-acti
 echo "    master1 ready (kuipad active)"
 EOF
 
-for host in "$GW_HOST" "$CLIENT_HOST"; do
+CLIENT_HOSTS=("$GW_HOST" "$CLIENT_HOST")
+if awk '$1 == "Host" && $2 == "client3.ipa.test" { found=1 } END { exit !found }' "$cfg"; then
+    CLIENT_HOSTS+=("client3.ipa.test")
+fi
+
+for host in "${CLIENT_HOSTS[@]}"; do
     echo "==> Enrolling $host into IPA.TEST"
     ssh_host "$host" bash -s "$MASTER_HOST" "$IPA_PASSWORD" <<'EOF'
 set -euo pipefail
