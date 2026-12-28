@@ -2,17 +2,24 @@ package li.vda.pqpn
 
 import android.content.ActivityNotFoundException
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
+import android.os.PersistableBundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.Lifecycle
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -64,6 +71,7 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -90,15 +98,49 @@ private sealed interface Route {
     data object Home : Route
     data object Add : Route
     data class Splits(val connection: String) : Route
+    data class Screenshare(val connection: String) : Route
+    data class ScreenshareViewer(val connection: String) : Route
+    data class ScreenshareTrust(val connection: String, val returnToScreenshare: Boolean) : Route
 }
 
 class MainActivity : ComponentActivity() {
     private val store by lazy { ConnectionStore(this) }
+    private val screenshareStore by lazy { AndroidScreenshareTrustStore(this) }
     private var conns by mutableStateOf(emptyList<Connection>())
     private var route by mutableStateOf<Route>(Route.Home)
     private var invite by mutableStateOf("")
     private var joinError by mutableStateOf<String?>(null)
     private var joining by mutableStateOf(false)
+    private var screenshareRefreshing by mutableStateOf(false)
+    private var screenshareListError by mutableStateOf<String?>(null)
+    private var screenshareRefreshGen = 0L
+    private var trustRevision by mutableStateOf(0)
+    private var hostAllowRemoteControl by mutableStateOf(false)
+    private var hostShareAudio by mutableStateOf(false)
+    private var hostRequireApproval by mutableStateOf(true)
+    private val screenshareController by lazy {
+        ScreenshareController(
+            store = screenshareStore,
+            startViewer = { req, cb ->
+                PqpnVpnService.openScreenshareViewer(
+                    request = req,
+                    onResult = { res -> runOnUiThread { cb(res) } },
+                )
+            },
+            attachViewer = { req, cb ->
+                PqpnVpnService.attachScreenshareViewer(
+                    request = req,
+                    onResult = { res -> runOnUiThread { cb(res) } },
+                )
+            },
+            onConnected = {
+                trustRevision++
+                PqpnVpnService.activeConnection.value?.let { id ->
+                    route = Route.ScreenshareViewer(id)
+                }
+            },
+        )
+    }
     private val approval = InviteApproval(
         ::previewInvite,
         ::fetchScope,
@@ -187,6 +229,53 @@ class MainActivity : ComponentActivity() {
         pendingConsent?.let(::askConsent)
     }
 
+    private val screenCaptureConsent = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        val data = res.data
+        if (res.resultCode == RESULT_OK && data != null) {
+            ScreenshareHostService.start(
+                context = this,
+                resultCode = res.resultCode,
+                resultData = data,
+                allowRemoteControl = hostAllowRemoteControl,
+                shareAudio = hostShareAudio,
+                requireApproval = hostRequireApproval,
+            )
+        } else {
+            toast("Screen sharing cancelled")
+        }
+    }
+
+    private val audioPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) {
+            hostShareAudio = false
+            toast("Audio permission denied; sharing screen without audio")
+        }
+        launchScreenCapturePrompt()
+    }
+
+    private fun startHostingScreen() {
+        if (hostShareAudio && Build.VERSION.SDK_INT >= 29 &&
+            checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            audioPermission.launch(android.Manifest.permission.RECORD_AUDIO)
+        } else {
+            launchScreenCapturePrompt()
+        }
+    }
+
+    private fun launchScreenCapturePrompt() {
+        val mgr = getSystemService(MediaProjectionManager::class.java)
+        screenCaptureConsent.launch(mgr.createScreenCaptureIntent())
+    }
+
+    private fun openAccessibilitySettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        } catch (_: ActivityNotFoundException) {
+            toast("Could not open Accessibility settings")
+        }
+    }
+
     private fun connect(id: String) {
         pendingConsent = id
         if (android.os.Build.VERSION.SDK_INT >= 33 &&
@@ -212,16 +301,224 @@ class MainActivity : ComponentActivity() {
     private fun Screen() {
         val ui by PqpnVpnService.state.collectAsState()
         val activeId by PqpnVpnService.activeConnection.collectAsState()
+        val screenshareList by PqpnVpnService.screenshareList.collectAsState()
+        val activeViewer by PqpnVpnService.activeViewer.collectAsState()
+        val activeBridge by PqpnVpnService.activeScreenshare.collectAsState()
+        val hostState by ScreenshareHostService.state.collectAsState()
+        val pendingViewerApproval by ScreenshareHostService.pendingApproval.collectAsState()
+        val accessibilityEnabled by PqpnInputAccessibilityService.isEnabled.collectAsState()
         // The service clears the mark of a device that has been approved.
-        LaunchedEffect(ui) { if (ui is VpnUi.Connected) reload() }
-        BackHandler(enabled = route != Route.Home && conns.isNotEmpty()) { route = Route.Home }
-        Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+        LaunchedEffect(ui, activeId) {
+            if (ui is VpnUi.Connected) {
+                reload()
+                val cur = route
+                if ((cur is Route.Screenshare && cur.connection != activeId) ||
+                    (cur is Route.ScreenshareViewer && cur.connection != activeId)
+                ) {
+                    screenshareController.reset()
+                    screenshareRefreshGen++
+                    screenshareRefreshing = false
+                    screenshareListError = null
+                    route = Route.Home
+                }
+            } else {
+                screenshareController.reset()
+                screenshareRefreshGen++
+                screenshareRefreshing = false
+                screenshareListError = null
+                if (route is Route.Screenshare || route is Route.ScreenshareViewer) route = Route.Home
+            }
+        }
+        BackHandler(enabled = route != Route.Home && conns.isNotEmpty()) {
+            val r = route
+            route = when {
+                r is Route.ScreenshareViewer && ui is VpnUi.Connected && activeId == r.connection ->
+                    Route.Screenshare(r.connection)
+                r is Route.ScreenshareTrust && r.returnToScreenshare && ui is VpnUi.Connected && activeId == r.connection ->
+                    Route.Screenshare(r.connection)
+                else -> Route.Home
+            }
+        }
+        val screenBg = if (route is Route.ScreenshareViewer) Color(0xFF0A1014) else MaterialTheme.colorScheme.background
+        Box(Modifier.fillMaxSize().background(screenBg).safeDrawingPadding()) {
             when (val r = route) {
                 Route.Home -> Home(ui, activeId)
                 Route.Add -> Add()
-                is Route.Splits -> conns.firstOrNull { it.id == r.connection }
-                    ?.let { Splits(it, active = activeId == it.id) } ?: run { route = Route.Home }
+                is Route.Splits -> {
+                    val conn = conns.firstOrNull { it.id == r.connection }
+                    if (conn != null) {
+                        Splits(conn, active = activeId == conn.id)
+                    } else {
+                        LaunchedEffect(r) { route = Route.Home }
+                    }
+                }
+                is Route.Screenshare -> {
+                    val conn = conns.firstOrNull {
+                        it.id == r.connection && ui is VpnUi.Connected && activeId == r.connection
+                    }
+                    if (conn != null) {
+                        LaunchedEffect(conn.id) { refreshScreenshare() }
+                        ScreenshareScreen(
+                            connectionId = conn.id,
+                            connectionName = conn.name,
+                            list = screenshareList,
+                            activeViewer = activeViewer?.info,
+                            activeBridge = activeBridge,
+                            hostState = hostState,
+                            accessibilityEnabled = accessibilityEnabled,
+                            allowRemoteControl = hostAllowRemoteControl,
+                            shareAudio = hostShareAudio,
+                            requireApproval = hostRequireApproval,
+                            onAllowRemoteControlChange = { enabled ->
+                                hostAllowRemoteControl = enabled
+                                if (enabled) hostRequireApproval = true
+                            },
+                            onShareAudioChange = { hostShareAudio = it },
+                            onRequireApprovalChange = { hostRequireApproval = it },
+                            onOpenAccessibilitySettings = ::openAccessibilitySettings,
+                            onStartSharing = ::startHostingScreen,
+                            onStopSharing = { ScreenshareHostService.stop(this@MainActivity) },
+                            onDismissHostError = { ScreenshareHostService.clearError() },
+                            controller = screenshareController,
+                            refreshing = screenshareRefreshing,
+                            listError = screenshareListError,
+                            onRefresh = ::refreshScreenshare,
+                            onOpenTrust = { route = Route.ScreenshareTrust(conn.id, returnToScreenshare = true) },
+                            onOpenViewer = { route = Route.ScreenshareViewer(conn.id) },
+                            onDetachViewer = { PqpnVpnService.disconnectScreenshareViewer() },
+                            onCopy = ::copy,
+                            onOpenRdp = ::openRdpEndpoint,
+                            onDisconnectBridge = { PqpnVpnService.disconnectScreenshareBridge() },
+                            onStopSession = ::stopScreenshareSession,
+                            onBack = { route = Route.Home },
+                        )
+                    } else {
+                        LaunchedEffect(r, ui, activeId, conns) { route = Route.Home }
+                    }
+                }
+                is Route.ScreenshareViewer -> {
+                    val viewer = activeViewer
+                    if (ui is VpnUi.Connected && activeId == r.connection && viewer != null) {
+                        DisposableEffect(Unit) {
+                            onDispose {
+                                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                            }
+                        }
+                        ScreenshareViewerScreen(
+                            session = viewer,
+                            onPasteClipboard = {
+                                val text = readClipboardText()
+                                if (text != null) {
+                                    viewer.sendClipboardText(text)
+                                    toast("Sent clipboard to remote host")
+                                } else {
+                                    toast("Clipboard is empty")
+                                }
+                            },
+                            onRemoteClipboard = { text ->
+                                if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                                    copy("Remote clipboard", text, sensitive = true)
+                                }
+                            },
+                            onToggleOrientation = { isLandscape ->
+                                requestedOrientation = if (isLandscape) {
+                                    ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                                } else {
+                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                }
+                            },
+                            onDetach = {
+                                PqpnVpnService.disconnectScreenshareViewer()
+                                route = Route.Screenshare(r.connection)
+                            },
+                            onStopRemote = { sid ->
+                                stopScreenshareSession(sid)
+                                route = Route.Screenshare(r.connection)
+                            },
+                        )
+                    } else {
+                        val fallback = if (ui is VpnUi.Connected && activeId == r.connection) {
+                            Route.Screenshare(r.connection)
+                        } else {
+                            Route.Home
+                        }
+                        LaunchedEffect(r, ui, activeId, viewer) { route = fallback }
+                    }
+                }
+                is Route.ScreenshareTrust -> {
+                    val conn = conns.firstOrNull { it.id == r.connection }
+                    if (conn != null) {
+                        val cfg = remember(conn.id, trustRevision) { screenshareStore.load(conn.id) }
+                        ScreenshareTrustScreen(
+                            connectionName = conn.name,
+                            config = cfg,
+                            onSelectMode = { mode ->
+                                screenshareStore.saveMode(conn.id, mode)
+                                trustRevision++
+                            },
+                            onAddSeal = { seal ->
+                                screenshareStore.upsertFleetSeal(conn.id, seal)
+                                trustRevision++
+                            },
+                            onRemoveSeal = { name ->
+                                screenshareStore.removeFleetSeal(conn.id, name)
+                                trustRevision++
+                            },
+                            onRemovePin = { host ->
+                                screenshareStore.removePin(conn.id, host)
+                                trustRevision++
+                            },
+                            onBack = {
+                                route = if (r.returnToScreenshare && ui is VpnUi.Connected && activeId == conn.id) {
+                                    Route.Screenshare(conn.id)
+                                } else {
+                                    Route.Home
+                                }
+                            },
+                        )
+                    } else {
+                        LaunchedEffect(r, conns) { route = Route.Home }
+                    }
+                }
             }
+        }
+        pendingViewerApproval?.let { pending ->
+            IncomingViewerApprovalDialog(
+                pending = pending,
+                onAllow = { ScreenshareHostService.resolvePendingApproval(pending.sessionId, true) },
+                onDeny = { ScreenshareHostService.resolvePendingApproval(pending.sessionId, false) },
+            )
+        }
+    }
+
+    private fun refreshScreenshare() {
+        val gen = ++screenshareRefreshGen
+        screenshareRefreshing = true
+        screenshareListError = null
+        PqpnVpnService.refreshScreenshare { res ->
+            runOnUiThread {
+                if (gen == screenshareRefreshGen) {
+                    screenshareRefreshing = false
+                    screenshareListError = res.exceptionOrNull()?.let(::failureText)
+                }
+            }
+        }
+    }
+
+    private fun stopScreenshareSession(sessionId: String) {
+        PqpnVpnService.stopScreenshareSession(sessionId) { res ->
+            runOnUiThread {
+                res.onFailure { toast(failureText(it)) }
+            }
+        }
+    }
+
+    private fun openRdpEndpoint(listenAddr: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("rdp://$listenAddr")))
+        } catch (_: ActivityNotFoundException) {
+            copy("RDP address", listenAddr, sensitive = false)
+            toast("No RDP viewer app installed; copied $listenAddr")
         }
     }
 
@@ -252,6 +549,11 @@ class MainActivity : ComponentActivity() {
         val activeConn = conns.firstOrNull { it.id == activeId }
         val traffic by PqpnVpnService.stats.collectAsState()
         val shares by PqpnVpnService.shares.collectAsState()
+        val screenshareList by PqpnVpnService.screenshareList.collectAsState()
+        val activeViewer by PqpnVpnService.activeViewer.collectAsState()
+        val activeBridge by PqpnVpnService.activeScreenshare.collectAsState()
+        val hostState by ScreenshareHostService.state.collectAsState()
+        val accessibilityEnabled by PqpnInputAccessibilityService.isEnabled.collectAsState()
         var guidance by remember { mutableStateOf(false) }
         Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -303,6 +605,58 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                if (ui is VpnUi.Connected && activeConn != null) {
+                    if (hostState is HostShareState.Hosting) {
+                        item { Heading("SHARING THIS SCREEN") }
+                        item(key = "home-host-sharing") {
+                            ShareThisScreenCard(
+                                hostState = hostState,
+                                accessibilityEnabled = accessibilityEnabled,
+                                allowRemoteControl = hostAllowRemoteControl,
+                                shareAudio = hostShareAudio,
+                                requireApproval = hostRequireApproval,
+                                onAllowRemoteControlChange = { hostAllowRemoteControl = it },
+                                onShareAudioChange = { hostShareAudio = it },
+                                onRequireApprovalChange = { hostRequireApproval = it },
+                                onOpenAccessibilitySettings = ::openAccessibilitySettings,
+                                onStartSharing = ::startHostingScreen,
+                                onStopSharing = { ScreenshareHostService.stop(this@MainActivity) },
+                                onDismissError = { ScreenshareHostService.clearError() },
+                            )
+                        }
+                    }
+                    activeViewer?.let { viewer ->
+                        item { Heading("ACTIVE REMOTE GRAPHICS") }
+                        item(key = "home-viewer-${viewer.info.sessionId}") {
+                            ActiveScreenshareViewerCard(
+                                info = viewer.info,
+                                onOpenViewer = { route = Route.ScreenshareViewer(activeConn.id) },
+                                onDetach = { PqpnVpnService.disconnectScreenshareViewer() },
+                                onStopRemote = ::stopScreenshareSession,
+                            )
+                        }
+                    }
+                    activeBridge?.let { bridge ->
+                        item { Heading("ACTIVE REMOTE GRAPHICS") }
+                        item(key = "home-bridge-${bridge.sessionId}") {
+                            ActiveScreenshareBridgeCard(
+                                info = bridge,
+                                onCopy = ::copy,
+                                onOpenRdp = ::openRdpEndpoint,
+                                onDisconnectBridge = { PqpnVpnService.disconnectScreenshareBridge() },
+                                onStopRemote = ::stopScreenshareSession,
+                            )
+                        }
+                    }
+                    item { Heading("REMOTE GRAPHICS") }
+                    item(key = "home-remote-graphics") {
+                        RemoteGraphicsSummaryCard(
+                            list = screenshareList,
+                            onOpen = { route = Route.Screenshare(activeConn.id) },
+                            onTrust = { route = Route.ScreenshareTrust(activeConn.id, returnToScreenshare = false) },
+                        )
+                    }
+                }
                 shares?.takeIf { ui is VpnUi.Connected && it.isNotEmpty() }?.let { found ->
                     item { Heading("SHARED WITH YOU") }
                     items(found) { ShareCard(it) }
@@ -342,10 +696,22 @@ class MainActivity : ComponentActivity() {
         Text(text, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp, start = 4.dp))
     }
 
-    private fun copy(label: String, text: String) {
-        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(label, text))
+    private fun copy(label: String, text: String, sensitive: Boolean = false) {
+        val clip = ClipData.newPlainText(label, text)
+        if (sensitive && android.os.Build.VERSION.SDK_INT >= 33) {
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
         // Newer versions of Android show what was copied themselves.
         if (android.os.Build.VERSION.SDK_INT < 33) toast("Copied")
+    }
+
+    private fun readClipboardText(): String? {
+        val cm = getSystemService(ClipboardManager::class.java)
+        val item = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0) ?: return null
+        return item.coerceToText(this)?.toString()?.takeIf { it.isNotEmpty() }
     }
 
     private fun toast(text: String) = android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_SHORT).show()
@@ -412,6 +778,7 @@ class MainActivity : ComponentActivity() {
                             DropdownMenuItem(text = { Text("Split profiles") }, onClick = { menu = false; route = Route.Splits(c.id) })
                             DropdownMenuItem(text = { Text("Performance (${presetName(c.shards)})") }, onClick = { menu = false; sharding = true })
                             DropdownMenuItem(text = { Text("IPv4 exit node") }, onClick = { menu = false; routing = true })
+                            DropdownMenuItem(text = { Text("Remote graphics trust") }, onClick = { menu = false; route = Route.ScreenshareTrust(c.id, returnToScreenshare = false) })
                             DropdownMenuItem(text = { Text("Forget") }, enabled = !mine, onClick = { menu = false; forgetting = true })
                         }
                     }
@@ -543,6 +910,7 @@ class MainActivity : ComponentActivity() {
                 confirmButton = {
                     TextButton(onClick = {
                         store.remove(c.id)
+                        screenshareStore.removeConnection(c.id)
                         reload()
                         forgetting = false
                         if (conns.isEmpty()) route = Route.Add
