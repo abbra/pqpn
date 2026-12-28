@@ -17,6 +17,13 @@ system crypto policy and FIPS provider.
 - **Unprivileged by default** — clients run as ordinary users with an embedded
   SOCKS5 + HTTP `CONNECT` proxy, or in **rootless L3 mode**
   (`pqpn connect --netns -- <cmd>`) inside a private user + network namespace.
+- **Interactive remote graphics (`pqpn screenshare`)** — on-demand remote
+  desktops and rootless Podman GNOME/Weston sandboxes over mandatory nested E2E
+  `pqpn/v1` encryption, using a pure-PQC `IronRDP` client ↔ server stack
+  (`MS-RDPEGFX` H.264 `AVC420`, 48 kHz Opus audio, direct Mutter capture), an
+  integrated GTK4/GStreamer viewer in `pqpn-editor`, shared `kuipa` fleet seal
+  or TOFU host trust, and `pqpn_screenshare_t` SELinux confinement (see
+  [Interactive remote graphics](client/screenshare.md)).
 - **Linux desktop & mobile integration** — native `NetworkManager` VPN plugin
   (`nm-pqpn-service`), GTK3/GTK4 `libnm` editor plugin, a standalone GTK4/Qt6
   desktop profile manager, and an Android `VpnService` app (`android/`).

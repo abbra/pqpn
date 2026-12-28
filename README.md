@@ -45,6 +45,15 @@ RustCrypto or BoringSSL/`ring` dependencies.
   balancers, operation behind an Nginx/Apache/HAProxy/Envoy/Caddy fronting TLS
   proxy, and hardened Fedora/RHEL packaging (dedicated `pqpn` user, strict
   `systemd` sandbox, confined `pqpn_t` SELinux policy).
+- **Interactive remote graphics** (`pqpn screenshare`): on-demand remote
+  desktops and rootless Podman GNOME/Weston sandboxes running on the gateway or
+  on any registered peer behind NAT, using a pure post-quantum `IronRDP`
+  client ↔ server stack (`plain-in-e2e`, `MS-RDPEGFX` H.264 `AVC420`, 48 kHz
+  Opus audio, `DisplayControl`, direct Mutter capture) inside mandatory nested
+  E2E `pqpn/v1` encryption, with an integrated GTK4/GStreamer viewer in
+  `pqpn-editor`, shared `kuipa` fleet seal attestation or TOFU trust, and
+  `pqpn_screenshare_t` SELinux confinement (see
+  [Interactive remote graphics](https://abbra.github.io/pqpn/client/screenshare.html)).
 - **Linux desktop NetworkManager integration** (`pqpn nm install`, `pqpn nm add`):
   native `NetworkManager` VPN plugin (`nm-pqpn-service`) exposing full OS-level
   L3 routing, DNS, and desktop VPN toggles (see [The PQPN editor](https://abbra.github.io/pqpn/client/editor.html) and
@@ -230,6 +239,7 @@ Key chapters (source in `docs/src/`):
 | `crates/pqpn-proto` | I/O-free typestate protocol state machine, CIDR routing, ACLs, wire codec |
 | `crates/pqpn-transport` | Async HTTPS/2 + WebSocket transport, typestate `Tunnel`, `Gateway`, `L3Router`, `@pqpn-mgmt`, SOCKS5/CONNECT & browser proxy |
 | `crates/pqpn-client` | Shared client lifecycle, `kuipa` seal unlock, and multi-gateway failover |
+| `crates/pqpn-screenshare` | Interactive remote graphics host agent, pure-PQC `IronRDP` server/client/DVC stack, `MutterDesktopBridge`, rootless Podman launcher, `kuipa` fleet seal attestation, and TOFU trust store |
 | `crates/pqpn-tun` | Rootless Linux TUN (`IFF_MULTI_QUEUE` / `IFF_VNET_HDR` GSO) and user/netns dataplane |
 | `crates/pqpn-android` | UniFFI bindings over `pqpn-client` for the Android `VpnService` app |
 | `crates/pqpn-browser` | Protected-context browser TCP stream adapter with fail-closed address-space checks |

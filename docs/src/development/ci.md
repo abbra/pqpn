@@ -22,9 +22,9 @@ cargo test --workspace --lib --bins
 
 The repository enforces zero `#[allow(clippy::...)]` suppressions in
 `crates/` and `unsafe_code = "forbid"` in the core crates (`pqpn-crypto`,
-`pqpn-proto`, `pqpn-transport`, `pqpn-client`, `pqpn-browser`); `pqpn-tun`,
-`pqpn-android`, and `pqpn-cli` wrap narrow OS/FFI syscalls with `SAFETY:`
-comments.
+`pqpn-proto`, `pqpn-transport`, `pqpn-client`, `pqpn-screenshare`,
+`pqpn-browser`); `pqpn-tun`, `pqpn-android`, and `pqpn-cli` wrap narrow OS/FFI
+syscalls with `SAFETY:` comments.
 
 `crates/pqpn-cli/tests/fronting_proxy_e2e.sh` runs the
 [fronting proxy](../scenarios/fronting-proxy.md) examples in podman
@@ -61,3 +61,9 @@ running real multi-VM FreeIPA 4.14 + `kuipad` + `pqpn` clusters (with
   `ipa-client-install`, requests an ML-DSA-65 host certificate, starts
   persistent `pqpn-client.service`, and verifies SSSD, `kinit`, `ipa`, and
   GSSAPI SSH 100% over `pqpn0`.
+- `contrib/ci/freeipa/pqpn-screenshare.yaml` &
+  `contrib/ci/freeipa/test-pqpn-screenshare.sh` — multi-VM Fedora 45 screenshare
+  validation covering rootless Podman sandboxes, peer-to-peer pure-PQC
+  `IronRDP` + `MutterDesktopBridge`, shared `kuipa` fleet seals, TOFU,
+  `--shadow` / `--takeover`, policy enforcement, and 0 SELinux AVCs across
+  `pqpn_t`, `pqpn_nm_t`, and `pqpn_screenshare_t`.

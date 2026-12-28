@@ -12,6 +12,7 @@
 - [The PQPN editor](client/editor.md)
 - [NetworkManager](client/networkmanager.md)
 - [Everyday use](client/everyday.md)
+- [Interactive remote graphics](client/screenshare.md)
 - [Android app](client/android.md)
 - [Browser extension](client/browser.md)
 - [Rootless L3 mode](client/netns.md)
@@ -23,6 +24,7 @@
 - [Routing and ACLs](gateway/routing.md)
 - [Managing a gateway](gateway/managing.md)
 - [Browser access](gateway/browser.md)
+- [Remote graphics hosting](gateway/screenshare.md)
 - [OpenWrt routers and LuCI](gateway/openwrt.md)
 - [Packaging and SELinux](gateway/packaging.md)
 
@@ -71,3 +73,4 @@
 - [Platform integration](development/platforms.md)
 - [Direct paths and federation (evaluation)](development/direct-paths-and-federation.md)
 - [Access rules by group (proposal)](development/access-rules.md)
+- [Remote graphics internals](development/remote-graphics.md)
