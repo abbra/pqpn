@@ -18,12 +18,18 @@
 
 mod engine;
 mod screenshare;
+mod screenshare_host;
 
 pub use screenshare::{
-    ScreenshareAttachMode, ScreenshareAttachRequest, ScreenshareBridge, ScreenshareBridgeInfo,
-    ScreenshareClipboardPolicy, ScreenshareFleetSeal, ScreenshareHostInfo, ScreenshareList,
-    ScreenshareProfileInfo, ScreenshareRdpTransport, ScreenshareSessionInfo,
-    ScreenshareStartRequest, ScreenshareTofuPolicy, ScreenshareTrust, ScreenshareTrustOutcome,
+    ScreenshareAttachMode, ScreenshareAttachRequest, ScreenshareAudioCodec, ScreenshareBridge,
+    ScreenshareBridgeInfo, ScreenshareClipboardPolicy, ScreenshareFleetSeal, ScreenshareHostInfo,
+    ScreenshareList, ScreenshareMouseButton, ScreenshareProfileInfo, ScreenshareRdpTransport,
+    ScreenshareSessionInfo, ScreenshareStartRequest, ScreenshareTofuPolicy, ScreenshareTrust,
+    ScreenshareTrustOutcome, ScreenshareViewer, ScreenshareViewerInfo, ScreenshareViewerListener,
+};
+pub use screenshare_host::{
+    ScreenshareHost, ScreenshareHostAccess, ScreenshareHostConfig, ScreenshareHostInputEvent,
+    ScreenshareHostListener,
 };
 
 use std::fmt;
@@ -475,7 +481,7 @@ impl Vpn {
     /// E2E handshake, host trust verification, or local bind fails.
     pub fn screenshare_connect(
         &self,
-        request: ScreenshareStartRequest,
+        request: &ScreenshareStartRequest,
     ) -> Result<Arc<ScreenshareBridge>, VpnError> {
         self.running_screenshare()?.connect(request)
     }
@@ -494,6 +500,37 @@ impl Vpn {
         self.running_screenshare()?.attach(request)
     }
 
+    /// Start a new screenshare session and run the built-in Rust `IronRDP`
+    /// viewer directly over the nested E2E `pqpn/v1` tunnel (zero loopback TCP
+    /// port), streaming decoded frames and audio to `listener`.
+    ///
+    /// # Errors
+    ///
+    /// [`VpnError::State`] unless running; [`VpnError::Screenshare`] if policy,
+    /// E2E handshake, host trust verification, or `IronRDP` handshake fails.
+    pub fn screenshare_open_viewer(
+        &self,
+        request: &ScreenshareStartRequest,
+        listener: Arc<dyn ScreenshareViewerListener>,
+    ) -> Result<Arc<ScreenshareViewer>, VpnError> {
+        self.running_screenshare()?.open_viewer(request, listener)
+    }
+
+    /// Attach to an existing screenshare session with the built-in Rust
+    /// `IronRDP` viewer directly over the nested E2E `pqpn/v1` tunnel.
+    ///
+    /// # Errors
+    ///
+    /// [`VpnError::State`] unless running; [`VpnError::Screenshare`] if attach,
+    /// E2E handshake, host trust verification, or `IronRDP` handshake fails.
+    pub fn screenshare_attach_viewer(
+        &self,
+        request: &ScreenshareAttachRequest,
+        listener: Arc<dyn ScreenshareViewerListener>,
+    ) -> Result<Arc<ScreenshareViewer>, VpnError> {
+        self.running_screenshare()?.attach_viewer(request, listener)
+    }
+
     /// Stop a screenshare session on the gateway and host.
     ///
     /// # Errors
@@ -502,6 +539,22 @@ impl Vpn {
     /// gateway rejects or fails the RPC.
     pub fn screenshare_stop(&self, session_id: &str) -> Result<(), VpnError> {
         self.running_screenshare()?.stop_session(session_id)
+    }
+
+    /// Register this Android device as a `pqpn screenshare host` over the active
+    /// VPN tunnel, streaming screen frames and audio to verified viewers and
+    /// delivering optional remote input to `listener`.
+    ///
+    /// # Errors
+    ///
+    /// [`VpnError::State`] unless running; [`VpnError::Screenshare`] if config
+    /// validation or gateway host registration fails.
+    pub fn screenshare_start_host(
+        &self,
+        config: &ScreenshareHostConfig,
+        listener: Arc<dyn ScreenshareHostListener>,
+    ) -> Result<Arc<ScreenshareHost>, VpnError> {
+        self.running_screenshare()?.start_host(config, listener)
     }
 
     /// Interrupt a blocking call in flight (a `connect` returns promptly with
