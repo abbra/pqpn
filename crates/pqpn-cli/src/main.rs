@@ -18,6 +18,7 @@ mod open;
 mod profiles;
 mod protect;
 mod route;
+mod screenshare_cli;
 mod share;
 mod snippets;
 mod status;
@@ -125,6 +126,8 @@ enum Command {
     Ping(mgmt_cli::PingArgs),
     /// Publish a local TCP service to chosen devices on the VPN until it expires.
     Share(share::ShareArgs),
+    /// Host or connect to interactive remote graphical sessions over PQPN.
+    Screenshare(screenshare_cli::ScreenshareArgs),
     /// Run diagnostic checks on PQPN crypto, config, and connectivity.
     Doctor(doctor::DoctorArgs),
     /// Create a redacted diagnostic support bundle.
@@ -3293,6 +3296,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Whoami(args) => mgmt_cli::run_whoami(args).await?,
         Command::Ping(args) => mgmt_cli::run_ping(args).await?,
         Command::Share(args) => share::run_share(args).await?,
+        Command::Screenshare(args) => screenshare_cli::run_screenshare(args).await?,
         Command::Doctor(args) => doctor::run_doctor(&args).await?,
         Command::Support(args) => support::run_support(&args)?,
         Command::Status(args) => status::run_status(&args)?,

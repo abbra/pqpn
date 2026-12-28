@@ -490,7 +490,7 @@ pub(crate) struct DirectoryArgs {
     config: Option<PathBuf>,
     /// Output raw pretty-printed JSON from the gateway.
     #[arg(long)]
-    json: bool,
+    pub(crate) json: bool,
 }
 
 /// `pqpn ping NAME`: look a device up in the gateway's directory.
@@ -521,6 +521,112 @@ enum ScreenshareMgmtCommand {
         /// Session ID to terminate.
         session_id: String,
     },
+}
+
+/// Authenticated tunnel + unlocked identity returned to `pqpn screenshare`.
+pub(crate) struct ScreenshareLink {
+    pub(crate) mux: TunnelMux,
+    pub(crate) identity: IdentityKeyPair,
+    pub(crate) extra_key: Option<IdentityKeyPair>,
+    pub(crate) suite: pqpn_crypto::CipherSuite,
+    pub(crate) client_trust_mode: Option<String>,
+    pub(crate) client_trusted_seals: Vec<pqpn_screenshare::TrustedFleetSeal>,
+}
+
+struct CapturingIdentity<'a> {
+    identity: &'a Path,
+    extra_key: Option<&'a Path>,
+    kuipa: &'a KuipaClientOptions,
+    captured_bytes: std::sync::Mutex<Option<pqpn_crypto::SecretBuf>>,
+    captured_extra: std::sync::Mutex<Option<IdentityKeyPair>>,
+}
+
+impl pqpn_client::IdentitySource for CapturingIdentity<'_> {
+    async fn identity(
+        &self,
+        h2: &pqpn_transport::H2Connection,
+    ) -> Result<IdentityKeyPair, pqpn_client::BoxError> {
+        let (id, raw) = if kuipa_shim::is_sealed_identity(self.identity) {
+            let id = kuipa_shim::unlock_sealed_identity(h2, self.identity, self.kuipa).await?;
+            let raw = id.to_seed_json()?;
+            (id, raw)
+        } else {
+            let bytes = read_secret_file(self.identity)?;
+            let id = IdentityKeyPair::from_key_bytes(&bytes)?;
+            (id, pqpn_crypto::SecretBuf::from_slice(&bytes))
+        };
+        *self
+            .captured_bytes
+            .lock()
+            .expect("captured_bytes lock poisoned") = Some(raw);
+        if let Some(extra) = self.extra_key {
+            let extra_id = if kuipa_shim::is_sealed_identity(extra) {
+                kuipa_shim::unlock_sealed_identity(h2, extra, self.kuipa).await?
+            } else {
+                IdentityKeyPair::from_key_bytes(&read_secret_file(extra)?)?
+            };
+            *self
+                .captured_extra
+                .lock()
+                .expect("captured_extra lock poisoned") = Some(extra_id);
+        }
+        Ok(id)
+    }
+}
+
+/// Open an authenticated gateway tunnel for `pqpn screenshare`, returning the
+/// unlocked client identity (for mandatory nested E2E `pqpn/v1` handshakes)
+/// and optionally unlocking a second `.sealed` key (such as the shared `kuipa`
+/// fleet attestation key) on the same HTTPS/2 connection.
+pub(crate) async fn open_screenshare_link(
+    args: &DirectoryArgs,
+    extra_key_path: Option<&Path>,
+) -> Result<ScreenshareLink, CliError> {
+    let mgmt_args = MgmtArgs {
+        profile: args.profile.clone(),
+        config: args.config.clone(),
+        server: None,
+        sni: None,
+        server_peer_id: None,
+        identity: None,
+        client_cert: None,
+        ca_cert: None,
+        suite: None,
+        timeout: 15,
+        json: args.json,
+        command: MgmtCommand::Whoami,
+    };
+    let file = load_mgmt_profile(&mgmt_args)?;
+    let settings = resolve_mgmt_settings(&mgmt_args)?;
+
+    let source = CapturingIdentity {
+        identity: &settings.identity,
+        extra_key: extra_key_path,
+        kuipa: &settings.kuipa,
+        captured_bytes: std::sync::Mutex::new(None),
+        captured_extra: std::sync::Mutex::new(None),
+    };
+    let mux = open_mgmt_mux_as(&settings, &source).await?;
+    let raw = source
+        .captured_bytes
+        .lock()
+        .expect("captured_bytes lock poisoned")
+        .take()
+        .ok_or("failed to capture unlocked client identity")?;
+    let identity = IdentityKeyPair::from_key_bytes(raw.as_ref())?;
+    let extra_key = source
+        .captured_extra
+        .lock()
+        .expect("captured_extra lock poisoned")
+        .take();
+    Ok(ScreenshareLink {
+        mux,
+        identity,
+        extra_key,
+        suite: settings.suite.into(),
+        client_trust_mode: file.screenshare_host_trust,
+        client_trusted_seals: file.screenshare_trusted_seals,
+    })
 }
 
 fn screenshare_request(command: &ScreenshareMgmtCommand) -> Request {
