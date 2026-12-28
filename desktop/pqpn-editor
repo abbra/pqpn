@@ -65,8 +65,33 @@ def main() -> int:
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--gtk", action="store_true", help="Force the GTK4 / Libadwaita UI")
     group.add_argument("--qt", action="store_true", help="Force the Qt6 UI")
+    parser.add_argument(
+        "--viewer-stdio",
+        action="store_true",
+        help="Run the integrated PQPN IronRDP viewer attached to stdin/stdout pipes",
+    )
     parser.add_argument("uri", nargs="?", help="Optional pqpn:// invite URI to redeem")
     args, rest = parser.parse_known_args()
+    if args.viewer_stdio:
+        viewer_order = (
+            ("gtk",)
+            if args.gtk
+            else ("qt",)
+            if args.qt
+            else (("qt", "gtk") if _prefer_qt() else ("gtk", "qt"))
+        )
+        last_err: Exception | None = None
+        for toolkit in viewer_order:
+            try:
+                if toolkit == "qt":
+                    from pqpn_gui.qt_viewer import main_stdio as entry_fn
+                else:
+                    from pqpn_gui.gtk_viewer import main_stdio as entry_fn
+            except (ImportError, ValueError) as exc:
+                last_err = exc
+                continue
+            return entry_fn()
+        raise SystemExit(f"pqpn-editor: no integrated viewer toolkit available: {last_err}")
     if args.uri:
         _hide_link(args.uri)
     if link:

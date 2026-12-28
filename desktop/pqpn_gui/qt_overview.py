@@ -6,7 +6,7 @@ from typing import Callable
 
 from PyQt6.QtCore import QUrl, Qt
 from PyQt6.QtGui import QDesktopServices
-from PyQt6.QtWidgets import QHBoxLayout, QPushButton, QToolButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QCheckBox, QHBoxLayout, QPushButton, QToolButton, QVBoxLayout, QWidget
 
 from . import backend
 from .backend import ClientProfile, Overview, Scope
@@ -34,6 +34,7 @@ class OverviewPage(QWidget):
         self._on_protect = on_protect
         self._status = status
         self.action = ""
+        self._viewer_windows: list[object] = []
 
         content = QWidget()
         sides = QHBoxLayout(content)
@@ -57,13 +58,23 @@ class OverviewPage(QWidget):
         self.button.clicked.connect(lambda *_: on_action(self.action))
         layout.addWidget(self.button, 0, centre)
 
+        self._sound_check = QCheckBox("Forward sound (RDP audio)")
+        self._sound_check.setChecked(True)
+        self._sound_check.setVisible(False)
         self._headings = {}
         self.cards = {}
-        for name, heading in (("error", ""), ("reach", "You Can Reach"), ("shares", "Shared with You")):
+        for name, heading in (
+            ("error", ""),
+            ("reach", "You Can Reach"),
+            ("shares", "Shared with You"),
+            ("screenshare", "Remote Graphics"),
+        ):
             self._headings[name] = text_label(heading, bold=True)
             self.cards[name] = Card()
             layout.addSpacing(4)
             layout.addWidget(self._headings[name])
+            if name == "screenshare":
+                layout.addWidget(self._sound_check)
             layout.addWidget(self.cards[name])
         layout.addSpacing(4)
         self.more = Card()
@@ -118,7 +129,7 @@ class OverviewPage(QWidget):
                 (("Protect\u2026", self._on_protect),),
             ))
         rows.append(Row(
-            "Manage Gateway", "Sessions, devices and invites, for administrators",
+            "Manage Gateway", "Sessions, devices, screenshare and invites",
             (("Manage\u2026", self._on_manage),),
         ))
         self.more.set_rows(rows)
@@ -141,6 +152,42 @@ class OverviewPage(QWidget):
         if scope and scope.looked_up and scope.shares is None:
             shares.append(Row("Unknown", "The gateway did not say what is shared with you."))
         self._show("shares", shares)
+        ss_rows: list[Row] = []
+        ss_hosts: list[dict] = []
+        if scope:
+            ss_hosts, ss_sessions = backend.screenshare_overview_rows(
+                scope.screenshare_hosts, scope.screenshare_sessions
+            )
+            for host in ss_hosts:
+                profs_txt = ", ".join(host["profiles"]) if host["profiles"] else "desktop"
+                sub = f"Profiles: {profs_txt}  \u00b7  {host['active_sessions']}/{host['max_sessions']} sessions"
+                ss_rows.append(Row(
+                    host["name"],
+                    sub,
+                    (("Connect", lambda p=prof, h=host: self._launch_screenshare(
+                        p,
+                        host=h["selector"],
+                        session_profile=h["default_profile"],
+                        audio=self._sound_check.isChecked(),
+                    )),),
+                    key=f"host:{host['peer_id'] or host['name']}",
+                ))
+            for sess in ss_sessions:
+                sub = f"State: {sess['state']}"
+                if sess["view_only"]:
+                    sub += "  \u00b7  view-only"
+                if sess.get("audio"):
+                    sub += "  \u00b7  audio"
+                ss_rows.append(Row(
+                    f"{sess['host_name']} \u2014 {sess['profile']}",
+                    sub,
+                    (("Reattach", lambda p=prof, s=sess: self._launch_screenshare(
+                        p, session_id=s["session_id"], takeover=(s["state"] == "active")
+                    )),),
+                    key=f"sess:{sess['session_id']}",
+                ))
+        self._sound_check.setVisible(bool(ss_hosts))
+        self._show("screenshare", ss_rows)
         details = [
             Row(title, text, (self._copy(full),) if full else (), key=f"{title} {full}", tooltip=full)
             for title, text, full in backend.detail_rows(prof, device_id, scope)
@@ -166,3 +213,48 @@ class OverviewPage(QWidget):
 
     def _copy(self, text: str) -> tuple[str, Callable[[], object]]:
         return "Copy", lambda: (copy_text(text), self._status("Copied"))
+
+    def _launch_screenshare(
+        self,
+        prof: ClientProfile,
+        *,
+        host: str = "",
+        session_profile: str = "desktop",
+        session_id: str = "",
+        takeover: bool = False,
+        audio: bool = True,
+    ) -> None:
+        cmd, label = backend.screenshare_cmd(
+            prof,
+            host=host,
+            session_profile=session_profile,
+            session_id=session_id,
+            takeover=takeover,
+            audio=audio,
+            viewer="pipe",
+        )
+        if cmd is None:
+            self._status(label)
+            return
+        try:
+            from .qt_viewer import QtScreenshareWindow
+
+            win = QtScreenshareWindow(cmd=cmd, title_hint=f"PQPN {label}")
+            self._viewer_windows.append(win)
+            win.closed_window.connect(
+                lambda w: self._viewer_windows.remove(w) if w in self._viewer_windows else None
+            )
+            win.show()
+            self._status(f"Opening integrated PQPN IronRDP viewer for {label}…")
+            return
+        except Exception:
+            pass
+        _ok, msg = backend.launch_screenshare(
+            prof,
+            host=host,
+            session_profile=session_profile,
+            session_id=session_id,
+            takeover=takeover,
+            audio=audio,
+        )
+        self._status(msg)
