@@ -14,6 +14,7 @@
 
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
@@ -26,11 +27,8 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
-#[cfg(target_os = "linux")]
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
-#[cfg(target_os = "linux")]
 use ironrdp_pdu::input::mouse::PointerFlags;
-#[cfg(target_os = "linux")]
 use ironrdp_pdu::input::mouse_x::PointerXFlags;
 #[cfg(target_os = "linux")]
 use tokio::io::AsyncReadExt as _;
@@ -49,6 +47,7 @@ use crate::ironrdp_dvc::{AudioCodec, AudioPacket};
 #[cfg(target_os = "linux")]
 use crate::ironrdp_host::VideoFrame;
 use crate::ironrdp_host::{InputSink, LiveSessionStreams};
+use crate::ironrdp_viewer::{PressState, ScrollAxis};
 
 #[cfg(target_os = "linux")]
 const MUTTER_RD_DEST: &str = "org.gnome.Mutter.RemoteDesktop";
@@ -118,12 +117,222 @@ pub struct StartedDesktopBridge {
     pub input_sink: Arc<dyn InputSink>,
 }
 
+/// Platform-neutral decoded RDP input event delivered to external host bridges
+/// (such as Android `AccessibilityService`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DecodedHostInput {
+    /// Absolute pointer move `(x, y)` in desktop pixels.
+    MouseMove {
+        /// Horizontal pixel coordinate.
+        x: u16,
+        /// Vertical pixel coordinate.
+        y: u16,
+    },
+    /// Mouse button press or release at `(x, y)`.
+    MouseButton {
+        /// Which mouse button changed state.
+        button: ironrdp_input::MouseButton,
+        /// Whether the button was pressed or released.
+        state: PressState,
+        /// Horizontal pixel coordinate.
+        x: u16,
+        /// Vertical pixel coordinate.
+        y: u16,
+    },
+    /// Scroll wheel delta at `(x, y)`.
+    Wheel {
+        /// Scroll axis (horizontal or vertical).
+        axis: ScrollAxis,
+        /// Signed wheel rotation steps (positive = up/right, negative = down/left).
+        steps: i16,
+        /// Horizontal pixel coordinate.
+        x: u16,
+        /// Vertical pixel coordinate.
+        y: u16,
+    },
+    /// Keyboard AT Set-1 scancode press or release.
+    Key {
+        /// Typed AT Set-1 scancode.
+        scancode: RdpScancode,
+        /// Whether the key was pressed or released.
+        state: PressState,
+    },
+}
+
+fn decode_wheel_steps(m: &ironrdp_pdu::input::mouse::MousePdu) -> i16 {
+    let mag = m.number_of_wheel_rotation_units.unsigned_abs().max(1);
+    let units = i16::try_from(mag).unwrap_or(i16::MAX);
+    if m.flags.contains(PointerFlags::WHEEL_NEGATIVE) || m.number_of_wheel_rotation_units < 0 {
+        -units
+    } else {
+        units
+    }
+}
+
+/// Decode one `IronRDP` Fast-Path input PDU into platform-neutral
+/// [`DecodedHostInput`] events.
+#[must_use]
+pub fn decode_fast_path_input(ev: &FastPathInputEvent) -> Vec<DecodedHostInput> {
+    let mut out = Vec::new();
+    match ev {
+        FastPathInputEvent::KeyboardEvent(flags, code) => {
+            out.push(DecodedHostInput::Key {
+                scancode: RdpScancode::from_fast_path(*flags, *code),
+                state: if flags.contains(KeyboardFlags::RELEASE) {
+                    PressState::Released
+                } else {
+                    PressState::Pressed
+                },
+            });
+        }
+        FastPathInputEvent::MouseEvent(m) => {
+            let x = m.x_position;
+            let y = m.y_position;
+            let state = if m.flags.contains(PointerFlags::DOWN) {
+                PressState::Pressed
+            } else {
+                PressState::Released
+            };
+            if m.flags.contains(PointerFlags::MOVE) {
+                out.push(DecodedHostInput::MouseMove { x, y });
+            }
+            if m.flags.contains(PointerFlags::LEFT_BUTTON) {
+                out.push(DecodedHostInput::MouseButton {
+                    button: ironrdp_input::MouseButton::Left,
+                    state,
+                    x,
+                    y,
+                });
+            }
+            if m.flags.contains(PointerFlags::RIGHT_BUTTON) {
+                out.push(DecodedHostInput::MouseButton {
+                    button: ironrdp_input::MouseButton::Right,
+                    state,
+                    x,
+                    y,
+                });
+            }
+            if m.flags.contains(PointerFlags::MIDDLE_BUTTON_OR_WHEEL)
+                && !m.flags.contains(PointerFlags::VERTICAL_WHEEL)
+                && !m.flags.contains(PointerFlags::HORIZONTAL_WHEEL)
+            {
+                out.push(DecodedHostInput::MouseButton {
+                    button: ironrdp_input::MouseButton::Middle,
+                    state,
+                    x,
+                    y,
+                });
+            }
+            if m.flags.contains(PointerFlags::VERTICAL_WHEEL) {
+                out.push(DecodedHostInput::Wheel {
+                    axis: ScrollAxis::Vertical,
+                    steps: decode_wheel_steps(m),
+                    x,
+                    y,
+                });
+            }
+            if m.flags.contains(PointerFlags::HORIZONTAL_WHEEL) {
+                out.push(DecodedHostInput::Wheel {
+                    axis: ScrollAxis::Horizontal,
+                    steps: decode_wheel_steps(m),
+                    x,
+                    y,
+                });
+            }
+        }
+        FastPathInputEvent::MouseEventEx(mx) => {
+            let state = if mx.flags.contains(PointerXFlags::DOWN) {
+                PressState::Pressed
+            } else {
+                PressState::Released
+            };
+            if mx.flags.contains(PointerXFlags::BUTTON1) {
+                out.push(DecodedHostInput::MouseButton {
+                    button: ironrdp_input::MouseButton::X1,
+                    state,
+                    x: mx.x_position,
+                    y: mx.y_position,
+                });
+            }
+            if mx.flags.contains(PointerXFlags::BUTTON2) {
+                out.push(DecodedHostInput::MouseButton {
+                    button: ironrdp_input::MouseButton::X2,
+                    state,
+                    x: mx.x_position,
+                    y: mx.y_position,
+                });
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// [`InputSink`] adapter that decodes Fast-Path input events into
+/// [`DecodedHostInput`] and forwards them to a callback.
+pub struct CallbackInputSink<F>(F);
+
+impl<F> fmt::Debug for CallbackInputSink<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallbackInputSink").finish_non_exhaustive()
+    }
+}
+
+impl<F> CallbackInputSink<F>
+where
+    F: Fn(DecodedHostInput) + Send + Sync,
+{
+    /// Wrap `callback` as an [`InputSink`].
+    #[must_use]
+    pub const fn new(callback: F) -> Self {
+        Self(callback)
+    }
+}
+
+impl<F> InputSink for CallbackInputSink<F>
+where
+    F: Fn(DecodedHostInput) + Send + Sync,
+{
+    fn on_input(&self, event: FastPathInputEvent) {
+        for decoded in decode_fast_path_input(&event) {
+            (self.0)(decoded);
+        }
+    }
+}
+
 /// Platform-agnostic live desktop capture + input bridge owned by a
 /// screenshare host session.
 pub trait DesktopBridge: Send {
     /// Consume the bridge and gracefully stop capture pipelines, background
     /// tasks, and compositor sessions.
     fn stop(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+}
+
+/// Verified viewer metadata passed to a custom [`DesktopBridgeFactory`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct DesktopBridgeSessionInfo {
+    /// Gateway session identifier.
+    pub session_id: crate::types::ScreenshareSessionId,
+    /// Optional human-readable viewer label reported by the gateway.
+    pub viewer_label: Option<String>,
+    /// Cryptographically authenticated viewer `PeerId`.
+    pub viewer_peer_id: pqpn_crypto::PeerId,
+    /// Effective negotiated view-only flag (`true` = drop all remote input).
+    pub view_only: bool,
+}
+
+/// Custom platform factory that produces a [`StartedDesktopBridge`] for
+/// [`crate::HostAgent`] (for example on Android, where `MediaProjection`,
+/// `MediaCodec`, and `AccessibilityService` live across `UniFFI`).
+pub trait DesktopBridgeFactory: Send + Sync {
+    /// Start a live capture + input bridge for `info` and `config`.
+    fn start(
+        &self,
+        info: DesktopBridgeSessionInfo,
+        config: DesktopBridgeConfig,
+    ) -> Pin<Box<dyn Future<Output = Result<StartedDesktopBridge>> + Send>>;
 }
 
 /// Start the active platform's live desktop capture + input bridge.
@@ -1568,5 +1777,41 @@ mod tests {
         assert_eq!((w_mac, r_mac), ("pbcopy", "pbpaste"));
 
         assert!(host_clipboard_commands("unknown").is_none());
+    }
+
+    #[test]
+    fn decode_fast_path_input_preserves_wheel_magnitude_and_typed_states() {
+        use ironrdp_pdu::input::mouse::MousePdu;
+
+        let wheel = FastPathInputEvent::MouseEvent(MousePdu {
+            flags: PointerFlags::VERTICAL_WHEEL | PointerFlags::WHEEL_NEGATIVE,
+            number_of_wheel_rotation_units: 3,
+            x_position: 100,
+            y_position: 200,
+        });
+        assert_eq!(
+            decode_fast_path_input(&wheel),
+            vec![DecodedHostInput::Wheel {
+                axis: ScrollAxis::Vertical,
+                steps: -3,
+                x: 100,
+                y: 200,
+            }]
+        );
+
+        let key = FastPathInputEvent::KeyboardEvent(
+            KeyboardFlags::EXTENDED | KeyboardFlags::RELEASE,
+            0x5B,
+        );
+        assert_eq!(
+            decode_fast_path_input(&key),
+            vec![DecodedHostInput::Key {
+                scancode: RdpScancode::extended(0x5B),
+                state: PressState::Released,
+            }]
+        );
+
+        let sink = CallbackInputSink::new(|_| {});
+        assert!(format!("{sink:?}").contains("CallbackInputSink"));
     }
 }
