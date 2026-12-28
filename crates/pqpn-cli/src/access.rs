@@ -8,8 +8,9 @@ use std::path::PathBuf;
 use pqpn_crypto::PeerId;
 use pqpn_proto::{DestinationAcl, IpNet, RouteAction};
 use pqpn_transport::{
-    AccessGroup, AccessRules, ClipboardPolicy, Grant, Identity, Limits, PeerPolicy, PortRange,
-    ScreenshareCaps, ScreenshareConfig, ScreenshareResource, Traffic, Verdict,
+    AccessGroup, AccessRules, ClipboardPolicy, FileTransferPolicy, Grant, Identity, Limits,
+    PeerPolicy, PortRange, ScreenshareCaps, ScreenshareConfig, ScreenshareResource, Traffic,
+    Verdict,
 };
 use serde::Deserialize;
 
@@ -80,12 +81,27 @@ pub struct ScreenshareResourceFile {
     /// Allow audio redirection (default `false`).
     #[serde(default)]
     pub audio: bool,
-    /// Allow file transfer (default `false`).
+    /// Allowed file transfer direction (`"disabled"`, `"to-host"`, `"from-host"`, `"bidirectional"`).
     #[serde(default)]
-    pub file_transfer: bool,
+    pub file_transfer: Option<String>,
     /// Hard maximum session duration in seconds.
     #[serde(default)]
     pub max_session_secs: Option<u64>,
+}
+
+/// One `[access.file_transfer.<name>]` resource entry in `server.toml`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileTransferResourceFile {
+    /// Target device selectors: device label, peer-ID hex, or `"*"`.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// Target device access group names.
+    #[serde(default)]
+    pub host_groups: Vec<String>,
+    /// Optional maximum single-file size in MiB for this grant.
+    #[serde(default)]
+    pub max_file_mb: Option<u64>,
 }
 
 /// `[access]`: which groups of people may reach which named resources.
@@ -98,9 +114,11 @@ pub struct AccessFile {
     pub resources: HashMap<String, ResourceFile>,
     /// Screenshare resource name -> host/profile/capability bounds.
     pub screenshare: HashMap<String, ScreenshareResourceFile>,
+    /// Standalone file-transfer resource name -> target device/size bounds.
+    pub file_transfer: HashMap<String, FileTransferResourceFile>,
     /// Group name -> members: principals (`alice@CORP.EXAMPLE`) or names in client certificates.
     pub groups: HashMap<String, Vec<String>>,
-    /// Group name -> resources its members may reach (`<name>` or `screenshare:<name>`).
+    /// Group name -> resources its members may reach (`<name>`, `screenshare:<name>`, or `file_transfer:<name>`).
     pub allow: HashMap<String, Vec<String>>,
 }
 
@@ -120,12 +138,24 @@ impl AccessFile {
                         )
                         .into());
                     }
+                } else if let Some(ft_name) = r.strip_prefix("file_transfer:") {
+                    if !self.file_transfer.contains_key(ft_name) {
+                        return Err(format!(
+                            "access.allow.{group}: unknown file_transfer resource `{ft_name}`"
+                        )
+                        .into());
+                    }
                 } else if !self.resources.contains_key(r) {
                     return Err(format!("access.allow.{group}: unknown resource `{r}`").into());
                 }
             }
         }
         for (name, resource) in &self.resources {
+            if name.contains(':') {
+                return Err(
+                    format!("access.resources.{name}: resource names may not contain `:`").into(),
+                );
+            }
             if resource.nets().is_empty() {
                 return Err(format!("access.resources.{name}: no networks").into());
             }
@@ -141,8 +171,79 @@ impl AccessFile {
                 cb.parse::<ClipboardPolicy>()
                     .map_err(|e| format!("access.screenshare.{name}: {e}"))?;
             }
+            if let Some(ft) = &ss.file_transfer {
+                ft.parse::<FileTransferPolicy>()
+                    .map_err(|e| format!("access.screenshare.{name}: {e}"))?;
+            }
+        }
+        for (name, ft) in &self.file_transfer {
+            if ft.hosts.is_empty() && ft.host_groups.is_empty() {
+                return Err(format!("access.file_transfer.{name}: no hosts or host_groups").into());
+            }
         }
         Ok(())
+    }
+
+    /// Build the gateway [`pqpn_transport::FileDropConfig`] by combining `[file_transfer]`
+    /// with `[access.file_transfer]` and `[access.allow]` grants.
+    pub fn file_drop_config(
+        &self,
+        ft: &config::FileTransferServerFile,
+    ) -> Result<pqpn_transport::FileDropConfig, CliError> {
+        let has_receiver_allowlist =
+            !ft.receiver_peers.is_empty() || !ft.receiver_groups.is_empty();
+        if ft.allow_any_receiver == Some(true) && has_receiver_allowlist {
+            return Err(
+                "file_transfer: cannot combine allow_any_receiver = true with receiver_peers or receiver_groups"
+                    .into(),
+            );
+        }
+        let mut cfg = pqpn_transport::FileDropConfig {
+            enabled: ft.enabled,
+            allow_any_receiver: ft.allow_any_receiver.unwrap_or(!has_receiver_allowlist),
+            allow_cross_owner: ft.allow_cross_owner,
+            receiver_groups: ft.receiver_groups.clone(),
+            ..pqpn_transport::FileDropConfig::default()
+        };
+        if let Some(mb) = ft.max_file_mb {
+            let bytes = mb
+                .checked_mul(1024 * 1024)
+                .filter(|&b| b > 0)
+                .ok_or("file_transfer.max_file_mb must be a positive integer")?;
+            cfg.max_file_bytes = bytes;
+        }
+        if let Some(v) = ft.max_concurrent_transfers_per_peer {
+            cfg.max_concurrent_transfers_per_peer = v.max(1);
+        }
+        if let Some(v) = ft.max_session_secs {
+            cfg.max_session_secs = v.clamp(60, 30 * 86_400);
+        }
+        for raw in &ft.receiver_peers {
+            cfg.receiver_peers
+                .insert(config::parse_peer(raw, "file_transfer.receiver_peers")?);
+        }
+        for (name, res) in &self.file_transfer {
+            cfg.resources.insert(
+                name.clone(),
+                pqpn_transport::FileDropResource {
+                    hosts: res.hosts.clone(),
+                    host_groups: res.host_groups.clone(),
+                    max_file_bytes: res
+                        .max_file_mb
+                        .map(|mb| mb.max(1).saturating_mul(1024 * 1024)),
+                },
+            );
+        }
+        for (group, grants) in &self.allow {
+            let ft_grants: Vec<String> = grants
+                .iter()
+                .filter_map(|r| r.strip_prefix("file_transfer:").map(ToOwned::to_owned))
+                .collect();
+            if !ft_grants.is_empty() {
+                cfg.group_grants.insert(group.clone(), ft_grants);
+            }
+        }
+        Ok(cfg)
     }
 
     /// Build the gateway [`ScreenshareConfig`] by combining `[screenshare]`
@@ -170,6 +271,11 @@ impl AccessFile {
         if let Some(v) = ss.default_idle_timeout_secs {
             cfg.default_idle_timeout_secs = v.max(1);
         }
+        if let Some(ft) = &ss.file_transfer {
+            cfg.default_file_transfer = ft
+                .parse::<FileTransferPolicy>()
+                .map_err(|e| format!("screenshare.file_transfer: {e}"))?;
+        }
         for raw in &ss.host_peers {
             cfg.host_peers
                 .insert(config::parse_peer(raw, "screenshare.host_peers")?);
@@ -187,6 +293,12 @@ impl AccessFile {
                     .map_err(|e| format!("access.screenshare.{name}: {e}"))?,
                 None => ClipboardPolicy::Disabled,
             };
+            let file_transfer = match &res.file_transfer {
+                Some(s) => s
+                    .parse::<FileTransferPolicy>()
+                    .map_err(|e| format!("access.screenshare.{name}: {e}"))?,
+                None => FileTransferPolicy::Disabled,
+            };
             cfg.resources.insert(
                 name.clone(),
                 ScreenshareResource {
@@ -197,7 +309,7 @@ impl AccessFile {
                         view_only: res.view_only,
                         clipboard,
                         audio: res.audio,
-                        file_transfer: res.file_transfer,
+                        file_transfer,
                         max_session_secs: res
                             .max_session_secs
                             .unwrap_or(pqpn_transport::DEFAULT_MAX_SESSION_SECS),
@@ -233,6 +345,9 @@ impl AccessFile {
             resources.sort();
             let mut allow = Vec::new();
             for resource in resources {
+                if resource.starts_with("screenshare:") || resource.starts_with("file_transfer:") {
+                    continue;
+                }
                 // Both were validated; an invalid resource grants nothing.
                 let Some(file) = self.resources.get(resource) else {
                     continue;
@@ -659,5 +774,75 @@ mod tests {
             preview(&rules(""), "eve@X", "10.0.5.7"),
             "DENIED: eve@X is in no group, and by default nothing may be reached"
         );
+    }
+
+    #[test]
+    fn file_transfer_and_screenshare_access_config_validates_fail_closed() {
+        let peer_hex = "aa".repeat(32);
+
+        let text = r#"
+            [resources]
+            db = ["10.0.5.0/24"]
+            [groups]
+            eng = ["alice@X"]
+            [allow]
+            eng = ["db", "screenshare:dev", "file_transfer:drop"]
+            [screenshare.dev]
+            hosts = ["ws-*"]
+            file_transfer = "bidirectional"
+            [file_transfer.drop]
+            hosts = ["group:workstations"]
+            max_file_mb = 32
+        "#;
+        let file: AccessFile = toml::from_str(text).unwrap();
+        file.validate().unwrap();
+
+        // When receiver_peers is set without allow_any_receiver, allow_any_receiver defaults to false (H4).
+        let ft_server = config::FileTransferServerFile {
+            enabled: true,
+            allow_any_receiver: None,
+            receiver_peers: vec![peer_hex.clone()],
+            max_file_mb: Some(64),
+            max_session_secs: Some(999_999_999),
+            ..config::FileTransferServerFile::default()
+        };
+        let fd_cfg = file.file_drop_config(&ft_server).unwrap();
+        assert!(fd_cfg.enabled);
+        assert!(!fd_cfg.allow_any_receiver);
+        assert_eq!(fd_cfg.max_file_bytes, 64 * 1024 * 1024);
+        assert_eq!(fd_cfg.max_session_secs, 30 * 86_400);
+        assert!(fd_cfg.resources.contains_key("drop"));
+        // Network rules skip screenshare:/file_transfer: prefixes cleanly (L5).
+        assert_eq!(
+            preview(&file, "alice@X", "10.0.5.7"),
+            "ALLOWED: group eng may reach db (10.0.5.0/24)"
+        );
+
+        // Conflicting allow_any_receiver = true with receiver_peers must be rejected (H4).
+        let bad_conflict = config::FileTransferServerFile {
+            enabled: true,
+            allow_any_receiver: Some(true),
+            receiver_peers: vec![peer_hex],
+            ..config::FileTransferServerFile::default()
+        };
+        assert!(file.file_drop_config(&bad_conflict).is_err());
+
+        // max_file_mb = 0 must be rejected (M17).
+        let bad_zero = config::FileTransferServerFile {
+            enabled: true,
+            max_file_mb: Some(0),
+            ..config::FileTransferServerFile::default()
+        };
+        assert!(file.file_drop_config(&bad_zero).is_err());
+
+        // Resource names containing ':' must be rejected.
+        let bad_colon: AccessFile = toml::from_str(
+            r#"
+            [resources]
+            "file_transfer:evil" = ["10.0.5.0/24"]
+            "#,
+        )
+        .unwrap();
+        assert!(bad_colon.validate().is_err());
     }
 }

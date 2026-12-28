@@ -3,6 +3,7 @@
 mod access;
 mod config;
 mod doctor;
+mod file_drop_cli;
 mod fleet;
 mod gwconfig;
 mod init;
@@ -128,6 +129,10 @@ enum Command {
     Share(share::ShareArgs),
     /// Host or connect to interactive remote graphical sessions over PQPN.
     Screenshare(screenshare_cli::ScreenshareArgs),
+    /// Send one or more files end-to-end encrypted to another device on the VPN.
+    Send(file_drop_cli::SendArgs),
+    /// Listen for incoming end-to-end encrypted file transfers on the VPN.
+    Receive(file_drop_cli::ReceiveArgs),
     /// Run diagnostic checks on PQPN crypto, config, and connectivity.
     Doctor(doctor::DoctorArgs),
     /// Create a redacted diagnostic support bundle.
@@ -653,6 +658,7 @@ struct ServerSettings {
     peer_policies: HashMap<PeerId, PeerPolicy>,
     access: access::AccessFile,
     screenshare: pqpn_transport::ScreenshareConfig,
+    file_drop: pqpn_transport::FileDropConfig,
     kuipa_relay: Option<KuipaRelayConfig>,
     client_cert: Option<ClientCertPolicy>,
     browser_proxy: BrowserProxySettings,
@@ -1292,6 +1298,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             peer_policies: peers.peer_policies,
             access: file.access.clone(),
             screenshare: file.access.screenshare_config(&file.screenshare)?,
+            file_drop: file.access.file_drop_config(&file.file_transfer)?,
             kuipa_relay,
             client_cert,
             browser_proxy,
@@ -2036,6 +2043,7 @@ fn build_gateway_config(
         names: args.names.clone(),
         dns: args.dns.clone(),
         screenshare: args.screenshare.clone(),
+        file_drop: args.file_drop.clone(),
         browser_proxy: None,
         mgmt: args.mgmt.clone(),
     }
@@ -3228,6 +3236,25 @@ const FAIL_CLOSED_ROUTES: [(IpAddr, u8); 2] = [
     (IpAddr::V4(std::net::Ipv4Addr::new(128, 0, 0, 0)), 1),
 ];
 
+fn run_peer_id(identity: &Path, short: bool) -> Result<(), CliError> {
+    let id = protect::peer_id_of(identity)?;
+    if short {
+        println!("{}", id.short_fingerprint());
+    } else {
+        println!("{id}");
+    }
+    Ok(())
+}
+
+fn run_browser_token() -> Result<(), CliError> {
+    let secret = pqpn_crypto::kdf::random_secret(32)?;
+    let token = hex::encode(secret.as_ref());
+    let digest = pqpn_transport::hash_browser_proxy_token(&token)?;
+    println!("Token (extension): {token}");
+    println!("Digest (server):   sha256:{}", hex::encode(digest));
+    Ok(())
+}
+
 async fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Command::Init(InitCommand::Server(args)) => init::init_server(args)?,
@@ -3242,22 +3269,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Keygen { dir, suite } => {
             init::keygen(&dir, suite.into())?;
         }
-        Command::PeerId { identity, short } => {
-            let id = protect::peer_id_of(&identity)?;
-            if short {
-                println!("{}", id.short_fingerprint());
-            } else {
-                println!("{id}");
-            }
-        }
+        Command::PeerId { identity, short } => run_peer_id(&identity, short)?,
         Command::Protect(args) => protect::run(args).await?,
-        Command::BrowserToken => {
-            let secret = pqpn_crypto::kdf::random_secret(32)?;
-            let token = hex::encode(secret.as_ref());
-            let digest = pqpn_transport::hash_browser_proxy_token(&token)?;
-            println!("Token (extension): {token}");
-            println!("Digest (server):   sha256:{}", hex::encode(digest));
-        }
+        Command::BrowserToken => run_browser_token()?,
         Command::Server(args) => {
             let check = args.check;
             let (settings, report) = resolve_server(&args)?;
@@ -3297,6 +3311,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Command::Ping(args) => mgmt_cli::run_ping(args).await?,
         Command::Share(args) => share::run_share(args).await?,
         Command::Screenshare(args) => screenshare_cli::run_screenshare(args).await?,
+        Command::Send(args) => file_drop_cli::run_send(args).await?,
+        Command::Receive(args) => file_drop_cli::run_receive(args).await?,
         Command::Doctor(args) => doctor::run_doctor(&args).await?,
         Command::Support(args) => support::run_support(&args)?,
         Command::Status(args) => status::run_status(&args)?,

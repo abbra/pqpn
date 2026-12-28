@@ -147,6 +147,32 @@ pub struct ScreenshareServerFile {
     /// Allow authorized secondary viewers to attach in read-only shadow mode
     /// (`--shadow`, enforcing `view_only = true` and `clipboard = disabled`).
     pub allow_shadowing: bool,
+    /// Default directional file transfer ceiling for admin/same-owner sessions
+    /// when no `[access.screenshare]` rules are configured (`disabled`,
+    /// `to-host`, `from-host`, or `bidirectional`; default `disabled`).
+    pub file_transfer: Option<String>,
+}
+
+/// `[file_transfer]` section inside `server.toml` (standalone P2P file drop).
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FileTransferServerFile {
+    /// Enable the gateway standalone file-drop broker (`@pqpn-file-host`).
+    pub enabled: bool,
+    /// Allow any authenticated peer to register as a file-drop receiver (default `true` when enabled).
+    pub allow_any_receiver: Option<bool>,
+    /// Allow cross-owner file drops without explicit `[access.file_transfer]` grants (default `false`).
+    pub allow_cross_owner: bool,
+    /// Explicit peer IDs authorized to register as receivers when `allow_any_receiver = false`.
+    pub receiver_peers: Vec<String>,
+    /// `[access.groups]` names authorized to register as receivers when `allow_any_receiver = false`.
+    pub receiver_groups: Vec<String>,
+    /// Maximum single-file size in MiB (default `1024`).
+    pub max_file_mb: Option<u64>,
+    /// Maximum concurrent standalone file-drop splices per receiver (default `4`).
+    pub max_concurrent_transfers_per_peer: Option<usize>,
+    /// Hard duration ceiling in seconds for one file-drop splice (default `3600`).
+    pub max_session_secs: Option<u64>,
 }
 
 /// Contents of `server.toml`. Unknown keys are rejected to catch typos.
@@ -223,6 +249,8 @@ pub struct ServerFile {
     pub access: crate::access::AccessFile,
     /// Interactive remote graphics (`pqpn screenshare`) gateway configuration.
     pub screenshare: ScreenshareServerFile,
+    /// Standalone peer-to-peer file drop (`pqpn send` / `pqpn receive`) gateway configuration.
+    pub file_transfer: FileTransferServerFile,
     /// CRL for `client_ca` certificates (PEM or DER); fail closed.
     pub client_crl: Option<PathBuf>,
     /// Virtual IPv4 pool.
