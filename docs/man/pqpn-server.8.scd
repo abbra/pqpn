@@ -150,6 +150,10 @@ list keys matching the flags above, *server.toml* supports:
 - *[screenshare]* (*host_peers*, *host_groups*, *host_seals*,
   *default_file_transfer*, *max_file_bytes*, capability ceilings) for
   brokered interactive remote graphics hosts.
+- *[direct_paths]* (*enabled*, *scope*, *grant_ttl_secs*, *trigger_bytes*,
+  *allow_groups*, *deny_groups*) for opt-in gateway-signed direct peer-to-peer
+  L3 paths (*pqpn-direct/v1*, off by default); active grants are inspected via
+  *pqpn manage direct*.
 - *[kuipa]* and *[kuipa.servers]* for the FreeIPA / *kuipa* pre-auth relay.
 
 ## authorized_peers

@@ -178,6 +178,24 @@ dropped packet.
 Changing `[access]` needs a restart; changes
 in a peers file apply to connected devices at once. `pqpn access check` previews a decision.
 
+### Direct peer paths (`[direct_paths]`)
+
+Off by default (`enabled = false`). When opted in on both the gateway and both peers,
+the gateway issues short-lived ML-DSA-signed pairwise capability grants (`pqpn-direct/v1`)
+after sustained peer-to-peer volume, allowing new L3 flows to bypass the gateway while
+preserving per-packet policy, anti-spoofing, no-transit, and push/dead-man's-switch
+revocation. Inspect active grants with `pqpn manage direct`.
+
+```toml
+[direct_paths]
+enabled = true
+scope = "lan"              # "off" | "lan" (default, RFC 1918/ULA/link-local only) | "any"
+grant_ttl_secs = 180       # 1..=300 seconds
+trigger_bytes = 1048576    # gateway-forwarded pair bytes before auto-offer (0 disables)
+allow_groups = ["staff"]   # optional: both peers must belong to at least one group here
+deny_groups = ["contractors"] # optional: wins over allow_groups
+```
+
 ## Client profile (`client.toml`, `<name>.toml`)
 
 ```toml
@@ -218,6 +236,10 @@ command = ["ssh", "10.100.0.7"]
 
 # Interactive remote graphics viewer trust mode:
 # screenshare_host_trust = "kuipa-seal-or-tofu"   # "kuipa-seal-or-tofu" | "kuipa-seal" | "tofu"
+
+# Optional direct peer-to-peer L3 path opt-in (`--tun` / `--netns`, off by default):
+# direct_paths = "lan"       # "off" | "lan" | "any"
+# direct_listen_port = 0     # 0 = ephemeral TCP port
 ```
 
 ## Screenshare host configuration (`host.toml`)

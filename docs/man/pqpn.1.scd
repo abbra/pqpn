@@ -328,7 +328,7 @@ which *member_peers* may run up to 24 hours).
 Common subcommands:
 - *whoami*, *devices*, *ping* _NAME_, *dns* _NAME_, *shares* (any authorized peer)
 - *info*, *stats*, *router*, *routes*, *usage*, *events*, *sessions list*,
-  *peers list*, *tokens list*, *invites list*, *invites history*,
+  *direct*, *peers list*, *tokens list*, *invites list*, *invites history*,
   *enrollments list*, *screenshare hosts*, *screenshare sessions* (observer)
 - *sessions kick*, *peers add|remove|suspend|resume|revoke*,
   *tokens create|revoke*, *invites create|revoke*,
@@ -379,7 +379,10 @@ Print shell completion definitions to standard output.
 
 *$XDG_CONFIG_HOME/pqpn/<name>.toml*
 	User client profiles (falls back to *~/.config/pqpn/<name>.toml*;
-	default profile is *client.toml*).
+	default profile is *client.toml*).  Supports optional *direct_paths*
+	(*off*, *lan*, or *any*; default *off*) and *direct_listen_port*
+	(*0* for an ephemeral TCP port) for opt-in direct peer-to-peer L3
+	offload in *--tun* and *--netns* modes.
 
 *$XDG_CONFIG_HOME/pqpn/screenshare-known-hosts.json*
 	Pinned TOFU host fingerprints and trusted *kuipa* fleet seals for
