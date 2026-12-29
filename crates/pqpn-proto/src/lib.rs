@@ -4,6 +4,7 @@
 //! embedded identically in the Linux CLI, Android (`VpnService`), iOS
 //! (`NEPacketTunnelProvider`), Windows, and macOS clients.
 
+pub mod direct;
 mod error;
 mod frame;
 pub mod kuipa;
@@ -12,6 +13,12 @@ mod session;
 pub mod state;
 mod wire;
 
+pub use direct::{
+    DIRECT_GRANT_CONTEXT, DIRECT_GRANT_VERSION, DirectCloseReason, DirectControl, DirectCounters,
+    DirectPathGrant, DirectPathGrantBody, DirectRevokeReason, DirectRevokeTarget, DirectRole,
+    DirectScope, DirectTransport, DirectionalPolicy, GrantId, GrantTtl, MAX_GRANT_TTL_SECS,
+    PolicyRule, PortRange, RendezvousToken, Traffic, VerifiedDirectGrant,
+};
 pub use error::{Error, Result};
 pub use frame::{
     ClientFinish, ClientHello, EncryptedFrame, FRAME_HEADER_LEN, FRAME_MAGIC, FrameHeader,

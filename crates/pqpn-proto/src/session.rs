@@ -340,6 +340,7 @@ impl Session<Client, HelloSent> {
                 keys: ActiveKeys {
                     session_id: server_hello.session_id,
                     peer_id: server_id_pk.peer_id(),
+                    peer_public_key: server_id_pk,
                     suite: st.suite,
                     epoch: 0,
                     handshake_hash: h2,
@@ -488,6 +489,7 @@ impl Session<Server, AwaitingFinish> {
                 keys: ActiveKeys {
                     session_id: st.session_id,
                     peer_id: st.client_identity.peer_id(),
+                    peer_public_key: st.client_identity,
                     suite: st.suite,
                     epoch: 0,
                     handshake_hash: h2,
@@ -511,6 +513,12 @@ impl<R: Role, S: TrafficState> Session<R, S> {
     #[must_use]
     pub fn handshake_hash(&self) -> &[u8] {
         &self.state.keys().handshake_hash
+    }
+
+    /// The authenticated remote peer's ML-DSA [`IdentityPublicKey`].
+    #[must_use]
+    pub fn peer_public_key(&self) -> &IdentityPublicKey {
+        &self.state.keys().peer_public_key
     }
 
     /// Encrypt and authenticate a [`PlainFrame`] under the current epoch's
@@ -898,7 +906,7 @@ fn accept_window(window: &Mutex<ReplayWindow>, counter: u64) -> Result<()> {
 
 #[cfg(test)]
 mod in_place_tests {
-    use pqpn_crypto::{PeerId, TrafficKey};
+    use pqpn_crypto::TrafficKey;
 
     use super::*;
 
@@ -910,11 +918,16 @@ mod in_place_tests {
         let recv_key =
             TrafficKey::try_new(pqpn_crypto::SecretBuf::from_slice(&raw), [1, 2, 3, 4]).unwrap();
         let session_id = SessionId::from_bytes([9; 16]);
-        let peer_id = PeerId::from_bytes([0; 32]);
+        let dummy_pk = IdentityKeyPair::generate(pqpn_crypto::CipherSuite::default().sig())
+            .unwrap()
+            .public()
+            .clone();
+        let peer_id = dummy_pk.peer_id();
         let keys_s = ActiveKeys {
             suite: pqpn_crypto::CipherSuite::default(),
             session_id,
             peer_id,
+            peer_public_key: dummy_pk.clone(),
             epoch: 0,
             handshake_hash: Vec::new(),
             send_key,
@@ -932,6 +945,7 @@ mod in_place_tests {
             suite: pqpn_crypto::CipherSuite::default(),
             session_id,
             peer_id,
+            peer_public_key: dummy_pk,
             epoch: 0,
             handshake_hash: Vec::new(),
             send_key: TrafficKey::try_new(

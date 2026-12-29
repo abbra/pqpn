@@ -355,6 +355,9 @@ pub enum FrameKind {
     IpGsoPacket = 0x0F,
     /// Empty capability advertisement indicating support for [`FrameKind::IpGsoPacket`].
     VnetCaps = 0x10,
+    /// In-band control signaling for direct peer-to-peer paths (`pqpn-direct/v1`).
+    /// Peers that predate it drop the unknown frame.
+    DirectControl = 0x11,
 }
 
 impl FrameKind {
@@ -381,6 +384,7 @@ impl FrameKind {
             0x0E => Ok(Self::Shares),
             0x0F => Ok(Self::IpGsoPacket),
             0x10 => Ok(Self::VnetCaps),
+            0x11 => Ok(Self::DirectControl),
             _ => Err(Error::Malformed("frame kind")),
         }
     }
