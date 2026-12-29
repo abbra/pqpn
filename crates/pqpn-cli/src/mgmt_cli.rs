@@ -89,6 +89,8 @@ enum MgmtCommand {
         #[command(subcommand)]
         command: SessionsCommand,
     },
+    /// List active direct peer-to-peer path grants (`pqpn-direct/v1`).
+    Direct,
     /// Inspect or modify the gateway peer allowlist.
     Peers {
         #[command(subcommand)]
@@ -1130,6 +1132,7 @@ async fn dispatch_command(
         }
         MgmtCommand::Stats => ("gateway.stats", Map::new(), format_stats),
         MgmtCommand::Sessions { command } => sessions_request(command),
+        MgmtCommand::Direct => ("direct.list", Map::new(), format_direct_paths),
         MgmtCommand::Peers { command } => peers_request(command),
         MgmtCommand::Router => ("router.status", Map::new(), format_router),
         MgmtCommand::Routes => ("routes.list", Map::new(), format_routes),
@@ -1663,6 +1666,39 @@ fn format_info(v: &Value) -> String {
         }
     );
     out
+}
+
+fn format_direct_paths(value: &Value) -> String {
+    let Some(list) = value.as_array() else {
+        return value.to_string();
+    };
+    if list.is_empty() {
+        return "no active direct peer paths".to_owned();
+    }
+    let mut out = format!(
+        "{:<16}  {:<16}  {:<16}  {:<5}  {:<12}  {}\n",
+        "GRANT", "PEER A", "PEER B", "EPOCH", "DROPS(A/B)", "BYTES(A/B)"
+    );
+    for item in list {
+        let gid = item["grant_id"].as_str().unwrap_or("-");
+        let gid_short = &gid[..gid.len().min(16)];
+        let first_peer = item["peer_a"].as_str().unwrap_or("-");
+        let first_short = &first_peer[..first_peer.len().min(16)];
+        let second_peer = item["peer_b"].as_str().unwrap_or("-");
+        let second_short = &second_peer[..second_peer.len().min(16)];
+        let epoch = item["policy_epoch"].as_u64().unwrap_or(0);
+        let drops_a = item["policy_drops_a"].as_u64().unwrap_or(0);
+        let drops_b = item["policy_drops_b"].as_u64().unwrap_or(0);
+        let bytes_a =
+            item["tx_bytes_a"].as_u64().unwrap_or(0) + item["rx_bytes_a"].as_u64().unwrap_or(0);
+        let bytes_b =
+            item["tx_bytes_b"].as_u64().unwrap_or(0) + item["rx_bytes_b"].as_u64().unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "{gid_short:<16}  {first_short:<16}  {second_short:<16}  {epoch:<5}  {drops_a}/{drops_b:<10}  {bytes_a}/{bytes_b}"
+        );
+    }
+    out.trim_end().to_owned()
 }
 
 fn format_sessions(v: &Value) -> String {
