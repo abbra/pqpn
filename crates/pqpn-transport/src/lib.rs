@@ -7,6 +7,7 @@ mod browser_proxy;
 mod buffers;
 mod dataplane;
 mod denial;
+mod direct;
 mod directory;
 mod dns;
 mod error;
@@ -34,6 +35,15 @@ pub use browser_proxy::{
     hash_browser_proxy_token, parse_token_or_hash,
 };
 pub use dataplane::{PacketBatch, PacketDevice, ProxyServer};
+pub use direct::{
+    Active as DirectActive, ActiveDirectGrantInfo, Closed as DirectClosed,
+    DEFAULT_DIRECT_GRANT_TTL_SECS, DEFAULT_DIRECT_TRIGGER_BYTES, DirectBrokerConfig,
+    DirectFlowTable, DirectOverlay, DirectOverlayConfig, DirectPath, DirectPathBroker,
+    DirectPathState, DirectRecvOutcome, DirectRevocations, FlowPath, GatewayLinkState,
+    Handshaking as DirectHandshaking, Initiator as DirectInitiator,
+    Negotiating as DirectNegotiating, OfferedPath, PathRole as DirectPathRole, RendezvousStream,
+    Responder as DirectResponder,
+};
 pub use directory::NameConfig;
 pub use dns::DnsConfig;
 pub use error::{Error, Result};
@@ -56,7 +66,8 @@ pub use kuipa_relay::{KUIPA_RELAY_PREFIX, KuipaRelayConfig};
 pub use mgmt::{MEMBER_MAX_INVITE_TTL_SECS, MGMT_TARGET, MgmtConfig};
 pub use options::{Liveness, SocketHook};
 pub use router::{
-    IpPool, L3Packets, L3Router, PeerPolicy, PeerRouteHandle, RegisterError, RouteOutcome,
+    IpPool, L3Packets, L3Router, PairDirectPolicy, PeerPolicy, PeerRouteHandle, RegisterError,
+    RouteOutcome,
 };
 pub use screenshare::{
     ClipboardPolicy, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_MAX_SESSION_SECS, FileTransferPolicy,
@@ -2880,5 +2891,527 @@ mod tests {
         host_srv.abort();
         viewer_srv.abort();
         admin_srv.abort();
+    }
+
+    struct DirectTestRig {
+        suite: CipherSuite,
+        gateway: Arc<Gateway>,
+        gw_pk: pqpn_crypto::IdentityPublicKey,
+        key_a: Arc<IdentityKeyPair>,
+        key_b: Arc<IdentityKeyPair>,
+        kem_a: Arc<KemKeyPair>,
+        kem_b: Arc<KemKeyPair>,
+        mux_a: TunnelMux,
+        mux_b: TunnelMux,
+        ip_a: Ipv4Addr,
+        ip_b: Ipv4Addr,
+        srv_a: tokio::task::JoinHandle<Result<()>>,
+        srv_b: tokio::task::JoinHandle<Result<()>>,
+    }
+
+    impl Drop for DirectTestRig {
+        fn drop(&mut self) {
+            self.srv_a.abort();
+            self.srv_b.abort();
+        }
+    }
+
+    impl DirectTestRig {
+        async fn spawn(trigger_bytes: u64) -> Self {
+            Self::spawn_with_ttl(trigger_bytes, 60).await
+        }
+
+        async fn spawn_with_ttl(trigger_bytes: u64, ttl: u32) -> Self {
+            use pqpn_proto::{DirectScope, GrantTtl};
+            use std::time::Duration;
+
+            let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+            let gw_id = IdentityKeyPair::generate(suite.sig()).expect("gw id");
+            let gw_pk = gw_id.public().clone();
+            let gw_peer_id = gw_id.peer_id();
+            let gw_kem = KemKeyPair::generate(suite.kem()).expect("gw kem");
+
+            let sign_a = Arc::new(IdentityKeyPair::generate(suite.sig()).expect("sign a"));
+            let sign_b = Arc::new(IdentityKeyPair::generate(suite.sig()).expect("sign b"));
+            let kem_a = Arc::new(KemKeyPair::generate(suite.kem()).expect("kem a"));
+            let kem_b = Arc::new(KemKeyPair::generate(suite.kem()).expect("kem b"));
+
+            let allowed: HashSet<PeerId> =
+                [sign_a.peer_id(), sign_b.peer_id()].into_iter().collect();
+            let gateway = Arc::new(Gateway::with_config(
+                gw_id,
+                gw_kem,
+                PeerAllowlist::AllowSet(allowed),
+                GatewayConfig {
+                    acl: DestinationAcl::allow_all(),
+                    direct_paths: DirectBrokerConfig {
+                        scope: Some(DirectScope::Any),
+                        grant_ttl: GrantTtl::try_new(ttl).expect("ttl"),
+                        trigger_bytes: std::num::NonZeroU64::new(trigger_bytes),
+                        ..DirectBrokerConfig::default()
+                    },
+                    ..GatewayConfig::default()
+                },
+            ));
+
+            let (c_a, s_a) = tokio::io::duplex(65_536);
+            let (c_b, s_b) = tokio::io::duplex(65_536);
+            let srv_a = tokio::spawn({
+                let gw = Arc::clone(&gateway);
+                async move { gw.serve_h2_io(s_a).await }
+            });
+            let srv_b = tokio::spawn({
+                let gw = Arc::clone(&gateway);
+                async move { gw.serve_h2_io(s_b).await }
+            });
+
+            let mut mux_a = Tunnel::new()
+                .connect_over_io(c_a, "vpn.example.test")
+                .await
+                .expect("h2 a")
+                .handshake(suite, &sign_a, gw_peer_id)
+                .await
+                .expect("pq a")
+                .into_multiplexed();
+            let mut mux_b = Tunnel::new()
+                .connect_over_io(c_b, "vpn.example.test")
+                .await
+                .expect("h2 b")
+                .handshake(suite, &sign_b, gw_peer_id)
+                .await
+                .expect("pq b")
+                .into_multiplexed();
+
+            let wait = Duration::from_secs(5);
+            let ip_a = tokio::time::timeout(wait, mux_a.wait_route_config())
+                .await
+                .expect("cfg a")
+                .expect("cfg a")
+                .assigned_ipv4
+                .expect("ip a");
+            let ip_b = tokio::time::timeout(wait, mux_b.wait_route_config())
+                .await
+                .expect("cfg b")
+                .expect("cfg b")
+                .assigned_ipv4
+                .expect("ip b");
+
+            Self {
+                suite,
+                gateway,
+                gw_pk,
+                key_a: sign_a,
+                key_b: sign_b,
+                kem_a,
+                kem_b,
+                mux_a,
+                mux_b,
+                ip_a,
+                ip_b,
+                srv_a,
+                srv_b,
+            }
+        }
+
+        async fn start_overlays(
+            &self,
+        ) -> (
+            Arc<DirectOverlay>,
+            Arc<DirectOverlay>,
+            tokio::sync::mpsc::Receiver<Vec<u8>>,
+            tokio::sync::mpsc::Receiver<Vec<u8>>,
+        ) {
+            use pqpn_proto::DirectScope;
+            use std::time::Duration;
+
+            let (tx_a, rx_a) = tokio::sync::mpsc::channel(64);
+            let (tx_b, rx_b) = tokio::sync::mpsc::channel(64);
+            let cfg = || DirectOverlayConfig {
+                scope: DirectScope::Any,
+                listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                advertised_ips: Vec::new(),
+                connect_timeout: Duration::from_secs(2),
+            };
+            let ov_a = Arc::new(
+                DirectOverlay::start(
+                    self.suite,
+                    Arc::clone(&self.key_a),
+                    Arc::clone(&self.kem_a),
+                    self.gw_pk.clone(),
+                    self.mux_a.clone(),
+                    cfg(),
+                    tx_a,
+                )
+                .await
+                .expect("overlay a"),
+            );
+            let ov_b = Arc::new(
+                DirectOverlay::start(
+                    self.suite,
+                    Arc::clone(&self.key_b),
+                    Arc::clone(&self.kem_b),
+                    self.gw_pk.clone(),
+                    self.mux_b.clone(),
+                    cfg(),
+                    tx_b,
+                )
+                .await
+                .expect("overlay b"),
+            );
+            (ov_a, ov_b, rx_a, rx_b)
+        }
+
+        async fn exchange_manual_offers(
+            &self,
+            addr_a: SocketAddr,
+            addr_b: SocketAddr,
+        ) -> (pqpn_proto::DirectControl, pqpn_proto::DirectControl) {
+            use pqpn_proto::{DirectControl, DirectScope, DirectTransport};
+            use std::time::Duration;
+
+            let wait = Duration::from_secs(5);
+            let mut rx_a = self.mux_a.take_direct_control_rx().await.expect("rx a");
+            let mut rx_b = self.mux_b.take_direct_control_rx().await.expect("rx b");
+            self.mux_a
+                .send_direct_control(&DirectControl::Caps {
+                    scope: DirectScope::Any,
+                    transports: vec![DirectTransport::TcpDirect],
+                    endpoints: vec![addr_a],
+                })
+                .await
+                .expect("caps a");
+            self.mux_b
+                .send_direct_control(&DirectControl::Caps {
+                    scope: DirectScope::Any,
+                    transports: vec![DirectTransport::TcpDirect],
+                    endpoints: vec![addr_b],
+                })
+                .await
+                .expect("caps b");
+            let mut offered = false;
+            for _ in 0..50 {
+                if self
+                    .gateway
+                    .offer_direct_pair(self.mux_a.session_id(), self.mux_b.session_id())
+                    .await
+                    .expect("offer_direct_pair")
+                {
+                    offered = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(offered, "gateway should issue DirectOffer");
+            let offer_a = tokio::time::timeout(wait, rx_a.recv())
+                .await
+                .expect("offer a")
+                .expect("offer a");
+            let offer_b = tokio::time::timeout(wait, rx_b.recv())
+                .await
+                .expect("offer b")
+                .expect("offer b");
+            (offer_a, offer_b)
+        }
+    }
+
+    fn make_direct_tcp_v4(src: Ipv4Addr, dst: Ipv4Addr, sport: u16, dport: u16) -> Vec<u8> {
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dport.to_be_bytes());
+        pkt[32] = 0x50;
+        pkt[33] = 0x02;
+        pkt
+    }
+
+    async fn wait_overlay_count(ov_a: &DirectOverlay, ov_b: &DirectOverlay, want: usize) {
+        use std::time::Duration;
+        for _ in 0..100 {
+            if ov_a.active_path_count() == want && ov_b.active_path_count() == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(ov_a.active_path_count(), want);
+        assert_eq!(ov_b.active_path_count(), want);
+    }
+
+    #[tokio::test]
+    async fn end_to_end_gateway_and_tunnel_direct_path_offer_and_revocation() {
+        use pqpn_proto::{DirectCloseReason, DirectControl, VerifiedDirectGrant};
+        use std::time::{Duration, Instant};
+
+        let rig = DirectTestRig::spawn(DEFAULT_DIRECT_TRIGGER_BYTES.get()).await;
+        let wait = Duration::from_secs(5);
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+        let (offer_a, offer_b) = rig
+            .exchange_manual_offers(
+                listener_a.local_addr().expect("addr a"),
+                listener_b.local_addr().expect("addr b"),
+            )
+            .await;
+
+        let DirectControl::Offer {
+            grant: grant_a,
+            rendezvous_token: tok_a,
+            role: role_a,
+        } = offer_a
+        else {
+            panic!("expected Offer for A");
+        };
+        let DirectControl::Offer {
+            grant: grant_b,
+            rendezvous_token: tok_b,
+            role: role_b,
+        } = offer_b
+        else {
+            panic!("expected Offer for B");
+        };
+
+        let now = Instant::now();
+        let va = VerifiedDirectGrant::verify(&grant_a, &rig.gw_pk, rig.key_a.peer_id(), now)
+            .expect("verify grant a");
+        let vb = VerifiedDirectGrant::verify(&grant_b, &rig.gw_pk, rig.key_b.peer_id(), now)
+            .expect("verify grant b");
+        let offered_a = OfferedPath::new(va, tok_a, role_a, rig.mux_a.gateway_link_watch());
+        let offered_b = OfferedPath::new(vb, tok_b, role_b, rig.mux_b.gateway_link_watch());
+
+        let (mut path_a, mut path_b) = match (offered_a, offered_b) {
+            (OfferedPath::Initiator(a), OfferedPath::Responder(b)) => tokio::try_join!(
+                a.connect(rig.suite, &rig.key_a, wait),
+                b.accept(&rig.key_b, &rig.kem_b, &listener_b, wait),
+            )
+            .expect("direct handshake"),
+            (OfferedPath::Responder(a), OfferedPath::Initiator(b)) => tokio::try_join!(
+                a.accept(&rig.key_a, &rig.kem_a, &listener_a, wait),
+                b.connect(rig.suite, &rig.key_b, wait),
+            )
+            .expect("direct handshake"),
+            _ => panic!("roles must be complementary"),
+        };
+
+        let pkt = make_direct_tcp_v4(rig.ip_a, rig.ip_b, 44444, 8443);
+        path_a.send_packet(&pkt).await.expect("direct send");
+        assert_eq!(
+            path_b.recv_packet().await.expect("direct recv"),
+            DirectRecvOutcome::Packet(pkt)
+        );
+
+        rig.gateway.reload_peer_policies(HashMap::new());
+        assert_eq!(
+            tokio::time::timeout(wait, path_b.recv_packet())
+                .await
+                .expect("revoke wakeup timeout")
+                .expect("revoke outcome"),
+            DirectRecvOutcome::MustClose(DirectCloseReason::Revoked)
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_lazy_volume_trigger_auto_offers_direct_path() {
+        use pqpn_proto::{DirectControl, DirectScope, DirectTransport};
+        use std::time::Duration;
+
+        let rig = DirectTestRig::spawn(80).await;
+        let wait = Duration::from_secs(5);
+        let mut direct_rx_a = rig.mux_a.take_direct_control_rx().await.expect("rx a");
+        let mut direct_rx_b = rig.mux_b.take_direct_control_rx().await.expect("rx b");
+
+        rig.mux_a
+            .send_direct_control(&DirectControl::Caps {
+                scope: DirectScope::Any,
+                transports: vec![DirectTransport::TcpDirect],
+                endpoints: vec!["127.0.0.1:41001".parse().unwrap()],
+            })
+            .await
+            .expect("caps a");
+        rig.mux_b
+            .send_direct_control(&DirectControl::Caps {
+                scope: DirectScope::Any,
+                transports: vec![DirectTransport::TcpDirect],
+                endpoints: vec!["127.0.0.1:41002".parse().unwrap()],
+            })
+            .await
+            .expect("caps b");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let pkt = make_direct_tcp_v4(rig.ip_a, rig.ip_b, 45000, 443);
+        // Send as a single IpPacketBatch to verify batched traffic triggers lazy offer too.
+        rig.mux_a
+            .send_ip_packets(vec![pkt.clone(), pkt])
+            .await
+            .expect("batched pkts");
+
+        let offer_a = tokio::time::timeout(wait, direct_rx_a.recv())
+            .await
+            .expect("auto offer a")
+            .expect("auto offer a");
+        let offer_b = tokio::time::timeout(wait, direct_rx_b.recv())
+            .await
+            .expect("auto offer b")
+            .expect("auto offer b");
+        assert!(matches!(offer_a, DirectControl::Offer { .. }));
+        assert!(matches!(offer_b, DirectControl::Offer { .. }));
+        assert_eq!(rig.gateway.direct_broker().list_grants().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn direct_overlay_auto_upgrades_and_falls_back_on_revocation() {
+        use std::time::Duration;
+
+        let rig = DirectTestRig::spawn(80).await;
+        let wait = Duration::from_secs(5);
+        let (overlay_a, overlay_b, _in_rx_a, mut in_rx_b) = rig.start_overlays().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let flow1 = make_direct_tcp_v4(rig.ip_a, rig.ip_b, 45001, 443);
+        assert!(overlay_a.route_outbound(&flow1).is_none());
+        rig.mux_a
+            .send_ip_packet(flow1.clone())
+            .await
+            .expect("pkt 1");
+        rig.mux_a
+            .send_ip_packet(flow1.clone())
+            .await
+            .expect("pkt 2");
+
+        wait_overlay_count(&overlay_a, &overlay_b, 1).await;
+        assert!(overlay_a.route_outbound(&flow1).is_none());
+
+        let flow2 = make_direct_tcp_v4(rig.ip_a, rig.ip_b, 45002, 443);
+        let direct_tx = overlay_a
+            .route_outbound(&flow2)
+            .expect("new flow should use direct path");
+        direct_tx.send(flow2.clone()).await.expect("direct send");
+        assert_eq!(
+            tokio::time::timeout(wait, in_rx_b.recv())
+                .await
+                .expect("direct recv timeout")
+                .expect("direct recv"),
+            flow2
+        );
+
+        rig.gateway.reload_peer_policies(HashMap::new());
+        wait_overlay_count(&overlay_a, &overlay_b, 0).await;
+        assert!(overlay_a.route_outbound(&flow2).is_none());
+    }
+
+    struct MemPacketDevice {
+        rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+        tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    }
+
+    impl PacketDevice for MemPacketDevice {
+        async fn read_packet(&self, buf: &mut [u8]) -> Result<usize> {
+            let Some(pkt) = self.rx.lock().await.recv().await else {
+                return Ok(0);
+            };
+            let n = pkt.len().min(buf.len());
+            buf[..n].copy_from_slice(&pkt[..n]);
+            Ok(n)
+        }
+
+        async fn write_packet(&self, packet: &[u8]) -> Result<()> {
+            self.tx
+                .send(packet.to_vec())
+                .await
+                .map_err(|_| Error::Closed)
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_packet_devices_with_direct_offloads_new_flows_and_falls_back() {
+        use std::time::Duration;
+
+        let rig = DirectTestRig::spawn(80).await;
+        let wait = Duration::from_secs(5);
+        let (overlay_a, overlay_b, dir_rx_a, dir_rx_b) = rig.start_overlays().await;
+
+        let (tun_in_a, tun_rx_a) = tokio::sync::mpsc::channel(64);
+        let (tun_out_a, _tun_got_a) = tokio::sync::mpsc::channel(64);
+        let (_tun_in_b, tun_rx_b) = tokio::sync::mpsc::channel(64);
+        let (tun_out_b, mut tun_got_b) = tokio::sync::mpsc::channel(64);
+
+        let dev_a = Arc::new(MemPacketDevice {
+            rx: tokio::sync::Mutex::new(tun_rx_a),
+            tx: tun_out_a,
+        });
+        let dev_b = Arc::new(MemPacketDevice {
+            rx: tokio::sync::Mutex::new(tun_rx_b),
+            tx: tun_out_b,
+        });
+
+        let bridge_a = rig
+            .mux_a
+            .bridge_packet_devices_with_direct(
+                vec![dev_a],
+                Some((Arc::clone(&overlay_a), dir_rx_a)),
+            )
+            .await
+            .expect("bridge a");
+        let bridge_b = rig
+            .mux_b
+            .bridge_packet_devices_with_direct(
+                vec![dev_b],
+                Some((Arc::clone(&overlay_b), dir_rx_b)),
+            )
+            .await
+            .expect("bridge b");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let flow1 = make_direct_tcp_v4(rig.ip_a, rig.ip_b, 46001, 443);
+        tun_in_a.send(flow1.clone()).await.expect("send 1");
+        tun_in_a.send(flow1.clone()).await.expect("send 2");
+        for _ in 0..2 {
+            assert_eq!(
+                tokio::time::timeout(wait, tun_got_b.recv())
+                    .await
+                    .expect("b recv")
+                    .expect("b pkt"),
+                flow1
+            );
+        }
+        wait_overlay_count(&overlay_a, &overlay_b, 1).await;
+
+        let gw_tx_before = rig.mux_a.telemetry().0;
+        let flow2 = make_direct_tcp_v4(rig.ip_a, rig.ip_b, 46002, 443);
+        tun_in_a.send(flow2.clone()).await.expect("send flow2");
+        assert_eq!(
+            tokio::time::timeout(wait, tun_got_b.recv())
+                .await
+                .expect("b recv flow2")
+                .expect("b pkt flow2"),
+            flow2
+        );
+        assert_eq!(
+            rig.mux_a.telemetry().0,
+            gw_tx_before,
+            "direct flow must bypass gateway data plane"
+        );
+
+        rig.gateway.reload_peer_policies(HashMap::new());
+        wait_overlay_count(&overlay_a, &overlay_b, 0).await;
+
+        tun_in_a.send(flow2.clone()).await.expect("send fallback");
+        assert_eq!(
+            tokio::time::timeout(wait, tun_got_b.recv())
+                .await
+                .expect("b recv fallback")
+                .expect("b pkt fallback"),
+            flow2
+        );
+        assert!(
+            rig.mux_a.telemetry().0 > gw_tx_before,
+            "post-revocation traffic must fall back through gateway"
+        );
+
+        bridge_a.abort();
+        bridge_b.abort();
     }
 }

@@ -15,7 +15,8 @@ use crate::flow::{Clock, Packet, Replies};
 use bytes::{Bytes, BytesMut};
 use pqpn_crypto::PeerId;
 use pqpn_proto::{
-    DestinationAcl, FRAME_HEADER_LEN, IpNet, RouteAction, RoutingTable, SessionId, flow_hash,
+    DestinationAcl, DirectionalPolicy, FRAME_HEADER_LEN, IpNet, RouteAction, RoutingTable,
+    SessionId, flow_hash,
 };
 use tokio::sync::mpsc;
 
@@ -706,6 +707,23 @@ pub enum RegisterError {
     SubnetConflict(IpNet),
 }
 
+/// Projected pairwise policy for a direct path between two live sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairDirectPolicy {
+    /// First peer's identity.
+    pub peer_a: PeerId,
+    /// First peer's virtual IPs and approved `routes=`.
+    pub peer_a_addrs: Vec<IpNet>,
+    /// Second peer's identity.
+    pub peer_b: PeerId,
+    /// Second peer's virtual IPs and approved `routes=`.
+    pub peer_b_addrs: Vec<IpNet>,
+    /// Effective policy for packets from `peer_a` to `peer_b`.
+    pub a_to_b: DirectionalPolicy,
+    /// Effective policy for packets from `peer_b` to `peer_a`.
+    pub b_to_a: DirectionalPolicy,
+}
+
 /// Outcome of routing an L3 IP packet through [`L3Router`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteOutcome {
@@ -1143,6 +1161,89 @@ impl L3Router {
                 .sessions()
                 .values()
                 .any(|s| s.peer_id == peer && s.may_open(dst, Traffic::Icmp))
+    }
+
+    /// Look up the destination [`SessionId`] for `dst` in the current routing
+    /// table, if `dst` routes to a live peer.
+    #[must_use]
+    pub(crate) fn peer_session_for(&self, dst: IpAddr) -> Option<SessionId> {
+        let table = self
+            .table_snap
+            .current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        table.lookup(dst).map(|(_, handle)| handle.session_id)
+    }
+
+    /// Return all virtual IPs and routed subnets currently registered to
+    /// `session`, in deterministic sorted order.
+    #[must_use]
+    pub fn session_addrs(&self, session: SessionId) -> Vec<IpNet> {
+        let table = self
+            .table_snap
+            .current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut addrs: Vec<IpNet> = table
+            .iter()
+            .filter_map(|(net, handle)| (handle.session_id == session).then_some(net))
+            .collect();
+        addrs.sort();
+        addrs.dedup();
+        addrs
+    }
+
+    /// Project the effective pairwise direct-path policy for two live sessions.
+    ///
+    /// Returns `None` if either session is missing, both belong to the same
+    /// peer, either peer is expired, either peer has no registered addresses,
+    /// or neither direction permits any traffic.
+    #[must_use]
+    pub fn project_pair_policy(
+        &self,
+        session_a: SessionId,
+        session_b: SessionId,
+    ) -> Option<PairDirectPolicy> {
+        let (access_a, access_b) = {
+            let sessions = self.sessions();
+            (
+                Arc::clone(sessions.get(&session_a)?),
+                Arc::clone(sessions.get(&session_b)?),
+            )
+        };
+        if access_a.peer_id == access_b.peer_id {
+            return None;
+        }
+        if self.peer_expired(access_a.peer_id) || self.peer_expired(access_b.peer_id) {
+            return None;
+        }
+
+        let first_addrs = self.session_addrs(session_a);
+        let second_addrs = self.session_addrs(session_b);
+        if first_addrs.is_empty() || second_addrs.is_empty() {
+            return None;
+        }
+
+        let a_to_b = access_a
+            .state()
+            .limits
+            .project_onto(&second_addrs, &self.acl);
+        let b_to_a = access_b
+            .state()
+            .limits
+            .project_onto(&first_addrs, &self.acl);
+        if a_to_b.is_empty() && b_to_a.is_empty() {
+            return None;
+        }
+
+        Some(PairDirectPolicy {
+            peer_a: access_a.peer_id,
+            peer_a_addrs: first_addrs,
+            peer_b: access_b.peer_id,
+            peer_b_addrs: second_addrs,
+            a_to_b,
+            b_to_a,
+        })
     }
 
     /// Allocate a virtual IP for a newly authenticated peer and install its

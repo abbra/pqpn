@@ -11,9 +11,9 @@ use bytes::Bytes;
 use http::{Method, Response, StatusCode};
 use pqpn_crypto::{ClientCertVerifier, IdentityKeyPair, KemKeyPair, PeerId};
 use pqpn_proto::{
-    ClientFinish, ClientHello, DEFAULT_MTU, DestinationAcl, FRAME_HEADER_LEN, FrameHeader,
-    FrameKind, IpNet, MAX_FRAME_PAYLOAD, OpenFailure, PeerAuthorizer, PlainFrame, RouteConfig,
-    Session, SessionId, unpack_ip_batch,
+    ClientFinish, ClientHello, DEFAULT_MTU, DestinationAcl, DirectControl, DirectRevokeReason,
+    FRAME_HEADER_LEN, FrameHeader, FrameKind, IpNet, MAX_FRAME_PAYLOAD, OpenFailure,
+    PeerAuthorizer, PlainFrame, RouteConfig, Session, SessionId, unpack_ip_batch,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
@@ -26,6 +26,7 @@ use crate::blocklist::BlockList;
 use crate::browser_proxy::{self, BrowserProxyConfig, BrowserProxyState, PROXY_STATUS_PATH};
 use crate::buffers::BufferRing;
 use crate::dataplane::{PacketBatch, PacketDevice};
+use crate::direct::{DirectBrokerConfig, DirectPathBroker};
 use crate::error::{Error, Result};
 use crate::file_drop::{FileDropConfig, FileDropRegistry};
 use crate::flow::Packet;
@@ -668,6 +669,8 @@ pub struct GatewayConfig {
     pub screenshare: ScreenshareConfig,
     /// Standalone peer-to-peer file drop (`pqpn send` / `pqpn receive`) policy and limits.
     pub file_drop: FileDropConfig,
+    /// Direct peer-to-peer path broker configuration (`pqpn-direct/v1`, off by default).
+    pub direct_paths: DirectBrokerConfig,
 }
 
 impl Default for GatewayConfig {
@@ -702,6 +705,7 @@ impl Default for GatewayConfig {
             dns: crate::dns::DnsConfig::default(),
             screenshare: ScreenshareConfig::default(),
             file_drop: FileDropConfig::default(),
+            direct_paths: DirectBrokerConfig::default(),
         }
     }
 }
@@ -740,6 +744,13 @@ impl ActiveClientCertPolicy {
     }
 }
 
+/// Live primary session senders used to push gateway-initiated [`DirectControl`] frames.
+///
+/// Holds weak senders so this registry can never keep a session's frame writer
+/// alive after the session loop exits.
+type DirectSenderMap =
+    std::sync::RwLock<HashMap<SessionId, (SharedServerSession, mpsc::WeakSender<OutFrame>)>>;
+
 /// Scalable HTTPS/2 post-quantum VPN gateway.
 pub struct Gateway {
     identity: Arc<IdentityKeyPair>,
@@ -774,6 +785,8 @@ pub struct Gateway {
     shares: Arc<crate::shares::ShareRegistry>,
     screenshare: Arc<ScreenshareRegistry>,
     file_drop: Arc<FileDropRegistry>,
+    direct: Arc<DirectPathBroker>,
+    direct_senders: Arc<DirectSenderMap>,
     events: Arc<crate::events::EventLog>,
     /// `notAfter` of the gateway's TLS certificate (Unix seconds); 0 if unknown.
     tls_not_after: Arc<AtomicU64>,
@@ -1113,14 +1126,9 @@ impl Gateway {
             shares: Arc::default(),
             screenshare: Arc::new(ScreenshareRegistry::new(config.screenshare)),
             file_drop: Arc::new(FileDropRegistry::new(config.file_drop)),
-            events: Arc::new(crate::events::EventLog::load(
-                config.events_file,
-                if config.events_keep == 0 {
-                    1000
-                } else {
-                    config.events_keep
-                },
-            )),
+            direct: Arc::new(DirectPathBroker::new(config.direct_paths)),
+            direct_senders: Arc::default(),
+            events: load_event_log(config.events_file, config.events_keep),
             tls_not_after: Arc::new(AtomicU64::new(0)),
             browser_proxy,
             mgmt: config.mgmt,
@@ -1426,8 +1434,232 @@ impl Gateway {
 
     /// Replace per-peer destination limits and pinned IPs. Limits apply to live
     /// tunnels at once; a changed pinned IP applies at the peer's next connect.
+    /// Also bumps the direct-path `policy_epoch` and pushes revocations to any
+    /// affected active direct paths.
     pub fn reload_peer_policies(&self, policies: HashMap<PeerId, PeerPolicy>) {
         self.router.set_peer_policies(policies);
+        if let Ok(revokes) = self.direct.bump_policy_epoch()
+            && !revokes.is_empty()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let senders = Arc::clone(&self.direct_senders);
+            handle.spawn(async move {
+                push_direct_controls(&senders, revokes).await;
+            });
+        }
+    }
+
+    /// Access the gateway's direct peer-to-peer path broker.
+    #[must_use]
+    pub fn direct_broker(&self) -> &DirectPathBroker {
+        &self.direct
+    }
+
+    /// Offer a gateway-signed direct peer path between two live sessions if
+    /// direct paths are enabled, both peers opted in, and policy permits at
+    /// least one direction. Returns `Ok(true)` when offers were pushed to both
+    /// peers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the broker lock is poisoned or grant signing fails.
+    pub async fn offer_direct_pair(
+        &self,
+        session_a: SessionId,
+        session_b: SessionId,
+    ) -> Result<bool> {
+        let Some((offer_a, offer_b)) =
+            self.direct
+                .offer_for_pair(&self.router, &self.identity, session_a, session_b)?
+        else {
+            return Ok(false);
+        };
+        if let DirectControl::Offer { ref grant, .. } = offer_a {
+            self.record_direct_event(
+                "direct.grant",
+                &grant.body.grant_id.to_string(),
+                &format!(
+                    "peer_a={} peer_b={} epoch={} ttl={}s",
+                    grant.body.peer_a,
+                    grant.body.peer_b,
+                    grant.body.policy_epoch,
+                    grant.body.ttl.as_secs()
+                ),
+                true,
+            );
+        }
+        push_direct_controls(
+            &self.direct_senders,
+            vec![(session_a, offer_a), (session_b, offer_b)],
+        )
+        .await;
+        Ok(true)
+    }
+
+    fn spawn_lazy_direct_offer(&self, session_a: SessionId, session_b: SessionId) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let direct = Arc::clone(&self.direct);
+        let router = Arc::clone(&self.router);
+        let identity = Arc::clone(&self.identity);
+        let senders = Arc::clone(&self.direct_senders);
+        let events = Arc::clone(&self.events);
+        handle.spawn(async move {
+            let Ok(Some((offer_a, offer_b))) =
+                direct.offer_for_pair(&router, &identity, session_a, session_b)
+            else {
+                return;
+            };
+            if let DirectControl::Offer { ref grant, .. } = offer_a {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                events.record(crate::events::Event {
+                    ts,
+                    actor: identity.peer_id().to_string(),
+                    action: "direct.grant".to_owned(),
+                    ok: true,
+                    target: grant.body.grant_id.to_string(),
+                    detail: format!(
+                        "lazy peer_a={} peer_b={} epoch={} ttl={}s",
+                        grant.body.peer_a,
+                        grant.body.peer_b,
+                        grant.body.policy_epoch,
+                        grant.body.ttl.as_secs()
+                    ),
+                });
+            }
+            push_direct_controls(&senders, vec![(session_a, offer_a), (session_b, offer_b)]).await;
+        });
+    }
+
+    fn record_direct_event(&self, action: &str, target: &str, detail: &str, ok: bool) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.events.record(crate::events::Event {
+            ts,
+            actor: self.identity.peer_id().to_string(),
+            action: action.to_owned(),
+            ok,
+            target: target.to_owned(),
+            detail: detail.to_owned(),
+        });
+    }
+
+    async fn revoke_peer_direct_paths(&self, peer_id: PeerId) {
+        if let Ok(revokes) = self
+            .direct
+            .revoke_peer(peer_id, DirectRevokeReason::PeerSuspended)
+            && !revokes.is_empty()
+        {
+            self.record_direct_event(
+                "direct.revoke",
+                &peer_id.to_string(),
+                "peer_access_ended",
+                true,
+            );
+            push_direct_controls(&self.direct_senders, revokes).await;
+        }
+    }
+
+    async fn cleanup_session_direct_paths(&self, session_id: SessionId) {
+        if let Ok(mut guard) = self.direct_senders.write() {
+            guard.remove(&session_id);
+        }
+        if let Ok(revokes) = self.direct.remove_session(session_id)
+            && !revokes.is_empty()
+        {
+            push_direct_controls(&self.direct_senders, revokes).await;
+        }
+    }
+
+    async fn handle_direct_control(&self, ctx: &TunnelSessionCtx, payload: &[u8]) {
+        let Ok(ctrl) = DirectControl::from_bytes(payload) else {
+            tracing::debug!(session_id = %ctx.session_id, "ignoring malformed DirectControl frame");
+            return;
+        };
+        match ctrl {
+            DirectControl::Caps {
+                scope,
+                transports,
+                endpoints,
+            } => {
+                if let Err(err) = self.direct.register_caps(
+                    ctx.session_id,
+                    ctx.peer_id,
+                    scope,
+                    transports,
+                    endpoints,
+                ) {
+                    tracing::error!(
+                        session_id = %ctx.session_id,
+                        error = %err,
+                        "direct path broker failed to register caps"
+                    );
+                }
+            }
+            DirectControl::Renew { grant_id, counters } => {
+                if let Ok(reply) = self.direct.handle_renew(
+                    &self.router,
+                    &self.identity,
+                    ctx.session_id,
+                    grant_id,
+                    counters,
+                ) {
+                    let (action, ok) = match &reply {
+                        DirectControl::Renewed { .. } => ("direct.renew", true),
+                        _ => ("direct.revoke", false),
+                    };
+                    self.record_direct_event(
+                        action,
+                        &grant_id.to_string(),
+                        &format!(
+                            "peer={} tx_bytes={} rx_bytes={} policy_drops={}",
+                            ctx.peer_id,
+                            counters.tx_bytes,
+                            counters.rx_bytes,
+                            counters.policy_drops
+                        ),
+                        ok,
+                    );
+                    if let Ok(bytes) = reply.to_bytes() {
+                        send_tcp_frame(
+                            &ctx.session,
+                            FrameKind::DirectControl,
+                            0,
+                            bytes,
+                            &ctx.out_tx,
+                        )
+                        .await;
+                    }
+                }
+            }
+            DirectControl::Closed {
+                grant_id,
+                reason,
+                counters,
+            } => {
+                self.direct
+                    .handle_closed(ctx.session_id, grant_id, reason, counters);
+                self.record_direct_event(
+                    "direct.close",
+                    &grant_id.to_string(),
+                    &format!(
+                        "peer={} reason={reason:?} tx_bytes={} rx_bytes={} policy_drops={}",
+                        ctx.peer_id, counters.tx_bytes, counters.rx_bytes, counters.policy_drops
+                    ),
+                    true,
+                );
+            }
+            DirectControl::Offer { .. }
+            | DirectControl::Renewed { .. }
+            | DirectControl::Revoke { .. }
+            | _ => {
+                // Gateway-only or unrecognized future message kinds; ignore if sent by a peer.
+            }
+        }
     }
 
     /// Gateway's ML-DSA [`PeerId`] that clients pin.
@@ -2204,6 +2436,9 @@ impl Gateway {
             init.counter_shard,
         );
 
+        if let Ok(mut guard) = self.direct_senders.write() {
+            guard.insert(init.session_id, (Arc::clone(&session), out_tx.downgrade()));
+        }
         let mut ctx = TunnelSessionCtx {
             session_id: init.session_id,
             peer_id: init.peer_id,
@@ -2234,6 +2469,7 @@ impl Gateway {
                     .terminate_peer_sessions(init.peer_id, "peer_access_ended")
                     .await;
                 let _ = self.file_drop.terminate_peer_transfers(init.peer_id);
+                self.revoke_peer_direct_paths(init.peer_id).await;
                 Ok(())
             }
             () = init.kick.notified() => {
@@ -2252,6 +2488,7 @@ impl Gateway {
         } else {
             self.router.unregister_peer(ctx.assigned_ip).await;
         }
+        self.cleanup_session_direct_paths(ctx.session_id).await;
         self.sessions.remove(ctx.session_id).await;
         self.file_drop.cleanup_session_pending(ctx.session_id);
         self.shares.owner_moved(ctx.peer_id);
@@ -2338,6 +2575,16 @@ impl Gateway {
             &mut ctx.table_cache,
             &mut ctx.egress_cache,
         );
+        if let RouteOutcome::DeliveredToPeer(dst_sid) = outcome
+            && self.direct.note_pair_traffic(
+                ctx.sender(),
+                dst_sid,
+                packet.len() as u64,
+                Instant::now(),
+            )
+        {
+            self.spawn_lazy_direct_offer(ctx.sender(), dst_sid);
+        }
         self.log_route_outcome(ctx, packet, outcome, noise);
     }
 
@@ -2357,14 +2604,35 @@ impl Gateway {
             }
         }
         let ipv6_enabled = self.router.ipv6_prefix().is_some();
-        for (idx, outcome) in self.router.route_batch_cached(
+        let issues = self.router.route_batch_cached(
             ctx.sender(),
             ctx.assigned_ip,
             backing,
             packets,
             &mut ctx.table_cache,
             &mut ctx.egress_cache,
-        ) {
+        );
+        if self.direct.config().active_trigger().is_some() {
+            let mut per_peer: HashMap<SessionId, u64> = HashMap::new();
+            let now = Instant::now();
+            for pkt in packets {
+                if let Ok(meta) = pqpn_proto::inspect_ip_packet(pkt)
+                    && let Some(dst_sid) = self.router.peer_session_for(meta.dst)
+                    && dst_sid != ctx.sender()
+                {
+                    *per_peer.entry(dst_sid).or_default() += pkt.len() as u64;
+                }
+            }
+            for (dst_sid, bytes) in per_peer {
+                if self
+                    .direct
+                    .note_pair_traffic(ctx.sender(), dst_sid, bytes, now)
+                {
+                    self.spawn_lazy_direct_offer(ctx.sender(), dst_sid);
+                }
+            }
+        }
+        for (idx, outcome) in issues {
             let noise = is_link_noise(packets[idx], ipv6_enabled);
             self.log_route_outcome(ctx, packets[idx], outcome, noise);
         }
@@ -2476,6 +2744,7 @@ impl Gateway {
             shares: Arc::clone(&self.shares),
             screenshare: Arc::clone(&self.screenshare),
             file_drop: Arc::clone(&self.file_drop),
+            direct: Arc::clone(&self.direct),
             events: Arc::clone(&self.events),
             tls_not_after: Arc::clone(&self.tls_not_after),
             client_cert_enabled: self.client_cert.is_some(),
@@ -2985,6 +3254,9 @@ impl Gateway {
                 )
                 .await;
             }
+            FrameKind::DirectControl => {
+                self.handle_direct_control(ctx, payload).await;
+            }
             FrameKind::Close => return Ok(true),
             FrameKind::UdpDatagram
             | FrameKind::RekeyAck
@@ -2994,6 +3266,36 @@ impl Gateway {
             | FrameKind::ShardJoin => {}
         }
         Ok(false)
+    }
+}
+
+fn load_event_log(path: Option<std::path::PathBuf>, keep: usize) -> Arc<crate::events::EventLog> {
+    let keep = if keep == 0 { 1000 } else { keep };
+    Arc::new(crate::events::EventLog::load(path, keep))
+}
+
+/// Push queued [`DirectControl`] frames to their target live sessions without
+/// holding the sender registry lock across `.await`.
+async fn push_direct_controls(
+    senders: &DirectSenderMap,
+    messages: Vec<(SessionId, DirectControl)>,
+) {
+    let resolved: Vec<(SharedServerSession, mpsc::Sender<OutFrame>, Vec<u8>)> = {
+        let Ok(guard) = senders.read() else {
+            return;
+        };
+        messages
+            .into_iter()
+            .filter_map(|(sid, msg)| {
+                let (session, out_tx) = guard.get(&sid)?;
+                let out_tx = out_tx.upgrade()?;
+                let bytes = msg.to_bytes().ok()?;
+                Some((Arc::clone(session), out_tx, bytes))
+            })
+            .collect()
+    };
+    for (session, out_tx, bytes) in resolved {
+        send_tcp_frame(&session, FrameKind::DirectControl, 0, bytes, &out_tx).await;
     }
 }
 

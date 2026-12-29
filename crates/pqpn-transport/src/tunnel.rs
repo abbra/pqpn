@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, Uri, header};
-use pqpn_crypto::{CipherSuite, IdentityKeyPair, PeerId};
+use pqpn_crypto::{CipherSuite, IdentityKeyPair, IdentityPublicKey, PeerId};
 use pqpn_proto::{
-    Client, Established, FRAME_HEADER_LEN, FrameKind, OpenFailure, PlainFrame, RouteConfig,
-    ServerHello, Session, SessionId, flow_hash, pack_ip_batch, unpack_ip_batch,
+    Client, DirectControl, Established, FRAME_HEADER_LEN, FrameKind, OpenFailure, PlainFrame,
+    RouteConfig, ServerHello, Session, SessionId, flow_hash, pack_ip_batch, unpack_ip_batch,
 };
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -23,6 +23,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::buffers::BufferRing;
 use crate::dataplane::{PacketBatch, PacketDevice};
+use crate::direct::{DirectOverlay, GatewayLinkState};
 use crate::error::{Error, Result};
 use crate::framing::{H2FrameReader, H2FrameWriter};
 use crate::join::{self, JOIN_PATH};
@@ -707,8 +708,11 @@ impl Tunnel<Active> {
     ) -> TunnelMux {
         let session_id = self.state.session.session_id();
         let peer_id = self.state.session.peer_id();
+        let gateway_public_key = Arc::new(self.state.session.peer_public_key().clone());
         let (ip_tx, ip_rx) = mpsc::channel::<InboundPacket>(1024);
         let (route_tx, route_rx) = watch::channel::<Option<RouteConfig>>(None);
+        let (direct_tx, direct_rx) = mpsc::channel::<DirectControl>(64);
+        let (gw_link_tx, gw_link_rx) = watch::channel(GatewayLinkState::default());
         let streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let telemetry = Arc::new(TunnelTelemetry::default());
@@ -730,18 +734,22 @@ impl Tunnel<Active> {
                 local_vnet: Arc::clone(&local_vnet),
                 ack_sent: Arc::clone(&vnet_ack_sent),
             },
+            Some((direct_tx, gw_link_tx)),
             primary_worker,
         );
 
         TunnelMux {
             session_id,
             peer_id,
+            gateway_public_key,
             next_stream_id: Arc::new(AtomicU32::new(1)),
             out_tx,
             streams,
             ip_rx: Arc::new(Mutex::new(Some(ip_rx))),
             shard_rxs: Arc::new(Mutex::new(Some(Vec::new()))),
             route_rx,
+            direct_rx: Arc::new(Mutex::new(Some(direct_rx))),
+            gw_link_rx,
             shards: Arc::new(RwLock::new(Arc::from([]))),
             telemetry,
             liveness,
@@ -951,6 +959,7 @@ fn spawn_session_tasks(
     telemetry: Arc<TunnelTelemetry>,
     termination: Termination,
     vnet: VnetNegotiation,
+    direct: Option<(mpsc::Sender<DirectControl>, watch::Sender<GatewayLinkState>)>,
     worker: Option<&tokio::runtime::Handle>,
 ) -> mpsc::Sender<PlainFrame> {
     let Active {
@@ -991,6 +1000,7 @@ fn spawn_session_tasks(
             streams,
             ip_tx,
             route_tx,
+            direct,
         },
         out_tx.downgrade(),
         raw_tx,
@@ -1222,6 +1232,7 @@ struct ReaderSinks {
     streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>,
     ip_tx: mpsc::Sender<InboundPacket>,
     route_tx: watch::Sender<Option<RouteConfig>>,
+    direct: Option<(mpsc::Sender<DirectControl>, watch::Sender<GatewayLinkState>)>,
 }
 
 #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1232,6 +1243,7 @@ fn spawn_mux_reader(
         streams,
         ip_tx,
         route_tx,
+        direct,
     }: ReaderSinks,
     ack_tx: mpsc::WeakSender<PlainFrame>,
     raw_tx: mpsc::UnboundedSender<Vec<u8>>,
@@ -1333,6 +1345,16 @@ fn spawn_mux_reader(
                     telemetry.resolve_open(hdr.stream_id, Err(OpenFailure::from_payload(payload)));
                 }
                 FrameKind::Shares => telemetry.record_shares(payload),
+                FrameKind::DirectControl => {
+                    if let Some((direct_tx, gw_link_tx)) = &direct
+                        && let Ok(ctrl) = DirectControl::from_bytes(payload)
+                    {
+                        if let DirectControl::Revoke { target, .. } = &ctrl {
+                            gw_link_tx.send_modify(|s| s.apply_revoke(*target));
+                        }
+                        let _ = direct_tx.try_send(ctrl);
+                    }
+                }
                 FrameKind::TcpOpenOk => {
                     telemetry.resolve_open(hdr.stream_id, Ok(()));
                 }
@@ -1371,6 +1393,9 @@ fn spawn_mux_reader(
             }
         }
         streams.lock().await.clear();
+        if let Some((_, gw_link_tx)) = &direct {
+            gw_link_tx.send_replace(GatewayLinkState::Lost);
+        }
         // Dropping the sender stops the writer, marking the tunnel closed.
         drop(stop);
     });
@@ -1405,6 +1430,7 @@ type ShardRxList = Arc<Mutex<Option<Vec<mpsc::Receiver<InboundPacket>>>>>;
 pub struct TunnelMux {
     session_id: SessionId,
     peer_id: PeerId,
+    gateway_public_key: Arc<IdentityPublicKey>,
     next_stream_id: Arc<AtomicU32>,
     out_tx: mpsc::Sender<PlainFrame>,
     streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>,
@@ -1415,6 +1441,8 @@ pub struct TunnelMux {
     telemetry: Arc<TunnelTelemetry>,
     liveness: Liveness,
     route_rx: watch::Receiver<Option<RouteConfig>>,
+    direct_rx: Arc<Mutex<Option<mpsc::Receiver<DirectControl>>>>,
+    gw_link_rx: watch::Receiver<GatewayLinkState>,
     termination: Termination,
     peer_gso: Arc<AtomicBool>,
     local_vnet: Arc<AtomicBool>,
@@ -1455,6 +1483,43 @@ impl TunnelMux {
     #[must_use]
     pub const fn peer_id(&self) -> PeerId {
         self.peer_id
+    }
+
+    /// Authenticated gateway's ML-DSA [`IdentityPublicKey`], verified against
+    /// the pinned [`PeerId`] during the handshake.
+    #[must_use]
+    pub fn gateway_public_key(&self) -> &IdentityPublicKey {
+        &self.gateway_public_key
+    }
+
+    /// Send an in-band [`DirectControl`] frame (`pqpn-direct/v1`) to the gateway.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Proto`] if encoding fails or [`Error::Closed`] if the
+    /// tunnel has shut down.
+    pub async fn send_direct_control(&self, msg: &DirectControl) -> Result<()> {
+        let payload = msg.to_bytes()?;
+        self.out_tx
+            .send(PlainFrame {
+                kind: FrameKind::DirectControl,
+                stream_id: 0,
+                payload,
+            })
+            .await
+            .map_err(|_| Error::Closed)
+    }
+
+    /// Take the bounded receiver for gateway-pushed [`DirectControl`] messages.
+    pub async fn take_direct_control_rx(&self) -> Option<mpsc::Receiver<DirectControl>> {
+        self.direct_rx.lock().await.take()
+    }
+
+    /// Subscribe to the primary gateway tunnel's live [`GatewayLinkState`]
+    /// (dead-man's switch and push-revocation watch for [`crate::DirectPath`]).
+    #[must_use]
+    pub fn gateway_link_watch(&self) -> watch::Receiver<GatewayLinkState> {
+        self.gw_link_rx.clone()
     }
 
     /// Open a new multiplexed TCP tunnel stream to `target` (`"host:port"`).
@@ -1750,6 +1815,7 @@ impl TunnelMux {
                 local_vnet: Arc::clone(&self.local_vnet),
                 ack_sent: Arc::clone(&self.vnet_ack_sent),
             },
+            None,
             worker,
         );
         out_tx
@@ -1860,6 +1926,23 @@ impl TunnelMux {
         &self,
         devices: Vec<Arc<D>>,
     ) -> Result<tokio::task::JoinHandle<Vec<Vec<u8>>>> {
+        self.bridge_packet_devices_with_direct(devices, None).await
+    }
+
+    /// Like [`bridge_packet_devices`](Self::bridge_packet_devices), optionally
+    /// offloading eligible new L3 flows through a [`DirectOverlay`] while
+    /// keeping existing flows pinned to the gateway and falling back
+    /// automatically on revocation or teardown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] if the tunnel is closed or the receiver was
+    /// already taken.
+    pub async fn bridge_packet_devices_with_direct<D: PacketDevice + 'static>(
+        &self,
+        devices: Vec<Arc<D>>,
+        direct: Option<(Arc<DirectOverlay>, mpsc::Receiver<Vec<u8>>)>,
+    ) -> Result<tokio::task::JoinHandle<Vec<Vec<u8>>>> {
         if devices.is_empty() {
             return Err(Error::Closed);
         }
@@ -1874,16 +1957,31 @@ impl TunnelMux {
                 });
             }
         }
+        let (direct_overlay, direct_in_rx) = match direct {
+            Some((overlay, rx)) => (Some(overlay), Some(rx)),
+            None => (None, None),
+        };
         let mut up_handles = Vec::with_capacity(devices.len());
-        let mut down_handles = Vec::with_capacity(rxs.len());
+        let mut down_handles = Vec::with_capacity(rxs.len() + usize::from(direct_in_rx.is_some()));
 
         for (idx, dev) in devices.iter().enumerate() {
             up_handles.push(spawn_upstream_reader(
                 self.clone(),
                 Arc::clone(dev),
+                direct_overlay.clone(),
                 idx == 0,
                 self.worker_handle(idx),
             ));
+        }
+        if let Some(mut direct_rx) = direct_in_rx {
+            let dev = Arc::clone(&devices[0]);
+            down_handles.push(spawn_task(self.worker_handle(0), async move {
+                while let Some(pkt) = direct_rx.recv().await {
+                    if dev.write_packet(&pkt).await.is_err() {
+                        break;
+                    }
+                }
+            }));
         }
         for (idx, mut rx) in rxs.into_iter().enumerate() {
             let dev = Arc::clone(&devices[idx % devices.len()]);
@@ -1931,10 +2029,39 @@ impl TunnelMux {
     }
 }
 
+async fn dispatch_outbound_packets(
+    mux: &TunnelMux,
+    direct: Option<&DirectOverlay>,
+    packets: Vec<Vec<u8>>,
+) -> Result<()> {
+    let Some(overlay) = direct else {
+        return mux.send_ip_packets(packets).await;
+    };
+    let mut gw_packets = Vec::new();
+    for pkt in packets {
+        if let Some(tx) = overlay.route_outbound(&pkt) {
+            match tx.try_send(pkt) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(p) | mpsc::error::TrySendError::Closed(p)) => {
+                    gw_packets.push(p);
+                }
+            }
+        } else {
+            gw_packets.push(pkt);
+        }
+    }
+    if gw_packets.is_empty() {
+        Ok(())
+    } else {
+        mux.send_ip_packets(gw_packets).await
+    }
+}
+
 #[expect(clippy::too_many_lines)]
 fn spawn_upstream_reader<D: PacketDevice + 'static>(
     mux: TunnelMux,
     dev_tx: Arc<D>,
+    direct: Option<Arc<DirectOverlay>>,
     primary: bool,
     worker: Option<&tokio::runtime::Handle>,
 ) -> tokio::task::JoinHandle<Vec<Vec<u8>>> {
@@ -1976,7 +2103,10 @@ fn spawn_upstream_reader<D: PacketDevice + 'static>(
                         if !packets.is_empty() {
                             let pkts: Vec<Vec<u8>> =
                                 packets.iter().map(|r| data[r.clone()].to_vec()).collect();
-                            if mux.send_ip_packets(pkts).await.is_err() {
+                            if dispatch_outbound_packets(&mux, direct.as_deref(), pkts)
+                                .await
+                                .is_err()
+                            {
                                 if primary {
                                     record_termination(&mux.termination, "packet_send_failed");
                                 }
@@ -2039,8 +2169,7 @@ fn spawn_upstream_reader<D: PacketDevice + 'static>(
                     _ => break,
                 }
             }
-            if mux
-                .send_ip_packets(std::mem::take(&mut batch))
+            if dispatch_outbound_packets(&mux, direct.as_deref(), std::mem::take(&mut batch))
                 .await
                 .is_err()
             {

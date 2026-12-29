@@ -221,6 +221,7 @@ pub(crate) struct MgmtContext {
     pub(crate) shares: Arc<crate::shares::ShareRegistry>,
     pub(crate) screenshare: Arc<crate::screenshare::ScreenshareRegistry>,
     pub(crate) file_drop: Arc<crate::file_drop::FileDropRegistry>,
+    pub(crate) direct: Arc<crate::direct::DirectPathBroker>,
     pub(crate) events: Arc<crate::events::EventLog>,
     pub(crate) tls_not_after: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) client_cert_enabled: bool,
@@ -481,6 +482,7 @@ async fn dispatch_observer(req: &RpcRequest, ctx: &MgmtContext) -> Result<String
         "gateway.info" => Ok(handle_gateway_info(Observer, ctx).await),
         "gateway.stats" => Ok(handle_gateway_stats(ctx).await),
         "sessions.list" => Ok(handle_sessions_list(ctx).await),
+        "direct.list" => Ok(handle_direct_list(ctx)),
         "peers.list" => Ok(handle_peers_list(ctx)),
         "router.status" => Ok(handle_router_status(ctx)),
         "routes.list" => Ok(handle_routes_list(ctx).await),
@@ -545,6 +547,7 @@ async fn dispatch_admin(req: &RpcRequest, ctx: &MgmtContext) -> Result<String, S
         "gateway.info" => Ok(handle_gateway_info(Admin, ctx).await),
         "gateway.stats" => Ok(handle_gateway_stats(ctx).await),
         "sessions.list" => Ok(handle_sessions_list(ctx).await),
+        "direct.list" => Ok(handle_direct_list(ctx)),
         "peers.list" => Ok(handle_peers_list(ctx)),
         "router.status" => Ok(handle_router_status(ctx)),
         "routes.list" => Ok(handle_routes_list(ctx).await),
@@ -1040,6 +1043,33 @@ async fn handle_gateway_stats(ctx: &MgmtContext) -> String {
         false,
     );
     out.push('}');
+    out
+}
+
+fn handle_direct_list(ctx: &MgmtContext) -> String {
+    let mut grants = ctx.direct.list_grants();
+    grants.sort_by_key(|g| g.grant_id);
+    let mut out = String::from("[");
+    for (idx, g) in grants.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"grant_id\":\"{}\",\"peer_a\":\"{}\",\"peer_b\":\"{}\",\"policy_epoch\":{},\"tx_bytes_a\":{},\"rx_bytes_a\":{},\"policy_drops_a\":{},\"tx_bytes_b\":{},\"rx_bytes_b\":{},\"policy_drops_b\":{}}}",
+            g.grant_id,
+            g.peer_a,
+            g.peer_b,
+            g.policy_epoch,
+            g.counters_a.tx_bytes,
+            g.counters_a.rx_bytes,
+            g.counters_a.policy_drops,
+            g.counters_b.tx_bytes,
+            g.counters_b.rx_bytes,
+            g.counters_b.policy_drops,
+        );
+    }
+    out.push(']');
     out
 }
 
@@ -2722,6 +2752,9 @@ mod tests {
             )),
             file_drop: Arc::new(crate::file_drop::FileDropRegistry::new(
                 crate::file_drop::FileDropConfig::default(),
+            )),
+            direct: Arc::new(crate::direct::DirectPathBroker::new(
+                crate::direct::DirectBrokerConfig::default(),
             )),
             events: Arc::new(crate::events::EventLog::load(None, 10)),
             tls_not_after: Arc::default(),
