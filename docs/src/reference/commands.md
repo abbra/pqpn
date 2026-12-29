@@ -1,5 +1,8 @@
 # Commands
 
+Manual pages are installed with the packages (`docs/man/*.scd`: `pqpn(1)`,
+`pqpn-server(8)`, `pqpn-screenshare-host(8)`, and `pqpn-editor(1)`).
+
 ```text
 pqpn [-v|-vv|-q] <COMMAND> [OPTIONS]
 ```
