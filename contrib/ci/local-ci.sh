@@ -91,6 +91,7 @@ has_cmake=0
 has_ninja=0
 has_nm_deps=0
 has_python3=0
+has_scdoc=0
 has_mdbook=0
 has_mdbook_mermaid=0
 has_msrv=0
@@ -161,6 +162,13 @@ detect_tools() {
         echo -e "  ${GREEN}✓${NC} python3 $(python3 --version | cut -d' ' -f2)"
     else
         echo -e "  ${YELLOW}○${NC} python3 (optional, for nm-plugin and desktop-test)"
+    fi
+
+    if command -v scdoc >/dev/null 2>&1; then
+        has_scdoc=1
+        echo -e "  ${GREEN}✓${NC} scdoc $(scdoc --version 2>/dev/null | cut -d' ' -f2)"
+    else
+        echo -e "  ${YELLOW}○${NC} scdoc (optional, for man pages; install your distribution's scdoc package)"
     fi
 
     if command -v mdbook >/dev/null 2>&1; then
@@ -408,9 +416,34 @@ job_nm_plugin() {
 }
 
 job_docs() {
-    if [[ $has_mdbook -eq 0 ]]; then
-        skip_job "mdbook not found (install with: cargo install mdbook mdbook-mermaid)"
+    if [[ $has_scdoc -eq 0 && $has_mdbook -eq 0 ]]; then
+        skip_job "neither scdoc nor mdbook found (install scdoc and/or cargo install mdbook mdbook-mermaid)"
         return $SKIP_RC
+    fi
+
+    if [[ $has_scdoc -eq 1 ]]; then
+        echo "Compiling the man pages…"
+        local out
+        out=$(mktemp -d)
+        local page
+        for page in docs/man/*.scd; do
+            scdoc < "$page" > "$out/$(basename "${page%.scd}")" || { rm -rf "$out"; return 1; }
+        done
+        if command -v man >/dev/null 2>&1; then
+            for page in "$out"/*; do
+                MANWIDTH=80 man -l "$page" > /dev/null || { rm -rf "$out"; return 1; }
+            done
+        else
+            warn "man not found — rendering the compiled pages is skipped"
+        fi
+        rm -rf "$out"
+    else
+        warn "scdoc not found — skipping the man pages (install your distribution's scdoc package)"
+    fi
+
+    if [[ $has_mdbook -eq 0 ]]; then
+        warn "mdbook not found — skipping the book (install with: cargo install mdbook)"
+        return 0
     fi
     if [[ $has_mdbook_mermaid -eq 0 ]]; then
         warn "mdbook-mermaid not found — diagrams may not render (install with: cargo install mdbook-mermaid)"
