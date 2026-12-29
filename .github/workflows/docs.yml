@@ -52,6 +52,18 @@ jobs:
           cargo install --locked "mdbook-mermaid@$MDBOOK_MERMAID_VERSION"
       - name: Build
         run: mdbook build docs
+      - name: Compile and verify man pages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends scdoc man-db
+          out="$(mktemp -d)"
+          for page in docs/man/*.scd; do
+            scdoc < "$page" > "$out/$(basename "${page%.scd}")"
+          done
+          for page in "$out"/*; do
+            MANWIDTH=80 man -l "$page" > /dev/null
+          done
+          rm -rf "$out"
       - name: Upload the book
         if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v4
