@@ -100,6 +100,8 @@ BuildRequires:  rust-native-ossl-devel
 BuildRequires:  rust-native-ossl-sys-devel
 BuildRequires:  rust-rustls-native-ossl-devel
 BuildRequires:  systemd-rpm-macros
+# Man pages (docs/man/*.scd -> gzipped groff).
+BuildRequires:  scdoc
 %if %{with selinux}
 BuildRequires:  bzip2
 BuildRequires:  selinux-policy-devel
@@ -149,6 +151,7 @@ systemd gateway daemon and `NetworkManager-pqpn` for desktop VPN integration.
 %{_datadir}/bash-completion/completions/pqpn
 %{_datadir}/zsh/site-functions/_pqpn
 %{_datadir}/fish/vendor_completions.d/pqpn.fish
+%{_mandir}/man1/pqpn.1.gz
 
 
 # ── Subpackage: VPN gateway daemon ───────────────────────────────────────────
@@ -183,6 +186,7 @@ recovery relay support.
 %if %{with selinux}
 %{_datadir}/selinux/packages/%{selinuxtype}/pqpn.pp.bz2
 %endif
+%{_mandir}/man8/pqpn-server.8.gz
 
 
 # ── Subpackage: interactive remote graphics host agent ───────────────────────
@@ -230,6 +234,7 @@ to `pqpn-server` (`pqpn_t`).
 %if %{with selinux}
 %{_datadir}/selinux/packages/%{selinuxtype}/pqpn_screenshare.pp.bz2
 %endif
+%{_mandir}/man8/pqpn-screenshare-host.8.gz
 %endif
 
 
@@ -314,6 +319,7 @@ and NetworkManager connections using GTK4/Libadwaita or PyQt6.
 %{_datadir}/pqpn/
 %{_datadir}/applications/org.pqpn.Editor.desktop
 %{_datadir}/icons/hicolor/scalable/apps/org.pqpn.Editor.svg
+%{_mandir}/man1/pqpn-editor.1.gz
 %endif
 
 
@@ -401,6 +407,17 @@ target/rpm/pqpn completions bash > pqpn.bash
 target/rpm/pqpn completions zsh  > _pqpn
 target/rpm/pqpn completions fish > pqpn.fish
 
+# Man pages: docs/man/*.scd -> groff -> gzip.
+for page in pqpn.1 pqpn-server.8; do
+    scdoc < docs/man/$page.scd | gzip -9 > $page.gz
+done
+%if %{with screenshare}
+scdoc < docs/man/pqpn-screenshare-host.8.scd | gzip -9 > pqpn-screenshare-host.8.gz
+%endif
+%if %{with editor}
+scdoc < docs/man/pqpn-editor.1.scd | gzip -9 > pqpn-editor.1.gz
+%endif
+
 # Build native libnm / GTK4 / GTK3 NetworkManager editor plugin modules.
 %if %{with nm}
 %cmake -S nm-plugin \
@@ -441,6 +458,16 @@ install -Dpm 0755 target/rpm/pqpn %{buildroot}%{_bindir}/pqpn
 install -Dpm 0644 pqpn.bash %{buildroot}%{_datadir}/bash-completion/completions/pqpn
 install -Dpm 0644 _pqpn     %{buildroot}%{_datadir}/zsh/site-functions/_pqpn
 install -Dpm 0644 pqpn.fish %{buildroot}%{_datadir}/fish/vendor_completions.d/pqpn.fish
+
+# Man pages
+install -Dpm 0644 pqpn.1.gz        %{buildroot}%{_mandir}/man1/pqpn.1.gz
+install -Dpm 0644 pqpn-server.8.gz %{buildroot}%{_mandir}/man8/pqpn-server.8.gz
+%if %{with screenshare}
+install -Dpm 0644 pqpn-screenshare-host.8.gz %{buildroot}%{_mandir}/man8/pqpn-screenshare-host.8.gz
+%endif
+%if %{with editor}
+install -Dpm 0644 pqpn-editor.1.gz %{buildroot}%{_mandir}/man1/pqpn-editor.1.gz
+%endif
 
 # Server daemon wrapper, systemd unit, sysusers, tmpfiles, and sample config
 install -Dpm 0755 %{SOURCE3} %{buildroot}%{_libexecdir}/pqpn-server
