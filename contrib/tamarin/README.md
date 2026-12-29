@@ -101,6 +101,20 @@ Modeling choices and gaps:
 - The management channel is not modeled; `Cmd` is a one-shot command from an administrator, or from an attacker only after `AdminCompromised`. Role gating of `enrollments.approve` and the `replaces` check are encoded in rule shape, not proved.
 - The model omits a second redemption by the same peer overwriting its own pending entry (`waiting.retain` in `redeem`).
 
+## Direct peer-path grant model
+
+`direct_grant.spthy` models gateway-signed pairwise capability grants
+(`pqpn-direct/v1`) with pinned gateway identity verification, peer
+authentication binding, and bounded linear activation phases (`'p0' -> 'p1' -> 'p2'`,
+matching `replay.spthy`'s non-looping discipline) consumed on revocation, TTL
+expiry, or primary gateway tunnel loss (eclipse dead-man's switch).
+
+With Tamarin 1.12.0 and Maude 3.5.1, all 6 lemmas verify in ~6 s total:
+
+- Witness: `honest_direct_accept`
+- Authenticity & binding: `grant_authenticity`, `direct_peer_authentication`
+- Fail-closed teardown: `no_accept_after_revocation`, `no_accept_after_expiry`, `no_accept_after_gateway_loss`
+
 ## Limits
 
 These are symbolic properties of separate models, not proofs of the Rust
@@ -122,6 +136,7 @@ contrib/tamarin/prove.sh
 The script discovers lemmas in each theory, runs one prover per lemma with a
 3 GiB limit and 45-second per-lemma timeout, checks each requested verdict, and
 fails if any result has a warning, timeout, resource exhaustion or an unverified
-claim. All 54 lemmas across `handshake.spthy` (5), `rekey.spthy` (16),
-`replay.spthy` (7), `join.spthy` (18), and `join_lifecycle.spthy` (8) verify cleanly and the script exits 0. Re-run every lemma
+claim. All 60 lemmas across `handshake.spthy` (5), `rekey.spthy` (16),
+`replay.spthy` (7), `join.spthy` (18), `join_lifecycle.spthy` (8), and
+`direct_grant.spthy` (6) verify cleanly and the script exits 0. Re-run every lemma
 after changing rules or statements.
