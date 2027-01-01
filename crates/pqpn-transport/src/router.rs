@@ -956,14 +956,13 @@ impl L3Router {
 
     /// Attach an L3 egress packet sink (such as a gateway TUN interface) for
     /// packets destined outside the connected-peer table.
-    pub async fn set_egress(&self, tx: mpsc::Sender<L3Packets>) {
-        self.set_egress_queues(vec![tx]).await;
+    pub fn set_egress(&self, tx: mpsc::Sender<L3Packets>) {
+        self.set_egress_queues(vec![tx]);
     }
 
     /// Attach multiple L3 egress packet sinks (such as multi-queue TUN writers)
     /// for packets destined outside the connected-peer table.
-    #[expect(clippy::unused_async)]
-    pub async fn set_egress_queues(&self, txs: Vec<mpsc::Sender<L3Packets>>) {
+    pub fn set_egress_queues(&self, txs: Vec<mpsc::Sender<L3Packets>>) {
         self.egress_snap.publish(txs);
     }
 
@@ -1449,8 +1448,7 @@ impl L3Router {
     /// (or from one of that peer's registered `routed_subnets`). `sender` is the
     /// session that was assigned the address, for a data shard its primary: a shard
     /// may outlive it, and the address may then belong to another device.
-    #[expect(clippy::unused_async, clippy::unused_async_trait_impl)]
-    pub async fn route_packet(
+    pub fn route_packet(
         &self,
         sender: SessionId,
         sender_ip: Ipv4Addr,
@@ -1519,8 +1517,7 @@ impl L3Router {
     ///
     /// Returns `(packet_index, outcome)` only for packets that were not
     /// delivered (`SpoofedSource`, `DeniedByAcl`, or `NoRoute`).
-    #[expect(clippy::unused_async, clippy::unused_async_trait_impl)]
-    pub async fn route_batch(
+    pub fn route_batch(
         &self,
         sender: SessionId,
         sender_ip: Ipv4Addr,
@@ -1639,8 +1636,7 @@ impl L3Router {
     /// Deliver packets from the gateway's egress TUN interface, which are at these
     /// places in `data`, to the devices they are addressed to. Returns
     /// `(packet_index, outcome)` for those that were not delivered.
-    #[expect(clippy::unused_async, clippy::unused_async_trait_impl)]
-    pub async fn deliver_batch_from_egress(
+    pub fn deliver_batch_from_egress(
         &self,
         data: &[u8],
         packets: &[Range<usize>],
@@ -1740,8 +1736,7 @@ impl L3Router {
 
     /// Deliver an inbound L3 packet from the gateway's egress TUN interface to
     /// the destination peer whose assigned virtual IP matches `meta.dst`.
-    #[expect(clippy::unused_async, clippy::unused_async_trait_impl)]
-    pub async fn deliver_from_egress(&self, raw_packet: impl Into<Bytes>) -> RouteOutcome {
+    pub fn deliver_from_egress(&self, raw_packet: impl Into<Bytes>) -> RouteOutcome {
         let raw_packet = raw_packet.into();
         let Some(packet) = Packet::parse(&raw_packet) else {
             return RouteOutcome::Malformed;
@@ -1759,8 +1754,7 @@ impl L3Router {
     }
 
     /// Record that the peer at `assigned_ip` supports `FrameKind::IpGsoPacket`.
-    #[expect(clippy::unused_async, clippy::unused_async_trait_impl)]
-    pub async fn enable_peer_gso(&self, assigned_ip: Ipv4Addr) {
+    pub fn enable_peer_gso(&self, assigned_ip: Ipv4Addr) {
         let table = self.table_snap.load_arc();
         if let Some((_, handle)) = table.lookup(IpAddr::V4(assigned_ip))
             && !handle.vnet_gso.swap(true, Ordering::AcqRel)
@@ -1778,8 +1772,7 @@ impl L3Router {
     }
 
     /// Validate and forward a passthrough GSO super-packet from a peer.
-    #[expect(clippy::unused_async, clippy::unused_async_trait_impl)]
-    pub async fn route_gso_packet(
+    pub fn route_gso_packet(
         &self,
         sender: SessionId,
         sender_ip: Ipv4Addr,
@@ -1867,12 +1860,7 @@ impl L3Router {
 
     /// Deliver unsegmented GSO super-packets from the gateway's egress TUN to
     /// peers that advertised `VnetCaps`.
-    #[expect(clippy::unused_async)]
-    pub async fn deliver_gso_from_egress(
-        &self,
-        data: &[u8],
-        gso_packets: &[([u8; 10], Range<usize>)],
-    ) {
+    pub fn deliver_gso_from_egress(&self, data: &[u8], gso_packets: &[([u8; 10], Range<usize>)]) {
         let table = self.table_snap.load_arc();
         FALLBACK_RING.with(|cell| {
             let mut ring = cell.borrow_mut();
@@ -2013,11 +2001,11 @@ mod tests {
         for sport in 40000..40200u16 {
             let pkt = tcp4(a_ip, b_ip, sport);
             assert!(matches!(
-                r.route_packet(sid(1), a_ip, pkt.clone()).await,
+                r.route_packet(sid(1), a_ip, pkt.clone()),
                 RouteOutcome::DeliveredToPeer(_)
             ));
             assert!(matches!(
-                r.route_packet(sid(1), a_ip, pkt).await,
+                r.route_packet(sid(1), a_ip, pkt),
                 RouteOutcome::DeliveredToPeer(_)
             ));
             let on_primary = b_rx.try_recv().is_ok();
@@ -2035,7 +2023,7 @@ mod tests {
         // After detaching, everything goes to the primary again.
         r.detach_shard(b_ip, &b2_tx).await;
         assert!(matches!(
-            r.route_packet(sid(1), a_ip, tcp4(a_ip, b_ip, 40001)).await,
+            r.route_packet(sid(1), a_ip, tcp4(a_ip, b_ip, 40001)),
             RouteOutcome::DeliveredToPeer(_)
         ));
         assert!(b_rx.try_recv().is_ok());
@@ -2087,7 +2075,7 @@ mod tests {
         for port in 90..99 {
             add(&tcp4(outside, a, port));
         }
-        let mut issues = r.deliver_batch_from_egress(&data, &places).await;
+        let mut issues = r.deliver_batch_from_egress(&data, &places);
         issues.sort_by_key(|(idx, _)| *idx);
         let expected = [
             (2, RouteOutcome::NoRoute),
@@ -2140,8 +2128,7 @@ mod tests {
                 Ipv4Addr::new(192, 168, 100, 10),
                 Ipv4Addr::new(192, 168, 50, 10),
                 389
-            ))
-            .await,
+            )),
             RouteOutcome::DeliveredToPeer(sid(3))
         );
     }
@@ -2175,7 +2162,7 @@ mod tests {
             },
         )]));
         let (egress_tx, mut egress_rx) = mpsc::channel(8);
-        r.set_egress(egress_tx).await;
+        r.set_egress(egress_tx);
 
         let (tx1, _rx1) = mpsc::channel(8);
         let ip1 = r
@@ -2199,14 +2186,13 @@ mod tests {
 
         let pkt = |dst| tcp4(pinned, dst, 5000);
         assert_eq!(
-            r.route_packet(sid(1), pinned, pkt(Ipv4Addr::new(192, 168, 100, 10)))
-                .await,
+            r.route_packet(sid(1), pinned, pkt(Ipv4Addr::new(192, 168, 100, 10))),
             RouteOutcome::DeliveredToEgress
         );
         assert!(egress_rx.try_recv().is_ok());
         for dst in [Ipv4Addr::new(192, 168, 100, 66), Ipv4Addr::new(8, 8, 8, 8)] {
             assert_eq!(
-                r.route_packet(sid(1), pinned, pkt(dst)).await,
+                r.route_packet(sid(1), pinned, pkt(dst)),
                 RouteOutcome::DeniedByAcl,
                 "{dst}"
             );
@@ -2214,8 +2200,7 @@ mod tests {
         // Peers without a policy keep the global ACL only.
         let other = Ipv4Addr::new(10, 100, 0, 2);
         assert_eq!(
-            r.route_packet(sid(2), other, tcp4(other, Ipv4Addr::new(8, 8, 8, 8), 1))
-                .await,
+            r.route_packet(sid(2), other, tcp4(other, Ipv4Addr::new(8, 8, 8, 8), 1)),
             RouteOutcome::DeliveredToEgress
         );
     }
@@ -2224,7 +2209,7 @@ mod tests {
     async fn site_to_site_routed_subnets_and_anti_spoofing() {
         let r = router();
         let (egress_tx, mut egress_rx) = mpsc::channel(8);
-        r.set_egress(egress_tx).await;
+        r.set_egress(egress_tx);
 
         let legacy_net: IpNet = "192.168.50.0/24".parse().expect("cidr");
         let (gw_tx, mut gw_rx) = mpsc::channel(8);
@@ -2238,8 +2223,7 @@ mod tests {
         let rhel7_ip = Ipv4Addr::new(192, 168, 50, 10);
         let ipa_ip = Ipv4Addr::new(192, 168, 100, 10);
         assert_eq!(
-            r.route_packet(sid(1), gw_ip, tcp4(rhel7_ip, ipa_ip, 50000))
-                .await,
+            r.route_packet(sid(1), gw_ip, tcp4(rhel7_ip, ipa_ip, 50000)),
             RouteOutcome::DeliveredToEgress
         );
         assert!(egress_rx.try_recv().is_ok());
@@ -2247,14 +2231,13 @@ mod tests {
         // Spoofed source outside peer 1's assigned IP and routed_subnets is still blocked.
         let spoof_ip = Ipv4Addr::new(192, 168, 99, 10);
         assert_eq!(
-            r.route_packet(sid(1), gw_ip, tcp4(spoof_ip, ipa_ip, 50001))
-                .await,
+            r.route_packet(sid(1), gw_ip, tcp4(spoof_ip, ipa_ip, 50001)),
             RouteOutcome::SpoofedSource
         );
 
         // Return packet from master1 destined for 192.168.50.10 routes back to peer 1!
         assert_eq!(
-            r.deliver_from_egress(tcp4(ipa_ip, rhel7_ip, 389)).await,
+            r.deliver_from_egress(tcp4(ipa_ip, rhel7_ip, 389)),
             RouteOutcome::DeliveredToPeer(sid(1))
         );
         assert!(gw_rx.try_recv().is_ok());
@@ -2262,7 +2245,7 @@ mod tests {
         // After peer disconnects, the subnet route is removed too.
         r.unregister_peer(gw_ip).await;
         assert_eq!(
-            r.deliver_from_egress(tcp4(ipa_ip, rhel7_ip, 389)).await,
+            r.deliver_from_egress(tcp4(ipa_ip, rhel7_ip, 389)),
             RouteOutcome::NoRoute
         );
     }
@@ -2351,16 +2334,13 @@ mod tests {
         assert_eq!(r.register_peer(sid(2), pid(2), tx).await, Some(ip));
         let packet = Bytes::from(tcp4(ip, Ipv4Addr::new(192, 0, 2, 1), 1));
         assert_eq!(
-            r.route_packet(sid(1), ip, packet.clone()).await,
+            r.route_packet(sid(1), ip, packet.clone()),
             RouteOutcome::SpoofedSource
         );
-        let batch = r.route_batch(sid(1), ip, &packet, &[&packet]).await;
+        let batch = r.route_batch(sid(1), ip, &packet, &[&packet]);
         assert_eq!(batch, [(0, RouteOutcome::SpoofedSource)]);
         assert!(!r.tcp_allowed(sid(1), "192.0.2.1:1".parse().unwrap()));
-        assert_eq!(
-            r.route_packet(sid(2), ip, packet).await,
-            RouteOutcome::NoRoute
-        );
+        assert_eq!(r.route_packet(sid(2), ip, packet), RouteOutcome::NoRoute);
     }
 
     #[tokio::test]
@@ -2390,14 +2370,14 @@ mod tests {
         );
         let from_b = async |packet: Vec<u8>| {
             let packet = Bytes::from(packet);
-            let one = r.route_packet(sid(2), b, packet.clone()).await;
-            let batch = r.route_batch(sid(2), b, &packet, &[&packet]).await;
+            let one = r.route_packet(sid(2), b, packet.clone());
+            let batch = r.route_batch(sid(2), b, &packet, &[&packet]);
             assert_eq!(batch.is_empty(), one == reaches_a, "both paths agree");
             one
         };
 
         assert_eq!(from_b(to_a(22, ACK)).await, RouteOutcome::DeniedByAcl);
-        assert_eq!(r.route_packet(sid(1), a, to_b(22, SYN)).await, reaches_b);
+        assert_eq!(r.route_packet(sid(1), a, to_b(22, SYN)), reaches_b);
         assert_eq!(from_b(to_a(22, SYN | ACK)).await, reaches_a);
         assert_eq!(from_b(to_a(22, SYN)).await, RouteOutcome::DeniedByAcl);
         assert_eq!(from_b(to_a(23, ACK)).await, RouteOutcome::DeniedByAcl);
@@ -2408,11 +2388,11 @@ mod tests {
         // One that does ends it, until the other side sends again.
         limit("198.51.100.0/24");
         assert_eq!(from_b(to_a(22, ACK)).await, RouteOutcome::DeniedByAcl);
-        assert_eq!(r.route_packet(sid(1), a, to_b(22, ACK)).await, reaches_b);
+        assert_eq!(r.route_packet(sid(1), a, to_b(22, ACK)), reaches_b);
         assert_eq!(from_b(to_a(22, ACK)).await, reaches_a);
         // deny_cidrs stop answers too.
         limit("10.100.0.0/16");
-        assert_eq!(r.route_packet(sid(1), a, to_b(22, ACK)).await, reaches_b);
+        assert_eq!(r.route_packet(sid(1), a, to_b(22, ACK)), reaches_b);
         assert_eq!(from_b(to_a(22, ACK)).await, RouteOutcome::DeniedByAcl);
 
         // It answers a ping, but may not send one.
@@ -2422,7 +2402,7 @@ mod tests {
         let answer_a = v4(1, b.octets(), a.octets(), &echo(0));
         assert_eq!(from_b(answer_a.clone()).await, RouteOutcome::DeniedByAcl);
         let request_b = v4(1, a.octets(), b.octets(), &echo(8));
-        assert_eq!(r.route_packet(sid(1), a, request_b).await, reaches_b);
+        assert_eq!(r.route_packet(sid(1), a, request_b), reaches_b);
         assert_eq!(from_b(answer_a).await, reaches_a);
         assert_eq!(from_b(request_a).await, RouteOutcome::DeniedByAcl);
 
@@ -2432,11 +2412,11 @@ mod tests {
         let query = v4(17, host, b.octets(), &[0x20, 0, 0, 53, 0, 8, 0, 0]);
         let answer = v4(17, b.octets(), host, &[0, 53, 0x20, 0, 0, 8, 0, 0]);
         assert_eq!(from_b(answer.clone()).await, RouteOutcome::DeniedByAcl);
-        assert_eq!(r.deliver_from_egress(query).await, reaches_b);
+        assert_eq!(r.deliver_from_egress(query), reaches_b);
         let (egress, _egress_rx) = mpsc::channel(8);
-        r.set_egress(egress).await;
+        r.set_egress(egress);
         assert_eq!(
-            r.route_packet(sid(2), b, answer).await,
+            r.route_packet(sid(2), b, answer),
             RouteOutcome::DeliveredToEgress
         );
     }
@@ -2458,7 +2438,7 @@ mod tests {
         let open = |port| v4(6, a.octets(), b.octets(), &tcp(4000, port, 0x02));
         let backing = Bytes::from([open(22), open(22), open(80)].concat());
         let packets: Vec<&[u8]> = backing.chunks(40).collect();
-        assert_eq!(r.route_batch(sid(1), a, &backing, &packets).await, []);
+        assert_eq!(r.route_batch(sid(1), a, &backing, &packets), []);
 
         let send =
             |src: Ipv4Addr, port, flags| v4(6, src.octets(), a.octets(), &tcp(port, 4000, flags));
@@ -2476,7 +2456,7 @@ mod tests {
         let backing = Bytes::from(batch.concat());
         let packets: Vec<&[u8]> = backing.chunks(40).collect();
         assert_eq!(
-            r.route_batch(sid(2), b, &backing, &packets).await,
+            r.route_batch(sid(2), b, &backing, &packets),
             [
                 (2, RouteOutcome::DeniedByAcl),
                 (4, RouteOutcome::DeniedByAcl),
@@ -2511,13 +2491,13 @@ mod tests {
         assert!(prefix.contains(IpAddr::V6(a6)) && a6 != b6);
 
         assert_eq!(
-            r.route_packet(sid(1), a, tcp6(a6, b6)).await,
+            r.route_packet(sid(1), a, tcp6(a6, b6)),
             RouteOutcome::DeliveredToPeer(sid(2))
         );
         assert!(b_rx.try_recv().is_ok());
         // A peer cannot source another peer's IPv6 address.
         assert_eq!(
-            r.route_packet(sid(1), a, tcp6(b6, a6)).await,
+            r.route_packet(sid(1), a, tcp6(b6, a6)),
             RouteOutcome::SpoofedSource
         );
         // Without a prefix there is no IPv6 identity at all.
@@ -2525,13 +2505,13 @@ mod tests {
         let (p_tx, _p_rx) = mpsc::channel(8);
         let p = plain.register_peer(sid(1), pid(1), p_tx).await.unwrap();
         assert_eq!(
-            plain.route_packet(sid(1), p, tcp6(a6, b6)).await,
+            plain.route_packet(sid(1), p, tcp6(a6, b6)),
             RouteOutcome::SpoofedSource
         );
 
         r.unregister_peer(b).await;
         assert_eq!(
-            r.route_packet(sid(1), a, tcp6(a6, b6)).await,
+            r.route_packet(sid(1), a, tcp6(a6, b6)),
             RouteOutcome::NoRoute
         );
     }
@@ -2548,13 +2528,13 @@ mod tests {
             txs.push(tx);
             rxs.push(rx);
         }
-        r.set_egress_queues(txs).await;
+        r.set_egress_queues(txs);
 
         let outside = Ipv4Addr::new(198, 51, 100, 10);
         for sport in 40_000..40_032u16 {
             let pkt = tcp4(a, outside, sport);
             assert_eq!(
-                r.route_packet(sid(1), a, pkt).await,
+                r.route_packet(sid(1), a, pkt),
                 RouteOutcome::DeliveredToEgress
             );
         }
@@ -2576,7 +2556,7 @@ mod tests {
         }
         for _ in 0..8 {
             assert_eq!(
-                r.route_packet(sid(1), a, tcp4(a, outside, 55_555)).await,
+                r.route_packet(sid(1), a, tcp4(a, outside, 55_555)),
                 RouteOutcome::DeliveredToEgress
             );
         }

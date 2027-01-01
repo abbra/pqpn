@@ -1690,14 +1690,22 @@ impl Gateway {
     /// Attach a host-side L3 egress packet device (such as a gateway TUN
     /// interface) so packets destined outside the connected-peer table are
     /// handed to the gateway kernel and reply packets are routed back to peers.
-    pub async fn attach_egress_device<D: PacketDevice + 'static>(&self, device: D) {
-        self.attach_egress_devices(vec![device]).await;
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime.
+    pub fn attach_egress_device<D: PacketDevice + 'static>(&self, device: D) {
+        self.attach_egress_devices(vec![device]);
     }
 
     /// Attach one or more multi-queue host-side L3 egress packet devices
     /// (such as `IFF_MULTI_QUEUE` TUN queues) so kernel TUN reads and writes
     /// scale across queues and cores.
-    pub async fn attach_egress_devices<D: PacketDevice + 'static>(&self, devices: Vec<D>) {
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime.
+    pub fn attach_egress_devices<D: PacketDevice + 'static>(&self, devices: Vec<D>) {
         if devices.is_empty() {
             return;
         }
@@ -1739,7 +1747,7 @@ impl Gateway {
                 }
             });
         }
-        self.router.set_egress_queues(txs).await;
+        self.router.set_egress_queues(txs);
 
         for dev in devs {
             let router = Arc::clone(&self.router);
@@ -3119,7 +3127,7 @@ impl Gateway {
         tokio::spawn(async move {
             if let Some(resp) = dns.answer(peer, see_all, &payload).await {
                 let pkt = crate::dns::udp_reply(stub, assigned_ip, sport, &resp);
-                let _ = router.deliver_from_egress(pkt).await;
+                let _ = router.deliver_from_egress(pkt);
             }
             drop(slot);
         });
@@ -3246,7 +3254,7 @@ impl Gateway {
                 }
             }
             FrameKind::VnetCaps => {
-                self.router.enable_peer_gso(ctx.assigned_ip).await;
+                self.router.enable_peer_gso(ctx.assigned_ip);
                 send_tcp_frame(
                     &ctx.session,
                     FrameKind::VnetCaps,

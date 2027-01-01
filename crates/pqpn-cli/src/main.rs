@@ -2105,7 +2105,7 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
     let gateway = Arc::new(Gateway::try_with_config(id, kem, allowlist, gw_cfg)?);
     if let Some(ref ifname) = args.tun_ifname {
         #[cfg(target_os = "linux")]
-        attach_gateway_tun(&gateway, ifname, args.subnet, args.mtu, &args.peer_routes).await?;
+        attach_gateway_tun(&gateway, ifname, args.subnet, args.mtu, &args.peer_routes)?;
         #[cfg(not(target_os = "linux"))]
         {
             let _ = ifname;
@@ -2150,7 +2150,7 @@ fn tun_route(net: &IpNet) -> (IpAddr, u8) {
 }
 
 #[cfg(target_os = "linux")]
-async fn attach_gateway_tun(
+fn attach_gateway_tun(
     gateway: &Gateway,
     ifname: &str,
     subnet: IpNet,
@@ -2180,7 +2180,7 @@ async fn attach_gateway_tun(
         devices.push(pqpn_tun::TunDevice::new(fd)?);
     }
     let q_count = devices.len();
-    gateway.attach_egress_devices(devices).await;
+    gateway.attach_egress_devices(devices);
     println!(
         "Gateway L3 egress TUN ready: {actual_name} = {gw_ip}/{prefix_len} (MTU {mtu}, {q_count} queue(s))"
     );
