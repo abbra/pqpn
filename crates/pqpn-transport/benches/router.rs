@@ -56,8 +56,7 @@ fn device_to_device(c: &mut Criterion, name: &str, flows: u16, from: PeerPolicy,
     group.throughput(Throughput::Elements(BATCH as u64));
     group.bench_function(name, |bencher| {
         bencher.iter(|| {
-            let issues =
-                rt.block_on(router.route_batch(session, a_ip, black_box(&backing), &packets));
+            let issues = router.route_batch(session, a_ip, black_box(&backing), &packets);
             assert_eq!(issues, []);
             while b_rx.try_recv().is_ok() {}
         });
@@ -67,7 +66,6 @@ fn device_to_device(c: &mut Criterion, name: &str, flows: u16, from: PeerPolicy,
 
 /// A gateway with `count` devices, and a queue for each.
 struct Fleet {
-    rt: tokio::runtime::Runtime,
     router: L3Router,
     sender: SessionId,
     devices: Vec<(Ipv4Addr, mpsc::Receiver<L3Packets>)>,
@@ -94,7 +92,6 @@ impl Fleet {
             })
             .collect();
         Self {
-            rt,
             router,
             sender: session(0),
             devices,
@@ -139,7 +136,7 @@ fn many_devices(c: &mut Criterion) {
                         fleet
                             .router
                             .route_batch(fleet.sender, own, black_box(&data), &slices);
-                    assert_eq!(fleet.rt.block_on(routed), []);
+                    assert_eq!(routed, []);
                     fleet.drain();
                 });
             });
@@ -150,7 +147,7 @@ fn many_devices(c: &mut Criterion) {
                     let delivered = fleet
                         .router
                         .deliver_batch_from_egress(black_box(&data), &places);
-                    assert_eq!(fleet.rt.block_on(delivered), []);
+                    assert_eq!(delivered, []);
                     fleet.drain();
                 });
             });

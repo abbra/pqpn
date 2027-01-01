@@ -659,6 +659,7 @@ struct ServerSettings {
     access: access::AccessFile,
     screenshare: pqpn_transport::ScreenshareConfig,
     file_drop: pqpn_transport::FileDropConfig,
+    direct_paths: pqpn_transport::DirectBrokerConfig,
     kuipa_relay: Option<KuipaRelayConfig>,
     client_cert: Option<ClientCertPolicy>,
     browser_proxy: BrowserProxySettings,
@@ -698,6 +699,8 @@ struct ConnectSettings {
     command: Vec<OsString>,
     kuipa: KuipaClientOptions,
     kuipa_enroll: Option<KuipaEnrollmentOptions>,
+    direct_scope: Option<pqpn_proto::DirectScope>,
+    direct_listen_port: u16,
 }
 
 /// Pick `flag > config > default`, remembering the origin for `--check`.
@@ -1299,6 +1302,7 @@ fn resolve_server(args: &ServerArgs) -> Result<(ServerSettings, Report), CliErro
             access: file.access.clone(),
             screenshare: file.access.screenshare_config(&file.screenshare)?,
             file_drop: file.access.file_drop_config(&file.file_transfer)?,
+            direct_paths: file.direct_paths.to_broker_config()?,
             kuipa_relay,
             client_cert,
             browser_proxy,
@@ -1906,6 +1910,11 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
         &mut report,
     )?;
 
+    let direct_scope = file.direct_scope()?;
+    let direct_listen_port = file.direct_listen_port()?;
+    if let Some(scope) = direct_scope {
+        report.line("direct_paths", format!("{scope:?}"), "config");
+    }
     Ok((
         ConnectSettings {
             profile: profile_path,
@@ -1931,6 +1940,8 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
             command,
             kuipa,
             kuipa_enroll,
+            direct_scope,
+            direct_listen_port,
         },
         report,
     ))
@@ -2044,6 +2055,7 @@ fn build_gateway_config(
         dns: args.dns.clone(),
         screenshare: args.screenshare.clone(),
         file_drop: args.file_drop.clone(),
+        direct_paths: args.direct_paths.clone(),
         browser_proxy: None,
         mgmt: args.mgmt.clone(),
     }
@@ -2093,7 +2105,7 @@ async fn run_server(args: ServerSettings) -> Result<(), CliError> {
     let gateway = Arc::new(Gateway::try_with_config(id, kem, allowlist, gw_cfg)?);
     if let Some(ref ifname) = args.tun_ifname {
         #[cfg(target_os = "linux")]
-        attach_gateway_tun(&gateway, ifname, args.subnet, args.mtu, &args.peer_routes).await?;
+        attach_gateway_tun(&gateway, ifname, args.subnet, args.mtu, &args.peer_routes)?;
         #[cfg(not(target_os = "linux"))]
         {
             let _ = ifname;
@@ -2138,7 +2150,7 @@ fn tun_route(net: &IpNet) -> (IpAddr, u8) {
 }
 
 #[cfg(target_os = "linux")]
-async fn attach_gateway_tun(
+fn attach_gateway_tun(
     gateway: &Gateway,
     ifname: &str,
     subnet: IpNet,
@@ -2168,7 +2180,7 @@ async fn attach_gateway_tun(
         devices.push(pqpn_tun::TunDevice::new(fd)?);
     }
     let q_count = devices.len();
-    gateway.attach_egress_devices(devices).await;
+    gateway.attach_egress_devices(devices);
     println!(
         "Gateway L3 egress TUN ready: {actual_name} = {gw_ip}/{prefix_len} (MTU {mtu}, {q_count} queue(s))"
     );
@@ -2438,6 +2450,9 @@ fn spawn_browser_tokens_reloader(
 struct Established {
     mux: pqpn_transport::TunnelMux,
     route: pqpn_proto::RouteConfig,
+    /// What the client authenticated with, for direct paths.
+    #[cfg(target_os = "linux")]
+    identity: Arc<IdentityKeyPair>,
 }
 
 /// Resolves the client identity (kuipa enrollment/unlock, key file, or an
@@ -2588,6 +2603,8 @@ async fn open_session(
     Ok(Established {
         mux: est.mux,
         route: est.route,
+        #[cfg(target_os = "linux")]
+        identity: est.identity,
     })
 }
 
@@ -2750,10 +2767,17 @@ async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
             None,
         )
     };
+    #[cfg(target_os = "linux")]
+    let identity = est.identity;
     let (mux, route) = (est.mux, est.route);
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = &route;
+        let _ = (&route, args.direct_listen_port);
+        if args.direct_scope.is_some() {
+            eprintln!(
+                "warning: direct_paths is only supported on Linux L3 TUN/netns sessions; ignoring"
+            );
+        }
         if args.mode != DataplaneMode::Proxy {
             return Err("--netns and --tun are only supported on Linux".into());
         }
@@ -2761,12 +2785,16 @@ async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
     #[cfg(target_os = "linux")]
     match args.mode {
         DataplaneMode::Netns => {
-            let code = run_netns(mux, &route, &pushed, &args).await?;
+            let direct = start_direct_overlay(&mux, identity, &args).await?;
+            let code = run_netns(mux, &route, &pushed, &args, direct).await?;
             drop(status_guard);
             std::process::exit(code);
         }
         DataplaneMode::Tun => {
-            let code = run_host_tun(mux, &route, &pushed, &args).await?;
+            // Before any route changes: the addresses to advertise are those
+            // used without the tunnel, and a failure leaves the host as it was.
+            let direct = start_direct_overlay(&mux, identity, &args).await?;
+            let code = run_host_tun(mux, &route, &pushed, &args, direct).await?;
             drop(status_guard);
             std::process::exit(code);
         }
@@ -2918,7 +2946,7 @@ async fn run_on_demand(
             _ = tokio::signal::ctrl_c() => return Ok(()),
             _ = sigterm.recv() => return Ok(()),
         };
-        let Established { mux, route } = match established {
+        let Established { mux, route, .. } = match established {
             Ok(e) => e,
             Err(err) => {
                 let failed_at = status::now_unix();
@@ -2965,6 +2993,87 @@ async fn run_on_demand(
     }
 }
 
+/// A running [`pqpn_transport::DirectOverlay`] and the packets it receives.
+#[cfg(target_os = "linux")]
+type DirectPaths = (
+    Arc<pqpn_transport::DirectOverlay>,
+    tokio::sync::mpsc::Receiver<Vec<u8>>,
+);
+
+/// Start a [`pqpn_transport::DirectOverlay`] for `--tun` / `--netns` when
+/// `direct_paths` is opted in (`"lan"` or `"any"`). Returns `Ok(None)` when
+/// `direct_paths = "off"` (the default).
+#[cfg(target_os = "linux")]
+async fn start_direct_overlay(
+    mux: &pqpn_transport::TunnelMux,
+    local_id: Arc<IdentityKeyPair>,
+    args: &ConnectSettings,
+) -> Result<Option<DirectPaths>, CliError> {
+    let Some(scope) = args.direct_scope else {
+        return Ok(None);
+    };
+    let suite: CipherSuite = args.suite.into();
+    let local_kem = KemKeyPair::generate(suite.kem())?;
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(256);
+    let advertised_ips = discover_direct_ips(&args.server);
+    let overlay = pqpn_transport::DirectOverlay::start(
+        suite,
+        local_id,
+        local_kem,
+        mux.gateway_public_key().clone(),
+        mux.clone(),
+        pqpn_transport::DirectOverlayConfig {
+            scope,
+            listen_addr: direct_listen_addr(args.direct_listen_port),
+            advertised_ips,
+            connect_timeout: std::time::Duration::from_millis(500),
+        },
+        in_tx,
+    )
+    .await?;
+    println!(
+        "Direct peer paths enabled (scope={scope:?}, listen={})",
+        overlay.local_addr()
+    );
+    Ok(Some((Arc::new(overlay), in_rx)))
+}
+
+/// All addresses: `[::]` accepts IPv4 too, unless the host has no IPv6.
+#[cfg(target_os = "linux")]
+fn direct_listen_addr(port: u16) -> std::net::SocketAddr {
+    let v6 = std::net::Ipv6Addr::UNSPECIFIED;
+    if std::net::TcpListener::bind((v6, 0)).is_ok() {
+        (v6, port).into()
+    } else {
+        (std::net::Ipv4Addr::UNSPECIFIED, port).into()
+    }
+}
+
+/// Discover reachable local underlay interface IP addresses without sending any
+/// network traffic (using UDP `connect` kernel route lookups).
+#[cfg(target_os = "linux")]
+fn discover_direct_ips(gateway_target: &str) -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    let probes = [gateway_target, "192.0.2.1:80", "[2001:db8::1]:80"];
+    for target in probes {
+        let bind_addr = if target.starts_with('[') {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        if let Ok(sock) = std::net::UdpSocket::bind(bind_addr)
+            && sock.connect(target).is_ok()
+            && let Ok(local) = sock.local_addr()
+        {
+            let ip = local.ip();
+            if !ip.is_unspecified() && !ip.is_loopback() && !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+    }
+    ips
+}
+
 #[cfg(target_os = "linux")]
 /// Rootless L3 mode: spawn COMMAND in a private user+net namespace and bridge
 /// its TUN device to the tunnel. Returns the command's exit status.
@@ -2973,6 +3082,7 @@ async fn run_netns(
     route: &pqpn_proto::RouteConfig,
     routes: &[IpNet],
     args: &ConnectSettings,
+    direct: Option<DirectPaths>,
 ) -> Result<i32, CliError> {
     use std::os::unix::process::ExitStatusExt;
 
@@ -3031,7 +3141,9 @@ async fn run_netns(
             }
         })
         .collect::<std::io::Result<Vec<_>>>()?;
-    let bridge = mux.bridge_packet_devices(devices).await?;
+    let bridge = mux
+        .bridge_packet_devices_with_direct(devices, direct)
+        .await?;
 
     let wait = tokio::task::spawn_blocking(move || {
         let status = child.wait();
@@ -3131,6 +3243,7 @@ async fn run_host_tun(
     route: &pqpn_proto::RouteConfig,
     routes: &[IpNet],
     args: &ConnectSettings,
+    direct: Option<DirectPaths>,
 ) -> Result<i32, CliError> {
     use std::os::unix::process::ExitStatusExt;
 
@@ -3183,7 +3296,9 @@ async fn run_host_tun(
         v4.len(),
         route.mtu
     );
-    let bridge = mux.bridge_packet_devices(devices).await?;
+    let bridge = mux
+        .bridge_packet_devices_with_direct(devices, direct)
+        .await?;
     // An intentional stop lifts the block; a dropped tunnel keeps it (and the
     // gateway bypass, so the next `pqpn connect` can reach the gateway).
     let finish = |code: i32, intentional: bool| {

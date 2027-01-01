@@ -175,6 +175,70 @@ pub struct FileTransferServerFile {
     pub max_session_secs: Option<u64>,
 }
 
+/// Parse the scope of direct paths; `None` is `"off"`.
+fn parse_direct_scope(key: &str, value: &str) -> Result<Option<pqpn_proto::DirectScope>, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(None),
+        "lan" => Ok(Some(pqpn_proto::DirectScope::Lan)),
+        "any" => Ok(Some(pqpn_proto::DirectScope::Any)),
+        other => Err(format!(
+            "invalid {key} `{other}` (expected \"off\", \"lan\", or \"any\")"
+        )),
+    }
+}
+
+/// `[direct_paths]` section of `server.toml`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectPathsServerFile {
+    /// Master switch; defaults to `false`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Maximum underlay scope: `"off"`, `"lan"` (default), or `"any"`.
+    pub scope: Option<String>,
+    /// Lifetime of each issued direct path grant in seconds (`1..=300`, default 180).
+    pub grant_ttl_secs: Option<u32>,
+    /// Peer-to-peer bytes forwarded through the gateway before lazily offering a
+    /// direct path (default 1 MiB; `0` disables automatic triggers).
+    pub trigger_bytes: Option<u64>,
+    /// If non-empty, both peers must belong to at least one of these `[access]` groups.
+    #[serde(default)]
+    pub allow_groups: Vec<String>,
+    /// Peers in any of these `[access]` groups are never offered direct paths.
+    #[serde(default)]
+    pub deny_groups: Vec<String>,
+}
+
+impl DirectPathsServerFile {
+    /// Validate and convert into [`pqpn_transport::DirectBrokerConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error if `scope` or `grant_ttl_secs` is invalid.
+    pub fn to_broker_config(&self) -> Result<pqpn_transport::DirectBrokerConfig, String> {
+        let scope = self.scope.as_deref().unwrap_or("lan");
+        let scope = parse_direct_scope("direct_paths.scope", scope)?;
+        let mut cfg = pqpn_transport::DirectBrokerConfig {
+            scope: scope.filter(|_| self.enabled),
+            ..pqpn_transport::DirectBrokerConfig::default()
+        };
+        if let Some(secs) = self.grant_ttl_secs {
+            cfg.grant_ttl = pqpn_proto::GrantTtl::try_new(secs).map_err(|_| {
+                format!(
+                    "direct_paths.grant_ttl_secs must be between 1 and {}",
+                    pqpn_proto::MAX_GRANT_TTL_SECS
+                )
+            })?;
+        }
+        if let Some(bytes) = self.trigger_bytes {
+            cfg.trigger_bytes = std::num::NonZeroU64::new(bytes);
+        }
+        cfg.allow_groups.clone_from(&self.allow_groups);
+        cfg.deny_groups.clone_from(&self.deny_groups);
+        Ok(cfg)
+    }
+}
+
 /// Contents of `server.toml`. Unknown keys are rejected to catch typos.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -251,6 +315,8 @@ pub struct ServerFile {
     pub screenshare: ScreenshareServerFile,
     /// Standalone peer-to-peer file drop (`pqpn send` / `pqpn receive`) gateway configuration.
     pub file_transfer: FileTransferServerFile,
+    /// Direct peer-to-peer path broker (`pqpn-direct/v1`) gateway configuration (off by default).
+    pub direct_paths: DirectPathsServerFile,
     /// CRL for `client_ca` certificates (PEM or DER); fail closed.
     pub client_crl: Option<PathBuf>,
     /// Virtual IPv4 pool.
@@ -374,6 +440,39 @@ pub struct ClientFile {
     pub screenshare_host_trust: Option<String>,
     /// Trusted shared `kuipa` fleet seal keys for verifying screenshare hosts.
     pub screenshare_trusted_seals: Vec<pqpn_screenshare::TrustedFleetSeal>,
+    /// Opt-in direct peer-to-peer path scope: `"off"` (default), `"lan"`, or `"any"`.
+    pub direct_paths: Option<String>,
+    /// Optional fixed TCP listen port for direct peer paths (`0` = ephemeral,
+    /// otherwise at least 1024: gateways do not pass on lower ones).
+    pub direct_listen_port: Option<u16>,
+}
+
+impl ClientFile {
+    /// Validate `direct_listen_port`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error for a port that peers are never given.
+    pub fn direct_listen_port(&self) -> Result<u16, String> {
+        match self.direct_listen_port.unwrap_or(0) {
+            port @ 1..=1023 => Err(format!(
+                "direct_listen_port {port} must be 0 (ephemeral) or at least 1024"
+            )),
+            port => Ok(port),
+        }
+    }
+
+    /// Parse and validate `direct_paths` (`"off"`, `"lan"`, or `"any"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error if `direct_paths` is not a recognized scope.
+    pub fn direct_scope(&self) -> Result<Option<pqpn_proto::DirectScope>, String> {
+        parse_direct_scope(
+            "direct_paths",
+            self.direct_paths.as_deref().unwrap_or("off"),
+        )
+    }
 }
 
 /// Rebase file-relative paths of a config against the file's directory.
@@ -784,5 +883,82 @@ mod tests {
     fn profile_name_vs_path() {
         assert!(client_profile_path("work").ends_with("pqpn/work.toml"));
         assert_eq!(client_profile_path("./x.toml"), PathBuf::from("./x.toml"));
+    }
+
+    #[test]
+    fn direct_paths_server_config_defaults_off_and_validates() {
+        let default_file: ServerFile = toml::from_str("").expect("empty toml");
+        let default_cfg = default_file
+            .direct_paths
+            .to_broker_config()
+            .expect("default valid");
+        assert_eq!(default_cfg.scope, None);
+        let scope_of = |toml: &str| {
+            let file: ServerFile = toml::from_str(toml).expect("toml");
+            file.direct_paths.to_broker_config().expect("valid").scope
+        };
+        let lan = Some(pqpn_proto::DirectScope::Lan);
+        assert_eq!(scope_of("[direct_paths]\nenabled = true"), lan);
+        assert_eq!(scope_of("[direct_paths]\nscope = 'any'"), None);
+        let off = "[direct_paths]\nenabled = true\nscope = 'off'";
+        assert_eq!(scope_of(off), None);
+
+        let enabled_file: ServerFile = toml::from_str(
+            r#"
+            [direct_paths]
+            enabled = true
+            scope = "any"
+            grant_ttl_secs = 120
+            trigger_bytes = 262144
+            "#,
+        )
+        .expect("enabled toml");
+        let enabled_cfg = enabled_file
+            .direct_paths
+            .to_broker_config()
+            .expect("enabled valid");
+        assert_eq!(enabled_cfg.scope, Some(pqpn_proto::DirectScope::Any));
+        assert_eq!(enabled_cfg.grant_ttl.as_secs(), 120);
+        assert_eq!(
+            enabled_cfg.trigger_bytes,
+            std::num::NonZeroU64::new(262_144)
+        );
+
+        let bad_scope: ServerFile = toml::from_str(
+            r#"
+            [direct_paths]
+            enabled = true
+            scope = "internet"
+            "#,
+        )
+        .expect("bad scope toml");
+        assert!(bad_scope.direct_paths.to_broker_config().is_err());
+
+        let bad_ttl: ServerFile = toml::from_str(
+            r"
+            [direct_paths]
+            enabled = true
+            grant_ttl_secs = 9999
+            ",
+        )
+        .expect("bad ttl toml");
+        assert!(bad_ttl.direct_paths.to_broker_config().is_err());
+
+        let default_client: ClientFile = toml::from_str("").expect("empty client toml");
+        assert_eq!(default_client.direct_scope().expect("default scope"), None);
+        let lan_client: ClientFile =
+            toml::from_str("direct_paths = \"lan\"\ndirect_listen_port = 41234\n")
+                .expect("lan client");
+        assert_eq!(
+            lan_client.direct_scope().expect("lan scope"),
+            Some(pqpn_proto::DirectScope::Lan)
+        );
+        assert_eq!(lan_client.direct_listen_port(), Ok(41234));
+        assert_eq!(default_client.direct_listen_port(), Ok(0));
+        let low_port: ClientFile = toml::from_str("direct_listen_port = 443\n").expect("low port");
+        assert!(low_port.direct_listen_port().is_err());
+        let bad_client: ClientFile =
+            toml::from_str("direct_paths = \"wan\"\n").expect("bad client");
+        assert!(bad_client.direct_scope().is_err());
     }
 }

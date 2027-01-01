@@ -704,7 +704,7 @@ async fn run_tunnel(
     let mut reported: Option<RouteConfig> = None;
     let mut outage: Option<Outage> = None;
     loop {
-        let Established { mux, route } = established;
+        let Established { mux, route, .. } = established;
         let opened = tokio::time::Instant::now();
         drop_queued_packets(&*device);
         let mut bridge = AbortOnDrop(mux.bridge_packet_device(Arc::clone(&device)).await?);
@@ -1993,7 +1993,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let me = pqpn_tun::effective_uid();
         let mine = (me != 0).then_some(me);
-        let root_uid = std::fs::symlink_metadata("/").map(|m| m.uid()).unwrap_or(0);
+        let root_uid = std::fs::symlink_metadata("/").map_or(0, |m| m.uid());
         let expected_local = if root_uid != 0 { Some(root_uid) } else { mine };
 
         let file = dir.join("work.toml");

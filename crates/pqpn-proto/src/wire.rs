@@ -19,7 +19,17 @@ impl Writer {
         self
     }
 
+    pub(crate) fn u16(&mut self, v: u16) -> &mut Self {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+        self
+    }
+
     pub(crate) fn u32(&mut self, v: u32) -> &mut Self {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+        self
+    }
+
+    pub(crate) fn u64(&mut self, v: u64) -> &mut Self {
         self.buf.extend_from_slice(&v.to_be_bytes());
         self
     }
@@ -77,6 +87,14 @@ impl<'a> Reader<'a> {
 
     pub(crate) fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
+    }
+
+    pub(crate) fn u16(&mut self) -> Result<u16> {
+        let b: [u8; 2] = self
+            .take(2)?
+            .try_into()
+            .map_err(|_| Error::Malformed(self.label))?;
+        Ok(u16::from_be_bytes(b))
     }
 
     pub(crate) fn u32(&mut self) -> Result<u32> {

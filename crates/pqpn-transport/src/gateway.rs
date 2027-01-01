@@ -3,17 +3,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::{Method, Response, StatusCode};
 use pqpn_crypto::{ClientCertVerifier, IdentityKeyPair, KemKeyPair, PeerId};
 use pqpn_proto::{
-    ClientFinish, ClientHello, DEFAULT_MTU, DestinationAcl, FRAME_HEADER_LEN, FrameHeader,
-    FrameKind, IpNet, MAX_FRAME_PAYLOAD, OpenFailure, PeerAuthorizer, PlainFrame, RouteConfig,
-    Session, SessionId, unpack_ip_batch,
+    ClientFinish, ClientHello, DEFAULT_MTU, DestinationAcl, DirectControl, DirectRevokeReason,
+    FRAME_HEADER_LEN, FrameHeader, FrameKind, IpNet, MAX_FRAME_PAYLOAD, OpenFailure,
+    PeerAuthorizer, PlainFrame, RouteConfig, Session, SessionId, unpack_ip_batch,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
@@ -26,6 +27,7 @@ use crate::blocklist::BlockList;
 use crate::browser_proxy::{self, BrowserProxyConfig, BrowserProxyState, PROXY_STATUS_PATH};
 use crate::buffers::BufferRing;
 use crate::dataplane::{PacketBatch, PacketDevice};
+use crate::direct::{DirectBrokerConfig, DirectPathBroker};
 use crate::error::{Error, Result};
 use crate::file_drop::{FileDropConfig, FileDropRegistry};
 use crate::flow::Packet;
@@ -272,6 +274,7 @@ const MAX_SCREENSHARE_STREAMS_PER_SESSION: usize = 16;
 struct TunnelSessionInit {
     session_id: SessionId,
     peer_id: PeerId,
+    client_ip: IpAddr,
     assigned_ip: Ipv4Addr,
     assigned_ipv6: Option<std::net::Ipv6Addr>,
     connected_at: Instant,
@@ -288,6 +291,8 @@ struct TunnelSessionInit {
 struct TunnelSessionCtx {
     session_id: SessionId,
     peer_id: PeerId,
+    /// Where the connection came from, or the proxy it came through.
+    client_ip: IpAddr,
     assigned_ip: Ipv4Addr,
     assigned_ipv6: Option<std::net::Ipv6Addr>,
     connected_at: Instant,
@@ -668,6 +673,8 @@ pub struct GatewayConfig {
     pub screenshare: ScreenshareConfig,
     /// Standalone peer-to-peer file drop (`pqpn send` / `pqpn receive`) policy and limits.
     pub file_drop: FileDropConfig,
+    /// Direct peer-to-peer path broker configuration (`pqpn-direct/v1`, off by default).
+    pub direct_paths: DirectBrokerConfig,
 }
 
 impl Default for GatewayConfig {
@@ -702,6 +709,7 @@ impl Default for GatewayConfig {
             dns: crate::dns::DnsConfig::default(),
             screenshare: ScreenshareConfig::default(),
             file_drop: FileDropConfig::default(),
+            direct_paths: DirectBrokerConfig::default(),
         }
     }
 }
@@ -740,6 +748,13 @@ impl ActiveClientCertPolicy {
     }
 }
 
+/// Live primary session senders used to push gateway-initiated [`DirectControl`] frames.
+///
+/// Holds weak senders so this registry can never keep a session's frame writer
+/// alive after the session loop exits.
+type DirectSenderMap =
+    std::sync::RwLock<HashMap<SessionId, (SharedServerSession, mpsc::WeakSender<OutFrame>)>>;
+
 /// Scalable HTTPS/2 post-quantum VPN gateway.
 pub struct Gateway {
     identity: Arc<IdentityKeyPair>,
@@ -774,6 +789,8 @@ pub struct Gateway {
     shares: Arc<crate::shares::ShareRegistry>,
     screenshare: Arc<ScreenshareRegistry>,
     file_drop: Arc<FileDropRegistry>,
+    direct: Arc<DirectPathBroker>,
+    direct_senders: Arc<DirectSenderMap>,
     events: Arc<crate::events::EventLog>,
     /// `notAfter` of the gateway's TLS certificate (Unix seconds); 0 if unknown.
     tls_not_after: Arc<AtomicU64>,
@@ -1113,14 +1130,9 @@ impl Gateway {
             shares: Arc::default(),
             screenshare: Arc::new(ScreenshareRegistry::new(config.screenshare)),
             file_drop: Arc::new(FileDropRegistry::new(config.file_drop)),
-            events: Arc::new(crate::events::EventLog::load(
-                config.events_file,
-                if config.events_keep == 0 {
-                    1000
-                } else {
-                    config.events_keep
-                },
-            )),
+            direct: Arc::new(DirectPathBroker::new(config.direct_paths)),
+            direct_senders: Arc::default(),
+            events: load_event_log(config.events_file, config.events_keep),
             tls_not_after: Arc::new(AtomicU64::new(0)),
             browser_proxy,
             mgmt: config.mgmt,
@@ -1426,8 +1438,236 @@ impl Gateway {
 
     /// Replace per-peer destination limits and pinned IPs. Limits apply to live
     /// tunnels at once; a changed pinned IP applies at the peer's next connect.
+    /// Also bumps the direct-path `policy_epoch` and pushes revocations to any
+    /// affected active direct paths.
     pub fn reload_peer_policies(&self, policies: HashMap<PeerId, PeerPolicy>) {
         self.router.set_peer_policies(policies);
+        if let Ok(revokes) = self.direct.bump_policy_epoch() {
+            push_direct_controls(&self.direct_senders, revokes);
+        }
+    }
+
+    /// Access the gateway's direct peer-to-peer path broker.
+    #[must_use]
+    pub fn direct_broker(&self) -> &DirectPathBroker {
+        &self.direct
+    }
+
+    /// Offer a gateway-signed direct peer path between two live sessions if
+    /// direct paths are enabled, both peers opted in, and policy permits at
+    /// least one direction. Returns `Ok(true)` when offers are on their way to
+    /// both peers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the broker lock is poisoned or grant signing fails.
+    pub fn offer_direct_pair(&self, session_a: SessionId, session_b: SessionId) -> Result<bool> {
+        let Some((offer_a, offer_b)) =
+            self.direct
+                .offer_for_pair(&self.router, &self.identity, session_a, session_b)?
+        else {
+            return Ok(false);
+        };
+        if let DirectControl::Offer { ref grant, .. } = offer_a {
+            self.record_direct_event(
+                "direct.grant",
+                &grant.body.grant_id.to_string(),
+                &format!(
+                    "peer_a={} peer_b={} epoch={} ttl={}s",
+                    grant.body.peer_a,
+                    grant.body.peer_b,
+                    grant.body.policy_epoch,
+                    grant.body.ttl.as_secs()
+                ),
+                true,
+            );
+        }
+        push_direct_controls(
+            &self.direct_senders,
+            vec![(session_a, offer_a), (session_b, offer_b)],
+        );
+        Ok(true)
+    }
+
+    fn spawn_lazy_direct_offer(&self, session_a: SessionId, session_b: SessionId) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let direct = Arc::clone(&self.direct);
+        let router = Arc::clone(&self.router);
+        let identity = Arc::clone(&self.identity);
+        let senders = Arc::clone(&self.direct_senders);
+        let events = Arc::clone(&self.events);
+        handle.spawn(async move {
+            let (offer_a, offer_b) =
+                match direct.offer_for_pair(&router, &identity, session_a, session_b) {
+                    Ok(Some(offers)) => offers,
+                    Ok(None) => return,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "cannot offer a direct path");
+                        return;
+                    }
+                };
+            if let DirectControl::Offer { ref grant, .. } = offer_a {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                events.record(crate::events::Event {
+                    ts,
+                    actor: identity.peer_id().to_string(),
+                    action: "direct.grant".to_owned(),
+                    ok: true,
+                    target: grant.body.grant_id.to_string(),
+                    detail: format!(
+                        "lazy peer_a={} peer_b={} epoch={} ttl={}s",
+                        grant.body.peer_a,
+                        grant.body.peer_b,
+                        grant.body.policy_epoch,
+                        grant.body.ttl.as_secs()
+                    ),
+                });
+            }
+            push_direct_controls(&senders, vec![(session_a, offer_a), (session_b, offer_b)]);
+        });
+    }
+
+    fn record_direct_event(&self, action: &str, target: &str, detail: &str, ok: bool) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.events.record(crate::events::Event {
+            ts,
+            actor: self.identity.peer_id().to_string(),
+            action: action.to_owned(),
+            ok,
+            target: target.to_owned(),
+            detail: detail.to_owned(),
+        });
+    }
+
+    fn revoke_peer_direct_paths(&self, peer_id: PeerId) {
+        if let Ok(revokes) = self
+            .direct
+            .revoke_peer(peer_id, DirectRevokeReason::PeerSuspended)
+            && !revokes.is_empty()
+        {
+            self.record_direct_event(
+                "direct.revoke",
+                &peer_id.to_string(),
+                "peer_access_ended",
+                true,
+            );
+            push_direct_controls(&self.direct_senders, revokes);
+        }
+    }
+
+    fn cleanup_session_direct_paths(&self, session_id: SessionId) {
+        if let Ok(mut guard) = self.direct_senders.write() {
+            guard.remove(&session_id);
+        }
+        if let Ok(revokes) = self.direct.remove_session(session_id) {
+            push_direct_controls(&self.direct_senders, revokes);
+        }
+    }
+
+    /// Count traffic between two devices, and offer them a direct path once
+    /// there is enough.
+    fn note_direct_traffic(&self, ctx: &TunnelSessionCtx, outcome: RouteOutcome, bytes: usize) {
+        if let RouteOutcome::DeliveredToPeer(dst_sid) = outcome
+            && self
+                .direct
+                .note_pair_traffic(ctx.sender(), dst_sid, bytes as u64, Instant::now())
+        {
+            self.spawn_lazy_direct_offer(ctx.sender(), dst_sid);
+        }
+    }
+
+    async fn handle_direct_control(&self, ctx: &TunnelSessionCtx, payload: &[u8]) {
+        let Ok(ctrl) = DirectControl::from_bytes(payload) else {
+            tracing::debug!(session_id = %ctx.session_id, "ignoring malformed DirectControl frame");
+            return;
+        };
+        match ctrl {
+            DirectControl::Caps {
+                scope,
+                transports,
+                endpoints,
+            } => {
+                if let Err(err) = self.direct.register_caps(
+                    ctx.session_id,
+                    ctx.peer_id,
+                    scope,
+                    transports,
+                    endpoints,
+                    ctx.client_ip,
+                ) {
+                    tracing::error!(
+                        session_id = %ctx.session_id,
+                        error = %err,
+                        "direct path broker failed to register caps"
+                    );
+                }
+            }
+            DirectControl::Renew { grant_id, counters } => {
+                if let Ok(reply) = self.direct.handle_renew(
+                    &self.router,
+                    &self.identity,
+                    ctx.session_id,
+                    grant_id,
+                    counters,
+                ) {
+                    let (action, ok) = match &reply {
+                        DirectControl::Renewed { .. } => ("direct.renew", true),
+                        _ => ("direct.revoke", false),
+                    };
+                    self.record_direct_event(
+                        action,
+                        &grant_id.to_string(),
+                        &format!(
+                            "peer={} tx_bytes={} rx_bytes={} policy_drops={}",
+                            ctx.peer_id,
+                            counters.tx_bytes,
+                            counters.rx_bytes,
+                            counters.policy_drops
+                        ),
+                        ok,
+                    );
+                    if let Ok(bytes) = reply.to_bytes() {
+                        send_tcp_frame(
+                            &ctx.session,
+                            FrameKind::DirectControl,
+                            0,
+                            bytes,
+                            &ctx.out_tx,
+                        )
+                        .await;
+                    }
+                }
+            }
+            DirectControl::Closed {
+                grant_id,
+                reason,
+                counters,
+            } => {
+                self.direct
+                    .handle_closed(ctx.session_id, grant_id, reason, counters);
+                self.record_direct_event(
+                    "direct.close",
+                    &grant_id.to_string(),
+                    &format!(
+                        "peer={} reason={reason:?} tx_bytes={} rx_bytes={} policy_drops={}",
+                        ctx.peer_id, counters.tx_bytes, counters.rx_bytes, counters.policy_drops
+                    ),
+                    true,
+                );
+            }
+            DirectControl::Offer { .. }
+            | DirectControl::Renewed { .. }
+            | DirectControl::Revoke { .. }
+            | _ => {
+                // Gateway-only or unrecognized future message kinds; ignore if sent by a peer.
+            }
+        }
     }
 
     /// Gateway's ML-DSA [`PeerId`] that clients pin.
@@ -1451,14 +1691,22 @@ impl Gateway {
     /// Attach a host-side L3 egress packet device (such as a gateway TUN
     /// interface) so packets destined outside the connected-peer table are
     /// handed to the gateway kernel and reply packets are routed back to peers.
-    pub async fn attach_egress_device<D: PacketDevice + 'static>(&self, device: D) {
-        self.attach_egress_devices(vec![device]).await;
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime.
+    pub fn attach_egress_device<D: PacketDevice + 'static>(&self, device: D) {
+        self.attach_egress_devices(vec![device]);
     }
 
     /// Attach one or more multi-queue host-side L3 egress packet devices
     /// (such as `IFF_MULTI_QUEUE` TUN queues) so kernel TUN reads and writes
     /// scale across queues and cores.
-    pub async fn attach_egress_devices<D: PacketDevice + 'static>(&self, devices: Vec<D>) {
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime.
+    pub fn attach_egress_devices<D: PacketDevice + 'static>(&self, devices: Vec<D>) {
         if devices.is_empty() {
             return;
         }
@@ -1500,7 +1748,7 @@ impl Gateway {
                 }
             });
         }
-        self.router.set_egress_queues(txs).await;
+        self.router.set_egress_queues(txs);
 
         for dev in devs {
             let router = Arc::clone(&self.router);
@@ -2137,6 +2385,7 @@ impl Gateway {
             TunnelSessionInit {
                 session_id,
                 peer_id,
+                client_ip,
                 assigned_ip,
                 assigned_ipv6,
                 connected_at,
@@ -2195,18 +2444,23 @@ impl Gateway {
             out_tx: out_tx.clone(),
             wrote,
         };
-        let l3_task = spawn_l3_sender(
-            Arc::clone(&session),
-            out_tx.clone(),
-            init.l3_rx,
-            Arc::clone(&init.counters),
-            Arc::clone(&self.counters),
-            init.counter_shard,
-        );
+        let l3_sender = L3Sender {
+            session: Arc::clone(&session),
+            out_tx: out_tx.clone(),
+            session_counters: Arc::clone(&init.counters),
+            gateway_counters: Arc::clone(&self.counters),
+            counter_shard: init.counter_shard,
+            ring: BufferRing::default(),
+        };
+        let l3_task = tokio::spawn(l3_sender.run(init.l3_rx));
 
+        if let Ok(mut guard) = self.direct_senders.write() {
+            guard.insert(init.session_id, (Arc::clone(&session), out_tx.downgrade()));
+        }
         let mut ctx = TunnelSessionCtx {
             session_id: init.session_id,
             peer_id: init.peer_id,
+            client_ip: init.client_ip,
             assigned_ip: init.assigned_ip,
             assigned_ipv6: init.assigned_ipv6,
             connected_at: init.connected_at,
@@ -2234,6 +2488,7 @@ impl Gateway {
                     .terminate_peer_sessions(init.peer_id, "peer_access_ended")
                     .await;
                 let _ = self.file_drop.terminate_peer_transfers(init.peer_id);
+                self.revoke_peer_direct_paths(init.peer_id);
                 Ok(())
             }
             () = init.kick.notified() => {
@@ -2242,6 +2497,8 @@ impl Gateway {
             }
         };
 
+        // Before anything that waits for this peer, which may have stopped reading.
+        self.cleanup_session_direct_paths(ctx.session_id);
         l3_task.abort();
         ctx.tcp_streams.lock().await.clear();
         drop(ctx.shares_push); // holds a sender too
@@ -2338,6 +2595,7 @@ impl Gateway {
             &mut ctx.table_cache,
             &mut ctx.egress_cache,
         );
+        self.note_direct_traffic(ctx, outcome, packet.len());
         self.log_route_outcome(ctx, packet, outcome, noise);
     }
 
@@ -2357,14 +2615,35 @@ impl Gateway {
             }
         }
         let ipv6_enabled = self.router.ipv6_prefix().is_some();
-        for (idx, outcome) in self.router.route_batch_cached(
+        let issues = self.router.route_batch_cached(
             ctx.sender(),
             ctx.assigned_ip,
             backing,
             packets,
             &mut ctx.table_cache,
             &mut ctx.egress_cache,
-        ) {
+        );
+        if self.direct.config().active_trigger().is_some() {
+            let mut per_peer: HashMap<SessionId, u64> = HashMap::new();
+            let now = Instant::now();
+            for pkt in packets {
+                if let Ok(meta) = pqpn_proto::inspect_ip_packet(pkt)
+                    && let Some(dst_sid) = self.router.peer_session_for(meta.dst)
+                    && dst_sid != ctx.sender()
+                {
+                    *per_peer.entry(dst_sid).or_default() += pkt.len() as u64;
+                }
+            }
+            for (dst_sid, bytes) in per_peer {
+                if self
+                    .direct
+                    .note_pair_traffic(ctx.sender(), dst_sid, bytes, now)
+                {
+                    self.spawn_lazy_direct_offer(ctx.sender(), dst_sid);
+                }
+            }
+        }
+        for (idx, outcome) in issues {
             let noise = is_link_noise(packets[idx], ipv6_enabled);
             self.log_route_outcome(ctx, packets[idx], outcome, noise);
         }
@@ -2476,6 +2755,7 @@ impl Gateway {
             shares: Arc::clone(&self.shares),
             screenshare: Arc::clone(&self.screenshare),
             file_drop: Arc::clone(&self.file_drop),
+            direct: Arc::clone(&self.direct),
             events: Arc::clone(&self.events),
             tls_not_after: Arc::clone(&self.tls_not_after),
             client_cert_enabled: self.client_cert.is_some(),
@@ -2849,7 +3129,7 @@ impl Gateway {
         tokio::spawn(async move {
             if let Some(resp) = dns.answer(peer, see_all, &payload).await {
                 let pkt = crate::dns::udp_reply(stub, assigned_ip, sport, &resp);
-                let _ = router.deliver_from_egress(pkt).await;
+                let _ = router.deliver_from_egress(pkt);
             }
             drop(slot);
         });
@@ -2865,7 +3145,62 @@ impl Gateway {
         shard.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    #[expect(clippy::too_many_lines)]
+    /// Move the session to the next key epoch.
+    async fn handle_rekey(&self, ctx: &TunnelSessionCtx, payload: &[u8]) -> Result<()> {
+        // Enqueue the ack (sealed under the old epoch) while still
+        // holding the session write lock so no frame sealed under the
+        // new epoch can be queued ahead of it.
+        let new_epoch = {
+            let mut guard = ctx.session.write().await;
+            let ack = guard.respond_rekey(payload)?;
+            let _ = ctx.out_tx.send(OutFrame::Wire(ack.to_bytes()?)).await;
+            guard.epoch()
+        };
+        ctx.counters.rekeys.fetch_add(1, Ordering::Relaxed);
+        self.counters.rekeys.fetch_add(1, Ordering::Relaxed);
+        self.sessions
+            .insert(
+                ctx.session_id,
+                SessionInfo {
+                    peer_id: ctx.peer_id,
+                    epoch: new_epoch,
+                    assigned_ipv4: ctx.assigned_ip,
+                    assigned_ipv6: ctx.assigned_ipv6,
+                    connected_at: ctx.connected_at,
+                    kick: Arc::clone(&ctx.kick),
+                    counters: Arc::clone(&ctx.counters),
+                    tcp_budget: Arc::clone(&ctx.tcp_budget),
+                },
+            )
+            .await;
+        tracing::info!(
+            session_id = %ctx.session_id,
+            epoch = new_epoch,
+            "gateway rotated session epoch"
+        );
+        Ok(())
+    }
+
+    /// Route one GSO super-packet: a 10-byte `virtio_net_hdr` and the packet.
+    fn route_gso(&self, ctx: &mut TunnelSessionCtx, frame: &Bytes) {
+        let Some(hdr) = frame.first_chunk::<10>() else {
+            return;
+        };
+        let pkt = frame.slice(hdr.len()..);
+        self.record_rx(ctx, 1, pkt.len() as u64);
+        let noise = is_link_noise(&pkt, self.router.ipv6_prefix().is_some());
+        let outcome = self.router.route_gso_packet_cached(
+            ctx.sender(),
+            ctx.assigned_ip,
+            *hdr,
+            pkt.clone(),
+            &mut ctx.table_cache,
+            &mut ctx.egress_cache,
+        );
+        self.note_direct_traffic(ctx, outcome, pkt.len());
+        self.log_route_outcome(ctx, &pkt, outcome, noise);
+    }
+
     async fn dispatch_frame(
         &self,
         hdr: &FrameHeader,
@@ -2906,39 +3241,7 @@ impl Gateway {
             FrameKind::TcpClose => {
                 let _ = ctx.tcp_streams.lock().await.remove(&hdr.stream_id);
             }
-            FrameKind::RekeyInit => {
-                // Enqueue the ack (sealed under the old epoch) while still
-                // holding the session write lock so no frame sealed under the
-                // new epoch can be queued ahead of it.
-                let new_epoch = {
-                    let mut guard = ctx.session.write().await;
-                    let ack = guard.respond_rekey(payload)?;
-                    let _ = ctx.out_tx.send(OutFrame::Wire(ack.to_bytes()?)).await;
-                    guard.epoch()
-                };
-                ctx.counters.rekeys.fetch_add(1, Ordering::Relaxed);
-                self.counters.rekeys.fetch_add(1, Ordering::Relaxed);
-                self.sessions
-                    .insert(
-                        ctx.session_id,
-                        SessionInfo {
-                            peer_id: ctx.peer_id,
-                            epoch: new_epoch,
-                            assigned_ipv4: ctx.assigned_ip,
-                            assigned_ipv6: ctx.assigned_ipv6,
-                            connected_at: ctx.connected_at,
-                            kick: Arc::clone(&ctx.kick),
-                            counters: Arc::clone(&ctx.counters),
-                            tcp_budget: Arc::clone(&ctx.tcp_budget),
-                        },
-                    )
-                    .await;
-                tracing::info!(
-                    session_id = %ctx.session_id,
-                    epoch = new_epoch,
-                    "gateway rotated session epoch"
-                );
-            }
+            FrameKind::RekeyInit => self.handle_rekey(ctx, payload).await?,
             FrameKind::Keepalive => {
                 // Empty payload = probe (reply once with [0x01] pong).
                 // Non-empty payload = pong (do not echo, avoiding a ping-pong storm).
@@ -2956,26 +3259,12 @@ impl Gateway {
                     let _ = ctx.out_tx.send(OutFrame::Wire(pong_wire)).await;
                 }
             }
-            FrameKind::IpGsoPacket => {
-                if let Some((hdr_slice, _)) = payload.split_at_checked(10)
-                    && let Ok(hdr) = <[u8; 10]>::try_from(hdr_slice)
-                {
-                    let pkt = wire.slice(FRAME_HEADER_LEN + 10..FRAME_HEADER_LEN + pt_len);
-                    self.record_rx(ctx, 1, pkt.len() as u64);
-                    let noise = is_link_noise(&pkt, self.router.ipv6_prefix().is_some());
-                    let outcome = self.router.route_gso_packet_cached(
-                        ctx.sender(),
-                        ctx.assigned_ip,
-                        hdr,
-                        pkt.clone(),
-                        &mut ctx.table_cache,
-                        &mut ctx.egress_cache,
-                    );
-                    self.log_route_outcome(ctx, &pkt, outcome, noise);
-                }
-            }
+            FrameKind::IpGsoPacket => self.route_gso(
+                ctx,
+                &wire.slice(FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len),
+            ),
             FrameKind::VnetCaps => {
-                self.router.enable_peer_gso(ctx.assigned_ip).await;
+                self.router.enable_peer_gso(ctx.assigned_ip);
                 send_tcp_frame(
                     &ctx.session,
                     FrameKind::VnetCaps,
@@ -2984,6 +3273,9 @@ impl Gateway {
                     &ctx.out_tx,
                 )
                 .await;
+            }
+            FrameKind::DirectControl => {
+                self.handle_direct_control(ctx, payload).await;
             }
             FrameKind::Close => return Ok(true),
             FrameKind::UdpDatagram
@@ -2994,6 +3286,49 @@ impl Gateway {
             | FrameKind::ShardJoin => {}
         }
         Ok(false)
+    }
+}
+
+fn load_event_log(path: Option<std::path::PathBuf>, keep: usize) -> Arc<crate::events::EventLog> {
+    let keep = if keep == 0 { 1000 } else { keep };
+    Arc::new(crate::events::EventLog::load(path, keep))
+}
+
+/// How long a session may take to accept a pushed [`DirectControl`] frame.
+const DIRECT_PUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Push [`DirectControl`] frames to their target live sessions, each on its own
+/// task, so that a peer that does not read delays nobody else's revocation.
+/// Frames may overtake each other: a revocation that arrives before its offer
+/// still applies.
+fn push_direct_controls(senders: &DirectSenderMap, messages: Vec<(SessionId, DirectControl)>) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let Ok(guard) = senders.read() else {
+        tracing::error!("direct path sender registry lock poisoned");
+        return;
+    };
+    for (sid, msg) in messages {
+        let Some((session, out_tx)) = guard
+            .get(&sid)
+            .and_then(|(session, tx)| Some((Arc::clone(session), tx.upgrade()?)))
+        else {
+            continue;
+        };
+        let bytes = match msg.to_bytes() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::error!(session_id = %sid, error = %err, "cannot encode DirectControl");
+                continue;
+            }
+        };
+        runtime.spawn(async move {
+            let push = send_tcp_frame(&session, FrameKind::DirectControl, 0, bytes, &out_tx);
+            if timeout(DIRECT_PUSH_TIMEOUT, push).await.is_err() {
+                tracing::warn!(session_id = %sid, "peer does not read; DirectControl not sent");
+            }
+        });
     }
 }
 
@@ -3059,157 +3394,166 @@ fn spawn_frame_writer(
     })
 }
 
-#[expect(clippy::too_many_lines)]
-fn spawn_l3_sender(
+/// Where the body of a frame starts: after the HTTP/2 message length and the header.
+const FRAME_BODY_START: usize = 4 + FRAME_HEADER_LEN;
+
+/// Seals the L3 packets for one session and queues them for its frame writer.
+struct L3Sender {
     session: SharedServerSession,
     out_tx: mpsc::Sender<OutFrame>,
-    l3_rx: mpsc::Receiver<L3Packets>,
     session_counters: Arc<SessionCounters>,
     gateway_counters: Arc<GatewayCounters>,
     counter_shard: usize,
-) -> tokio::task::JoinHandle<()> {
-    let mut rx = l3_rx;
-    tokio::spawn(async move {
+    ring: BufferRing,
+}
+
+impl L3Sender {
+    /// Run until there are no more packets or the frame writer has ended.
+    async fn run(mut self, mut rx: mpsc::Receiver<L3Packets>) {
         let mut carry: Option<(L3Packets, usize)> = None;
-        let mut ring = BufferRing::default();
-        let max_buf = 4 + FRAME_HEADER_LEN + IP_BATCH_BYTES + pqpn_crypto::TAG_LEN;
         loop {
             let (first, start_idx) = match carry.take() {
                 Some(c) => c,
-                None => match recv_or_idle(&mut rx, || ring.clear()).await {
+                None => match recv_or_idle(&mut rx, || self.ring.clear()).await {
                     Some(p) => (p, 0),
-                    None => break,
+                    None => return,
                 },
             };
-
-            if let L3Packets::GsoFramed(mut framed) = first {
-                let overhead = 4 + FRAME_HEADER_LEN + 10 + pqpn_crypto::TAG_LEN;
-                if framed.len() <= overhead
-                    || framed.len() - 4 - FRAME_HEADER_LEN - pqpn_crypto::TAG_LEN
-                        > MAX_FRAME_PAYLOAD
-                {
-                    continue;
+            let sent = match first {
+                L3Packets::GsoFramed(framed) => self.send_gso_framed(framed).await,
+                L3Packets::Gso { hdr, data } => self.send_gso(hdr, &data).await,
+                packets @ (L3Packets::One(_) | L3Packets::Batch { .. }) => {
+                    let sent;
+                    (sent, carry) = self.send_batch(packets, start_idx, &mut rx).await;
+                    sent
                 }
-                let byte_count = (framed.len() - overhead) as u64;
-                let sealed = {
-                    let guard = session.read().await;
-                    guard.seal_wire_in_place(FrameKind::IpGsoPacket, 0, &mut framed[4..])
-                };
-                if sealed.is_err() {
-                    continue;
-                }
-                let h2_len = u32::try_from(framed.len() - 4).unwrap_or(u32::MAX);
-                framed[..4].copy_from_slice(&h2_len.to_be_bytes());
-                if out_tx
-                    .send(OutFrame::Preframed(framed.freeze()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                session_counters.add_tx(1, byte_count);
-                let shard = gateway_counters.shard(counter_shard);
-                shard.tx_packets.fetch_add(1, Ordering::Relaxed);
-                shard.tx_bytes.fetch_add(byte_count, Ordering::Relaxed);
-                continue;
-            }
-            let mut buf = ring.take(max_buf);
-            buf.resize(4 + FRAME_HEADER_LEN, 0);
-            if let L3Packets::Gso { hdr, data } = first {
-                if 10 + data.len() > MAX_FRAME_PAYLOAD {
-                    ring.put(buf);
-                    continue;
-                }
-                let byte_count = data.len() as u64;
-                buf.extend_from_slice(&hdr);
-                buf.extend_from_slice(&data);
-                buf.resize(buf.len() + pqpn_crypto::TAG_LEN, 0);
-                let sealed = {
-                    let guard = session.read().await;
-                    guard.seal_wire_in_place(FrameKind::IpGsoPacket, 0, &mut buf[4..])
-                };
-                if sealed.is_err() {
-                    ring.put(buf);
-                    continue;
-                }
-                let h2_len = u32::try_from(buf.len() - 4).unwrap_or(u32::MAX);
-                buf[..4].copy_from_slice(&h2_len.to_be_bytes());
-                let preframed = buf.split().freeze();
-                ring.put(buf);
-                if out_tx.send(OutFrame::Preframed(preframed)).await.is_err() {
-                    break;
-                }
-                session_counters.add_tx(1, byte_count);
-                let shard = gateway_counters.shard(counter_shard);
-                shard.tx_packets.fetch_add(1, Ordering::Relaxed);
-                shard.tx_bytes.fetch_add(byte_count, Ordering::Relaxed);
-                continue;
-            }
-            let mut pkt_count = 0usize;
-            let mut byte_count = 0u64;
-            carry = append_l3_item(first, start_idx, &mut buf, &mut pkt_count, &mut byte_count);
-            while carry.is_none()
-                && pkt_count < IP_BATCH_MAX
-                && (buf.len() - (4 + FRAME_HEADER_LEN)) < IP_BATCH_BYTES
-            {
-                match rx.try_recv() {
-                    Ok(item) => {
-                        carry = append_l3_item(item, 0, &mut buf, &mut pkt_count, &mut byte_count);
-                    }
-                    Err(_) => break,
-                }
-            }
-            if pkt_count == 0 {
-                ring.put(buf);
-                continue;
-            }
-            let kind = if pkt_count == 1 {
-                // Single packet: shift out the 2-byte batch item length prefix.
-                let body_start = 4 + FRAME_HEADER_LEN;
-                let pkt_len = buf.len() - body_start - 2;
-                buf.copy_within(body_start + 2.., body_start);
-                buf.truncate(body_start + pkt_len);
-                FrameKind::IpPacket
-            } else {
-                FrameKind::IpPacketBatch
             };
-            buf.resize(buf.len() + pqpn_crypto::TAG_LEN, 0);
-            let sealed = {
-                let guard = session.read().await;
-                guard.seal_wire_in_place(kind, 0, &mut buf[4..])
-            };
-            if sealed.is_err() {
-                ring.put(buf);
-                continue;
+            if sent.is_break() {
+                return;
             }
-            let h2_len = u32::try_from(buf.len() - 4).unwrap_or(u32::MAX);
-            buf[..4].copy_from_slice(&h2_len.to_be_bytes());
-            let preframed = buf.split().freeze();
-            ring.put(buf);
-            if out_tx.send(OutFrame::Preframed(preframed)).await.is_err() {
-                break;
-            }
-            session_counters.add_tx(pkt_count as u64, byte_count);
-            let shard = gateway_counters.shard(counter_shard);
-            shard
-                .tx_packets
-                .fetch_add(pkt_count as u64, Ordering::Relaxed);
-            shard.tx_bytes.fetch_add(byte_count, Ordering::Relaxed);
         }
-    })
+    }
+
+    /// Send a GSO super-packet that is already laid out for sealing.
+    async fn send_gso_framed(&self, mut framed: BytesMut) -> ControlFlow<()> {
+        let overhead = FRAME_BODY_START + 10 + pqpn_crypto::TAG_LEN;
+        if framed.len() <= overhead || framed.len() - overhead + 10 > MAX_FRAME_PAYLOAD {
+            return ControlFlow::Continue(());
+        }
+        let byte_count = (framed.len() - overhead) as u64;
+        if !self.seal(FrameKind::IpGsoPacket, &mut framed).await {
+            return ControlFlow::Continue(());
+        }
+        self.queue(framed.freeze(), 1, byte_count).await
+    }
+
+    async fn send_gso(&mut self, hdr: [u8; 10], data: &[u8]) -> ControlFlow<()> {
+        if hdr.len() + data.len() > MAX_FRAME_PAYLOAD {
+            return ControlFlow::Continue(());
+        }
+        let mut buf = self.new_frame();
+        buf.extend_from_slice(&hdr);
+        buf.extend_from_slice(data);
+        self.send_frame(FrameKind::IpGsoPacket, buf, 1, data.len() as u64)
+            .await
+    }
+
+    /// Send `first` from its packet `start_idx` on, together with what else is queued
+    /// and fits. Returns what did not fit.
+    async fn send_batch(
+        &mut self,
+        first: L3Packets,
+        start_idx: usize,
+        rx: &mut mpsc::Receiver<L3Packets>,
+    ) -> (ControlFlow<()>, Option<(L3Packets, usize)>) {
+        let mut buf = self.new_frame();
+        let mut pkt_count = 0usize;
+        let mut byte_count = 0u64;
+        let mut carry = append_l3_item(first, start_idx, &mut buf, &mut pkt_count, &mut byte_count);
+        while carry.is_none()
+            && pkt_count < IP_BATCH_MAX
+            && buf.len() - FRAME_BODY_START < IP_BATCH_BYTES
+            && let Ok(item) = rx.try_recv()
+        {
+            carry = append_l3_item(item, 0, &mut buf, &mut pkt_count, &mut byte_count);
+        }
+        if pkt_count == 0 {
+            self.ring.put(buf);
+            return (ControlFlow::Continue(()), carry);
+        }
+        let kind = if pkt_count == 1 {
+            // Single packet: shift out the 2-byte batch item length prefix.
+            buf.copy_within(FRAME_BODY_START + 2.., FRAME_BODY_START);
+            buf.truncate(buf.len() - 2);
+            FrameKind::IpPacket
+        } else {
+            FrameKind::IpPacketBatch
+        };
+        let sent = self
+            .send_frame(kind, buf, pkt_count as u64, byte_count)
+            .await;
+        (sent, carry)
+    }
+
+    /// A buffer with room for the largest frame, ready for its body.
+    fn new_frame(&mut self) -> BytesMut {
+        let mut buf = self
+            .ring
+            .take(FRAME_BODY_START + IP_BATCH_BYTES + pqpn_crypto::TAG_LEN);
+        buf.resize(FRAME_BODY_START, 0);
+        buf
+    }
+
+    /// Seal and queue a frame from [`new_frame`](Self::new_frame) with its body.
+    async fn send_frame(
+        &mut self,
+        kind: FrameKind,
+        mut buf: BytesMut,
+        packets: u64,
+        bytes: u64,
+    ) -> ControlFlow<()> {
+        buf.resize(buf.len() + pqpn_crypto::TAG_LEN, 0);
+        let sealed = self.seal(kind, &mut buf).await;
+        let frame = sealed.then(|| buf.split().freeze());
+        self.ring.put(buf);
+        match frame {
+            Some(frame) => self.queue(frame, packets, bytes).await,
+            None => ControlFlow::Continue(()),
+        }
+    }
+
+    /// Seal `buf` in place and write its message length. A frame that cannot be
+    /// sealed is to be dropped.
+    async fn seal(&self, kind: FrameKind, buf: &mut [u8]) -> bool {
+        let (len, wire) = buf.split_at_mut(4);
+        let sealed = self.session.read().await.seal_wire_in_place(kind, 0, wire);
+        len.copy_from_slice(&u32::try_from(wire.len()).unwrap_or(u32::MAX).to_be_bytes());
+        sealed.is_ok()
+    }
+
+    /// Queue a sealed frame and count it. Breaks if the writer has ended.
+    async fn queue(&self, frame: Bytes, packets: u64, bytes: u64) -> ControlFlow<()> {
+        if self.out_tx.send(OutFrame::Preframed(frame)).await.is_err() {
+            return ControlFlow::Break(());
+        }
+        self.session_counters.add_tx(packets, bytes);
+        let shard = self.gateway_counters.shard(self.counter_shard);
+        shard.tx_packets.fetch_add(packets, Ordering::Relaxed);
+        shard.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+        ControlFlow::Continue(())
+    }
 }
 
 fn append_l3_item(
     item: L3Packets,
     from_idx: usize,
-    buf: &mut bytes::BytesMut,
+    buf: &mut BytesMut,
     pkt_count: &mut usize,
     byte_count: &mut u64,
 ) -> Option<(L3Packets, usize)> {
     if matches!(item, L3Packets::Gso { .. } | L3Packets::GsoFramed(_)) {
         return Some((item, 0));
     }
-    let body_start = 4 + FRAME_HEADER_LEN;
     for idx in from_idx..item.len() {
         let Some(pkt) = item.packet(idx) else {
             break;
@@ -3222,7 +3566,7 @@ fn append_l3_item(
         }
         if *pkt_count > 0
             && (*pkt_count >= IP_BATCH_MAX
-                || (buf.len() - body_start) + 2 + pkt.len() > IP_BATCH_BYTES)
+                || (buf.len() - FRAME_BODY_START) + 2 + pkt.len() > IP_BATCH_BYTES)
         {
             return Some((item, idx));
         }
@@ -3500,6 +3844,124 @@ mod idle_tests {
     }
 
     use super::*;
+
+    type ClientSession = Session<pqpn_proto::Client, pqpn_proto::Established>;
+
+    fn established_sessions() -> (ClientSession, SharedServerSession) {
+        let suite = pqpn_crypto::CipherSuite::default();
+        let gateway = IdentityKeyPair::generate(suite.sig()).unwrap();
+        let client = IdentityKeyPair::generate(suite.sig()).unwrap();
+        let kem = KemKeyPair::generate(suite.kem()).unwrap();
+        let (sent, hello) = Session::new_client()
+            .start_handshake(suite, &client, gateway.peer_id())
+            .unwrap();
+        let (awaiting, hello) = Session::new_server()
+            .accept_client_hello(&gateway, &kem, &|_| true, &hello)
+            .unwrap();
+        let (client, finish) = sent.handle_server_hello(&client, &hello).unwrap();
+        let session = awaiting.handle_client_finish(&kem, &finish).unwrap();
+        (client, Arc::new(RwLock::new(session)))
+    }
+
+    #[tokio::test]
+    async fn queued_packets_are_batched_around_gso_packets_in_order() {
+        let (client, session) = established_sessions();
+        let (out_tx, mut out_rx) = mpsc::channel(16);
+        let counters = Arc::new(SessionCounters::default());
+        let sender = L3Sender {
+            session,
+            out_tx,
+            session_counters: Arc::clone(&counters),
+            gateway_counters: Arc::new(GatewayCounters::default()),
+            counter_shard: 0,
+            ring: BufferRing::default(),
+        };
+        let gso = |len: usize| L3Packets::Gso {
+            hdr: [7; 10],
+            data: Bytes::from(vec![3; len]),
+        };
+        let mut framed = BytesMut::zeroed(FRAME_BODY_START);
+        framed.extend_from_slice(&[7; 10]);
+        framed.extend_from_slice(&[4; 30]);
+        framed.extend_from_slice(&[0; pqpn_crypto::TAG_LEN]);
+
+        let (tx, rx) = mpsc::channel(16);
+        for packets in [
+            L3Packets::One(Bytes::from_static(&[1; 20])),
+            L3Packets::One(Bytes::from_static(&[2; 20])),
+            gso(40),
+            gso(MAX_FRAME_PAYLOAD), // too large, dropped
+            L3Packets::GsoFramed(framed),
+            L3Packets::One(Bytes::from_static(&[5; 20])),
+        ] {
+            tx.try_send(packets).unwrap();
+        }
+        // More than one frame holds: the rest starts the next one.
+        for _ in 0..3 {
+            tx.try_send(L3Packets::One(Bytes::from(vec![6; 30_000])))
+                .unwrap();
+        }
+        drop(tx);
+        sender.run(rx).await;
+
+        let mut got = Vec::new();
+        while let Some(OutFrame::Preframed(frame)) = out_rx.recv().await {
+            let (len, wire) = frame.split_first_chunk().unwrap();
+            assert_eq!(u32::from_be_bytes(*len) as usize, wire.len());
+            let mut wire = wire.to_vec();
+            let (hdr, pt_len) = client.open_wire_in_place(&mut wire).unwrap();
+            let body = &wire[FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len];
+            let packets: Vec<(u8, usize)> = match hdr.kind {
+                FrameKind::IpPacketBatch => unpack_ip_batch(body)
+                    .map(|p| p.map(|p| (p[0], p.len())).unwrap())
+                    .collect(),
+                FrameKind::IpGsoPacket => {
+                    assert_eq!(body[..10], [7; 10]);
+                    vec![(body[10], pt_len - 10)]
+                }
+                _ => vec![(body[0], pt_len)],
+            };
+            got.push((hdr.kind, packets));
+        }
+        assert_eq!(
+            got,
+            [
+                (FrameKind::IpPacketBatch, vec![(1, 20), (2, 20)]),
+                (FrameKind::IpGsoPacket, vec![(3, 40)]),
+                (FrameKind::IpGsoPacket, vec![(4, 30)]),
+                (
+                    FrameKind::IpPacketBatch,
+                    vec![(5, 20), (6, 30_000), (6, 30_000)]
+                ),
+                (FrameKind::IpPacket, vec![(6, 30_000)]),
+            ]
+        );
+        assert_eq!(counters.tx.tx_packets.load(Ordering::Relaxed), 8);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_does_not_read_does_not_delay_revocations_for_others() {
+        let senders = DirectSenderMap::default();
+        let (stuck_tx, _stuck_rx) = mpsc::channel(1);
+        stuck_tx.try_send(OutFrame::Wire(Vec::new())).unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let (stuck, other) = (
+            SessionId::from_bytes([1; 16]),
+            SessionId::from_bytes([2; 16]),
+        );
+        {
+            let mut map = senders.write().unwrap();
+            map.insert(stuck, (established_sessions().1, stuck_tx.downgrade()));
+            map.insert(other, (established_sessions().1, tx.downgrade()));
+        }
+        let revoke = DirectControl::Revoke {
+            target: pqpn_proto::DirectRevokeTarget::MinPolicyEpoch(2),
+            reason: DirectRevokeReason::PolicyChanged,
+        };
+        push_direct_controls(&senders, vec![(stuck, revoke.clone()), (other, revoke)]);
+        let pushed = timeout(DIRECT_PUSH_TIMEOUT / 5, rx.recv()).await;
+        assert!(pushed.expect("not delayed").is_some());
+    }
 
     #[test]
     fn idle_clock_only_moves_on_stream_start_and_end() {

@@ -8,12 +8,12 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::{Method, Request, StatusCode, Uri, header};
-use pqpn_crypto::{CipherSuite, IdentityKeyPair, PeerId};
+use pqpn_crypto::{CipherSuite, IdentityKeyPair, IdentityPublicKey, PeerId};
 use pqpn_proto::{
-    Client, Established, FRAME_HEADER_LEN, FrameKind, OpenFailure, PlainFrame, RouteConfig,
-    ServerHello, Session, SessionId, flow_hash, pack_ip_batch, unpack_ip_batch,
+    Client, DirectControl, Established, FRAME_HEADER_LEN, FrameKind, OpenFailure, PlainFrame,
+    RouteConfig, ServerHello, Session, SessionId, flow_hash, pack_ip_batch, unpack_ip_batch,
 };
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -23,6 +23,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::buffers::BufferRing;
 use crate::dataplane::{PacketBatch, PacketDevice};
+use crate::direct::{DirectOverlay, GatewayLinkState};
 use crate::error::{Error, Result};
 use crate::framing::{H2FrameReader, H2FrameWriter};
 use crate::join::{self, JOIN_PATH};
@@ -707,8 +708,11 @@ impl Tunnel<Active> {
     ) -> TunnelMux {
         let session_id = self.state.session.session_id();
         let peer_id = self.state.session.peer_id();
+        let gateway_public_key = Arc::new(self.state.session.peer_public_key().clone());
         let (ip_tx, ip_rx) = mpsc::channel::<InboundPacket>(1024);
         let (route_tx, route_rx) = watch::channel::<Option<RouteConfig>>(None);
+        let (direct_tx, direct_rx) = mpsc::channel::<DirectControl>(64);
+        let (gw_link_tx, gw_link_rx) = watch::channel(GatewayLinkState::default());
         let streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let telemetry = Arc::new(TunnelTelemetry::default());
@@ -719,9 +723,12 @@ impl Tunnel<Active> {
         let primary_worker = workers.as_ref().map(|w| w.handle(0));
         let out_tx = spawn_session_tasks(
             self.state,
-            Arc::clone(&streams),
-            ip_tx.clone(),
-            route_tx,
+            ReaderSinks {
+                streams: Arc::clone(&streams),
+                ip_tx: ip_tx.clone(),
+                route_tx,
+                direct: Some((direct_tx, gw_link_tx)),
+            },
             liveness,
             Arc::clone(&telemetry),
             Arc::clone(&termination),
@@ -736,12 +743,15 @@ impl Tunnel<Active> {
         TunnelMux {
             session_id,
             peer_id,
+            gateway_public_key,
             next_stream_id: Arc::new(AtomicU32::new(1)),
             out_tx,
             streams,
             ip_rx: Arc::new(Mutex::new(Some(ip_rx))),
             shard_rxs: Arc::new(Mutex::new(Some(Vec::new()))),
             route_rx,
+            direct_rx: Arc::new(Mutex::new(Some(direct_rx))),
+            gw_link_rx,
             shards: Arc::new(RwLock::new(Arc::from([]))),
             telemetry,
             liveness,
@@ -941,12 +951,9 @@ where
 
 /// Spawn the reader/writer tasks of one authenticated connection and return
 /// the sender used to queue frames on it.
-#[expect(clippy::too_many_arguments)]
 fn spawn_session_tasks(
     state: Active,
-    streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>,
-    ip_tx: mpsc::Sender<InboundPacket>,
-    route_tx: watch::Sender<Option<RouteConfig>>,
+    sinks: ReaderSinks,
     liveness: Liveness,
     telemetry: Arc<TunnelTelemetry>,
     termination: Termination,
@@ -966,43 +973,33 @@ fn spawn_session_tasks(
     // The reader drops `stop_tx` when the peer goes silent or the stream
     // ends, which stops the writer and so marks the tunnel closed.
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    let probe = Arc::new(std::sync::Mutex::new(Some(
-        std::collections::VecDeque::new(),
-    )));
-    let telemetry_shard = telemetry.alloc_shard();
-    spawn_mux_writer(
-        Arc::clone(&session),
+    let shared = MuxShared {
+        telemetry_shard: telemetry.alloc_shard(),
+        telemetry,
+        probe: Arc::new(std::sync::Mutex::new(Some(
+            std::collections::VecDeque::new(),
+        ))),
+        termination,
+    };
+    let mux_writer = MuxWriter {
+        session: Arc::clone(&session),
         writer,
-        out_rx,
         raw_rx,
-        stop_rx,
-        MuxShared {
-            telemetry: Arc::clone(&telemetry),
-            telemetry_shard,
-            probe: Arc::clone(&probe),
-            termination: Arc::clone(&termination),
-        },
-        worker,
-    );
-    spawn_mux_reader(
+        shared: shared.clone(),
+        ring: BufferRing::default(),
+    };
+    spawn_task(worker, mux_writer.run(out_rx, stop_rx));
+    let mux_reader = MuxReader {
         session,
-        reader,
-        ReaderSinks {
-            streams,
-            ip_tx,
-            route_tx,
-        },
-        out_tx.downgrade(),
+        sinks,
+        ack_tx: out_tx.downgrade(),
         raw_tx,
-        (stop_tx, liveness.dead_after()),
-        MuxShared {
-            telemetry,
-            telemetry_shard,
-            probe,
-            termination,
-        },
+        shared,
         vnet,
+    };
+    spawn_task(
         worker,
+        mux_reader.run(reader, stop_tx, liveness.dead_after()),
     );
     spawn_liveness_probes(out_tx.downgrade(), liveness.probe_interval(), worker);
     out_tx
@@ -1049,6 +1046,7 @@ pub(crate) const IP_BATCH_MAX: usize = 64;
 pub(crate) const IP_BATCH_BYTES: usize = 65_000;
 
 /// State the mux reader and writer tasks share.
+#[derive(Clone)]
 struct MuxShared {
     telemetry: Arc<TunnelTelemetry>,
     telemetry_shard: usize,
@@ -1056,32 +1054,50 @@ struct MuxShared {
     termination: Termination,
 }
 
-#[expect(clippy::too_many_lines)]
-fn spawn_mux_writer(
+impl MuxShared {
+    /// Remember when the keepalive probes among `frames` were sent.
+    fn note_probes(&self, frames: &[PlainFrame]) {
+        for _ in frames
+            .iter()
+            .filter(|frame| frame.kind == FrameKind::Keepalive && frame.payload.is_empty())
+        {
+            let mut pending = self.probe.lock().expect("probe lock poisoned");
+            if let Some(queue) = pending.as_mut() {
+                if queue.len() == 64 {
+                    *pending = None;
+                    self.telemetry.latency_ms.store(0, Ordering::Relaxed);
+                } else {
+                    queue.push_back(Instant::now());
+                }
+            }
+        }
+    }
+}
+
+/// Seals queued frames and writes them to the gateway.
+struct MuxWriter {
     session: Arc<AsyncRwLock<Session<Client, Established>>>,
-    mut writer: H2FrameWriter,
-    mut out_rx: mpsc::Receiver<PlainFrame>,
-    mut raw_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    mut stop_rx: oneshot::Receiver<()>,
-    MuxShared {
-        telemetry,
-        telemetry_shard,
-        probe,
-        termination,
-    }: MuxShared,
-    worker: Option<&tokio::runtime::Handle>,
-) {
-    spawn_task(worker, async move {
-        let mut ring = BufferRing::default();
+    writer: H2FrameWriter,
+    raw_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    shared: MuxShared,
+    ring: BufferRing,
+}
+
+impl MuxWriter {
+    /// Run until the tunnel ends, the reader stops it, or a write fails.
+    async fn run(
+        mut self,
+        mut out_rx: mpsc::Receiver<PlainFrame>,
+        mut stop_rx: oneshot::Receiver<()>,
+    ) {
         loop {
             let first = tokio::select! {
                 biased;
                 _ = &mut stop_rx => break,
-                raw = raw_rx.recv() => {
+                raw = self.raw_rx.recv() => {
                     let Some(raw) = raw else { break };
-                    if let Err(err) = writer.write_message(&raw).await {
-                        tracing::debug!(error = %err, "tunnel writer stopped");
-                        record_termination(&termination, "tunnel_write_failed");
+                    if let Err(err) = self.writer.write_message(&raw).await {
+                        record_termination(&self.shared.termination, write_failed(&err));
                         break;
                     }
                     continue;
@@ -1099,122 +1115,85 @@ fn spawn_mux_writer(
                     Err(_) => break,
                 }
             }
-            for _ in frames
-                .iter()
-                .filter(|frame| frame.kind == FrameKind::Keepalive && frame.payload.is_empty())
-            {
-                let mut pending = probe.lock().expect("probe lock poisoned");
-                if let Some(queue) = pending.as_mut() {
-                    if queue.len() == 64 {
-                        *pending = None;
-                        telemetry.latency_ms.store(0, Ordering::Relaxed);
-                    } else {
-                        queue.push_back(Instant::now());
-                    }
-                }
-            }
+            self.shared.note_probes(&frames);
             let bytes: u64 = frames
                 .iter()
                 .map(|frame| data_bytes(frame.kind, &frame.payload))
                 .sum();
-
-            // Seal the batch and drain queued pre-sealed frames under one lock
-            // so a rekey ack (queued while the lock was held) is always
-            // written before any frame sealed under the new epoch.
-            if writer.is_raw_h2() {
-                let (pre, preframed_res) = {
-                    let guard = session.read().await;
-                    let mut out = Vec::with_capacity(frames.len());
-                    let mut err = None;
-                    for f in &frames {
-                        let total = 4 + FRAME_HEADER_LEN + f.payload.len() + pqpn_crypto::TAG_LEN;
-                        let mut buf = ring.take(total);
-                        buf.resize(4 + FRAME_HEADER_LEN, 0);
-                        buf.extend_from_slice(&f.payload);
-                        buf.resize(total, 0);
-                        match guard.seal_wire_in_place(f.kind, f.stream_id, &mut buf[4..]) {
-                            Ok(()) => {
-                                let h2_len = u32::try_from(buf.len() - 4).unwrap_or(u32::MAX);
-                                buf[..4].copy_from_slice(&h2_len.to_be_bytes());
-                                let chunk = buf.split().freeze();
-                                ring.put(buf);
-                                out.push(chunk);
-                            }
-                            Err(e) => {
-                                ring.put(buf);
-                                err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                    let mut pre = Vec::new();
-                    while let Ok(raw) = raw_rx.try_recv() {
-                        pre.push(raw);
-                    }
-                    (pre, err.map_or(Ok(out), Err))
-                };
-                if !pre.is_empty()
-                    && let Err(err) = writer.write_messages(&pre).await
-                {
-                    tracing::debug!(error = %err, "tunnel writer stopped");
-                    record_termination(&termination, "tunnel_write_failed");
-                    let _ = writer.finish();
-                    return;
-                }
-                let mut preframed = match preframed_res {
-                    Ok(v) => v,
-                    Err(err) => {
-                        tracing::error!(error = %err, "failed to seal outgoing frame");
-                        record_termination(&termination, "tunnel_frame_failed");
-                        let _ = writer.finish();
-                        return;
-                    }
-                };
-                if let Err(err) = writer.write_preframed(&mut preframed).await {
-                    tracing::debug!(error = %err, "tunnel writer stopped");
-                    record_termination(&termination, "tunnel_write_failed");
-                    break;
-                }
-            } else {
-                let (pre, sealed) = {
-                    let guard = session.read().await;
-                    let sealed: Vec<_> = frames.iter().map(|f| guard.seal_frame_wire(f)).collect();
-                    let mut pre = Vec::new();
-                    while let Ok(raw) = raw_rx.try_recv() {
-                        pre.push(raw);
-                    }
-                    (pre, sealed)
-                };
-                if !pre.is_empty()
-                    && let Err(err) = writer.write_messages(&pre).await
-                {
-                    tracing::debug!(error = %err, "tunnel writer stopped");
-                    record_termination(&termination, "tunnel_write_failed");
-                    let _ = writer.finish();
-                    return;
-                }
-                let mut wires = Vec::with_capacity(sealed.len());
-                for res in sealed {
-                    match res {
-                        Ok(wire) => wires.push(wire),
-                        Err(err) => {
-                            tracing::error!(error = %err, "failed to seal outgoing frame");
-                            record_termination(&termination, "tunnel_frame_failed");
-                            let _ = writer.finish();
-                            return;
-                        }
-                    }
-                }
-                if let Err(err) = writer.write_messages(&wires).await {
-                    tracing::debug!(error = %err, "tunnel writer stopped");
-                    record_termination(&termination, "tunnel_write_failed");
-                    break;
-                }
+            if let Err(reason) = self.write_frames(&frames).await {
+                record_termination(&self.shared.termination, reason);
+                break;
             }
-            telemetry.add_tx(telemetry_shard, bytes);
+            self.shared
+                .telemetry
+                .add_tx(self.shared.telemetry_shard, bytes);
         }
-        let _ = writer.finish();
-    });
+        let _ = self.writer.finish();
+    }
+
+    /// Write `frames` after the queued pre-sealed ones, or return why the tunnel ends.
+    async fn write_frames(
+        &mut self,
+        frames: &[PlainFrame],
+    ) -> std::result::Result<(), &'static str> {
+        // Seal the batch and drain queued pre-sealed frames under one lock
+        // so a rekey ack (queued while the lock was held) is always
+        // written before any frame sealed under the new epoch.
+        let (raw, sealed) = {
+            let guard = self.session.read().await;
+            let sealed: pqpn_proto::Result<Vec<Bytes>> = frames
+                .iter()
+                .map(|frame| seal_preframed(&guard, &mut self.ring, frame))
+                .collect();
+            let mut raw = Vec::new();
+            while let Ok(frame) = self.raw_rx.try_recv() {
+                raw.push(frame);
+            }
+            (raw, sealed)
+        };
+        if !raw.is_empty() {
+            self.writer
+                .write_messages(&raw)
+                .await
+                .map_err(|err| write_failed(&err))?;
+        }
+        let mut sealed = sealed.map_err(|err| {
+            tracing::error!(error = %err, "failed to seal outgoing frame");
+            "tunnel_frame_failed"
+        })?;
+        self.writer
+            .write_preframed(&mut sealed)
+            .await
+            .map_err(|err| write_failed(&err))
+    }
+}
+
+/// Log a write error. Returns the reason for the end of the tunnel.
+fn write_failed(err: &Error) -> &'static str {
+    tracing::debug!(error = %err, "tunnel writer stopped");
+    "tunnel_write_failed"
+}
+
+/// Seal `frame` into a buffer of `ring`, after its message length.
+fn seal_preframed(
+    session: &Session<Client, Established>,
+    ring: &mut BufferRing,
+    frame: &PlainFrame,
+) -> pqpn_proto::Result<Bytes> {
+    let total = 4 + FRAME_HEADER_LEN + frame.payload.len() + pqpn_crypto::TAG_LEN;
+    let mut buf = ring.take(total);
+    buf.resize(4 + FRAME_HEADER_LEN, 0);
+    buf.extend_from_slice(&frame.payload);
+    buf.resize(total, 0);
+    let sealed = session
+        .seal_wire_in_place(frame.kind, frame.stream_id, &mut buf[4..])
+        .map(|()| {
+            let h2_len = u32::try_from(buf.len() - 4).unwrap_or(u32::MAX);
+            buf[..4].copy_from_slice(&h2_len.to_be_bytes());
+            buf.split().freeze()
+        });
+    ring.put(buf);
+    sealed
 }
 
 /// Where the reader delivers decoded inbound frames.
@@ -1222,158 +1201,164 @@ struct ReaderSinks {
     streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>,
     ip_tx: mpsc::Sender<InboundPacket>,
     route_tx: watch::Sender<Option<RouteConfig>>,
+    direct: Option<(mpsc::Sender<DirectControl>, watch::Sender<GatewayLinkState>)>,
 }
 
-#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
-fn spawn_mux_reader(
+/// Decrypts the frames of the gateway and passes them on.
+struct MuxReader {
     session: Arc<AsyncRwLock<Session<Client, Established>>>,
-    mut reader: H2FrameReader,
-    ReaderSinks {
-        streams,
-        ip_tx,
-        route_tx,
-    }: ReaderSinks,
+    sinks: ReaderSinks,
     ack_tx: mpsc::WeakSender<PlainFrame>,
     raw_tx: mpsc::UnboundedSender<Vec<u8>>,
-    (stop, dead_after): (oneshot::Sender<()>, Duration),
-    MuxShared {
-        telemetry,
-        telemetry_shard,
-        probe,
-        termination,
-    }: MuxShared,
+    shared: MuxShared,
     vnet: VnetNegotiation,
-    worker: Option<&tokio::runtime::Handle>,
-) {
-    spawn_task(worker, async move {
-        loop {
+}
+
+impl MuxReader {
+    /// Run until the tunnel ends, then drop `stop`, which stops the writer.
+    async fn run(self, mut reader: H2FrameReader, stop: oneshot::Sender<()>, dead_after: Duration) {
+        let reason = loop {
             let mut wire = match timeout(dead_after, reader.read_message_mut()).await {
                 Ok(Ok(Some(wire))) => wire,
                 Err(_) => {
                     tracing::warn!(?dead_after, "gateway silent; closing tunnel");
-                    record_termination(&termination, "gateway_timeout");
-                    break;
+                    break "gateway_timeout";
                 }
-                Ok(Ok(None)) => {
-                    record_termination(&termination, "tunnel_eof");
-                    break;
-                }
-                Ok(Err(_)) => {
-                    record_termination(&termination, "tunnel_read_failed");
-                    break;
-                }
+                Ok(Ok(None)) => break "tunnel_eof",
+                Ok(Err(_)) => break "tunnel_read_failed",
             };
             let opened = {
-                let guard = session.read().await;
+                let guard = self.session.read().await;
                 guard.open_wire_in_place(&mut wire)
             };
             let Ok((hdr, pt_len)) = opened else {
                 continue;
             };
-            let payload = &wire[FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len];
-            telemetry.add_rx(telemetry_shard, data_bytes(hdr.kind, payload));
-            match hdr.kind {
-                FrameKind::IpPacket => {
-                    wire.truncate(FRAME_HEADER_LEN + pt_len);
-                    let _ = wire.split_to(FRAME_HEADER_LEN);
-                    let _ = ip_tx.try_send(InboundPacket::Plain(wire.freeze()));
-                }
-                FrameKind::IpGsoPacket => {
-                    if let Some((hdr_slice, _)) = payload.split_at_checked(10)
-                        && let Ok(hdr) = <[u8; 10]>::try_from(hdr_slice)
-                    {
-                        wire.truncate(FRAME_HEADER_LEN + pt_len);
-                        let _ = wire.split_to(FRAME_HEADER_LEN + 10);
-                        let _ = ip_tx.try_send(InboundPacket::Gso {
-                            hdr,
-                            data: wire.freeze(),
-                        });
-                    }
-                }
-                FrameKind::IpPacketBatch => {
-                    let frozen = wire.freeze();
-                    for pkt in unpack_ip_batch(&frozen[FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len])
-                    {
-                        let Ok(pkt) = pkt else { break };
-                        let _ = ip_tx.try_send(InboundPacket::Plain(frozen.slice_ref(pkt)));
-                    }
-                }
-                FrameKind::VnetCaps => {
-                    vnet.peer_gso.store(true, Ordering::Release);
-                    if vnet.local_vnet.load(Ordering::Acquire)
-                        && !vnet.ack_sent.swap(true, Ordering::AcqRel)
-                        && let Some(ack_tx) = ack_tx.upgrade()
-                    {
-                        let _ = ack_tx.try_send(PlainFrame {
-                            kind: FrameKind::VnetCaps,
-                            stream_id: 0,
-                            payload: Vec::new(),
-                        });
-                    }
-                }
-                FrameKind::RouteConfig => {
-                    if let Ok(cfg) = RouteConfig::from_bytes(payload) {
-                        tracing::info!(
-                            assigned_ipv4 = ?cfg.assigned_ipv4,
-                            routes = cfg.routes.len(),
-                            mtu = cfg.mtu,
-                            "received gateway route configuration"
-                        );
-                        let _ = route_tx.send(Some(cfg));
-                    }
-                }
-                FrameKind::TcpData => {
-                    let tx = streams.lock().await.get(&hdr.stream_id).cloned();
-                    if let Some(tx) = tx {
-                        let _ = tx.send(payload.to_vec()).await;
-                    }
-                }
-                FrameKind::TcpClose => {
-                    let _ = streams.lock().await.remove(&hdr.stream_id);
-                    telemetry.resolve_open(hdr.stream_id, Err(OpenFailure::from_payload(payload)));
-                }
-                FrameKind::Shares => telemetry.record_shares(payload),
-                FrameKind::TcpOpenOk => {
-                    telemetry.resolve_open(hdr.stream_id, Ok(()));
-                }
-                FrameKind::RekeyInit => {
-                    let epoch = {
-                        let mut guard = session.write().await;
-                        // Queue the old-epoch ack while holding the write lock.
-                        guard.respond_rekey(payload).ok().and_then(|ack| {
-                            let wire = ack.to_bytes().ok()?;
-                            raw_tx.send(wire).ok()?;
-                            Some(guard.epoch())
-                        })
-                    };
-                    if let Some(epoch) = epoch {
-                        tracing::info!(epoch, "rotated to new epoch on peer rekey");
-                    }
-                }
-                FrameKind::Keepalive => {
-                    if payload == [0x01] {
-                        record_probe_reply(&probe, &telemetry);
-                    } else if payload.is_empty()
-                        && let Some(ack_tx) = ack_tx.upgrade()
-                    {
-                        let _ = ack_tx.try_send(PlainFrame {
-                            kind: FrameKind::Keepalive,
-                            stream_id: 0,
-                            payload: vec![0x01],
-                        });
-                    }
-                }
-                FrameKind::Close => {
-                    record_termination(&termination, "gateway_closed");
-                    break;
-                }
-                _ => {}
+            if hdr.kind == FrameKind::Close {
+                break "gateway_closed";
             }
+            wire.truncate(FRAME_HEADER_LEN + pt_len);
+            let _ = wire.split_to(FRAME_HEADER_LEN);
+            self.shared
+                .telemetry
+                .add_rx(self.shared.telemetry_shard, data_bytes(hdr.kind, &wire));
+            self.handle_frame(hdr.kind, hdr.stream_id, wire).await;
+        };
+        record_termination(&self.shared.termination, reason);
+        self.sinks.streams.lock().await.clear();
+        if let Some((_, gw_link_tx)) = &self.sinks.direct {
+            gw_link_tx.send_replace(GatewayLinkState::Lost);
         }
-        streams.lock().await.clear();
         // Dropping the sender stops the writer, marking the tunnel closed.
         drop(stop);
-    });
+    }
+
+    async fn handle_frame(&self, kind: FrameKind, stream_id: u32, mut payload: BytesMut) {
+        let ReaderSinks {
+            streams,
+            ip_tx,
+            route_tx,
+            direct,
+        } = &self.sinks;
+        let telemetry = &self.shared.telemetry;
+        match kind {
+            FrameKind::IpPacket => {
+                let _ = ip_tx.try_send(InboundPacket::Plain(payload.freeze()));
+            }
+            FrameKind::IpGsoPacket => {
+                if let Some(hdr) = payload.first_chunk::<10>().copied() {
+                    let _ = payload.split_to(hdr.len());
+                    let _ = ip_tx.try_send(InboundPacket::Gso {
+                        hdr,
+                        data: payload.freeze(),
+                    });
+                }
+            }
+            FrameKind::IpPacketBatch => {
+                let frozen = payload.freeze();
+                for pkt in unpack_ip_batch(&frozen) {
+                    let Ok(pkt) = pkt else { break };
+                    let _ = ip_tx.try_send(InboundPacket::Plain(frozen.slice_ref(pkt)));
+                }
+            }
+            FrameKind::VnetCaps => {
+                self.vnet.peer_gso.store(true, Ordering::Release);
+                if self.vnet.local_vnet.load(Ordering::Acquire)
+                    && !self.vnet.ack_sent.swap(true, Ordering::AcqRel)
+                {
+                    self.try_reply(FrameKind::VnetCaps, Vec::new());
+                }
+            }
+            FrameKind::RouteConfig => {
+                if let Ok(cfg) = RouteConfig::from_bytes(&payload) {
+                    tracing::info!(
+                        assigned_ipv4 = ?cfg.assigned_ipv4,
+                        routes = cfg.routes.len(),
+                        mtu = cfg.mtu,
+                        "received gateway route configuration"
+                    );
+                    let _ = route_tx.send(Some(cfg));
+                }
+            }
+            FrameKind::TcpData => {
+                let tx = streams.lock().await.get(&stream_id).cloned();
+                if let Some(tx) = tx {
+                    let _ = tx.send(payload.to_vec()).await;
+                }
+            }
+            FrameKind::TcpClose => {
+                let _ = streams.lock().await.remove(&stream_id);
+                telemetry.resolve_open(stream_id, Err(OpenFailure::from_payload(&payload)));
+            }
+            FrameKind::Shares => telemetry.record_shares(&payload),
+            FrameKind::DirectControl => {
+                if let Some((direct_tx, gw_link_tx)) = direct
+                    && let Ok(ctrl) = DirectControl::from_bytes(&payload)
+                {
+                    if let DirectControl::Revoke { target, .. } = &ctrl {
+                        gw_link_tx.send_modify(|s| s.apply_revoke(*target));
+                    }
+                    let _ = direct_tx.try_send(ctrl);
+                }
+            }
+            FrameKind::TcpOpenOk => telemetry.resolve_open(stream_id, Ok(())),
+            FrameKind::RekeyInit => self.answer_rekey(&payload).await,
+            FrameKind::Keepalive => {
+                if *payload == [0x01] {
+                    record_probe_reply(&self.shared.probe, telemetry);
+                } else if payload.is_empty() {
+                    self.try_reply(FrameKind::Keepalive, vec![0x01]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn answer_rekey(&self, payload: &[u8]) {
+        let epoch = {
+            let mut guard = self.session.write().await;
+            // Queue the old-epoch ack while holding the write lock.
+            guard.respond_rekey(payload).ok().and_then(|ack| {
+                let wire = ack.to_bytes().ok()?;
+                self.raw_tx.send(wire).ok()?;
+                Some(guard.epoch())
+            })
+        };
+        if let Some(epoch) = epoch {
+            tracing::info!(epoch, "rotated to new epoch on peer rekey");
+        }
+    }
+
+    /// Queue a control frame unless the queue is full or the tunnel has ended.
+    fn try_reply(&self, kind: FrameKind, payload: Vec<u8>) {
+        if let Some(tx) = self.ack_tx.upgrade() {
+            let _ = tx.try_send(PlainFrame {
+                kind,
+                stream_id: 0,
+                payload,
+            });
+        }
+    }
 }
 
 /// Fold a keepalive reply into the latency estimate.
@@ -1405,6 +1390,7 @@ type ShardRxList = Arc<Mutex<Option<Vec<mpsc::Receiver<InboundPacket>>>>>;
 pub struct TunnelMux {
     session_id: SessionId,
     peer_id: PeerId,
+    gateway_public_key: Arc<IdentityPublicKey>,
     next_stream_id: Arc<AtomicU32>,
     out_tx: mpsc::Sender<PlainFrame>,
     streams: Arc<Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>>,
@@ -1415,6 +1401,8 @@ pub struct TunnelMux {
     telemetry: Arc<TunnelTelemetry>,
     liveness: Liveness,
     route_rx: watch::Receiver<Option<RouteConfig>>,
+    direct_rx: Arc<Mutex<Option<mpsc::Receiver<DirectControl>>>>,
+    gw_link_rx: watch::Receiver<GatewayLinkState>,
     termination: Termination,
     peer_gso: Arc<AtomicBool>,
     local_vnet: Arc<AtomicBool>,
@@ -1455,6 +1443,55 @@ impl TunnelMux {
     #[must_use]
     pub const fn peer_id(&self) -> PeerId {
         self.peer_id
+    }
+
+    /// Authenticated gateway's ML-DSA [`IdentityPublicKey`], verified against
+    /// the pinned [`PeerId`] during the handshake.
+    #[must_use]
+    pub fn gateway_public_key(&self) -> &IdentityPublicKey {
+        &self.gateway_public_key
+    }
+
+    /// Send an in-band [`DirectControl`] frame (`pqpn-direct/v1`) to the gateway.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Proto`] if encoding fails or [`Error::Closed`] if the
+    /// tunnel has shut down.
+    pub async fn send_direct_control(&self, msg: &DirectControl) -> Result<()> {
+        let payload = msg.to_bytes()?;
+        self.out_tx
+            .send(PlainFrame {
+                kind: FrameKind::DirectControl,
+                stream_id: 0,
+                payload,
+            })
+            .await
+            .map_err(|_| Error::Closed)
+    }
+
+    /// Like [`send_direct_control`](Self::send_direct_control), but fails
+    /// instead of waiting if the tunnel's queue is full.
+    pub(crate) fn try_send_direct_control(&self, msg: &DirectControl) -> Result<()> {
+        self.out_tx
+            .try_send(PlainFrame {
+                kind: FrameKind::DirectControl,
+                stream_id: 0,
+                payload: msg.to_bytes()?,
+            })
+            .map_err(|_| Error::Closed)
+    }
+
+    /// Take the bounded receiver for gateway-pushed [`DirectControl`] messages.
+    pub async fn take_direct_control_rx(&self) -> Option<mpsc::Receiver<DirectControl>> {
+        self.direct_rx.lock().await.take()
+    }
+
+    /// Subscribe to the primary gateway tunnel's live [`GatewayLinkState`]
+    /// (dead-man's switch and push-revocation watch for [`crate::DirectPath`]).
+    #[must_use]
+    pub fn gateway_link_watch(&self) -> watch::Receiver<GatewayLinkState> {
+        self.gw_link_rx.clone()
     }
 
     /// Open a new multiplexed TCP tunnel stream to `target` (`"host:port"`).
@@ -1653,6 +1690,24 @@ impl TunnelMux {
         Ok(())
     }
 
+    /// Send one packet on the connection of its flow, or drop it if the queue
+    /// there is full.
+    pub(crate) fn try_send_ip_packet(&self, packet: Vec<u8>) {
+        let extra: Arc<[mpsc::Sender<PlainFrame>]> = self
+            .shards
+            .read()
+            .map_or_else(|_| Arc::from([]), |g| Arc::clone(&g));
+        let tx = match flow_hash(&packet) as usize % (extra.len() + 1) {
+            0 => &self.out_tx,
+            n => &extra[n - 1],
+        };
+        let _ = tx.try_send(PlainFrame {
+            kind: FrameKind::IpPacket,
+            stream_id: 0,
+            payload: packet,
+        });
+    }
+
     /// Whether the remote peer advertised `FrameKind::VnetCaps`.
     pub(crate) fn peer_supports_gso(&self) -> bool {
         self.peer_gso.load(Ordering::Acquire)
@@ -1739,9 +1794,12 @@ impl TunnelMux {
         let (shard_ip_tx, shard_ip_rx) = mpsc::channel::<InboundPacket>(1024);
         let out_tx = spawn_session_tasks(
             tunnel.state,
-            Arc::clone(&self.streams),
-            shard_ip_tx,
-            route_tx,
+            ReaderSinks {
+                streams: Arc::clone(&self.streams),
+                ip_tx: shard_ip_tx,
+                route_tx,
+                direct: None,
+            },
             self.liveness,
             Arc::clone(&self.telemetry),
             Arc::new(std::sync::Mutex::new(None)),
@@ -1860,6 +1918,23 @@ impl TunnelMux {
         &self,
         devices: Vec<Arc<D>>,
     ) -> Result<tokio::task::JoinHandle<Vec<Vec<u8>>>> {
+        self.bridge_packet_devices_with_direct(devices, None).await
+    }
+
+    /// Like [`bridge_packet_devices`](Self::bridge_packet_devices), optionally
+    /// offloading eligible new L3 flows through a [`DirectOverlay`] while
+    /// keeping existing flows pinned to the gateway and falling back
+    /// automatically on revocation or teardown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] if the tunnel is closed or the receiver was
+    /// already taken.
+    pub async fn bridge_packet_devices_with_direct<D: PacketDevice + 'static>(
+        &self,
+        devices: Vec<Arc<D>>,
+        direct: Option<(Arc<DirectOverlay>, mpsc::Receiver<Vec<u8>>)>,
+    ) -> Result<tokio::task::JoinHandle<Vec<Vec<u8>>>> {
         if devices.is_empty() {
             return Err(Error::Closed);
         }
@@ -1874,16 +1949,21 @@ impl TunnelMux {
                 });
             }
         }
+        let (direct_overlay, direct_in_rx) = match direct {
+            Some((overlay, rx)) => (Some(overlay), Some(rx)),
+            None => (None, None),
+        };
         let mut up_handles = Vec::with_capacity(devices.len());
-        let mut down_handles = Vec::with_capacity(rxs.len());
+        let mut down_handles = Vec::with_capacity(rxs.len() + usize::from(direct_in_rx.is_some()));
 
         for (idx, dev) in devices.iter().enumerate() {
-            up_handles.push(spawn_upstream_reader(
-                self.clone(),
-                Arc::clone(dev),
-                idx == 0,
-                self.worker_handle(idx),
-            ));
+            let reader = UpstreamReader {
+                mux: self.clone(),
+                dev: Arc::clone(dev),
+                direct: direct_overlay.clone(),
+                primary: idx == 0,
+            };
+            up_handles.push(spawn_task(self.worker_handle(idx), reader.run()));
         }
         for (idx, mut rx) in rxs.into_iter().enumerate() {
             let dev = Arc::clone(&devices[idx % devices.len()]);
@@ -1900,6 +1980,18 @@ impl TunnelMux {
                         if idx == 0 {
                             record_termination(&termination, "packet_device_write_failed");
                         }
+                        break;
+                    }
+                }
+            }));
+        }
+
+        // After the gateway's receivers: the first of those ends the bridge.
+        if let Some(mut direct_rx) = direct_in_rx {
+            let dev = Arc::clone(&devices[0]);
+            down_handles.push(spawn_task(self.worker_handle(0), async move {
+                while let Some(pkt) = direct_rx.recv().await {
+                    if dev.write_packet(&pkt).await.is_err() {
                         break;
                     }
                 }
@@ -1931,102 +2023,130 @@ impl TunnelMux {
     }
 }
 
-#[expect(clippy::too_many_lines)]
-fn spawn_upstream_reader<D: PacketDevice + 'static>(
-    mux: TunnelMux,
-    dev_tx: Arc<D>,
-    primary: bool,
-    worker: Option<&tokio::runtime::Handle>,
-) -> tokio::task::JoinHandle<Vec<Vec<u8>>> {
-    spawn_task(worker, async move {
-        let mut unsent = Vec::new();
-        if dev_tx.supports_vnet_hdr() {
-            let mut batch = PacketBatch::new();
-            loop {
-                let allow_gso = mux.peer_supports_gso();
-                match dev_tx.read_packets_with_gso(&mut batch, allow_gso).await {
-                    Ok(()) if batch.is_empty() => {
-                        if primary {
-                            record_termination(&mux.termination, "packet_device_eof");
-                        }
-                        break;
-                    }
-                    Ok(()) => {
-                        if mux.is_closed() {
-                            let (data, packets) = batch.packets();
-                            unsent.extend(packets.iter().map(|r| data[r.clone()].to_vec()));
-                            let (data, gso) = batch.gso_packets();
-                            unsent.extend(gso.iter().map(|(_, r)| data[r.clone()].to_vec()));
-                            break;
-                        }
-                        let (data, gso) = batch.gso_packets();
-                        for (hdr, range) in gso {
-                            if mux
-                                .send_gso_packet(*hdr, &data[range.clone()])
-                                .await
-                                .is_err()
-                            {
-                                if primary {
-                                    record_termination(&mux.termination, "packet_send_failed");
-                                }
-                                return unsent;
-                            }
-                        }
-                        let (data, packets) = batch.packets();
-                        if !packets.is_empty() {
-                            let pkts: Vec<Vec<u8>> =
-                                packets.iter().map(|r| data[r.clone()].to_vec()).collect();
-                            if mux.send_ip_packets(pkts).await.is_err() {
-                                if primary {
-                                    record_termination(&mux.termination, "packet_send_failed");
-                                }
-                                return unsent;
-                            }
-                        }
-                        batch.clear();
-                    }
-                    Err(_) => {
-                        if primary {
-                            record_termination(&mux.termination, "packet_device_read_failed");
-                        }
-                        break;
-                    }
+async fn dispatch_outbound_packets(
+    mux: &TunnelMux,
+    direct: Option<&DirectOverlay>,
+    packets: Vec<Vec<u8>>,
+) -> Result<()> {
+    let Some(overlay) = direct else {
+        return mux.send_ip_packets(packets).await;
+    };
+    let mut gw_packets = Vec::new();
+    for pkt in packets {
+        if let Some(tx) = overlay.route_outbound(&pkt) {
+            match tx.try_send(pkt) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(p) | mpsc::error::TrySendError::Closed(p)) => {
+                    gw_packets.push(p);
                 }
             }
-            return unsent;
+        } else {
+            gw_packets.push(pkt);
         }
+    }
+    if gw_packets.is_empty() {
+        Ok(())
+    } else {
+        mux.send_ip_packets(gw_packets).await
+    }
+}
+
+/// Sends what one packet device reads to the gateway or on direct paths.
+struct UpstreamReader<D> {
+    mux: TunnelMux,
+    dev: Arc<D>,
+    direct: Option<Arc<DirectOverlay>>,
+    /// Whether the end of this device is the end of the bridge.
+    primary: bool,
+}
+
+impl<D: PacketDevice> UpstreamReader<D> {
+    /// Run until the tunnel or the device ends. Returns packets that were read but
+    /// not sent because the tunnel had closed.
+    async fn run(self) -> Vec<Vec<u8>> {
+        let end = if self.dev.supports_vnet_hdr() {
+            self.forward_gso().await
+        } else {
+            self.forward_bursts().await
+        };
+        end.unwrap_or_else(|reason| {
+            if self.primary {
+                record_termination(&self.mux.termination, reason);
+            }
+            Vec::new()
+        })
+    }
+
+    /// Forward from a device that reads GSO super-packets. Returns the unsent packets
+    /// if the tunnel has closed, or why else reading ended.
+    async fn forward_gso(&self) -> std::result::Result<Vec<Vec<u8>>, &'static str> {
+        let mut batch = PacketBatch::new();
+        loop {
+            // Direct paths carry only whole packets.
+            // shortcut: gateway traffic is segmented too while any direct path
+            // is active, route each GSO packet if that costs too much.
+            let allow_gso = self.mux.peer_supports_gso()
+                && self
+                    .direct
+                    .as_ref()
+                    .is_none_or(|d| d.active_path_count() == 0);
+            self.dev
+                .read_packets_with_gso(&mut batch, allow_gso)
+                .await
+                .map_err(|_| "packet_device_read_failed")?;
+            if batch.is_empty() {
+                return Err("packet_device_eof");
+            }
+            if self.mux.is_closed() {
+                let (data, packets) = batch.packets();
+                let mut unsent: Vec<_> = packets.iter().map(|r| data[r.clone()].to_vec()).collect();
+                let (data, gso) = batch.gso_packets();
+                unsent.extend(gso.iter().map(|(_, r)| data[r.clone()].to_vec()));
+                return Ok(unsent);
+            }
+            let (data, gso) = batch.gso_packets();
+            for (hdr, range) in gso {
+                let packet = &data[range.clone()];
+                if let Some(overlay) = &self.direct {
+                    overlay.pin_to_gateway(packet);
+                }
+                self.mux
+                    .send_gso_packet(*hdr, packet)
+                    .await
+                    .map_err(|_| "packet_send_failed")?;
+            }
+            let (data, packets) = batch.packets();
+            if !packets.is_empty() {
+                let pkts = packets.iter().map(|r| data[r.clone()].to_vec()).collect();
+                self.dispatch(pkts).await?;
+            }
+            batch.clear();
+        }
+    }
+
+    /// Like [`forward_gso`](Self::forward_gso), from a device that reads one packet at
+    /// a time.
+    async fn forward_bursts(&self) -> std::result::Result<Vec<Vec<u8>>, &'static str> {
         let mut buf = vec![0u8; 65_536];
-        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(IP_BATCH_MAX);
         let mut carry: Option<Vec<u8>> = None;
         loop {
             let first = match carry.take() {
                 Some(p) => p,
-                None => match dev_tx.read_packet(&mut buf).await {
-                    Ok(n) if n > 0 => buf[..n].to_vec(),
-                    Ok(_) => {
-                        if primary {
-                            record_termination(&mux.termination, "packet_device_eof");
-                        }
-                        break;
-                    }
-                    Err(_) => {
-                        if primary {
-                            record_termination(&mux.termination, "packet_device_read_failed");
-                        }
-                        break;
-                    }
+                None => match self.dev.read_packet(&mut buf).await {
+                    Ok(0) => return Err("packet_device_eof"),
+                    Ok(n) => buf[..n].to_vec(),
+                    Err(_) => return Err("packet_device_read_failed"),
                 },
             };
-            if mux.is_closed() {
-                unsent.push(first);
-                break;
+            if self.mux.is_closed() {
+                return Ok(vec![first]);
             }
             let mut bytes = first.len() + 2;
-            batch.push(first);
+            let mut batch = vec![first];
             // Drain whatever is already queued in the device so that the
             // whole burst shares one sealed frame.
             while batch.len() < IP_BATCH_MAX {
-                match dev_tx.try_read_packet(&mut buf) {
+                match self.dev.try_read_packet(&mut buf) {
                     Some(Ok(n)) if n > 0 => {
                         let pkt = buf[..n].to_vec();
                         if bytes + n + 2 > IP_BATCH_BYTES {
@@ -2039,19 +2159,15 @@ fn spawn_upstream_reader<D: PacketDevice + 'static>(
                     _ => break,
                 }
             }
-            if mux
-                .send_ip_packets(std::mem::take(&mut batch))
-                .await
-                .is_err()
-            {
-                if primary {
-                    record_termination(&mux.termination, "packet_send_failed");
-                }
-                break;
-            }
+            self.dispatch(batch).await?;
         }
-        unsent
-    })
+    }
+
+    async fn dispatch(&self, packets: Vec<Vec<u8>>) -> std::result::Result<(), &'static str> {
+        dispatch_outbound_packets(&self.mux, self.direct.as_deref(), packets)
+            .await
+            .map_err(|_| "packet_send_failed")
+    }
 }
 
 impl fmt::Debug for TunnelMux {

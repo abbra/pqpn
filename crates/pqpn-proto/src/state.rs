@@ -104,6 +104,7 @@ pub trait RekeyableState: TrafficState {}
 pub struct ActiveKeys {
     pub(crate) session_id: SessionId,
     pub(crate) peer_id: PeerId,
+    pub(crate) peer_public_key: IdentityPublicKey,
     pub(crate) suite: CipherSuite,
     pub(crate) epoch: u32,
     pub(crate) handshake_hash: Vec<u8>,

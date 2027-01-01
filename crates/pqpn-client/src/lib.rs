@@ -156,7 +156,6 @@ pub struct Identified {
 }
 
 /// Authenticated tunnel plus the configuration pushed by the gateway.
-#[derive(Debug)]
 pub struct Established {
     /// The multiplexed tunnel.
     pub mux: TunnelMux,
@@ -168,6 +167,9 @@ pub struct Established {
     pub peer_id: PeerId,
     /// Session identifier.
     pub session_id: SessionId,
+    /// The identity this client authenticated with, to authenticate to other
+    /// peers without unlocking it again.
+    pub identity: Arc<IdentityKeyPair>,
 }
 
 macro_rules! session_state {
@@ -184,6 +186,16 @@ impl fmt::Debug for Connected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Connected")
             .field("server", &self.server)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Established {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Established")
+            .field("gateway", &self.gateway)
+            .field("peer_id", &self.peer_id)
+            .field("session_id", &self.session_id)
             .finish_non_exhaustive()
     }
 }
@@ -373,6 +385,7 @@ impl Session<Identified> {
                 gateway: server,
                 peer_id,
                 session_id,
+                identity: Arc::new(id),
             },
             params,
         })
@@ -524,6 +537,7 @@ mod tests {
         let gw_id = IdentityKeyPair::generate(suite.sig()).expect("gateway id");
         let me = IdentityKeyPair::generate(suite.sig()).expect("client id");
         let server_peer_id = gw_id.peer_id();
+        let my_peer_id = me.peer_id();
         let gateway = Arc::new(Gateway::with_config(
             gw_id,
             KemKeyPair::generate(suite.kem()).expect("kem"),
@@ -562,6 +576,8 @@ mod tests {
         .with_identity(me)
         .handshake()
         .await
+        // Direct paths authenticate with it; a sealed one cannot be read again.
+        .inspect(|s| assert_eq!(s.state().identity.peer_id(), my_peer_id))
     }
 
     #[tokio::test]

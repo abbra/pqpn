@@ -1214,7 +1214,7 @@ mod tests {
         let peers = fs::read_to_string(peers_file(&d)).unwrap();
         assert!(!peers.contains(&gone.to_string()) && peers.contains(&other.to_string()));
         assert_eq!(store.list_invites().unwrap().len(), 1);
-        assert!(store.pending_enrollments().unwrap().is_empty());
+        assert_eq!(store.pending_enrollments().unwrap(), []);
         assert!(store.redeem(&kept, peer("44")).is_ok());
         assert_eq!(store.forget_device(gone, "admin").unwrap(), 0);
         let history = store.history(50).unwrap();

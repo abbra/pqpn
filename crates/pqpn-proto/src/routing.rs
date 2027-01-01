@@ -139,7 +139,66 @@ impl IpNet {
         }
     }
 
-    fn write_to(&self, w: &mut Writer) {
+    /// Returns the intersection of two CIDR prefixes, or `None` if they do not
+    /// overlap or belong to different address families.
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (
+                Self::V4 {
+                    network: n1,
+                    prefix_len: p1,
+                },
+                Self::V4 {
+                    network: n2,
+                    prefix_len: p2,
+                },
+            ) => {
+                if p1 <= p2 {
+                    if self.contains(IpAddr::V4(n2)) {
+                        Some(other)
+                    } else {
+                        None
+                    }
+                } else if other.contains(IpAddr::V4(n1)) {
+                    Some(self)
+                } else {
+                    None
+                }
+            }
+            (
+                Self::V6 {
+                    network: n1,
+                    prefix_len: p1,
+                },
+                Self::V6 {
+                    network: n2,
+                    prefix_len: p2,
+                },
+            ) => {
+                if p1 <= p2 {
+                    if self.contains(IpAddr::V6(n2)) {
+                        Some(other)
+                    } else {
+                        None
+                    }
+                } else if other.contains(IpAddr::V6(n1)) {
+                    Some(self)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if the two CIDR prefixes share at least one address.
+    #[must_use]
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.intersect(other).is_some()
+    }
+
+    pub(crate) fn write_to(&self, w: &mut Writer) {
         match *self {
             Self::V4 {
                 network,
@@ -156,7 +215,7 @@ impl IpNet {
         }
     }
 
-    fn read_from(r: &mut Reader<'_>) -> Result<Self> {
+    pub(crate) fn read_from(r: &mut Reader<'_>) -> Result<Self> {
         let family = r.u8()?;
         let prefix_len = r.u8()?;
         match family {
@@ -434,25 +493,30 @@ struct IpHasher {
     state: u64,
 }
 
+impl IpHasher {
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.state = (self.state ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
 impl Hasher for IpHasher {
     #[inline]
     fn write_u32(&mut self, v: u32) {
-        self.state = (self.state ^ u64::from(v)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.mix(u64::from(v));
     }
 
     #[inline]
-    #[expect(clippy::cast_possible_truncation)]
     fn write_u128(&mut self, v: u128) {
-        let lo = v as u64;
-        let hi = (v >> 64) as u64;
-        self.state = (self.state ^ lo).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        self.state = (self.state ^ hi).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for half in v.to_le_bytes().as_chunks::<8>().0 {
+            self.mix(u64::from_le_bytes(*half));
+        }
     }
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
         for &b in bytes {
-            self.state = (self.state ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            self.mix(u64::from(b));
         }
     }
 
@@ -570,6 +634,21 @@ impl<T> RoutingTable<T> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.hosts_v4.is_empty() && self.hosts_v6.is_empty() && self.nets.is_empty()
+    }
+
+    /// Iterate over every installed `(IpNet, &T)` entry (IPv4 hosts, IPv6
+    /// hosts, and prefix routes).
+    pub fn iter(&self) -> impl Iterator<Item = (IpNet, &T)> {
+        let v4 = self
+            .hosts_v4
+            .iter()
+            .map(|(&bits, target)| (IpNet::host(IpAddr::V4(Ipv4Addr::from_bits(bits))), target));
+        let v6 = self
+            .hosts_v6
+            .iter()
+            .map(|(&bits, target)| (IpNet::host(IpAddr::V6(Ipv6Addr::from_bits(bits))), target));
+        let nets = self.nets.iter().map(|(net, target)| (*net, target));
+        v4.chain(v6).chain(nets)
     }
 }
 
@@ -891,6 +970,52 @@ impl DestinationAcl {
             }
         }
         self.default_action
+    }
+
+    /// Default action applied when no explicit rule matches.
+    #[must_use]
+    pub const fn default_action(&self) -> RouteAction {
+        self.default_action
+    }
+
+    /// Project this ACL onto `targets`, returning only rules that overlap at
+    /// least one target CIDR in evaluation precedence order (most specific
+    /// first). Each returned rule's `net` is intersected with the matching
+    /// target so unrelated ranges are never exposed.
+    #[must_use]
+    pub fn project_onto(&self, targets: &[IpNet]) -> Vec<AclRule> {
+        let mut out = Vec::new();
+        for r in &self.v4_rules {
+            let rule_net = IpNet::V4 {
+                network: Ipv4Addr::from_bits(r.network),
+                prefix_len: r.prefix_len,
+            };
+            for &target in targets {
+                if let Some(net) = rule_net.intersect(target) {
+                    out.push(AclRule {
+                        net,
+                        port_range: r.port_range,
+                        action: r.action,
+                    });
+                }
+            }
+        }
+        for r in &self.v6_rules {
+            let rule_net = IpNet::V6 {
+                network: Ipv6Addr::from_bits(r.network),
+                prefix_len: r.prefix_len,
+            };
+            for &target in targets {
+                if let Some(net) = rule_net.intersect(target) {
+                    out.push(AclRule {
+                        net,
+                        port_range: r.port_range,
+                        action: r.action,
+                    });
+                }
+            }
+        }
+        out
     }
 }
 

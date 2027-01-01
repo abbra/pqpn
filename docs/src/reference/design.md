@@ -192,6 +192,9 @@ one. See `crates/pqpn-proto/src/frame.rs`, `session.rs`, and
 | `ShardJoin` | `0c` | Primary session identifier, 16 bytes |
 | `TcpOpenOk` | `0d` | Empty; the gateway reached the target of the `TcpOpen` on the same stream. Older peers drop it as an unknown frame |
 | `Shares` | `0e` | JSON list of the services shared with this client, as `shares.list` returns it. The gateway sends it at the start of a session; after a change it follows the next frame sent to that client. Older peers drop it as an unknown frame |
+| `IpGsoPacket` | `0f` | L3 TCP GSO super-packet prefixed with a 10-byte `virtio_net_hdr`; sent only when both peers advertised `VnetCaps` |
+| `VnetCaps` | `10` | Empty capability advertisement for `IpGsoPacket` |
+| `DirectControl` | `11` | In-band `pqpn-direct/v1` signaling (`DirectCaps`, `DirectOffer`, `DirectRenew`, `DirectRenewed`, `DirectRevoke`, `DirectClosed`) for opt-in direct peer paths; older peers drop it as an unknown frame |
 
 `stream_id = 0` is used for control and L3 traffic; TCP frames use a logical
 stream ID. The presence of a `UdpDatagram` tag does not imply support for
@@ -292,7 +295,7 @@ files, `IPEQ` escrow recovery requests, `IPJQ` join requests, and
 | Frame and routing tests | Batch parsing, wire handling and routing behavior | `crates/pqpn-proto/src/frame.rs`, `routing.rs` |
 | Transport integration tests | In-memory HTTP/2, route configuration, proxying, routing, admission and lifecycle cases | `crates/pqpn-transport/src/lib.rs` |
 | FreeIPA integration scenarios | Documented live deployment scenarios | [Testing and FreeIPA CI](../development/ci.md); not evidence of a particular run |
-| Formal verification | Symbolic handshake, rekey, replay, and join models (54 lemmas total) | `contrib/tamarin/README.md`; all 5 handshake, 16 rekey, 7 replay, 18 join, and 8 join-lifecycle lemmas verified with Tamarin 1.12.0; cross-theory composition and implementation correspondence remain outside the models |
+| Formal verification | Symbolic handshake, rekey, replay, join, and direct-grant models (62 lemmas total) | `contrib/tamarin/README.md`; all 5 handshake, 16 rekey, 7 replay, 18 join, 8 join-lifecycle, and 8 direct-grant lemmas verified with Tamarin 1.12.0; cross-theory composition and implementation correspondence remain outside the models |
 
 Tests exercise particular implementations and inputs; they do not prove the
 security properties of the protocol or equivalence to a future implementation.

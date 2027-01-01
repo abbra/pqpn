@@ -1369,36 +1369,65 @@ mod tests {
         }
     }
 
+    /// Client and server with EGFX, audio and display control negotiated together.
+    struct DvcRig {
+        server: DrdynvcServer,
+        client: DrdynvcClient,
+        egfx_state: Arc<EgfxServerState>,
+        egfx_events: Arc<Mutex<Vec<EgfxEvent>>>,
+        audio_state: Arc<AudioDvcServerState>,
+        audio_packets: Arc<Mutex<Vec<AudioPacket>>>,
+        resize_rx: tokio::sync::mpsc::UnboundedReceiver<(u16, u16)>,
+    }
+
+    impl DvcRig {
+        fn negotiated() -> Self {
+            let egfx_state = Arc::new(EgfxServerState::default());
+            let audio_state = Arc::new(AudioDvcServerState::default());
+            let (resize_tx, resize_rx) = tokio::sync::mpsc::unbounded_channel();
+            let server = DrdynvcServer::new()
+                .with_dynamic_channel(EgfxServer::new(Arc::clone(&egfx_state)))
+                .with_dynamic_channel(AudioDvcServer::new(
+                    vec![opus_48000_stereo_format(), pcm_48000_stereo_format()],
+                    Arc::clone(&audio_state),
+                ))
+                .with_dynamic_channel(DisplayControlServer::new(Box::new(
+                    ResizeChannelHandler::new(resize_tx),
+                )));
+
+            let egfx_events = Arc::new(Mutex::new(Vec::new()));
+            let audio_packets = Arc::new(Mutex::new(Vec::new()));
+            let client = DrdynvcClient::new()
+                .with_dynamic_channel(EgfxClient::new(Arc::clone(&egfx_events)))
+                .with_dynamic_channel(AudioDvcClient::new(Arc::clone(&audio_packets)))
+                .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+
+            let mut rig = Self {
+                server,
+                client,
+                egfx_state,
+                egfx_events,
+                audio_state,
+                audio_packets,
+                resize_rx,
+            };
+            let start = rig.server.start().expect("server start");
+            rig.send(start);
+            rig
+        }
+
+        /// Delivers server messages, then every reply they cause.
+        fn send(&mut self, msgs: Vec<SvcMessage>) {
+            pump_dvc_exchange(&mut self.server, &mut self.client, msgs);
+        }
+    }
+
     #[test]
-    fn drdynvc_negotiates_egfx_opus_audio_and_display_control() {
-        let egfx_state = Arc::new(EgfxServerState::default());
-        let audio_state = Arc::new(AudioDvcServerState::default());
-        let (resize_tx, mut resize_rx) = tokio::sync::mpsc::unbounded_channel();
-
-        let mut server = DrdynvcServer::new()
-            .with_dynamic_channel(EgfxServer::new(Arc::clone(&egfx_state)))
-            .with_dynamic_channel(AudioDvcServer::new(
-                vec![opus_48000_stereo_format(), pcm_48000_stereo_format()],
-                Arc::clone(&audio_state),
-            ))
-            .with_dynamic_channel(DisplayControlServer::new(Box::new(
-                ResizeChannelHandler::new(resize_tx),
-            )));
-
-        let egfx_events = Arc::new(Mutex::new(Vec::new()));
-        let audio_packets = Arc::new(Mutex::new(Vec::new()));
-        let mut client = DrdynvcClient::new()
-            .with_dynamic_channel(EgfxClient::new(Arc::clone(&egfx_events)))
-            .with_dynamic_channel(AudioDvcClient::new(Arc::clone(&audio_packets)))
-            .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
-
-        let start = server.start().expect("server start");
-        pump_dvc_exchange(&mut server, &mut client, start);
-
+    fn egfx_negotiates_delivers_frames_and_resets_on_close() {
+        let mut rig = DvcRig::negotiated();
+        let egfx_state = Arc::clone(&rig.egfx_state);
         assert!(egfx_state.is_ready());
         assert!(egfx_state.avc420_enabled());
-        assert!(audio_state.is_ready());
-        assert_eq!(audio_state.negotiated_codec(), Some(AudioCodec::Opus));
 
         // 1. Server sends EGFX ResetGraphics + Surface + AVC420 H.264 NAL frame.
         let prep1 = egfx_state
@@ -1406,13 +1435,13 @@ mod tests {
             .expect("egfx prepare 1");
         assert!(prep1.needs_surface_reset);
         let reset_msgs = encode_egfx_reset_and_surface(prep1.channel_id, 1280, 720).expect("reset");
-        pump_dvc_exchange(&mut server, &mut client, reset_msgs);
+        rig.send(reset_msgs);
 
         let fake_nal = [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1e];
         let h264_msgs =
             encode_egfx_avc420_frame(prep1.channel_id, prep1.frame_id, 1280, 720, &fake_nal)
                 .expect("avc420");
-        pump_dvc_exchange(&mut server, &mut client, h264_msgs);
+        rig.send(h264_msgs);
         // FrameAcknowledge from client must have brought in_flight back to 0.
         assert_eq!(egfx_state.in_flight_frames(), 0);
 
@@ -1425,9 +1454,9 @@ mod tests {
         let rect_msgs =
             encode_egfx_uncompressed_rect(prep2.channel_id, prep2.frame_id, 10, 20, 2, 1, &bgra)
                 .expect("rect");
-        pump_dvc_exchange(&mut server, &mut client, rect_msgs);
+        rig.send(rect_msgs);
 
-        let evs = egfx_events.lock().expect("events").clone();
+        let evs = rig.egfx_events.lock().expect("events").clone();
         assert_eq!(evs.len(), 3);
         assert_eq!(
             evs[0],
@@ -1455,7 +1484,23 @@ mod tests {
             }
         );
 
-        // 3. Server streams an Opus audio packet over AUDIO_PLAYBACK_DVC.
+        // 3. Closing the EGFX DVC resets all phase-owned state atomically.
+        let mut egfx_srv = EgfxServer::new(Arc::clone(&egfx_state));
+        egfx_srv.close(prep1.channel_id);
+        assert!(!egfx_state.is_ready());
+        assert!(!egfx_state.avc420_enabled());
+        assert_eq!(egfx_state.surface_dims(), None);
+        assert_eq!(egfx_state.in_flight_frames(), 0);
+    }
+
+    #[test]
+    fn audio_dvc_negotiates_opus_delivers_packets_and_resets_on_close() {
+        let mut rig = DvcRig::negotiated();
+        let audio_state = Arc::clone(&rig.audio_state);
+        assert!(audio_state.is_ready());
+        assert_eq!(audio_state.negotiated_codec(), Some(AudioCodec::Opus));
+
+        // Server streams an Opus audio packet over AUDIO_PLAYBACK_DVC.
         let pkt = AudioPacket {
             codec: AudioCodec::Opus,
             sample_rate: 48_000,
@@ -1467,12 +1512,22 @@ mod tests {
             .try_encode_wave(&pkt)
             .expect("wave")
             .expect("opus ready");
-        pump_dvc_exchange(&mut server, &mut client, audio_msgs);
-        let rx_pkts = audio_packets.lock().expect("pkts").clone();
+        rig.send(audio_msgs);
+        let rx_pkts = rig.audio_packets.lock().expect("pkts").clone();
         assert_eq!(rx_pkts, vec![pkt]);
 
-        // 4. Client sends DisplayControl resize request -> server handler receives (1600, 900).
-        let disp_dvc = client
+        // Closing the audio DVC resets all phase-owned state atomically.
+        let mut audio_srv = AudioDvcServer::new(Vec::new(), Arc::clone(&audio_state));
+        audio_srv.close(0);
+        assert!(!audio_state.is_ready());
+        assert_eq!(audio_state.negotiated_codec(), None);
+    }
+
+    #[test]
+    fn display_control_resize_reaches_the_server_handler() {
+        let mut rig = DvcRig::negotiated();
+        let disp_dvc = rig
+            .client
             .get_dvc_by_type_id::<DisplayControlClient>()
             .expect("disp dvc");
         let disp_cid = disp_dvc.channel_id().expect("disp cid");
@@ -1485,20 +1540,7 @@ mod tests {
         let wire_resize =
             client_encode_svc_messages(resize_msgs, 1005, 1004).expect("encode resize");
         let mut srv_defrag = SvcDefragmenter::default();
-        let _ = deliver_wire_chunks(&wire_resize, false, &mut srv_defrag, &mut server);
-        assert_eq!(resize_rx.try_recv().ok(), Some((1600, 900)));
-
-        // 5. Closing EGFX & Audio DVC resets all phase-owned state atomically.
-        let mut egfx_srv = EgfxServer::new(Arc::clone(&egfx_state));
-        egfx_srv.close(prep1.channel_id);
-        assert!(!egfx_state.is_ready());
-        assert!(!egfx_state.avc420_enabled());
-        assert_eq!(egfx_state.surface_dims(), None);
-        assert_eq!(egfx_state.in_flight_frames(), 0);
-
-        let mut audio_srv = AudioDvcServer::new(Vec::new(), Arc::clone(&audio_state));
-        audio_srv.close(0);
-        assert!(!audio_state.is_ready());
-        assert_eq!(audio_state.negotiated_codec(), None);
+        let _ = deliver_wire_chunks(&wire_resize, false, &mut srv_defrag, &mut rig.server);
+        assert_eq!(rig.resize_rx.try_recv().ok(), Some((1600, 900)));
     }
 }

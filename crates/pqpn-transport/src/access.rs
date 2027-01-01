@@ -7,7 +7,8 @@ use std::fmt;
 use std::net::IpAddr;
 
 use pqpn_crypto::VerifiedClientCert;
-use pqpn_proto::IpNet;
+use pqpn_proto::{DestinationAcl, DirectionalPolicy, IpNet, PolicyRule};
+pub use pqpn_proto::{PortRange, Traffic};
 
 use crate::router::PeerPolicy;
 
@@ -67,84 +68,6 @@ impl Identity {
                 .as_deref()
                 .is_some_and(|cn| cn.eq_ignore_ascii_case(member)),
         }
-    }
-}
-
-/// What is sent to a destination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Traffic {
-    /// To this TCP port.
-    Tcp(u16),
-    /// To this UDP port.
-    Udp(u16),
-    /// ICMP. Allowed for every address of a resource whatever its ports, so
-    /// that `ping` and path MTU discovery work.
-    Icmp,
-    /// Anything whose port is unknown.
-    Other,
-}
-
-impl fmt::Display for Traffic {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Tcp(port) => write!(f, "tcp/{port}"),
-            Self::Udp(port) => write!(f, "udp/{port}"),
-            Self::Icmp => f.write_str("icmp"),
-            Self::Other => f.write_str("other"),
-        }
-    }
-}
-
-/// Ports of a resource: `tcp/5432` or `udp/10000-20000`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PortRange {
-    /// UDP instead of TCP.
-    udp: bool,
-    first: u16,
-    last: u16,
-}
-
-impl PortRange {
-    const fn contains(self, traffic: Traffic) -> bool {
-        let (udp, port) = match traffic {
-            Traffic::Tcp(port) => (false, port),
-            Traffic::Udp(port) => (true, port),
-            Traffic::Icmp => return true,
-            Traffic::Other => return false,
-        };
-        self.udp == udp && self.first <= port && port <= self.last
-    }
-}
-
-impl std::str::FromStr for PortRange {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, String> {
-        let parse = || {
-            let (protocol, ports) = s.split_once('/')?;
-            let udp = match protocol {
-                "tcp" => false,
-                "udp" => true,
-                _ => return None,
-            };
-            let (first, last) = ports.split_once('-').unwrap_or((ports, ports));
-            let (first, last) = (first.parse().ok()?, last.parse().ok()?);
-            (1 <= first && first <= last).then_some(Self { udp, first, last })
-        };
-        parse().ok_or_else(|| {
-            format!("`{s}` is not a port; write tcp/5432, udp/53 or udp/10000-20000")
-        })
-    }
-}
-
-impl fmt::Display for PortRange {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let protocol = if self.udp { "udp" } else { "tcp" };
-        write!(f, "{protocol}/{}", self.first)?;
-        if self.last > self.first {
-            write!(f, "-{}", self.last)?;
-        }
-        Ok(())
     }
 }
 
@@ -334,6 +257,75 @@ impl Limits {
     #[must_use]
     pub fn groups(&self) -> &[String] {
         &self.groups
+    }
+
+    /// Project these limits and `acl` onto `targets`, producing a minimal
+    /// [`DirectionalPolicy`] that matches `L3Router` for every destination
+    /// inside `targets` without revealing rules for unrelated networks.
+    #[must_use]
+    pub fn project_onto(&self, targets: &[IpNet], acl: &DestinationAcl) -> DirectionalPolicy {
+        let acl_rules = acl.project_onto(targets);
+        let acl_default = acl.default_action();
+
+        let mut deny = Vec::new();
+        for &d in &self.deny {
+            for &t in targets {
+                if let Some(net) = d.intersect(t)
+                    && !deny.contains(&net)
+                {
+                    deny.push(net);
+                }
+            }
+        }
+
+        let mut allow = Vec::new();
+        match &self.scope {
+            Scope::Everything => {
+                for &t in targets {
+                    allow.push(PolicyRule {
+                        net: t,
+                        ports: Vec::new(),
+                    });
+                }
+            }
+            Scope::Device(nets) => {
+                for &n in nets {
+                    for &t in targets {
+                        if let Some(net) = n.intersect(t) {
+                            let rule = PolicyRule {
+                                net,
+                                ports: Vec::new(),
+                            };
+                            if !allow.contains(&rule) {
+                                allow.push(rule);
+                            }
+                        }
+                    }
+                }
+            }
+            Scope::Grants(grants) => {
+                for g in grants {
+                    for &t in targets {
+                        if let Some(net) = g.net.intersect(t) {
+                            let rule = PolicyRule {
+                                net,
+                                ports: g.ports.clone(),
+                            };
+                            if !allow.contains(&rule) {
+                                allow.push(rule);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        DirectionalPolicy {
+            acl_rules,
+            acl_default,
+            deny,
+            allow,
+        }
     }
 }
 
