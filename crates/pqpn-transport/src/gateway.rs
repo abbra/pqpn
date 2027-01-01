@@ -3,11 +3,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::{Method, Response, StatusCode};
 use pqpn_crypto::{ClientCertVerifier, IdentityKeyPair, KemKeyPair, PeerId};
 use pqpn_proto::{
@@ -2443,14 +2444,15 @@ impl Gateway {
             out_tx: out_tx.clone(),
             wrote,
         };
-        let l3_task = spawn_l3_sender(
-            Arc::clone(&session),
-            out_tx.clone(),
-            init.l3_rx,
-            Arc::clone(&init.counters),
-            Arc::clone(&self.counters),
-            init.counter_shard,
-        );
+        let l3_sender = L3Sender {
+            session: Arc::clone(&session),
+            out_tx: out_tx.clone(),
+            session_counters: Arc::clone(&init.counters),
+            gateway_counters: Arc::clone(&self.counters),
+            counter_shard: init.counter_shard,
+            ring: BufferRing::default(),
+        };
+        let l3_task = tokio::spawn(l3_sender.run(init.l3_rx));
 
         if let Ok(mut guard) = self.direct_senders.write() {
             guard.insert(init.session_id, (Arc::clone(&session), out_tx.downgrade()));
@@ -3143,7 +3145,62 @@ impl Gateway {
         shard.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    #[expect(clippy::too_many_lines)]
+    /// Move the session to the next key epoch.
+    async fn handle_rekey(&self, ctx: &TunnelSessionCtx, payload: &[u8]) -> Result<()> {
+        // Enqueue the ack (sealed under the old epoch) while still
+        // holding the session write lock so no frame sealed under the
+        // new epoch can be queued ahead of it.
+        let new_epoch = {
+            let mut guard = ctx.session.write().await;
+            let ack = guard.respond_rekey(payload)?;
+            let _ = ctx.out_tx.send(OutFrame::Wire(ack.to_bytes()?)).await;
+            guard.epoch()
+        };
+        ctx.counters.rekeys.fetch_add(1, Ordering::Relaxed);
+        self.counters.rekeys.fetch_add(1, Ordering::Relaxed);
+        self.sessions
+            .insert(
+                ctx.session_id,
+                SessionInfo {
+                    peer_id: ctx.peer_id,
+                    epoch: new_epoch,
+                    assigned_ipv4: ctx.assigned_ip,
+                    assigned_ipv6: ctx.assigned_ipv6,
+                    connected_at: ctx.connected_at,
+                    kick: Arc::clone(&ctx.kick),
+                    counters: Arc::clone(&ctx.counters),
+                    tcp_budget: Arc::clone(&ctx.tcp_budget),
+                },
+            )
+            .await;
+        tracing::info!(
+            session_id = %ctx.session_id,
+            epoch = new_epoch,
+            "gateway rotated session epoch"
+        );
+        Ok(())
+    }
+
+    /// Route one GSO super-packet: a 10-byte `virtio_net_hdr` and the packet.
+    fn route_gso(&self, ctx: &mut TunnelSessionCtx, frame: &Bytes) {
+        let Some(hdr) = frame.first_chunk::<10>() else {
+            return;
+        };
+        let pkt = frame.slice(hdr.len()..);
+        self.record_rx(ctx, 1, pkt.len() as u64);
+        let noise = is_link_noise(&pkt, self.router.ipv6_prefix().is_some());
+        let outcome = self.router.route_gso_packet_cached(
+            ctx.sender(),
+            ctx.assigned_ip,
+            *hdr,
+            pkt.clone(),
+            &mut ctx.table_cache,
+            &mut ctx.egress_cache,
+        );
+        self.note_direct_traffic(ctx, outcome, pkt.len());
+        self.log_route_outcome(ctx, &pkt, outcome, noise);
+    }
+
     async fn dispatch_frame(
         &self,
         hdr: &FrameHeader,
@@ -3184,39 +3241,7 @@ impl Gateway {
             FrameKind::TcpClose => {
                 let _ = ctx.tcp_streams.lock().await.remove(&hdr.stream_id);
             }
-            FrameKind::RekeyInit => {
-                // Enqueue the ack (sealed under the old epoch) while still
-                // holding the session write lock so no frame sealed under the
-                // new epoch can be queued ahead of it.
-                let new_epoch = {
-                    let mut guard = ctx.session.write().await;
-                    let ack = guard.respond_rekey(payload)?;
-                    let _ = ctx.out_tx.send(OutFrame::Wire(ack.to_bytes()?)).await;
-                    guard.epoch()
-                };
-                ctx.counters.rekeys.fetch_add(1, Ordering::Relaxed);
-                self.counters.rekeys.fetch_add(1, Ordering::Relaxed);
-                self.sessions
-                    .insert(
-                        ctx.session_id,
-                        SessionInfo {
-                            peer_id: ctx.peer_id,
-                            epoch: new_epoch,
-                            assigned_ipv4: ctx.assigned_ip,
-                            assigned_ipv6: ctx.assigned_ipv6,
-                            connected_at: ctx.connected_at,
-                            kick: Arc::clone(&ctx.kick),
-                            counters: Arc::clone(&ctx.counters),
-                            tcp_budget: Arc::clone(&ctx.tcp_budget),
-                        },
-                    )
-                    .await;
-                tracing::info!(
-                    session_id = %ctx.session_id,
-                    epoch = new_epoch,
-                    "gateway rotated session epoch"
-                );
-            }
+            FrameKind::RekeyInit => self.handle_rekey(ctx, payload).await?,
             FrameKind::Keepalive => {
                 // Empty payload = probe (reply once with [0x01] pong).
                 // Non-empty payload = pong (do not echo, avoiding a ping-pong storm).
@@ -3234,25 +3259,10 @@ impl Gateway {
                     let _ = ctx.out_tx.send(OutFrame::Wire(pong_wire)).await;
                 }
             }
-            FrameKind::IpGsoPacket => {
-                if let Some((hdr_slice, _)) = payload.split_at_checked(10)
-                    && let Ok(hdr) = <[u8; 10]>::try_from(hdr_slice)
-                {
-                    let pkt = wire.slice(FRAME_HEADER_LEN + 10..FRAME_HEADER_LEN + pt_len);
-                    self.record_rx(ctx, 1, pkt.len() as u64);
-                    let noise = is_link_noise(&pkt, self.router.ipv6_prefix().is_some());
-                    let outcome = self.router.route_gso_packet_cached(
-                        ctx.sender(),
-                        ctx.assigned_ip,
-                        hdr,
-                        pkt.clone(),
-                        &mut ctx.table_cache,
-                        &mut ctx.egress_cache,
-                    );
-                    self.note_direct_traffic(ctx, outcome, pkt.len());
-                    self.log_route_outcome(ctx, &pkt, outcome, noise);
-                }
-            }
+            FrameKind::IpGsoPacket => self.route_gso(
+                ctx,
+                &wire.slice(FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len),
+            ),
             FrameKind::VnetCaps => {
                 self.router.enable_peer_gso(ctx.assigned_ip);
                 send_tcp_frame(
@@ -3384,157 +3394,166 @@ fn spawn_frame_writer(
     })
 }
 
-#[expect(clippy::too_many_lines)]
-fn spawn_l3_sender(
+/// Where the body of a frame starts: after the HTTP/2 message length and the header.
+const FRAME_BODY_START: usize = 4 + FRAME_HEADER_LEN;
+
+/// Seals the L3 packets for one session and queues them for its frame writer.
+struct L3Sender {
     session: SharedServerSession,
     out_tx: mpsc::Sender<OutFrame>,
-    l3_rx: mpsc::Receiver<L3Packets>,
     session_counters: Arc<SessionCounters>,
     gateway_counters: Arc<GatewayCounters>,
     counter_shard: usize,
-) -> tokio::task::JoinHandle<()> {
-    let mut rx = l3_rx;
-    tokio::spawn(async move {
+    ring: BufferRing,
+}
+
+impl L3Sender {
+    /// Run until there are no more packets or the frame writer has ended.
+    async fn run(mut self, mut rx: mpsc::Receiver<L3Packets>) {
         let mut carry: Option<(L3Packets, usize)> = None;
-        let mut ring = BufferRing::default();
-        let max_buf = 4 + FRAME_HEADER_LEN + IP_BATCH_BYTES + pqpn_crypto::TAG_LEN;
         loop {
             let (first, start_idx) = match carry.take() {
                 Some(c) => c,
-                None => match recv_or_idle(&mut rx, || ring.clear()).await {
+                None => match recv_or_idle(&mut rx, || self.ring.clear()).await {
                     Some(p) => (p, 0),
-                    None => break,
+                    None => return,
                 },
             };
-
-            if let L3Packets::GsoFramed(mut framed) = first {
-                let overhead = 4 + FRAME_HEADER_LEN + 10 + pqpn_crypto::TAG_LEN;
-                if framed.len() <= overhead
-                    || framed.len() - 4 - FRAME_HEADER_LEN - pqpn_crypto::TAG_LEN
-                        > MAX_FRAME_PAYLOAD
-                {
-                    continue;
+            let sent = match first {
+                L3Packets::GsoFramed(framed) => self.send_gso_framed(framed).await,
+                L3Packets::Gso { hdr, data } => self.send_gso(hdr, &data).await,
+                packets @ (L3Packets::One(_) | L3Packets::Batch { .. }) => {
+                    let sent;
+                    (sent, carry) = self.send_batch(packets, start_idx, &mut rx).await;
+                    sent
                 }
-                let byte_count = (framed.len() - overhead) as u64;
-                let sealed = {
-                    let guard = session.read().await;
-                    guard.seal_wire_in_place(FrameKind::IpGsoPacket, 0, &mut framed[4..])
-                };
-                if sealed.is_err() {
-                    continue;
-                }
-                let h2_len = u32::try_from(framed.len() - 4).unwrap_or(u32::MAX);
-                framed[..4].copy_from_slice(&h2_len.to_be_bytes());
-                if out_tx
-                    .send(OutFrame::Preframed(framed.freeze()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                session_counters.add_tx(1, byte_count);
-                let shard = gateway_counters.shard(counter_shard);
-                shard.tx_packets.fetch_add(1, Ordering::Relaxed);
-                shard.tx_bytes.fetch_add(byte_count, Ordering::Relaxed);
-                continue;
-            }
-            let mut buf = ring.take(max_buf);
-            buf.resize(4 + FRAME_HEADER_LEN, 0);
-            if let L3Packets::Gso { hdr, data } = first {
-                if 10 + data.len() > MAX_FRAME_PAYLOAD {
-                    ring.put(buf);
-                    continue;
-                }
-                let byte_count = data.len() as u64;
-                buf.extend_from_slice(&hdr);
-                buf.extend_from_slice(&data);
-                buf.resize(buf.len() + pqpn_crypto::TAG_LEN, 0);
-                let sealed = {
-                    let guard = session.read().await;
-                    guard.seal_wire_in_place(FrameKind::IpGsoPacket, 0, &mut buf[4..])
-                };
-                if sealed.is_err() {
-                    ring.put(buf);
-                    continue;
-                }
-                let h2_len = u32::try_from(buf.len() - 4).unwrap_or(u32::MAX);
-                buf[..4].copy_from_slice(&h2_len.to_be_bytes());
-                let preframed = buf.split().freeze();
-                ring.put(buf);
-                if out_tx.send(OutFrame::Preframed(preframed)).await.is_err() {
-                    break;
-                }
-                session_counters.add_tx(1, byte_count);
-                let shard = gateway_counters.shard(counter_shard);
-                shard.tx_packets.fetch_add(1, Ordering::Relaxed);
-                shard.tx_bytes.fetch_add(byte_count, Ordering::Relaxed);
-                continue;
-            }
-            let mut pkt_count = 0usize;
-            let mut byte_count = 0u64;
-            carry = append_l3_item(first, start_idx, &mut buf, &mut pkt_count, &mut byte_count);
-            while carry.is_none()
-                && pkt_count < IP_BATCH_MAX
-                && (buf.len() - (4 + FRAME_HEADER_LEN)) < IP_BATCH_BYTES
-            {
-                match rx.try_recv() {
-                    Ok(item) => {
-                        carry = append_l3_item(item, 0, &mut buf, &mut pkt_count, &mut byte_count);
-                    }
-                    Err(_) => break,
-                }
-            }
-            if pkt_count == 0 {
-                ring.put(buf);
-                continue;
-            }
-            let kind = if pkt_count == 1 {
-                // Single packet: shift out the 2-byte batch item length prefix.
-                let body_start = 4 + FRAME_HEADER_LEN;
-                let pkt_len = buf.len() - body_start - 2;
-                buf.copy_within(body_start + 2.., body_start);
-                buf.truncate(body_start + pkt_len);
-                FrameKind::IpPacket
-            } else {
-                FrameKind::IpPacketBatch
             };
-            buf.resize(buf.len() + pqpn_crypto::TAG_LEN, 0);
-            let sealed = {
-                let guard = session.read().await;
-                guard.seal_wire_in_place(kind, 0, &mut buf[4..])
-            };
-            if sealed.is_err() {
-                ring.put(buf);
-                continue;
+            if sent.is_break() {
+                return;
             }
-            let h2_len = u32::try_from(buf.len() - 4).unwrap_or(u32::MAX);
-            buf[..4].copy_from_slice(&h2_len.to_be_bytes());
-            let preframed = buf.split().freeze();
-            ring.put(buf);
-            if out_tx.send(OutFrame::Preframed(preframed)).await.is_err() {
-                break;
-            }
-            session_counters.add_tx(pkt_count as u64, byte_count);
-            let shard = gateway_counters.shard(counter_shard);
-            shard
-                .tx_packets
-                .fetch_add(pkt_count as u64, Ordering::Relaxed);
-            shard.tx_bytes.fetch_add(byte_count, Ordering::Relaxed);
         }
-    })
+    }
+
+    /// Send a GSO super-packet that is already laid out for sealing.
+    async fn send_gso_framed(&self, mut framed: BytesMut) -> ControlFlow<()> {
+        let overhead = FRAME_BODY_START + 10 + pqpn_crypto::TAG_LEN;
+        if framed.len() <= overhead || framed.len() - overhead + 10 > MAX_FRAME_PAYLOAD {
+            return ControlFlow::Continue(());
+        }
+        let byte_count = (framed.len() - overhead) as u64;
+        if !self.seal(FrameKind::IpGsoPacket, &mut framed).await {
+            return ControlFlow::Continue(());
+        }
+        self.queue(framed.freeze(), 1, byte_count).await
+    }
+
+    async fn send_gso(&mut self, hdr: [u8; 10], data: &[u8]) -> ControlFlow<()> {
+        if hdr.len() + data.len() > MAX_FRAME_PAYLOAD {
+            return ControlFlow::Continue(());
+        }
+        let mut buf = self.new_frame();
+        buf.extend_from_slice(&hdr);
+        buf.extend_from_slice(data);
+        self.send_frame(FrameKind::IpGsoPacket, buf, 1, data.len() as u64)
+            .await
+    }
+
+    /// Send `first` from its packet `start_idx` on, together with what else is queued
+    /// and fits. Returns what did not fit.
+    async fn send_batch(
+        &mut self,
+        first: L3Packets,
+        start_idx: usize,
+        rx: &mut mpsc::Receiver<L3Packets>,
+    ) -> (ControlFlow<()>, Option<(L3Packets, usize)>) {
+        let mut buf = self.new_frame();
+        let mut pkt_count = 0usize;
+        let mut byte_count = 0u64;
+        let mut carry = append_l3_item(first, start_idx, &mut buf, &mut pkt_count, &mut byte_count);
+        while carry.is_none()
+            && pkt_count < IP_BATCH_MAX
+            && buf.len() - FRAME_BODY_START < IP_BATCH_BYTES
+            && let Ok(item) = rx.try_recv()
+        {
+            carry = append_l3_item(item, 0, &mut buf, &mut pkt_count, &mut byte_count);
+        }
+        if pkt_count == 0 {
+            self.ring.put(buf);
+            return (ControlFlow::Continue(()), carry);
+        }
+        let kind = if pkt_count == 1 {
+            // Single packet: shift out the 2-byte batch item length prefix.
+            buf.copy_within(FRAME_BODY_START + 2.., FRAME_BODY_START);
+            buf.truncate(buf.len() - 2);
+            FrameKind::IpPacket
+        } else {
+            FrameKind::IpPacketBatch
+        };
+        let sent = self
+            .send_frame(kind, buf, pkt_count as u64, byte_count)
+            .await;
+        (sent, carry)
+    }
+
+    /// A buffer with room for the largest frame, ready for its body.
+    fn new_frame(&mut self) -> BytesMut {
+        let mut buf = self
+            .ring
+            .take(FRAME_BODY_START + IP_BATCH_BYTES + pqpn_crypto::TAG_LEN);
+        buf.resize(FRAME_BODY_START, 0);
+        buf
+    }
+
+    /// Seal and queue a frame from [`new_frame`](Self::new_frame) with its body.
+    async fn send_frame(
+        &mut self,
+        kind: FrameKind,
+        mut buf: BytesMut,
+        packets: u64,
+        bytes: u64,
+    ) -> ControlFlow<()> {
+        buf.resize(buf.len() + pqpn_crypto::TAG_LEN, 0);
+        let sealed = self.seal(kind, &mut buf).await;
+        let frame = sealed.then(|| buf.split().freeze());
+        self.ring.put(buf);
+        match frame {
+            Some(frame) => self.queue(frame, packets, bytes).await,
+            None => ControlFlow::Continue(()),
+        }
+    }
+
+    /// Seal `buf` in place and write its message length. A frame that cannot be
+    /// sealed is to be dropped.
+    async fn seal(&self, kind: FrameKind, buf: &mut [u8]) -> bool {
+        let (len, wire) = buf.split_at_mut(4);
+        let sealed = self.session.read().await.seal_wire_in_place(kind, 0, wire);
+        len.copy_from_slice(&u32::try_from(wire.len()).unwrap_or(u32::MAX).to_be_bytes());
+        sealed.is_ok()
+    }
+
+    /// Queue a sealed frame and count it. Breaks if the writer has ended.
+    async fn queue(&self, frame: Bytes, packets: u64, bytes: u64) -> ControlFlow<()> {
+        if self.out_tx.send(OutFrame::Preframed(frame)).await.is_err() {
+            return ControlFlow::Break(());
+        }
+        self.session_counters.add_tx(packets, bytes);
+        let shard = self.gateway_counters.shard(self.counter_shard);
+        shard.tx_packets.fetch_add(packets, Ordering::Relaxed);
+        shard.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+        ControlFlow::Continue(())
+    }
 }
 
 fn append_l3_item(
     item: L3Packets,
     from_idx: usize,
-    buf: &mut bytes::BytesMut,
+    buf: &mut BytesMut,
     pkt_count: &mut usize,
     byte_count: &mut u64,
 ) -> Option<(L3Packets, usize)> {
     if matches!(item, L3Packets::Gso { .. } | L3Packets::GsoFramed(_)) {
         return Some((item, 0));
     }
-    let body_start = 4 + FRAME_HEADER_LEN;
     for idx in from_idx..item.len() {
         let Some(pkt) = item.packet(idx) else {
             break;
@@ -3547,7 +3566,7 @@ fn append_l3_item(
         }
         if *pkt_count > 0
             && (*pkt_count >= IP_BATCH_MAX
-                || (buf.len() - body_start) + 2 + pkt.len() > IP_BATCH_BYTES)
+                || (buf.len() - FRAME_BODY_START) + 2 + pkt.len() > IP_BATCH_BYTES)
         {
             return Some((item, idx));
         }
@@ -3826,7 +3845,9 @@ mod idle_tests {
 
     use super::*;
 
-    fn established_session() -> SharedServerSession {
+    type ClientSession = Session<pqpn_proto::Client, pqpn_proto::Established>;
+
+    fn established_sessions() -> (ClientSession, SharedServerSession) {
         let suite = pqpn_crypto::CipherSuite::default();
         let gateway = IdentityKeyPair::generate(suite.sig()).unwrap();
         let client = IdentityKeyPair::generate(suite.sig()).unwrap();
@@ -3837,9 +3858,85 @@ mod idle_tests {
         let (awaiting, hello) = Session::new_server()
             .accept_client_hello(&gateway, &kem, &|_| true, &hello)
             .unwrap();
-        let (_, finish) = sent.handle_server_hello(&client, &hello).unwrap();
+        let (client, finish) = sent.handle_server_hello(&client, &hello).unwrap();
         let session = awaiting.handle_client_finish(&kem, &finish).unwrap();
-        Arc::new(RwLock::new(session))
+        (client, Arc::new(RwLock::new(session)))
+    }
+
+    #[tokio::test]
+    async fn queued_packets_are_batched_around_gso_packets_in_order() {
+        let (client, session) = established_sessions();
+        let (out_tx, mut out_rx) = mpsc::channel(16);
+        let counters = Arc::new(SessionCounters::default());
+        let sender = L3Sender {
+            session,
+            out_tx,
+            session_counters: Arc::clone(&counters),
+            gateway_counters: Arc::new(GatewayCounters::default()),
+            counter_shard: 0,
+            ring: BufferRing::default(),
+        };
+        let gso = |len: usize| L3Packets::Gso {
+            hdr: [7; 10],
+            data: Bytes::from(vec![3; len]),
+        };
+        let mut framed = BytesMut::zeroed(FRAME_BODY_START);
+        framed.extend_from_slice(&[7; 10]);
+        framed.extend_from_slice(&[4; 30]);
+        framed.extend_from_slice(&[0; pqpn_crypto::TAG_LEN]);
+
+        let (tx, rx) = mpsc::channel(16);
+        for packets in [
+            L3Packets::One(Bytes::from_static(&[1; 20])),
+            L3Packets::One(Bytes::from_static(&[2; 20])),
+            gso(40),
+            gso(MAX_FRAME_PAYLOAD), // too large, dropped
+            L3Packets::GsoFramed(framed),
+            L3Packets::One(Bytes::from_static(&[5; 20])),
+        ] {
+            tx.try_send(packets).unwrap();
+        }
+        // More than one frame holds: the rest starts the next one.
+        for _ in 0..3 {
+            tx.try_send(L3Packets::One(Bytes::from(vec![6; 30_000])))
+                .unwrap();
+        }
+        drop(tx);
+        sender.run(rx).await;
+
+        let mut got = Vec::new();
+        while let Some(OutFrame::Preframed(frame)) = out_rx.recv().await {
+            let (len, wire) = frame.split_first_chunk().unwrap();
+            assert_eq!(u32::from_be_bytes(*len) as usize, wire.len());
+            let mut wire = wire.to_vec();
+            let (hdr, pt_len) = client.open_wire_in_place(&mut wire).unwrap();
+            let body = &wire[FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len];
+            let packets: Vec<(u8, usize)> = match hdr.kind {
+                FrameKind::IpPacketBatch => unpack_ip_batch(body)
+                    .map(|p| p.map(|p| (p[0], p.len())).unwrap())
+                    .collect(),
+                FrameKind::IpGsoPacket => {
+                    assert_eq!(body[..10], [7; 10]);
+                    vec![(body[10], pt_len - 10)]
+                }
+                _ => vec![(body[0], pt_len)],
+            };
+            got.push((hdr.kind, packets));
+        }
+        assert_eq!(
+            got,
+            [
+                (FrameKind::IpPacketBatch, vec![(1, 20), (2, 20)]),
+                (FrameKind::IpGsoPacket, vec![(3, 40)]),
+                (FrameKind::IpGsoPacket, vec![(4, 30)]),
+                (
+                    FrameKind::IpPacketBatch,
+                    vec![(5, 20), (6, 30_000), (6, 30_000)]
+                ),
+                (FrameKind::IpPacket, vec![(6, 30_000)]),
+            ]
+        );
+        assert_eq!(counters.tx.tx_packets.load(Ordering::Relaxed), 8);
     }
 
     #[tokio::test]
@@ -3854,8 +3951,8 @@ mod idle_tests {
         );
         {
             let mut map = senders.write().unwrap();
-            map.insert(stuck, (established_session(), stuck_tx.downgrade()));
-            map.insert(other, (established_session(), tx.downgrade()));
+            map.insert(stuck, (established_sessions().1, stuck_tx.downgrade()));
+            map.insert(other, (established_sessions().1, tx.downgrade()));
         }
         let revoke = DirectControl::Revoke {
             target: pqpn_proto::DirectRevokeTarget::MinPolicyEpoch(2),
