@@ -12,6 +12,30 @@ restriction Equality:
 restriction Inequality:
   "All x #i. Neq(x, x) @i ==> F"
 
+// The gateway offers a grant to a peer once, on a tunnel that rejects replays, and
+// a path for a renewed grant cannot be connected again (its token is unknown to
+// the other peer). So a peer activates a grant at most once.
+restriction OneActivationPerGrant:
+  "All act1 act2 pb pa1 pa2 gpk1 gpk2 gid e1 e2 pol1 pol2 #i #j.
+     PeerActivated(act1, pb, pa1, gpk1, gid, e1, pol1) @i
+   & PeerActivated(act2, pb, pa2, gpk2, gid, e2, pol2) @j
+   ==> #i = #j"
+
+// `GatewayLinkState::check_grant`: a peer remembers revoked grants for longer than
+// they could be valid, and does not activate them.
+restriction RevokedGrantIsNotActivated:
+  "All act pb pa gpk gid epoch policy #r #k.
+     RevocationRecorded(pb, gid) @r
+   & PeerActivated(act, pb, pa, gpk, gid, epoch, policy) @k
+   ==> #k < #r"
+
+// The rule for a revocation without an active path applies only without one.
+restriction RevokedWithoutPath:
+  "All act pb pa gpk gid epoch policy #r #k.
+     RevokedInactive(pb, gid) @r
+   & PeerActivated(act, pb, pa, gpk, gid, epoch, policy) @k
+   ==> #r < #k"
+
 // Gateway and peers are provisioned with ML-DSA identity keys; peers pin gpk.
 rule ProvisionGateway:
   [ Fr(~gsk) ]
@@ -92,7 +116,15 @@ rule PeerBAcceptDirectSecond:
 // Fail-closed teardown: gateway push revocation consumes ActiveDirect in any phase.
 rule PeerBRevokeDirect:
   [ ActiveDirect(act, phase, pb, pa, gpk, gid, epoch, policy) ]
-  --[ PeerRevokedDirect(act, pb, gid) ]->
+  --[ PeerRevokedDirect(act, pb, gid),
+      RevocationRecorded(pb, gid) ]->
+  []
+
+// A revocation may overtake the offer of its grant.
+rule PeerBRevokeInactive:
+  [ !PeerKey(skb, pb, gpk), In(gid) ]
+  --[ RevokedInactive(pb, gid),
+      RevocationRecorded(pb, gid) ]->
   []
 
 // Fail-closed teardown: monotonic grant TTL expiry consumes ActiveDirect in any phase.
@@ -143,6 +175,23 @@ lemma no_accept_after_revocation:
      PeerRevokedDirect(act, pb, gid) @r
    & PeerAcceptedDirect(act, pb, pa, gpk, gid, epoch, policy, pkt) @k
    ==> #k < #r"
+
+// 4a. The same for the grant: not with another activation either, and also if the
+//     revocation came first.
+lemma no_accept_on_revoked_grant:
+  "All act pb pa gpk gid epoch policy pkt #r #k.
+     RevocationRecorded(pb, gid) @r
+   & PeerAcceptedDirect(act, pb, pa, gpk, gid, epoch, policy, pkt) @k
+   ==> #k < #r"
+
+// 4b. Witness: a grant that was used can be revoked.
+lemma used_grant_is_revoked: exists-trace
+  "Ex act pb pa gpk gid epoch policy pkt #k #r.
+     PeerAcceptedDirect(act, pb, pa, gpk, gid, epoch, policy, pkt) @k
+   & RevocationRecorded(pb, gid) @r
+   & #k < #r
+   & not (Ex #x. RevealGateway(gpk) @x)
+   & not (Ex #x. RevealPeer(pa) @x)"
 
 // 5. Fail-closed after TTL expiry.
 lemma no_accept_after_expiry:

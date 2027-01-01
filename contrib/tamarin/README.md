@@ -109,11 +109,18 @@ authentication binding, and bounded linear activation phases (`'p0' -> 'p1' -> '
 matching `replay.spthy`'s non-looping discipline) consumed on revocation, TTL
 expiry, or primary gateway tunnel loss (eclipse dead-man's switch).
 
-With Tamarin 1.12.0 and Maude 3.5.1, all 6 lemmas verify in ~6 s total:
+With Tamarin 1.12.0 and Maude 3.5.1, all 8 lemmas verify:
 
-- Witness: `honest_direct_accept`
+- Witnesses: `honest_direct_accept`, `used_grant_is_revoked`
 - Authenticity & binding: `grant_authenticity`, `direct_peer_authentication`
-- Fail-closed teardown: `no_accept_after_revocation`, `no_accept_after_expiry`, `no_accept_after_gateway_loss`
+- Fail-closed teardown of one activation: `no_accept_after_revocation`, `no_accept_after_expiry`, `no_accept_after_gateway_loss`
+- Revocation of a grant, over all activations and also if it arrives before the offer: `no_accept_on_revoked_grant`
+
+Modeling choices and gaps:
+
+- That a peer activates a grant at most once, and never after it recorded the revocation, are restrictions. They stand for the offer arriving once on the replay-protected gateway tunnel and for `GatewayLinkState::check_grant`; the model does not prove them.
+- The teardown lemmas say that a path accepts nothing after the peer processed the event. They say nothing about how long the event takes to arrive.
+- The policy is one symbol. Addresses, ports, reply tracking, renewal, and the `pqpn/v1` session between the peers (here one signature per packet) are not modeled. A packet may be accepted twice.
 
 ## Limits
 
@@ -136,7 +143,7 @@ contrib/tamarin/prove.sh
 The script discovers lemmas in each theory, runs one prover per lemma with a
 3 GiB limit and 45-second per-lemma timeout, checks each requested verdict, and
 fails if any result has a warning, timeout, resource exhaustion or an unverified
-claim. All 60 lemmas across `handshake.spthy` (5), `rekey.spthy` (16),
+claim. All 62 lemmas across `handshake.spthy` (5), `rekey.spthy` (16),
 `replay.spthy` (7), `join.spthy` (18), `join_lifecycle.spthy` (8), and
-`direct_grant.spthy` (6) verify cleanly and the script exits 0. Re-run every lemma
+`direct_grant.spthy` (8) verify cleanly and the script exits 0. Re-run every lemma
 after changing rules or statements.
