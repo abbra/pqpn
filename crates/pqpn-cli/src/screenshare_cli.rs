@@ -1791,7 +1791,7 @@ mod tests {
             trust: None,
             accept_new: false,
         };
-        let plain = RdpTransportMode::PlainInE2e;
+        let in_e2e = RdpTransportMode::PlainInE2e;
         let tls = RdpTransportMode::RdpTls {
             cert_sha256: None,
             username: None,
@@ -1801,7 +1801,7 @@ mod tests {
         // Auto + plain-in-e2e + GUI + integrated cmd -> Integrated
         let plan = resolve_viewer_plan(
             &base,
-            &plain,
+            &in_e2e,
             true,
             Some(("pqpn-viewer".to_owned(), vec!["--stdio".to_owned()])),
         )
@@ -1815,7 +1815,7 @@ mod tests {
         );
 
         // Auto + plain-in-e2e without GUI -> Embedded
-        let plan = resolve_viewer_plan(&base, &plain, false, None).unwrap();
+        let plan = resolve_viewer_plan(&base, &in_e2e, false, None).unwrap();
         assert_eq!(plan, ResolvedViewerPlan::Embedded { snapshot: None });
 
         // Explicit Integrated without binary fails with clear error.
@@ -1823,7 +1823,7 @@ mod tests {
             viewer: ViewerKind::Integrated,
             ..base.clone()
         };
-        assert!(resolve_viewer_plan(&integrated, &plain, true, None).is_err());
+        assert!(resolve_viewer_plan(&integrated, &in_e2e, true, None).is_err());
 
         // Auto + rdp-tls -> Loopback
         let plan = resolve_viewer_plan(
@@ -1896,7 +1896,7 @@ mod tests {
         cmds.extend_from_slice(&[PipeCmdTag::Key as u8, 0, 0, 0, 3, 0x1e, 0, 1]);
         let bad_file = br#"{"cmd":"send","transfer_id":7,"path":"relative/secret.txt"}"#;
         cmds.push(PipeCmdTag::FileCmd as u8);
-        cmds.extend_from_slice(&(bad_file.len() as u32).to_be_bytes());
+        cmds.extend_from_slice(&u32::try_from(bad_file.len()).unwrap().to_be_bytes());
         cmds.extend_from_slice(bad_file);
         cmds.extend_from_slice(&[PipeCmdTag::Quit as u8, 0, 0, 0, 0]);
         let mut cursor = std::io::Cursor::new(cmds);

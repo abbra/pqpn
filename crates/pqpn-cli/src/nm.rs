@@ -1993,7 +1993,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let me = pqpn_tun::effective_uid();
         let mine = (me != 0).then_some(me);
-        let root_uid = std::fs::symlink_metadata("/").map(|m| m.uid()).unwrap_or(0);
+        let root_uid = std::fs::symlink_metadata("/").map_or(0, |m| m.uid());
         let expected_local = if root_uid != 0 { Some(root_uid) } else { mine };
 
         let file = dir.join("work.toml");

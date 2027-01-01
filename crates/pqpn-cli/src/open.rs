@@ -309,7 +309,7 @@ mod tests {
             ));
             match fs::create_dir(&dir) {
                 Ok(()) => break dir,
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(err) => panic!("create test directory {}: {err}", dir.display()),
             }
         };
