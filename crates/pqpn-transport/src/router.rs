@@ -1175,6 +1175,12 @@ impl L3Router {
         table.lookup(dst).map(|(_, handle)| handle.session_id)
     }
 
+    /// Whether `ip` is in the range that this gateway assigns to peers.
+    pub(crate) fn is_virtual_addr(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.subnet().contains(ip) || self.ipv6.is_some_and(|net| net.contains(ip))
+    }
+
     /// Return all virtual IPs and routed subnets currently registered to
     /// `session`, in deterministic sorted order.
     #[must_use]

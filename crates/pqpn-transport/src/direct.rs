@@ -16,7 +16,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pqpn_crypto::{CipherSuite, IdentityKeyPair, IdentityPublicKey, KemKeyPair, PeerId};
@@ -34,7 +34,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use crate::error::{Error, Result};
 use crate::flow::{Clock, Packet, Replies};
 use crate::framing::MAX_H2_MESSAGE_LEN;
-use crate::router::L3Router;
+use crate::router::{L3Router, PairDirectPolicy};
 use crate::tunnel::TunnelMux;
 
 /// Default grant lifetime (3 minutes).
@@ -45,6 +45,12 @@ pub const DEFAULT_DIRECT_TRIGGER_BYTES: NonZeroU64 = NonZeroU64::new(1_048_576).
 const OFFER_COOLDOWN: Duration = Duration::from_secs(15);
 /// Maximum tracked session pairs for lazy volume triggers.
 const MAX_TRACKED_PAIRS: usize = 4096;
+/// How long the broker keeps a grant past its TTL. Peers start the TTL when the
+/// grant arrives, slightly after it was issued.
+const GRANT_RECORD_GRACE: Duration = Duration::from_secs(5);
+/// Lowest port a peer may ask another peer to dial, so that advertised
+/// endpoints cannot aim it at well-known services.
+const MIN_ENDPOINT_PORT: u16 = 1024;
 
 // ── Gateway-side DirectPathBroker ───────────────────────────────────────────
 
@@ -107,8 +113,11 @@ struct PeerDirectCaps {
     peer_id: PeerId,
     scope: DirectScope,
     transports: Vec<DirectTransport>,
-    endpoints: Vec<SocketAddr>,
+    endpoints: Vec<PeerEndpoint>,
 }
+
+/// Two sessions in canonical order, see [`canonical_session_pair`].
+type SessionPair = (SessionId, SessionId);
 
 #[derive(Debug, Clone)]
 struct ActiveGrantRecord {
@@ -118,8 +127,16 @@ struct ActiveGrantRecord {
     peer_a: PeerId,
     peer_b: PeerId,
     policy_epoch: u64,
+    /// The peers stopped using the grant by now unless it was renewed.
+    expires_at: Instant,
     last_counters_a: DirectCounters,
     last_counters_b: DirectCounters,
+}
+
+impl ActiveGrantRecord {
+    fn involves(&self, session: SessionId) -> bool {
+        self.session_a == session || self.session_b == session
+    }
 }
 
 #[derive(Debug, Default)]
@@ -132,8 +149,45 @@ struct PairTrafficState {
 struct BrokerState {
     policy_epoch: u64,
     caps: HashMap<SessionId, PeerDirectCaps>,
-    grants: HashMap<GrantId, ActiveGrantRecord>,
-    pair_traffic: HashMap<(SessionId, SessionId), PairTrafficState>,
+    /// At most one grant per pair; all of them belong to `policy_epoch`.
+    grants: HashMap<SessionPair, ActiveGrantRecord>,
+    pair_traffic: HashMap<SessionPair, PairTrafficState>,
+}
+
+impl BrokerState {
+    /// Whether `pair` has an unexpired grant; forgets an expired one.
+    fn has_live_grant(&mut self, pair: SessionPair, now: Instant) -> bool {
+        match self.grants.get(&pair) {
+            Some(rec) if now < rec.expires_at => true,
+            Some(_) => {
+                self.grants.remove(&pair);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// The grant `grant_id`, if `session` is one of its two sides.
+    fn grant_of(
+        &mut self,
+        session: SessionId,
+        grant_id: GrantId,
+    ) -> Option<&mut ActiveGrantRecord> {
+        self.grants
+            .values_mut()
+            .find(|rec| rec.grant_id == grant_id && rec.involves(session))
+    }
+}
+
+/// Everything an offer needs that was read under `policy_epoch`.
+#[derive(Debug)]
+struct OfferPlan {
+    policy_epoch: u64,
+    session_a: SessionId,
+    session_b: SessionId,
+    role_a: DirectRole,
+    role_b: DirectRole,
+    projected: PairDirectPolicy,
 }
 
 /// Gateway-side coordinator for direct peer path offers, renewals, and
@@ -161,15 +215,23 @@ impl DirectPathBroker {
         }
     }
 
+    fn lock(&self) -> Result<MutexGuard<'_, BrokerState>> {
+        self.state
+            .lock()
+            .map_err(|_| Error::Protocol("direct path broker lock poisoned"))
+    }
+
     /// Snapshot all currently active direct path grants for management RPCs.
     #[must_use]
     pub fn list_grants(&self) -> Vec<ActiveDirectGrantInfo> {
-        let Ok(guard) = self.state.lock() else {
+        let Ok(guard) = self.lock() else {
             return Vec::new();
         };
+        let now = Instant::now();
         guard
             .grants
             .values()
+            .filter(|r| now < r.expires_at)
             .map(|r| ActiveDirectGrantInfo {
                 grant_id: r.grant_id,
                 peer_a: r.peer_a,
@@ -200,18 +262,14 @@ impl DirectPathBroker {
         if session_a == session_b {
             return false;
         }
-        let Ok(mut guard) = self.state.lock() else {
+        let Ok(mut guard) = self.lock() else {
             return false;
         };
         if !guard.caps.contains_key(&session_a) || !guard.caps.contains_key(&session_b) {
             return false;
         }
         let key = canonical_session_pair(session_a, session_b);
-        if guard
-            .grants
-            .values()
-            .any(|g| canonical_session_pair(g.session_a, g.session_b) == key)
-        {
+        if guard.has_live_grant(key, now) {
             return false;
         }
         if guard.pair_traffic.len() >= MAX_TRACKED_PAIRS && !guard.pair_traffic.contains_key(&key) {
@@ -251,26 +309,41 @@ impl DirectPathBroker {
             || groups.iter().any(|g| self.config.allow_groups.contains(g))
     }
 
+    /// The policy between two sessions if both may use direct paths.
+    fn project(
+        &self,
+        router: &L3Router,
+        session_a: SessionId,
+        session_b: SessionId,
+    ) -> Option<PairDirectPolicy> {
+        if !self.peer_groups_permitted(router, session_a)
+            || !self.peer_groups_permitted(router, session_b)
+        {
+            return None;
+        }
+        router.project_pair_policy(session_a, session_b)
+    }
+
     /// Current monotonic gateway policy epoch.
     ///
     /// # Errors
     ///
     /// Fails closed with [`Error::Protocol`] if the broker lock is poisoned.
     pub fn policy_epoch(&self) -> Result<u64> {
-        let guard = self
-            .state
-            .lock()
-            .map_err(|_| Error::Protocol("direct path broker lock poisoned"))?;
-        Ok(guard.policy_epoch)
+        Ok(self.lock()?.policy_epoch)
     }
 
     /// Number of currently tracked active direct grants.
     #[must_use]
     pub fn active_grant_count(&self) -> usize {
-        self.state.lock().map_or(0, |g| g.grants.len())
+        self.list_grants().len()
     }
 
     /// Record a peer session's advertised [`DirectControl::Caps`].
+    ///
+    /// The other peer will dial `endpoints`, so only those that can belong to
+    /// this peer are kept, see [`PeerEndpoint`]. The gateway sees the session
+    /// connect from `observed_ip`.
     ///
     /// # Errors
     ///
@@ -282,18 +355,18 @@ impl DirectPathBroker {
         scope: DirectScope,
         transports: Vec<DirectTransport>,
         endpoints: Vec<SocketAddr>,
+        observed_ip: IpAddr,
     ) -> Result<()> {
         let caps = PeerDirectCaps {
             peer_id,
             scope,
             transports,
-            endpoints,
+            endpoints: endpoints
+                .into_iter()
+                .filter_map(|ep| PeerEndpoint::new(ep, observed_ip))
+                .collect(),
         };
-        self.state
-            .lock()
-            .map_err(|_| Error::Protocol("direct path broker lock poisoned"))?
-            .caps
-            .insert(session, caps);
+        self.lock()?.caps.insert(session, caps);
         Ok(())
     }
 
@@ -312,34 +385,37 @@ impl DirectPathBroker {
         session_a: SessionId,
         session_b: SessionId,
     ) -> Result<Option<(DirectControl, DirectControl)>> {
+        match self.plan_offer(router, session_a, session_b)? {
+            Some(plan) => self.commit_offer(router, gateway_key, plan),
+            None => Ok(None),
+        }
+    }
+
+    /// Read what an offer needs. The epoch is read before the policy, so that
+    /// [`commit_offer`](Self::commit_offer) notices a policy that changed since.
+    fn plan_offer(
+        &self,
+        router: &L3Router,
+        session_a: SessionId,
+        session_b: SessionId,
+    ) -> Result<Option<OfferPlan>> {
         let Some(max_scope) = self.config.scope else {
             return Ok(None);
         };
-        if !self.peer_groups_permitted(router, session_a)
-            || !self.peer_groups_permitted(router, session_b)
-        {
-            return Ok(None);
-        }
-        let Some(projected) = router.project_pair_policy(session_a, session_b) else {
-            return Ok(None);
+        let (policy_epoch, caps_a, caps_b) = {
+            let mut guard = self.lock()?;
+            let pair = canonical_session_pair(session_a, session_b);
+            if guard.has_live_grant(pair, Instant::now()) {
+                return Ok(None);
+            }
+            let (Some(caps_a), Some(caps_b)) =
+                (guard.caps.get(&session_a), guard.caps.get(&session_b))
+            else {
+                return Ok(None);
+            };
+            (guard.policy_epoch, caps_a.clone(), caps_b.clone())
         };
-
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| Error::Protocol("direct path broker lock poisoned"))?;
-
-        let pair_key = canonical_session_pair(session_a, session_b);
-        if guard
-            .grants
-            .values()
-            .any(|g| canonical_session_pair(g.session_a, g.session_b) == pair_key)
-        {
-            return Ok(None);
-        }
-
-        let (Some(caps_a), Some(caps_b)) = (guard.caps.get(&session_a), guard.caps.get(&session_b))
-        else {
+        let Some(projected) = self.project(router, session_a, session_b) else {
             return Ok(None);
         };
         if caps_a.peer_id != projected.peer_a || caps_b.peer_id != projected.peer_b {
@@ -350,9 +426,17 @@ impl DirectPathBroker {
         {
             return Ok(None);
         }
-
-        let endpoints_a = filter_endpoints(&caps_a.endpoints, max_scope.min(caps_a.scope));
-        let endpoints_b = filter_endpoints(&caps_b.endpoints, max_scope.min(caps_b.scope));
+        let usable = |caps: &PeerDirectCaps| -> Vec<SocketAddr> {
+            let scope = max_scope.min(caps.scope);
+            caps.endpoints
+                .iter()
+                .filter(|ep| ep.is_within(scope))
+                .map(|ep| ep.0)
+                // A VPN address leads back into the gateway tunnel.
+                .filter(|ep| !router.is_virtual_addr(ep.ip()))
+                .collect()
+        };
+        let (endpoints_a, endpoints_b) = (usable(&caps_a), usable(&caps_b));
         // Deterministic: the smaller PeerId initiates if it has somewhere to dial.
         let a_initiates = !endpoints_b.is_empty()
             && (projected.peer_a < projected.peer_b || endpoints_a.is_empty());
@@ -370,21 +454,45 @@ impl DirectPathBroker {
         } else {
             (DirectRole::Responder, initiator)
         };
+        Ok(Some(OfferPlan {
+            policy_epoch,
+            session_a,
+            session_b,
+            role_a,
+            role_b,
+            projected,
+        }))
+    }
 
+    /// Sign the planned grant (without holding the lock) and record it, unless
+    /// the policy or one of the sessions changed since it was planned.
+    fn commit_offer(
+        &self,
+        router: &L3Router,
+        gateway_key: &IdentityKeyPair,
+        plan: OfferPlan,
+    ) -> Result<Option<(DirectControl, DirectControl)>> {
+        let OfferPlan {
+            policy_epoch,
+            session_a,
+            session_b,
+            role_a,
+            role_b,
+            projected,
+        } = plan;
+        let (peer_a, peer_b) = (projected.peer_a, projected.peer_b);
         let now_unix = unix_now_secs();
         let Some(ttl) = effective_ttl(
             self.config.grant_ttl,
             now_unix,
-            router.peer_expiry(projected.peer_a),
-            router.peer_expiry(projected.peer_b),
+            router.peer_expiry(peer_a),
+            router.peer_expiry(peer_b),
         ) else {
             return Ok(None);
         };
 
         let grant_id = GrantId::from_bytes(random_16()?);
         let rendezvous_token = RendezvousToken::from_bytes(random_16()?);
-        let policy_epoch = guard.policy_epoch;
-        let (peer_a, peer_b) = (projected.peer_a, projected.peer_b);
         let grant = sign_projected_grant(
             grant_id,
             gateway_key,
@@ -393,20 +501,6 @@ impl DirectPathBroker {
             ttl,
             projected,
         )?;
-
-        guard.grants.insert(
-            grant_id,
-            ActiveGrantRecord {
-                grant_id,
-                session_a,
-                session_b,
-                peer_a,
-                peer_b,
-                policy_epoch,
-                last_counters_a: DirectCounters::default(),
-                last_counters_b: DirectCounters::default(),
-            },
-        );
 
         let offer_a = DirectControl::Offer {
             grant: Box::new(grant.clone()),
@@ -418,6 +512,35 @@ impl DirectPathBroker {
             rendezvous_token,
             role: role_b,
         };
+        if let Err(err) = offer_a.to_bytes().and_then(|_| offer_b.to_bytes()) {
+            tracing::warn!(%peer_a, %peer_b, error = %err, "direct path offer cannot be sent");
+            return Ok(None);
+        }
+
+        let now = Instant::now();
+        let pair = canonical_session_pair(session_a, session_b);
+        let mut guard = self.lock()?;
+        if guard.policy_epoch != policy_epoch
+            || !guard.caps.contains_key(&session_a)
+            || !guard.caps.contains_key(&session_b)
+            || guard.has_live_grant(pair, now)
+        {
+            return Ok(None);
+        }
+        guard.grants.insert(
+            pair,
+            ActiveGrantRecord {
+                grant_id,
+                session_a,
+                session_b,
+                peer_a,
+                peer_b,
+                policy_epoch,
+                expires_at: now + ttl.as_duration() + GRANT_RECORD_GRACE,
+                last_counters_a: DirectCounters::default(),
+                last_counters_b: DirectCounters::default(),
+            },
+        );
         Ok(Some((offer_a, offer_b)))
     }
 
@@ -436,16 +559,22 @@ impl DirectPathBroker {
         grant_id: GrantId,
         counters: DirectCounters,
     ) -> Result<DirectControl> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| Error::Protocol("direct path broker lock poisoned"))?;
-
-        let Some(rec) = guard.grants.get_mut(&grant_id) else {
-            return Ok(DirectControl::Revoke {
-                target: DirectRevokeTarget::Grant(grant_id),
-                reason: DirectRevokeReason::RenewalDenied,
-            });
+        let denied = |reason| DirectControl::Revoke {
+            target: DirectRevokeTarget::Grant(grant_id),
+            reason,
+        };
+        let (policy_epoch, session_a, session_b) = {
+            let mut guard = self.lock()?;
+            let policy_epoch = guard.policy_epoch;
+            let Some(rec) = guard.grant_of(session, grant_id) else {
+                return Ok(denied(DirectRevokeReason::RenewalDenied));
+            };
+            if rec.session_a == session {
+                rec.last_counters_a = counters;
+            } else {
+                rec.last_counters_b = counters;
+            }
+            (policy_epoch, rec.session_a, rec.session_b)
         };
         if counters.policy_drops > 0 {
             tracing::warn!(
@@ -454,33 +583,11 @@ impl DirectPathBroker {
                 "direct peer reported inbound policy drops"
             );
         }
-        if rec.session_a == session {
-            rec.last_counters_a = counters;
-        } else if rec.session_b == session {
-            rec.last_counters_b = counters;
-        } else {
-            return Ok(DirectControl::Revoke {
-                target: DirectRevokeTarget::Grant(grant_id),
-                reason: DirectRevokeReason::RenewalDenied,
-            });
-        }
 
-        let (session_a, session_b) = (rec.session_a, rec.session_b);
-        let projected = if self.peer_groups_permitted(router, session_a)
-            && self.peer_groups_permitted(router, session_b)
-        {
-            router.project_pair_policy(session_a, session_b)
-        } else {
-            None
+        let Some(projected) = self.project(router, session_a, session_b) else {
+            self.forget_grant(session, grant_id)?;
+            return Ok(denied(DirectRevokeReason::RenewalDenied));
         };
-        let Some(projected) = projected else {
-            guard.grants.remove(&grant_id);
-            return Ok(DirectControl::Revoke {
-                target: DirectRevokeTarget::Grant(grant_id),
-                reason: DirectRevokeReason::RenewalDenied,
-            });
-        };
-
         let now_unix = unix_now_secs();
         let Some(ttl) = effective_ttl(
             self.config.grant_ttl,
@@ -488,14 +595,9 @@ impl DirectPathBroker {
             router.peer_expiry(projected.peer_a),
             router.peer_expiry(projected.peer_b),
         ) else {
-            guard.grants.remove(&grant_id);
-            return Ok(DirectControl::Revoke {
-                target: DirectRevokeTarget::Grant(grant_id),
-                reason: DirectRevokeReason::PeerExpired,
-            });
+            self.forget_grant(session, grant_id)?;
+            return Ok(denied(DirectRevokeReason::PeerExpired));
         };
-
-        let policy_epoch = guard.policy_epoch;
         let grant = sign_projected_grant(
             grant_id,
             gateway_key,
@@ -504,17 +606,35 @@ impl DirectPathBroker {
             ttl,
             projected,
         )?;
-        if let Some(rec) = guard.grants.get_mut(&grant_id) {
-            rec.policy_epoch = policy_epoch;
-        }
+
+        // Revoked, or the policy changed, while the lock was not held.
+        let mut guard = self.lock()?;
+        let epoch_is_current = guard.policy_epoch == policy_epoch;
+        let Some(rec) = guard
+            .grant_of(session, grant_id)
+            .filter(|_| epoch_is_current)
+        else {
+            return Ok(denied(DirectRevokeReason::RenewalDenied));
+        };
+        rec.expires_at = Instant::now() + ttl.as_duration() + GRANT_RECORD_GRACE;
         Ok(DirectControl::Renewed {
             grant: Box::new(grant),
         })
     }
 
+    fn forget_grant(&self, session: SessionId, grant_id: GrantId) -> Result<()> {
+        self.lock()?
+            .grants
+            .retain(|_, rec| rec.grant_id != grant_id || !rec.involves(session));
+        Ok(())
+    }
+
     /// Revoke all direct paths involving `peer` (e.g., on suspension, expiry,
     /// or disconnect) and return the [`DirectControl::Revoke`] messages to push
     /// to every affected live session.
+    ///
+    /// They name the grants, not the peer, so that the peer can get new grants
+    /// as soon as its access is restored. Its sessions get no more offers.
     ///
     /// # Errors
     ///
@@ -524,25 +644,19 @@ impl DirectPathBroker {
         peer: PeerId,
         reason: DirectRevokeReason,
     ) -> Result<Vec<(SessionId, DirectControl)>> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| Error::Protocol("direct path broker lock poisoned"))?;
-        let mut affected = HashSet::new();
-        guard.grants.retain(|_, rec| {
-            if rec.peer_a == peer || rec.peer_b == peer {
-                affected.insert(rec.session_a);
-                affected.insert(rec.session_b);
-                false
-            } else {
-                true
-            }
-        });
-        let msg = DirectControl::Revoke {
-            target: DirectRevokeTarget::Peer(peer),
-            reason,
-        };
-        Ok(affected.into_iter().map(|sid| (sid, msg.clone())).collect())
+        let mut guard = self.lock()?;
+        guard.caps.retain(|_, caps| caps.peer_id != peer);
+        Ok(guard
+            .grants
+            .extract_if(|_, rec| rec.peer_a == peer || rec.peer_b == peer)
+            .flat_map(|(_, rec)| {
+                let msg = DirectControl::Revoke {
+                    target: DirectRevokeTarget::Grant(rec.grant_id),
+                    reason,
+                };
+                [(rec.session_a, msg.clone()), (rec.session_b, msg)]
+            })
+            .collect())
     }
 
     /// Increment `policy_epoch` (on gateway policy reload), invalidate all
@@ -553,26 +667,17 @@ impl DirectPathBroker {
     ///
     /// Fails closed if the broker lock is poisoned.
     pub fn bump_policy_epoch(&self) -> Result<Vec<(SessionId, DirectControl)>> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| Error::Protocol("direct path broker lock poisoned"))?;
+        let mut guard = self.lock()?;
         guard.policy_epoch = guard.policy_epoch.saturating_add(1);
-        let new_epoch = guard.policy_epoch;
-        let mut affected = HashSet::new();
-        guard.grants.retain(|_, rec| {
-            if rec.policy_epoch < new_epoch {
-                affected.insert(rec.session_a);
-                affected.insert(rec.session_b);
-                false
-            } else {
-                true
-            }
-        });
         let msg = DirectControl::Revoke {
-            target: DirectRevokeTarget::MinPolicyEpoch(new_epoch),
+            target: DirectRevokeTarget::MinPolicyEpoch(guard.policy_epoch),
             reason: DirectRevokeReason::PolicyChanged,
         };
+        let affected: HashSet<SessionId> = guard
+            .grants
+            .drain()
+            .flat_map(|(_, rec)| [rec.session_a, rec.session_b])
+            .collect();
         Ok(affected.into_iter().map(|sid| (sid, msg.clone())).collect())
     }
 
@@ -585,21 +690,16 @@ impl DirectPathBroker {
         reason: DirectCloseReason,
         counters: DirectCounters,
     ) {
-        let Ok(mut guard) = self.state.lock() else {
-            return;
-        };
-        if let Some(rec) = guard.grants.get(&grant_id)
-            && (rec.session_a == session || rec.session_b == session)
-        {
-            if counters.policy_drops > 0 {
-                tracing::warn!(
-                    %grant_id,
-                    ?reason,
-                    policy_drops = counters.policy_drops,
-                    "direct path closed with inbound policy drops"
-                );
-            }
-            guard.grants.remove(&grant_id);
+        if counters.policy_drops > 0 {
+            tracing::warn!(
+                %grant_id,
+                ?reason,
+                policy_drops = counters.policy_drops,
+                "direct path closed with inbound policy drops"
+            );
+        }
+        if let Err(err) = self.forget_grant(session, grant_id) {
+            tracing::error!(%grant_id, error = %err, "cannot record a closed direct path");
         }
     }
 
@@ -610,40 +710,29 @@ impl DirectPathBroker {
     ///
     /// Fails closed if the broker lock is poisoned.
     pub fn remove_session(&self, session: SessionId) -> Result<Vec<(SessionId, DirectControl)>> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| Error::Protocol("direct path broker lock poisoned"))?;
-        let peer_id = guard.caps.remove(&session).map(|c| c.peer_id);
+        let mut guard = self.lock()?;
+        guard.caps.remove(&session);
         guard
             .pair_traffic
             .retain(|(a, b), _| *a != session && *b != session);
-        let mut revokes = Vec::new();
-        guard.grants.retain(|_, rec| {
-            if rec.session_a == session {
-                revokes.push((
-                    rec.session_b,
+        Ok(guard
+            .grants
+            .extract_if(|_, rec| rec.involves(session))
+            .map(|(_, rec)| {
+                let other = if rec.session_a == session {
+                    rec.session_b
+                } else {
+                    rec.session_a
+                };
+                (
+                    other,
                     DirectControl::Revoke {
                         target: DirectRevokeTarget::Grant(rec.grant_id),
                         reason: DirectRevokeReason::PeerDisconnected,
                     },
-                ));
-                false
-            } else if rec.session_b == session {
-                revokes.push((
-                    rec.session_a,
-                    DirectControl::Revoke {
-                        target: DirectRevokeTarget::Grant(rec.grant_id),
-                        reason: DirectRevokeReason::PeerDisconnected,
-                    },
-                ));
-                false
-            } else {
-                true
-            }
-        });
-        let _ = peer_id;
-        Ok(revokes)
+                )
+            })
+            .collect())
     }
 }
 
@@ -653,7 +742,7 @@ fn sign_projected_grant(
     policy_epoch: u64,
     issued_at: u64,
     ttl: GrantTtl,
-    projected: crate::router::PairDirectPolicy,
+    projected: PairDirectPolicy,
 ) -> Result<DirectPathGrant> {
     let body = DirectPathGrantBody {
         grant_id,
@@ -671,7 +760,7 @@ fn sign_projected_grant(
     Ok(DirectPathGrant::sign(body, gateway_key)?)
 }
 
-fn canonical_session_pair(a: SessionId, b: SessionId) -> (SessionId, SessionId) {
+fn canonical_session_pair(a: SessionId, b: SessionId) -> SessionPair {
     if a.as_bytes() <= b.as_bytes() {
         (a, b)
     } else {
@@ -679,15 +768,38 @@ fn canonical_session_pair(a: SessionId, b: SessionId) -> (SessionId, SessionId) 
     }
 }
 
-fn filter_endpoints(endpoints: &[SocketAddr], scope: DirectScope) -> Vec<SocketAddr> {
-    match scope {
-        DirectScope::Lan => endpoints
-            .iter()
-            .copied()
-            .filter(|ep| is_lan_ip(ep.ip()))
-            .collect(),
-        DirectScope::Any => endpoints.to_vec(),
+/// An endpoint that can belong to the peer that advertised it, so that another
+/// peer may be asked to dial it.
+#[derive(Debug, Clone, Copy)]
+struct PeerEndpoint(SocketAddr);
+
+impl PeerEndpoint {
+    /// Accepts LAN addresses, and `observed_ip`, from which the peer connects to
+    /// the gateway, if they are a [safe target](is_safe_target).
+    fn new(ep: SocketAddr, observed_ip: IpAddr) -> Option<Self> {
+        let ip = ep.ip().to_canonical();
+        // Tests have no other address to connect to.
+        let safe = is_safe_target(ep) || (cfg!(test) && ip.is_loopback());
+        (safe && (is_lan_ip(ip) || ip == observed_ip.to_canonical())).then_some(Self(ep))
     }
+
+    fn is_within(self, scope: DirectScope) -> bool {
+        match scope {
+            DirectScope::Lan => is_lan_ip(self.0.ip().to_canonical()),
+            DirectScope::Any => true,
+        }
+    }
+}
+
+/// Whether a peer may be asked to dial `ep`: never itself, a group of hosts, or
+/// a well-known service.
+fn is_safe_target(ep: SocketAddr) -> bool {
+    let ip = ep.ip().to_canonical();
+    ep.port() >= MIN_ENDPOINT_PORT
+        && !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && ip != IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
 }
 
 fn is_lan_ip(ip: IpAddr) -> bool {
@@ -2200,6 +2312,7 @@ mod tests {
                     DirectScope::Any,
                     vec![DirectTransport::TcpDirect],
                     vec![ep],
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
                 )
                 .expect("caps");
         }
@@ -2218,12 +2331,12 @@ mod tests {
 
         let (gw_state_a, gw_watch_a) = watch::channel(GatewayLinkState::default());
         let (gw_state_b, gw_watch_b) = watch::channel(GatewayLinkState::default());
-        let (mut path_a, mut path_b) = establish_direct_pair(
+        let (mut path_a, mut path_b) = Box::pin(establish_direct_pair(
             suite,
             gw_key.public(),
             (&sign_a, &kem_a, &listener_a, offer_a, gw_watch_a),
             (&sign_b, &kem_b, &listener_b, offer_b, gw_watch_b),
-        )
+        ))
         .await;
 
         assert_asymmetric_policy_and_replies(&mut path_a, &mut path_b, ip_a).await;
@@ -2324,6 +2437,258 @@ mod tests {
             DirectRecvOutcome::PolicyDropped
         );
         assert_eq!(path_b.counters().policy_drops, 1);
+    }
+
+    const SUITE: CipherSuite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+
+    fn key() -> IdentityKeyPair {
+        IdentityKeyPair::generate(SUITE.sig()).expect("identity")
+    }
+
+    /// A broker that offers everything, and the two sessions of
+    /// [`setup_asymmetric_router`] with `endpoints` each.
+    fn open_broker(
+        sessions: [(SessionId, PeerId); 2],
+        endpoints: &[&str],
+        observed: &str,
+    ) -> DirectPathBroker {
+        let broker = DirectPathBroker::new(DirectBrokerConfig {
+            scope: Some(DirectScope::Any),
+            trigger_bytes: NonZeroU64::new(1),
+            ..DirectBrokerConfig::default()
+        });
+        for (sid, pid) in sessions {
+            opt_in(&broker, sid, pid, endpoints, observed);
+        }
+        broker
+    }
+
+    fn opt_in(
+        broker: &DirectPathBroker,
+        sid: SessionId,
+        pid: PeerId,
+        endpoints: &[&str],
+        observed: &str,
+    ) {
+        broker
+            .register_caps(
+                sid,
+                pid,
+                DirectScope::Any,
+                vec![DirectTransport::TcpDirect],
+                endpoints.iter().map(|ep| ep.parse().unwrap()).collect(),
+                observed.parse().unwrap(),
+            )
+            .expect("caps");
+    }
+
+    fn grant_id_of(offer: &DirectControl) -> GrantId {
+        let DirectControl::Offer { grant, .. } = offer else {
+            panic!("not an offer: {offer:?}");
+        };
+        grant.body.grant_id
+    }
+
+    const LAN: &[&str] = &["192.168.1.10:4000"];
+
+    #[tokio::test]
+    async fn an_offer_planned_before_a_policy_change_is_not_made() {
+        let gw = key();
+        let (router, sid_a, sid_b, a, b, _, _) = setup_asymmetric_router().await;
+        let broker = open_broker([(sid_a, a.peer_id()), (sid_b, b.peer_id())], LAN, "::1");
+
+        let stale = broker.plan_offer(&router, sid_a, sid_b).expect("plan");
+        broker.bump_policy_epoch().expect("bump");
+        let made = broker.commit_offer(&router, &gw, stale.expect("planned"));
+        assert!(made.expect("commit").is_none());
+
+        // The same for a peer whose access ended.
+        let stale = broker.plan_offer(&router, sid_a, sid_b).expect("plan");
+        broker
+            .revoke_peer(a.peer_id(), DirectRevokeReason::PeerSuspended)
+            .expect("revoke");
+        let made = broker.commit_offer(&router, &gw, stale.expect("planned"));
+        assert!(made.expect("commit").is_none());
+        assert_eq!(broker.active_grant_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_pair_is_offered_a_path_again_after_the_grant_is_gone() {
+        let gw = key();
+        let (router, sid_a, sid_b, a, b, _, _) = setup_asymmetric_router().await;
+        let broker = open_broker([(sid_a, a.peer_id()), (sid_b, b.peer_id())], LAN, "::1");
+        let offer = || {
+            broker
+                .offer_for_pair(&router, &gw, sid_a, sid_b)
+                .expect("offer")
+        };
+
+        // Nobody reports back: it lasts as long as the grant.
+        offer().expect("first");
+        let now = Instant::now();
+        assert!(!broker.note_pair_traffic(sid_a, sid_b, 10, now));
+        let later = now + broker.config().grant_ttl.as_duration() + 2 * GRANT_RECORD_GRACE;
+        assert!(broker.note_pair_traffic(sid_a, sid_b, 10, later));
+        assert_eq!(broker.active_grant_count(), 0);
+
+        // A peer reports a failure; others cannot.
+        let (offer_a, _) = offer().expect("second");
+        let id = grant_id_of(&offer_a);
+        let close = |sid| {
+            let reason = DirectCloseReason::TransportError;
+            broker.handle_closed(sid, id, reason, DirectCounters::default());
+        };
+        close(SessionId::from_bytes([9; 16]));
+        assert!(offer().is_none(), "still active");
+        close(sid_b);
+        assert!(offer().is_some());
+
+        // A side disconnects: only the other one is told.
+        let told = broker.remove_session(sid_a).expect("remove");
+        assert!(matches!(told.as_slice(), [(sid, _)] if *sid == sid_b));
+        assert!(offer().is_none(), "no longer opted in");
+    }
+
+    #[tokio::test]
+    async fn renewal_extends_a_grant_while_both_sides_are_allowed() {
+        let gw = key();
+        let (router, sid_a, sid_b, a, b, _, _) = setup_asymmetric_router().await;
+        let broker = open_broker([(sid_a, a.peer_id()), (sid_b, b.peer_id())], LAN, "::1");
+        let (offer_a, _) = broker
+            .offer_for_pair(&router, &gw, sid_a, sid_b)
+            .expect("offer")
+            .expect("offer");
+        let id = grant_id_of(&offer_a);
+        let renew = |sid| {
+            broker
+                .handle_renew(&router, &gw, sid, id, DirectCounters::default())
+                .expect("renew")
+        };
+        for (sid, peer) in [(sid_a, &a), (sid_b, &b)] {
+            let DirectControl::Renewed { grant } = renew(sid) else {
+                panic!("renewal refused");
+            };
+            let now = Instant::now();
+            VerifiedDirectGrant::verify(&grant, gw.public(), peer.peer_id(), now).expect("valid");
+            assert_eq!(grant.body.grant_id, id);
+        }
+        let outsider = renew(SessionId::from_bytes([9; 16]));
+        assert!(matches!(outsider, DirectControl::Revoke { .. }));
+        assert_eq!(broker.active_grant_count(), 1);
+
+        broker
+            .revoke_peer(b.peer_id(), DirectRevokeReason::PeerSuspended)
+            .expect("suspend");
+        assert!(matches!(renew(sid_a), DirectControl::Revoke { .. }));
+        assert_eq!(broker.active_grant_count(), 0);
+
+        // After a policy change, nothing is left to renew.
+        opt_in(&broker, sid_b, b.peer_id(), LAN, "::1");
+        let (offer_a, _) = broker
+            .offer_for_pair(&router, &gw, sid_a, sid_b)
+            .expect("offer")
+            .expect("offer");
+        broker.bump_policy_epoch().expect("bump");
+        let id = grant_id_of(&offer_a);
+        let reply = broker.handle_renew(&router, &gw, sid_a, id, DirectCounters::default());
+        assert!(matches!(
+            reply.expect("renew"),
+            DirectControl::Revoke { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_resumed_peer_can_use_new_grants_at_once() {
+        let gw = key();
+        let (router, sid_a, sid_b, a, b, _, _) = setup_asymmetric_router().await;
+        let broker = open_broker([(sid_a, a.peer_id()), (sid_b, b.peer_id())], LAN, "::1");
+        let mut link_of_b = GatewayLinkState::default();
+        let verified = || {
+            let (_, offer_b) = broker
+                .offer_for_pair(&router, &gw, sid_a, sid_b)
+                .expect("offer")
+                .expect("offer");
+            let DirectControl::Offer { grant, .. } = offer_b else {
+                panic!("expected an offer");
+            };
+            VerifiedDirectGrant::verify(&grant, gw.public(), b.peer_id(), Instant::now())
+                .expect("valid")
+        };
+
+        let before = verified();
+        let revokes = broker
+            .revoke_peer(a.peer_id(), DirectRevokeReason::PeerSuspended)
+            .expect("revoke");
+        assert_eq!(revokes.len(), 2);
+        for (sid, msg) in revokes {
+            if let DirectControl::Revoke { target, .. } = msg
+                && sid == sid_b
+            {
+                link_of_b.apply_revoke(target);
+            }
+        }
+        let now = Instant::now();
+        assert_eq!(
+            link_of_b.check_grant(&before, now),
+            Err(DirectCloseReason::Revoked)
+        );
+        opt_in(&broker, sid_a, a.peer_id(), LAN, "::1");
+        assert_eq!(link_of_b.check_grant(&verified(), now), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn peers_are_not_sent_to_addresses_that_are_not_the_other_peer() {
+        for bad in ["127.0.0.1:4000", "[::1]:4000", "[::ffff:127.0.0.1]:4000"] {
+            assert!(!is_safe_target(bad.parse().unwrap()), "{bad}");
+        }
+        let gw = key();
+        let (router, sid_a, sid_b, a, b, ip_a, _) = setup_asymmetric_router().await;
+        let advertised = [
+            "192.168.1.10:4000",
+            "203.0.113.7:4000", // where the gateway sees it
+            "203.0.113.8:4000", // somebody else
+            "192.168.1.10:22",  // a well-known service
+            "0.0.0.0:4000",
+            "224.0.0.1:4000",
+            "255.255.255.255:4000",
+            &format!("{ip_a}:4000"), // through the VPN
+        ];
+        let broker = open_broker(
+            [(sid_a, a.peer_id()), (sid_b, b.peer_id())],
+            &advertised,
+            "203.0.113.7",
+        );
+        let (offer_a, offer_b) = broker
+            .offer_for_pair(&router, &gw, sid_a, sid_b)
+            .expect("offer")
+            .expect("offer");
+        // Only the side that dials is told where the other one is.
+        let ((
+            DirectControl::Offer {
+                role: DirectRole::Initiator { peer_endpoints },
+                ..
+            },
+            DirectControl::Offer {
+                role: DirectRole::Responder,
+                ..
+            },
+        )
+        | (
+            DirectControl::Offer {
+                role: DirectRole::Responder,
+                ..
+            },
+            DirectControl::Offer {
+                role: DirectRole::Initiator { peer_endpoints },
+                ..
+            },
+        )) = (offer_a, offer_b)
+        else {
+            panic!("expected complementary offers");
+        };
+        let expected: Vec<SocketAddr> =
+            advertised[..2].iter().map(|s| s.parse().unwrap()).collect();
+        assert_eq!(peer_endpoints, expected);
     }
 
     async fn establish_direct_pair(
@@ -2449,6 +2814,7 @@ mod tests {
                     DirectScope::Lan,
                     vec![DirectTransport::TcpDirect],
                     vec![ep.parse().unwrap()],
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
                 )
                 .expect("caps");
         }
@@ -2474,6 +2840,7 @@ mod tests {
                     "203.0.113.10:4000".parse().unwrap(),
                     "192.168.1.10:4000".parse().unwrap(),
                 ],
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
             )
             .expect("caps a");
         lan_broker
@@ -2483,6 +2850,7 @@ mod tests {
                 DirectScope::Any,
                 vec![DirectTransport::TcpDirect],
                 vec!["198.51.100.20:4000".parse().unwrap()],
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
             )
             .expect("caps b");
 
@@ -2676,6 +3044,7 @@ mod tests {
                 DirectScope::Any,
                 vec![DirectTransport::TcpDirect],
                 vec!["127.0.0.1:41001".parse().unwrap()],
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
             )
             .expect("caps a");
         denied_broker
@@ -2685,6 +3054,7 @@ mod tests {
                 DirectScope::Any,
                 vec![DirectTransport::TcpDirect],
                 vec!["127.0.0.1:41002".parse().unwrap()],
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
             )
             .expect("caps b");
         assert!(
@@ -2708,6 +3078,7 @@ mod tests {
                 DirectScope::Any,
                 vec![DirectTransport::TcpDirect],
                 vec!["127.0.0.1:41001".parse().unwrap()],
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
             )
             .expect("caps a");
         allow_broker
@@ -2717,6 +3088,7 @@ mod tests {
                 DirectScope::Any,
                 vec![DirectTransport::TcpDirect],
                 vec!["127.0.0.1:41002".parse().unwrap()],
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
             )
             .expect("caps b");
         assert!(

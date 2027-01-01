@@ -3093,7 +3093,6 @@ mod tests {
                 if self
                     .gateway
                     .offer_direct_pair(self.mux_a.session_id(), self.mux_b.session_id())
-                    .await
                     .expect("offer_direct_pair")
                 {
                     offered = true;
