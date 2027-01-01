@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use pqpn_crypto::{IdentityKeyPair, IdentityPublicKey, PeerId};
 
 use crate::error::{Error, Result};
-use crate::routing::{AclRule, DestinationAcl, IpNet, RouteAction};
+use crate::frame::MAX_FRAME_PAYLOAD;
+use crate::routing::{AclRule, IpNet, RouteAction};
 use crate::wire::{Reader, Writer};
 
 /// Wire format version for [`DirectPathGrant`] and [`DirectControl`].
@@ -489,6 +490,9 @@ impl DirectionalPolicy {
 
     /// Whether `dst` is blocked by the global ACL or per-peer `deny_cidrs`
     /// (which also blocks stateful replies, matching `L3Router`).
+    ///
+    /// `L3Router` does not look at ports in the global ACL. A direct path must
+    /// not allow more than it does, so both readings of the ACL must allow.
     #[must_use]
     pub fn is_explicitly_denied(&self, dst: IpAddr, traffic: Traffic) -> bool {
         let dst = dst.to_canonical();
@@ -496,7 +500,9 @@ impl DirectionalPolicy {
             Traffic::Tcp(p) | Traffic::Udp(p) => Some(p),
             Traffic::Icmp | Traffic::Other => None,
         };
-        if self.check_acl(dst, port) == RouteAction::Deny {
+        if self.check_acl(dst, port) == RouteAction::Deny
+            || self.check_acl(dst, None) == RouteAction::Deny
+        {
             return true;
         }
         self.deny.iter().any(|net| net.contains(dst))
@@ -513,20 +519,6 @@ impl DirectionalPolicy {
     }
 
     fn check_acl(&self, dst: IpAddr, port: Option<u16>) -> RouteAction {
-        let mut acl = if self.acl_default == RouteAction::Allow {
-            DestinationAcl::allow_all()
-        } else {
-            // `DestinationAcl::allow_all` is the only public default-action constructor;
-            // evaluate `acl_rules` directly in order to preserve exact `acl_default`.
-            return self.eval_acl_rules(dst, port);
-        };
-        // Evaluate in stored order (most-specific first); `eval_acl_rules` is O(rules)
-        // and avoids allocating a `DestinationAcl`.
-        let _ = &mut acl;
-        self.eval_acl_rules(dst, port)
-    }
-
-    fn eval_acl_rules(&self, dst: IpAddr, port: Option<u16>) -> RouteAction {
         for r in &self.acl_rules {
             let port_ok = match (r.port_range, port) {
                 (Some((lo, hi)), Some(p)) => p >= lo && p <= hi,
@@ -932,7 +924,8 @@ impl DirectControl {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Malformed`] or [`Error::FrameTooLarge`] if bounds are exceeded.
+    /// Returns [`Error::Malformed`] if bounds are exceeded, or
+    /// [`Error::FrameTooLarge`] if the message does not fit one frame.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut w = Writer::with_capacity(256);
         match self {
@@ -992,7 +985,11 @@ impl DirectControl {
                 write_counters(&mut w, *counters);
             }
         }
-        Ok(w.finish())
+        let bytes = w.finish();
+        if bytes.len() > MAX_FRAME_PAYLOAD {
+            return Err(Error::FrameTooLarge(bytes.len()));
+        }
+        Ok(bytes)
     }
 
     /// Decode a [`DirectControl`] payload.
@@ -1440,6 +1437,33 @@ mod tests {
     }
 
     #[test]
+    fn port_scoped_global_rules_never_allow_more_than_the_router() {
+        let host: IpAddr = "10.0.0.1".parse().unwrap();
+        let rule = |action| AclRule {
+            net: IpNet::host(host),
+            port_range: Some((443, 443)),
+            action,
+        };
+        let policy = |acl_default, action| DirectionalPolicy {
+            acl_rules: vec![rule(action)],
+            acl_default,
+            deny: Vec::new(),
+            allow: vec![PolicyRule {
+                net: IpNet::host(host),
+                ports: Vec::new(),
+            }],
+        };
+        // The router ignores the port, so its default denies all of this.
+        let allow_one = policy(RouteAction::Deny, RouteAction::Allow);
+        assert!(!allow_one.check(host, Traffic::Tcp(443)));
+        assert!(allow_one.is_explicitly_denied(host, Traffic::Tcp(443)));
+        // A rule against one port still counts.
+        let deny_one = policy(RouteAction::Allow, RouteAction::Deny);
+        assert!(!deny_one.check(host, Traffic::Tcp(443)));
+        assert!(deny_one.check(host, Traffic::Tcp(80)));
+    }
+
+    #[test]
     fn an_initiator_has_somewhere_to_dial() {
         let mut w = Writer::with_capacity(8);
         let nowhere = DirectRole::Initiator {
@@ -1450,6 +1474,48 @@ mod tests {
         write_endpoints(&mut w, &[]).unwrap();
         let wire = w.finish();
         assert!(DirectRole::read_from(&mut Reader::new(&wire, "role")).is_err());
+    }
+
+    #[test]
+    fn an_offer_that_does_not_fit_a_frame_is_an_error() {
+        let suite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
+        let gateway = IdentityKeyPair::generate(suite.sig()).unwrap();
+        let (a, b) = (PeerId::from_bytes([1; 32]), PeerId::from_bytes([2; 32]));
+        let mut body = sample_body(gateway.peer_id(), a, b);
+        body.a_to_b.allow = vec![
+            PolicyRule {
+                net: "10.0.0.0/8".parse().unwrap(),
+                ports: vec!["tcp/1-2".parse().unwrap(); MAX_PORTS_PER_RULE],
+            };
+            MAX_POLICY_ENTRIES
+        ];
+        let offer = DirectControl::Offer {
+            grant: Box::new(DirectPathGrant::sign(body, &gateway).unwrap()),
+            rendezvous_token: RendezvousToken::from_bytes([3; 16]),
+            role: DirectRole::Responder,
+        };
+        assert!(matches!(offer.to_bytes(), Err(Error::FrameTooLarge(_))));
+    }
+
+    #[test]
+    fn malformed_control_messages_are_errors() {
+        let revoke = DirectControl::Revoke {
+            target: DirectRevokeTarget::MinPolicyEpoch(7),
+            reason: DirectRevokeReason::PolicyChanged,
+        }
+        .to_bytes()
+        .unwrap();
+        for len in 0..revoke.len() {
+            assert!(DirectControl::from_bytes(&revoke[..len]).is_err(), "{len}");
+        }
+        for (at, what) in ["subtype", "reason", "target"].into_iter().enumerate() {
+            let mut bad = revoke.clone();
+            bad[at] = 0xEE;
+            assert!(DirectControl::from_bytes(&bad).is_err(), "{what}");
+        }
+        // Caps with more transports, then more endpoints, than allowed.
+        assert!(DirectControl::from_bytes(&[1, 1, 0xFF]).is_err());
+        assert!(DirectControl::from_bytes(&[1, 1, 0, 0xFF, 0xFF]).is_err());
     }
 
     #[test]
