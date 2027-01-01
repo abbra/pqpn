@@ -1510,6 +1510,18 @@ impl TunnelMux {
             .map_err(|_| Error::Closed)
     }
 
+    /// Like [`send_direct_control`](Self::send_direct_control), but fails
+    /// instead of waiting if the tunnel's queue is full.
+    pub(crate) fn try_send_direct_control(&self, msg: &DirectControl) -> Result<()> {
+        self.out_tx
+            .try_send(PlainFrame {
+                kind: FrameKind::DirectControl,
+                stream_id: 0,
+                payload: msg.to_bytes()?,
+            })
+            .map_err(|_| Error::Closed)
+    }
+
     /// Take the bounded receiver for gateway-pushed [`DirectControl`] messages.
     pub async fn take_direct_control_rx(&self) -> Option<mpsc::Receiver<DirectControl>> {
         self.direct_rx.lock().await.take()
@@ -1716,6 +1728,24 @@ impl TunnelMux {
             send_ip_frame(tx, group).await?;
         }
         Ok(())
+    }
+
+    /// Send one packet on the connection of its flow, or drop it if the queue
+    /// there is full.
+    pub(crate) fn try_send_ip_packet(&self, packet: Vec<u8>) {
+        let extra: Arc<[mpsc::Sender<PlainFrame>]> = self
+            .shards
+            .read()
+            .map_or_else(|_| Arc::from([]), |g| Arc::clone(&g));
+        let tx = match flow_hash(&packet) as usize % (extra.len() + 1) {
+            0 => &self.out_tx,
+            n => &extra[n - 1],
+        };
+        let _ = tx.try_send(PlainFrame {
+            kind: FrameKind::IpPacket,
+            stream_id: 0,
+            payload: packet,
+        });
     }
 
     /// Whether the remote peer advertised `FrameKind::VnetCaps`.
@@ -1973,16 +2003,6 @@ impl TunnelMux {
                 self.worker_handle(idx),
             ));
         }
-        if let Some(mut direct_rx) = direct_in_rx {
-            let dev = Arc::clone(&devices[0]);
-            down_handles.push(spawn_task(self.worker_handle(0), async move {
-                while let Some(pkt) = direct_rx.recv().await {
-                    if dev.write_packet(&pkt).await.is_err() {
-                        break;
-                    }
-                }
-            }));
-        }
         for (idx, mut rx) in rxs.into_iter().enumerate() {
             let dev = Arc::clone(&devices[idx % devices.len()]);
             let termination = Arc::clone(&self.termination);
@@ -1998,6 +2018,18 @@ impl TunnelMux {
                         if idx == 0 {
                             record_termination(&termination, "packet_device_write_failed");
                         }
+                        break;
+                    }
+                }
+            }));
+        }
+
+        // After the gateway's receivers: the first of those ends the bridge.
+        if let Some(mut direct_rx) = direct_in_rx {
+            let dev = Arc::clone(&devices[0]);
+            down_handles.push(spawn_task(self.worker_handle(0), async move {
+                while let Some(pkt) = direct_rx.recv().await {
+                    if dev.write_packet(&pkt).await.is_err() {
                         break;
                     }
                 }
@@ -2070,7 +2102,11 @@ fn spawn_upstream_reader<D: PacketDevice + 'static>(
         if dev_tx.supports_vnet_hdr() {
             let mut batch = PacketBatch::new();
             loop {
-                let allow_gso = mux.peer_supports_gso();
+                // Direct paths carry only whole packets.
+                // shortcut: gateway traffic is segmented too while any direct path
+                // is active, route each GSO packet if that costs too much.
+                let allow_gso = mux.peer_supports_gso()
+                    && direct.as_ref().is_none_or(|d| d.active_path_count() == 0);
                 match dev_tx.read_packets_with_gso(&mut batch, allow_gso).await {
                     Ok(()) if batch.is_empty() => {
                         if primary {
@@ -2088,6 +2124,9 @@ fn spawn_upstream_reader<D: PacketDevice + 'static>(
                         }
                         let (data, gso) = batch.gso_packets();
                         for (hdr, range) in gso {
+                            if let Some(overlay) = &direct {
+                                overlay.pin_to_gateway(&data[range.clone()]);
+                            }
                             if mux
                                 .send_gso_packet(*hdr, &data[range.clone()])
                                 .await

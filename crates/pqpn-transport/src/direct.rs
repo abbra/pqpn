@@ -19,6 +19,7 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bytes::{Buf, BytesMut};
 use pqpn_crypto::{CipherSuite, IdentityKeyPair, IdentityPublicKey, KemKeyPair, PeerId};
 use pqpn_proto::{
     Client, ClientFinish, ClientHello, DirectCloseReason, DirectControl, DirectCounters,
@@ -28,11 +29,13 @@ use pqpn_proto::{
     SessionId, VerifiedDirectGrant, inspect_ip_packet,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 
 use crate::error::{Error, Result};
-use crate::flow::{Clock, Packet, Replies};
+use crate::flow::{Packet, Replies};
 use crate::framing::MAX_H2_MESSAGE_LEN;
 use crate::router::{L3Router, PairDirectPolicy};
 use crate::tunnel::TunnelMux;
@@ -1032,16 +1035,108 @@ impl DirectSession {
     }
 }
 
+/// Most unsent bytes before no more packets are accepted for sending.
+const WRITE_HIGH_WATER: usize = 256 * 1024;
+/// A peer that takes no data for this long is gone or hostile.
+const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Space for each read from the socket.
+const READ_CHUNK: usize = 16 * 1024;
+
+/// Reads length-prefixed messages. What was read of an incomplete message stays
+/// in `buf`, so dropping [`next`](Self::next) loses nothing.
+#[derive(Debug)]
+struct FrameReader {
+    half: OwnedReadHalf,
+    buf: BytesMut,
+}
+
+impl FrameReader {
+    /// The next message; `None` at the end of the stream. Cancel-safe.
+    async fn next(&mut self) -> Result<Option<BytesMut>> {
+        loop {
+            if let Some(prefix) = self.buf.first_chunk::<4>() {
+                let len = u32::from_be_bytes(*prefix) as usize;
+                if len > MAX_H2_MESSAGE_LEN {
+                    return Err(Error::Protocol("direct message exceeds max length"));
+                }
+                if self.buf.len() >= 4 + len {
+                    self.buf.advance(4);
+                    return Ok(Some(self.buf.split_to(len)));
+                }
+            }
+            self.buf.reserve(READ_CHUNK);
+            if self.half.read_buf(&mut self.buf).await? == 0 {
+                return if self.buf.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(Error::Protocol("direct message truncated"))
+                };
+            }
+        }
+    }
+}
+
+/// Writes length-prefixed messages. What was not written yet stays in
+/// `pending`, so dropping [`flush`](Self::flush) neither loses nor repeats bytes.
+#[derive(Debug)]
+struct FrameWriter {
+    half: OwnedWriteHalf,
+    pending: BytesMut,
+    /// When the peer last took data, or `pending` was last empty.
+    progress: Instant,
+}
+
+impl FrameWriter {
+    fn push(&mut self, payload: &[u8]) -> Result<()> {
+        let len = message_len(payload)?;
+        if self.pending.is_empty() {
+            self.progress = Instant::now();
+        }
+        self.pending.extend_from_slice(&len);
+        self.pending.extend_from_slice(payload);
+        Ok(())
+    }
+
+    /// Write everything that is pending. Cancel-safe.
+    async fn flush(&mut self) -> Result<()> {
+        while !self.pending.is_empty() {
+            let n = self.half.write(&self.pending).await?;
+            if n == 0 {
+                return Err(Error::Closed);
+            }
+            self.pending.advance(n);
+            self.progress = Instant::now();
+        }
+        Ok(())
+    }
+}
+
+/// What [`DirectPath::next_event`] did.
+#[derive(Debug)]
+enum PathEvent {
+    Received(DirectRecvOutcome),
+    /// All pending data was written.
+    Flushed,
+}
+
+/// What [`DirectPath::queue_packet`] did.
+#[derive(Debug, PartialEq, Eq)]
+enum Admission {
+    Queued,
+    /// The grant does not allow the packet here; the path is unaffected.
+    Denied(&'static str),
+}
+
 /// Mutually authenticated, policy-enforcing direct peer path.
 pub struct Active {
-    stream: TcpStream,
+    reader: FrameReader,
+    writer: FrameWriter,
     session: DirectSession,
     grant: VerifiedDirectGrant,
     /// Flows initiated by remote that local is allowed to answer.
     outbound_replies: Replies,
     /// Flows initiated by local that remote is allowed to answer.
     inbound_replies: Replies,
-    clock: Clock,
     gateway_watch: watch::Receiver<GatewayLinkState>,
     counters: DirectCounters,
 }
@@ -1169,14 +1264,15 @@ impl<R: PathRole> DirectPath<Negotiating<R>> {
 }
 
 impl DirectPath<Negotiating<Initiator>> {
-    /// Connect as the initiator to the first reachable candidate endpoint,
-    /// send the 16-byte [`RendezvousToken`] preamble, and run the `pqpn/v1`
-    /// handshake pinning `grant.remote_peer_id()`.
+    /// Dial all candidate endpoints at once, send the 16-byte
+    /// [`RendezvousToken`] preamble to the first that answers, and run the
+    /// `pqpn/v1` handshake pinning `grant.remote_peer_id()`.
     ///
     /// # Errors
     ///
-    /// Fails closed if the grant is invalid/revoked/expired, the gateway link
-    /// is down, no endpoint connects within `timeout`, or the handshake fails.
+    /// Fails closed if the grant is or becomes invalid/revoked/expired, the
+    /// gateway link is down, no endpoint connects within `timeout`, or the
+    /// handshake fails or stalls.
     pub async fn connect(
         self,
         suite: CipherSuite,
@@ -1189,41 +1285,19 @@ impl DirectPath<Negotiating<Initiator>> {
             role: Initiator { peer_endpoints },
             gateway_watch,
         } = self.state;
-        gateway_watch
-            .borrow()
-            .check_grant(&grant, Instant::now())
-            .map_err(|_| Error::Closed)?;
-
-        let mut connected = None;
-        for &ep in &peer_endpoints {
-            match tokio::time::timeout(timeout, TcpStream::connect(ep)).await {
-                Ok(Ok(stream)) => {
-                    let _ = stream.set_nodelay(true);
-                    connected = Some(stream);
-                    break;
-                }
-                Ok(Err(err)) => {
-                    tracing::debug!(endpoint = %ep, error = %err, "direct peer connect failed");
-                }
-                Err(_) => {
-                    tracing::debug!(endpoint = %ep, "direct peer connect timed out");
-                }
-            }
-        }
-        let mut stream = connected.ok_or(Error::Protocol("no reachable direct peer endpoint"))?;
-        stream.write_all(rendezvous_token.as_bytes()).await?;
-
-        let handshaking = DirectPath {
-            state: Handshaking {
-                stream,
-                grant,
-                gateway_watch,
-            },
-            _marker: PhantomData,
-        };
-        handshaking
-            .complete_initiator_handshake(suite, local_id)
-            .await
+        while_authorized(gateway_watch.clone(), &grant.clone(), async move {
+            let mut stream = tokio::time::timeout(timeout, dial_first(&peer_endpoints))
+                .await
+                .ok()
+                .flatten()
+                .ok_or(Error::Protocol("no reachable direct peer endpoint"))?;
+            let _ = stream.set_nodelay(true);
+            stream.write_all(rendezvous_token.as_bytes()).await?;
+            handshaking(stream, grant, gateway_watch)
+                .complete_initiator_handshake(suite, local_id)
+                .await
+        })
+        .await
     }
 }
 
@@ -1234,9 +1308,9 @@ impl DirectPath<Negotiating<Responder>> {
     ///
     /// # Errors
     ///
-    /// Fails closed if the grant is invalid/revoked/expired, no connection
-    /// arrives within `timeout`, the preamble token does not match, or the
-    /// peer fails authentication.
+    /// Fails closed if the grant is or becomes invalid/revoked/expired, no
+    /// connection arrives within `timeout`, the preamble token does not match,
+    /// or the peer fails authentication or stalls.
     pub async fn accept(
         self,
         local_id: &IdentityKeyPair,
@@ -1244,17 +1318,15 @@ impl DirectPath<Negotiating<Responder>> {
         listener: &TcpListener,
         timeout: Duration,
     ) -> Result<DirectPath<Active>> {
-        self.state
-            .gateway_watch
-            .borrow()
-            .check_grant(&self.state.grant, Instant::now())
-            .map_err(|_| Error::Closed)?;
-
-        let (stream, _) = tokio::time::timeout(timeout, listener.accept())
-            .await
-            .map_err(|_| Error::Protocol("direct accept timed out"))??;
-        let stream = RendezvousStream::read(stream, timeout).await?;
-        self.accept_stream(local_id, local_kem, stream).await
+        let grant = self.state.grant.clone();
+        while_authorized(self.state.gateway_watch.clone(), &grant, async move {
+            let (stream, _) = tokio::time::timeout(timeout, listener.accept())
+                .await
+                .map_err(|_| Error::Protocol("direct accept timed out"))??;
+            let stream = RendezvousStream::read(stream, timeout).await?;
+            self.accept_stream(local_id, local_kem, stream).await
+        })
+        .await
     }
 
     /// Complete a responder handshake over a connection from a shared listener.
@@ -1262,7 +1334,7 @@ impl DirectPath<Negotiating<Responder>> {
     /// # Errors
     ///
     /// Fails closed if the token on the connection is not the offered one, the
-    /// grant is no longer valid, or mutual authentication fails.
+    /// grant is not or no longer valid, or mutual authentication fails or stalls.
     pub async fn accept_stream(
         self,
         local_id: &IdentityKeyPair,
@@ -1278,56 +1350,143 @@ impl DirectPath<Negotiating<Responder>> {
         if token != rendezvous_token {
             return Err(Error::Protocol("invalid direct rendezvous token"));
         }
-        gateway_watch
-            .borrow()
-            .check_grant(&grant, Instant::now())
-            .map_err(|_| Error::Closed)?;
         let _ = stream.set_nodelay(true);
-        let handshaking = DirectPath {
-            state: Handshaking {
-                stream,
-                grant,
-                gateway_watch,
-            },
-            _marker: PhantomData,
-        };
-        handshaking
-            .complete_responder_handshake(local_id, local_kem)
-            .await
+        while_authorized(
+            gateway_watch.clone(),
+            &grant.clone(),
+            handshaking(stream, grant, gateway_watch)
+                .complete_responder_handshake(local_id, local_kem),
+        )
+        .await
     }
 }
 
+/// Deadline for the whole `pqpn/v1` handshake on a connected stream.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+const fn handshaking(
+    stream: TcpStream,
+    grant: VerifiedDirectGrant,
+    gateway_watch: watch::Receiver<GatewayLinkState>,
+) -> DirectPath<Handshaking> {
+    DirectPath {
+        state: Handshaking {
+            stream,
+            grant,
+            gateway_watch,
+        },
+        _marker: PhantomData,
+    }
+}
+
+/// Completes once `grant` must not be used any more, with the reason.
+/// Cancel-safe.
+async fn until_invalid(
+    gateway_watch: &mut watch::Receiver<GatewayLinkState>,
+    grant: &VerifiedDirectGrant,
+) -> DirectCloseReason {
+    loop {
+        let valid = gateway_watch
+            .borrow_and_update()
+            .check_grant(grant, Instant::now());
+        if let Err(reason) = valid {
+            return reason;
+        }
+        tokio::select! {
+            res = gateway_watch.changed() => {
+                if res.is_err() {
+                    return DirectCloseReason::GatewayLost;
+                }
+            }
+            () = tokio::time::sleep_until(tokio::time::Instant::from_std(grant.expires_at())) => {}
+        }
+    }
+}
+
+/// Run `work`, but give up as soon as `grant` must not be used any more.
+async fn while_authorized<T>(
+    mut gateway_watch: watch::Receiver<GatewayLinkState>,
+    grant: &VerifiedDirectGrant,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = until_invalid(&mut gateway_watch, grant) => Err(Error::Closed),
+        res = work => res,
+    }
+}
+
+/// Connect to the first of `endpoints` that answers, trying all at once: the
+/// responder does not wait long enough to try them in turn.
+async fn dial_first(endpoints: &[SocketAddr]) -> Option<TcpStream> {
+    let mut dials = JoinSet::new();
+    for &ep in endpoints {
+        dials.spawn(async move { (ep, TcpStream::connect(ep).await) });
+    }
+    while let Some(dialed) = dials.join_next().await {
+        match dialed {
+            Ok((_, Ok(stream))) => return Some(stream),
+            Ok((ep, Err(err))) => {
+                tracing::debug!(endpoint = %ep, error = %err, "direct peer connect failed");
+            }
+            Err(err) => tracing::debug!(error = %err, "direct peer dial task failed"),
+        }
+    }
+    None
+}
+
+async fn within_handshake_timeout<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    // Boxed: the handshake state is large, and every caller would contain it.
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, Box::pin(work))
+        .await
+        .map_err(|_| Error::Protocol("direct handshake timed out"))?
+}
+
 impl DirectPath<Handshaking> {
+    fn activate(self, session: DirectSession) -> DirectPath<Active> {
+        let (read_half, write_half) = self.state.stream.into_split();
+        DirectPath {
+            state: Active {
+                reader: FrameReader {
+                    half: read_half,
+                    buf: BytesMut::new(),
+                },
+                writer: FrameWriter {
+                    half: write_half,
+                    pending: BytesMut::new(),
+                    progress: Instant::now(),
+                },
+                session,
+                grant: self.state.grant,
+                outbound_replies: Replies::default(),
+                inbound_replies: Replies::default(),
+                gateway_watch: self.state.gateway_watch,
+                counters: DirectCounters::default(),
+            },
+            _marker: PhantomData,
+        }
+    }
+
     async fn complete_initiator_handshake(
         mut self,
         suite: CipherSuite,
         local_id: &IdentityKeyPair,
     ) -> Result<DirectPath<Active>> {
         let remote_peer = self.state.grant.remote_peer_id();
-        let (hello_sent, client_hello) =
-            Session::new_client().start_handshake(suite, local_id, remote_peer)?;
-        write_len_prefixed(&mut self.state.stream, &client_hello.to_bytes()?).await?;
+        let stream = &mut self.state.stream;
+        let session = within_handshake_timeout(async move {
+            let (hello_sent, client_hello) =
+                Session::new_client().start_handshake(suite, local_id, remote_peer)?;
+            write_len_prefixed(stream, &client_hello.to_bytes()?).await?;
 
-        let sh_bytes = read_len_prefixed(&mut self.state.stream)
-            .await?
-            .ok_or(Error::Closed)?;
-        let server_hello = ServerHello::from_bytes(&sh_bytes)?;
-        let (est, client_finish) = hello_sent.handle_server_hello(local_id, &server_hello)?;
-        write_len_prefixed(&mut self.state.stream, &client_finish.to_bytes()?).await?;
-
-        Ok(DirectPath {
-            state: Active {
-                stream: self.state.stream,
-                session: DirectSession::Client(est),
-                grant: self.state.grant,
-                outbound_replies: Replies::default(),
-                inbound_replies: Replies::default(),
-                clock: Clock::default(),
-                gateway_watch: self.state.gateway_watch,
-                counters: DirectCounters::default(),
-            },
-            _marker: PhantomData,
+            let sh_bytes = read_len_prefixed(stream).await?.ok_or(Error::Closed)?;
+            let server_hello = ServerHello::from_bytes(&sh_bytes)?;
+            let (est, client_finish) = hello_sent.handle_server_hello(local_id, &server_hello)?;
+            write_len_prefixed(stream, &client_finish.to_bytes()?).await?;
+            Ok(est)
         })
+        .await?;
+        Ok(self.activate(DirectSession::Client(session)))
     }
 
     async fn complete_responder_handshake(
@@ -1336,38 +1495,25 @@ impl DirectPath<Handshaking> {
         local_kem: &KemKeyPair,
     ) -> Result<DirectPath<Active>> {
         let expected_remote = self.state.grant.remote_peer_id();
-        let hello_bytes = read_len_prefixed(&mut self.state.stream)
-            .await?
-            .ok_or(Error::Closed)?;
-        let client_hello = ClientHello::from_bytes(&hello_bytes)?;
-        let suite = client_hello.suite;
-        let (awaiting, server_hello) = Session::new_server().accept_client_hello(
-            local_id,
-            local_kem,
-            &|pid| pid == expected_remote,
-            &client_hello,
-        )?;
-        write_len_prefixed(&mut self.state.stream, &server_hello.to_bytes()?).await?;
+        let stream = &mut self.state.stream;
+        let session = within_handshake_timeout(async move {
+            let hello_bytes = read_len_prefixed(stream).await?.ok_or(Error::Closed)?;
+            let client_hello = ClientHello::from_bytes(&hello_bytes)?;
+            let suite = client_hello.suite;
+            let (awaiting, server_hello) = Session::new_server().accept_client_hello(
+                local_id,
+                local_kem,
+                &|pid| pid == expected_remote,
+                &client_hello,
+            )?;
+            write_len_prefixed(stream, &server_hello.to_bytes()?).await?;
 
-        let finish_bytes = read_len_prefixed(&mut self.state.stream)
-            .await?
-            .ok_or(Error::Closed)?;
-        let client_finish = ClientFinish::from_bytes(&finish_bytes, suite)?;
-        let est = awaiting.handle_client_finish(local_kem, &client_finish)?;
-
-        Ok(DirectPath {
-            state: Active {
-                stream: self.state.stream,
-                session: DirectSession::Server(est),
-                grant: self.state.grant,
-                outbound_replies: Replies::default(),
-                inbound_replies: Replies::default(),
-                clock: Clock::default(),
-                gateway_watch: self.state.gateway_watch,
-                counters: DirectCounters::default(),
-            },
-            _marker: PhantomData,
+            let finish_bytes = read_len_prefixed(stream).await?.ok_or(Error::Closed)?;
+            let client_finish = ClientFinish::from_bytes(&finish_bytes, suite)?;
+            Ok(awaiting.handle_client_finish(local_kem, &client_finish)?)
         })
+        .await?;
+        Ok(self.activate(DirectSession::Server(session)))
     }
 }
 
@@ -1427,164 +1573,204 @@ impl DirectPath<Active> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Closed`] if the path is revoked/expired/unhealthy,
-    /// [`Error::Protocol`] if the packet violates policy or exceeds frame
-    /// limits, or [`Error::Io`] on socket failure.
+    /// Returns [`Error::Closed`] if the path is or becomes revoked/expired/
+    /// unhealthy or the peer takes no data, [`Error::Protocol`] if the packet
+    /// violates policy or exceeds frame limits (the path stays usable), or
+    /// [`Error::Io`] on socket failure.
     pub async fn send_packet(&mut self, packet: &[u8]) -> Result<()> {
-        let now = self.state.clock.now();
+        if let Admission::Denied(why) = self.queue_packet(packet, Instant::now())? {
+            return Err(Error::Protocol(why));
+        }
+        let watch = self.state.gateway_watch.clone();
+        let flush = tokio::time::timeout(WRITE_STALL_TIMEOUT, self.state.writer.flush());
+        while_authorized(watch, &self.state.grant, async {
+            flush.await.map_err(|_| Error::Closed)?
+        })
+        .await
+    }
+
+    /// Whether [`queue_packet`](Self::queue_packet) should be given more.
+    fn can_queue(&self) -> bool {
+        self.state.writer.pending.len() < WRITE_HIGH_WATER
+    }
+
+    /// Validate `packet` and queue it for [`next_event`](Self::next_event) to
+    /// write. An error means that the path must be closed.
+    fn queue_packet(&mut self, packet: &[u8], now: Instant) -> Result<Admission> {
         if self.check_liveness(now).is_err() {
             return Err(Error::Closed);
         }
-        if packet.len() > MAX_FRAME_PAYLOAD {
-            return Err(Error::Protocol(
-                "direct L3 packet exceeds max frame payload",
-            ));
+        if let Err(why) = self.admit_outbound(packet, now) {
+            return Ok(Admission::Denied(why));
         }
-        let parsed = Packet::parse(packet).ok_or(Error::Protocol("malformed L3 packet"))?;
-        if !self.state.grant.owns_local_addr(parsed.src)
-            || !self.state.grant.owns_remote_addr(parsed.dst)
-        {
-            return Err(Error::Protocol(
-                "direct outbound packet outside grant addresses",
-            ));
-        }
-
-        let outbound = self.state.grant.outbound_policy();
-        let allowed = outbound.check(parsed.dst, parsed.traffic())
-            || (!outbound.is_explicitly_denied(parsed.dst, parsed.traffic())
-                && parsed
-                    .answers()
-                    .is_some_and(|flow| self.state.outbound_replies.allows(flow, now)));
-        if !allowed {
-            return Err(Error::Protocol("direct outbound packet denied by grant"));
-        }
-
-        // If the remote's inbound_policy would not let it initiate back to us,
-        // remember this outbound flow so its reply will be accepted on receive.
-        if let Some(flow) = parsed.received()
-            && !self
-                .state
-                .grant
-                .inbound_policy()
-                .check(parsed.src, parsed.answer_traffic())
-        {
-            self.state.inbound_replies.note(flow, now);
-        }
-
         let wire = self.state.session.seal_frame(&PlainFrame {
             kind: FrameKind::IpPacket,
             stream_id: 0,
             payload: packet.to_vec(),
         })?;
-        write_len_prefixed(&mut self.state.stream, &wire).await?;
-        self.state.counters.tx_bytes = self
-            .state
-            .counters
-            .tx_bytes
-            .saturating_add(packet.len() as u64);
-        self.state.counters.tx_packets = self.state.counters.tx_packets.saturating_add(1);
+        self.state.writer.push(&wire)?;
+        let counters = &mut self.state.counters;
+        counters.tx_bytes = counters.tx_bytes.saturating_add(packet.len() as u64);
+        counters.tx_packets = counters.tx_packets.saturating_add(1);
+        Ok(Admission::Queued)
+    }
+
+    /// Check an outbound packet against the grant and remember its flow.
+    fn admit_outbound(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+    ) -> std::result::Result<(), &'static str> {
+        if packet.len() > MAX_FRAME_PAYLOAD {
+            return Err("direct L3 packet exceeds max frame payload");
+        }
+        let parsed = Packet::parse(packet).ok_or("malformed L3 packet")?;
+        let Active {
+            grant,
+            outbound_replies,
+            inbound_replies,
+            ..
+        } = &mut self.state;
+        if !grant.owns_local_addr(parsed.src) || !grant.owns_remote_addr(parsed.dst) {
+            return Err("direct outbound packet outside grant addresses");
+        }
+        let outbound = grant.outbound_policy();
+        let allowed = outbound.check(parsed.dst, parsed.traffic())
+            || (!outbound.is_explicitly_denied(parsed.dst, parsed.traffic())
+                && parsed
+                    .answers()
+                    .is_some_and(|flow| outbound_replies.allows(flow, now)));
+        if !allowed {
+            return Err("direct outbound packet denied by grant");
+        }
+        // If the remote's inbound_policy would not let it initiate back to us,
+        // remember this outbound flow so its reply will be accepted on receive.
+        if let Some(flow) = parsed.received()
+            && !grant
+                .inbound_policy()
+                .check(parsed.src, parsed.answer_traffic())
+        {
+            inbound_replies.note(flow, now);
+        }
         Ok(())
     }
 
     /// Receive and enforce policy on the next L3 IP packet from the direct
     /// peer, waking immediately if the primary gateway tunnel drops or pushes a
-    /// revocation.
+    /// revocation. Also writes data that is still pending. Cancel-safe.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Io`] or [`Error::Proto`] on transport/crypto errors.
     pub async fn recv_packet(&mut self) -> Result<DirectRecvOutcome> {
-        let now = self.state.clock.now();
-        if let Err(reason) = self.check_liveness(now) {
-            return Ok(DirectRecvOutcome::MustClose(reason));
+        loop {
+            if let PathEvent::Received(outcome) = self.next_event().await? {
+                return Ok(outcome);
+            }
         }
+    }
 
-        let deadline = self.state.grant.expires_at();
-        let frame = loop {
+    /// Write pending data and receive, whichever is possible, while watching the
+    /// grant. Neither direction waits for the other, so two peers that both send
+    /// cannot block each other, and a peer that does not read cannot keep the
+    /// path open. Cancel-safe.
+    async fn next_event(&mut self) -> Result<PathEvent> {
+        loop {
+            if let Err(reason) = self.check_liveness(Instant::now()) {
+                return Ok(PathEvent::Received(DirectRecvOutcome::MustClose(reason)));
+            }
+            let Active {
+                reader,
+                writer,
+                gateway_watch,
+                grant,
+                ..
+            } = &mut self.state;
+            let sending = !writer.pending.is_empty();
+            let stalled_at = tokio::time::Instant::from_std(writer.progress + WRITE_STALL_TIMEOUT);
+            // Not `biased`: constant sending must not starve receiving.
             let raw = tokio::select! {
-                biased;
-                res = self.state.gateway_watch.changed() => {
-                    if res.is_err() {
-                        return Ok(DirectRecvOutcome::MustClose(DirectCloseReason::GatewayLost));
-                    }
-                    let now = self.state.clock.now();
-                    if let Err(reason) = self.check_liveness(now) {
-                        return Ok(DirectRecvOutcome::MustClose(reason));
-                    }
-                    continue;
+                reason = until_invalid(gateway_watch, grant) => {
+                    return Ok(PathEvent::Received(DirectRecvOutcome::MustClose(reason)));
                 }
-                () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                    return Ok(DirectRecvOutcome::MustClose(DirectCloseReason::Expired));
+                () = tokio::time::sleep_until(stalled_at), if sending => {
+                    return Ok(PathEvent::Received(DirectRecvOutcome::MustClose(
+                        DirectCloseReason::TransportError,
+                    )));
                 }
-                msg = read_len_prefixed(&mut self.state.stream) => {
-                    match msg? {
-                        Some(bytes) => bytes,
-                        None => return Ok(DirectRecvOutcome::Eof),
-                    }
+                res = writer.flush(), if sending => {
+                    res?;
+                    return Ok(PathEvent::Flushed);
                 }
+                msg = reader.next() => match msg? {
+                    Some(raw) => raw,
+                    None => return Ok(PathEvent::Received(DirectRecvOutcome::Eof)),
+                },
             };
-
-            let now = self.state.clock.now();
-            if let Err(reason) = self.check_liveness(now) {
-                return Ok(DirectRecvOutcome::MustClose(reason));
+            if let Err(reason) = self.check_liveness(Instant::now()) {
+                return Ok(PathEvent::Received(DirectRecvOutcome::MustClose(reason)));
             }
 
             let frame = self.state.session.open_wire(&raw)?;
-            match frame.kind {
-                FrameKind::Close => return Ok(DirectRecvOutcome::Eof),
+            let outcome = match frame.kind {
+                FrameKind::Close => DirectRecvOutcome::Eof,
                 FrameKind::RekeyInit => {
+                    // Answers must not pile up for a peer that does not read them.
+                    if self.state.writer.pending.len() > 2 * WRITE_HIGH_WATER {
+                        return Err(Error::Protocol("direct peer does not read rekey answers"));
+                    }
                     let ack = self.state.session.respond_rekey(&frame.payload)?;
-                    write_len_prefixed(&mut self.state.stream, &ack).await?;
+                    self.state.writer.push(&ack)?;
+                    continue;
                 }
-                FrameKind::IpPacket => break frame,
-                _ => return Ok(DirectRecvOutcome::PolicyDropped),
-            }
-        };
-        let now = self.state.clock.now();
+                FrameKind::IpPacket => self.admit_inbound(frame.payload, Instant::now()),
+                _ => DirectRecvOutcome::PolicyDropped,
+            };
+            return Ok(PathEvent::Received(outcome));
+        }
+    }
 
-        let Some(parsed) = Packet::parse(&frame.payload) else {
-            self.state.counters.policy_drops = self.state.counters.policy_drops.saturating_add(1);
-            return Ok(DirectRecvOutcome::PolicyDropped);
+    /// Check an inbound packet against the grant and remember its flow.
+    fn admit_inbound(&mut self, packet: Vec<u8>, now: Instant) -> DirectRecvOutcome {
+        let Active {
+            grant,
+            outbound_replies,
+            inbound_replies,
+            counters,
+            ..
+        } = &mut self.state;
+        let Some(parsed) = Packet::parse(&packet) else {
+            counters.policy_drops = counters.policy_drops.saturating_add(1);
+            return DirectRecvOutcome::PolicyDropped;
         };
 
         // 1. Source anti-spoofing and 2. Destination ownership (no transit).
-        if !self.state.grant.owns_remote_addr(parsed.src)
-            || !self.state.grant.owns_local_addr(parsed.dst)
-        {
-            self.state.counters.policy_drops = self.state.counters.policy_drops.saturating_add(1);
-            return Ok(DirectRecvOutcome::PolicyDropped);
-        }
-
+        let owned = grant.owns_remote_addr(parsed.src) && grant.owns_local_addr(parsed.dst);
         // 3. Directional policy or stateful reply to a flow we opened.
-        let inbound = self.state.grant.inbound_policy();
-        let allowed = inbound.check(parsed.dst, parsed.traffic())
-            || (!inbound.is_explicitly_denied(parsed.dst, parsed.traffic())
-                && parsed
-                    .answers()
-                    .is_some_and(|flow| self.state.inbound_replies.allows(flow, now)));
+        let inbound = grant.inbound_policy();
+        let allowed = owned
+            && (inbound.check(parsed.dst, parsed.traffic())
+                || (!inbound.is_explicitly_denied(parsed.dst, parsed.traffic())
+                    && parsed
+                        .answers()
+                        .is_some_and(|flow| inbound_replies.allows(flow, now))));
         if !allowed {
-            self.state.counters.policy_drops = self.state.counters.policy_drops.saturating_add(1);
-            return Ok(DirectRecvOutcome::PolicyDropped);
+            counters.policy_drops = counters.policy_drops.saturating_add(1);
+            return DirectRecvOutcome::PolicyDropped;
         }
 
         // 4. Record asymmetric reply permission for our local stack to answer.
         if let Some(flow) = parsed.received()
-            && !self
-                .state
-                .grant
+            && !grant
                 .outbound_policy()
                 .check(parsed.src, parsed.answer_traffic())
         {
-            self.state.outbound_replies.note(flow, now);
+            outbound_replies.note(flow, now);
         }
 
-        self.state.counters.rx_bytes = self
-            .state
-            .counters
-            .rx_bytes
-            .saturating_add(frame.payload.len() as u64);
-        self.state.counters.rx_packets = self.state.counters.rx_packets.saturating_add(1);
-        Ok(DirectRecvOutcome::Packet(frame.payload))
+        counters.rx_bytes = counters.rx_bytes.saturating_add(packet.len() as u64);
+        counters.rx_packets = counters.rx_packets.saturating_add(1);
+        DirectRecvOutcome::Packet(packet)
     }
 
     /// Consume the active direct path, clear stateful reply tables, transition
@@ -1700,6 +1886,12 @@ impl DirectFlowTable {
         chosen
     }
 
+    /// Keep the flow of `packet` on the gateway from now on.
+    pub fn pin_to_gateway(&mut self, packet: &[u8], now: Instant) {
+        let key = u64::from(pqpn_proto::flow_hash(packet));
+        self.insert(key, FlowPath::Gateway, now);
+    }
+
     /// Unpin all flows associated with `grant_id` so subsequent packets fall
     /// back to the gateway immediately.
     pub fn invalidate_grant(&mut self, grant_id: GrantId) {
@@ -1751,6 +1943,12 @@ struct OverlayState {
 const MAX_PREAMBLE_READERS: usize = 32;
 /// Maximum pending responder offers awaiting a peer's `RendezvousToken`.
 const MAX_PENDING_RESPONDERS: usize = 64;
+/// How much later than the responder the initiator may get its offer.
+const OFFER_SKEW: Duration = Duration::from_secs(2);
+/// When to try again after a `Renew` found the gateway tunnel's queue full.
+const RENEW_RETRY: Duration = Duration::from_secs(1);
+/// Most packets the worker takes from its queue before it looks at the path.
+const OUTBOUND_BURST: usize = 64;
 
 /// Pending responder handshakes indexed by one-time [`RendezvousToken`],
 /// preventing concurrent responder offers from racing on `TcpListener::accept`.
@@ -1800,15 +1998,7 @@ impl DirectOverlay {
         let local_kem = local_kem.into();
         let listener = TcpListener::bind(config.listen_addr).await?;
         let local_addr = listener.local_addr()?;
-        let endpoints = if config.advertised_ips.is_empty() {
-            vec![local_addr]
-        } else {
-            config
-                .advertised_ips
-                .into_iter()
-                .map(|ip| SocketAddr::new(ip, local_addr.port()))
-                .collect()
-        };
+        let endpoints = advertised_endpoints(local_addr, config.advertised_ips);
         let mut control_rx = mux
             .take_direct_control_rx()
             .await
@@ -1855,6 +2045,7 @@ impl DirectOverlay {
                 let Ok(verified) = verify(&grant) else {
                     continue;
                 };
+                let grant_id = verified.grant_id();
                 let link = mux.gateway_link_watch();
                 let path = match OfferedPath::new(verified, rendezvous_token, role, link) {
                     OfferedPath::Initiator(path) => PendingPath::Initiator(path),
@@ -1862,6 +2053,7 @@ impl DirectOverlay {
                         let Some(stream_rx) =
                             register_pending_responder(&pending_responders, rendezvous_token)
                         else {
+                            let _ = mux.try_send_direct_control(&never_active(grant_id));
                             continue;
                         };
                         PendingPath::Responder { path, stream_rx }
@@ -1877,6 +2069,7 @@ impl DirectOverlay {
                     inbound_tx: inbound_tx.clone(),
                     shutdown_rx: shutdown_rx.clone(),
                     connect_timeout,
+                    grant_id,
                     path,
                 });
             }
@@ -1903,6 +2096,13 @@ impl DirectOverlay {
         self.state.lock().map_or(0, |g| g.active.len())
     }
 
+    /// Keep the flow of `packet`, which was sent over the gateway, there.
+    pub(crate) fn pin_to_gateway(&self, packet: &[u8]) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.flows.pin_to_gateway(packet, Instant::now());
+        }
+    }
+
     /// Decide whether `packet` should be sent over an active direct path
     /// (returning its bounded outbound sender) or over the primary gateway
     /// tunnel (`None`), applying 5-tuple flow pinning.
@@ -1918,6 +2118,28 @@ impl DirectOverlay {
             FlowPath::Direct(gid) => guard.active.get(&gid).map(|h| h.outbound_tx.clone()),
             FlowPath::Gateway => None,
         }
+    }
+}
+
+/// The endpoints to advertise for a listener at `local`. One bound to an IPv4
+/// address cannot be reached over IPv6.
+fn advertised_endpoints(local: SocketAddr, ips: Vec<IpAddr>) -> Vec<SocketAddr> {
+    if ips.is_empty() {
+        return vec![local];
+    }
+    ips.into_iter()
+        .filter(|ip| local.is_ipv6() || ip.is_ipv4())
+        .map(|ip| SocketAddr::new(ip, local.port()))
+        .collect()
+}
+
+/// Tells the gateway that the path for `grant_id` was not established, so that
+/// it can offer another.
+fn never_active(grant_id: GrantId) -> DirectControl {
+    DirectControl::Closed {
+        grant_id,
+        reason: DirectCloseReason::TransportError,
+        counters: DirectCounters::default(),
     }
 }
 
@@ -1951,6 +2173,22 @@ fn renew_active_path(state: &Mutex<OverlayState>, grant: VerifiedDirectGrant) {
     {
         let _ = handle.grant_update_tx.try_send(grant);
     }
+}
+
+/// Route new flows to the path. `false` if the overlay lock is poisoned.
+fn register_direct_handle(
+    state: &Mutex<OverlayState>,
+    grant_id: GrantId,
+    handle: ActiveDirectHandle,
+) -> bool {
+    let Ok(mut guard) = state.lock() else {
+        return false;
+    };
+    for &net in &handle.remote_addrs {
+        guard.routes.insert(net, grant_id);
+    }
+    guard.active.insert(grant_id, handle);
+    true
 }
 
 fn unregister_direct_handle(state: &Mutex<OverlayState>, grant_id: GrantId) {
@@ -2008,96 +2246,155 @@ struct DirectWorkerParams {
     inbound_tx: mpsc::Sender<Vec<u8>>,
     shutdown_rx: watch::Receiver<()>,
     connect_timeout: Duration,
+    grant_id: GrantId,
     path: PendingPath,
 }
 
-fn spawn_direct_path_worker(mut params: DirectWorkerParams) {
+fn spawn_direct_path_worker(params: DirectWorkerParams) {
     tokio::spawn(async move {
-        let active_res = match params.path {
-            PendingPath::Initiator(path) => {
-                path.connect(params.suite, &params.local_id, params.connect_timeout)
-                    .await
-            }
+        let grant_id = params.grant_id;
+        let mux = params.mux.clone();
+        let notice = run_direct_path(params)
+            .await
+            .unwrap_or_else(|| never_active(grant_id));
+        let _ = mux.send_direct_control(&notice).await;
+    });
+}
+
+/// Establish the path and serve it until it must close. Returns the notice for
+/// the gateway, or `None` if the path never became active.
+async fn run_direct_path(params: DirectWorkerParams) -> Option<DirectControl> {
+    let DirectWorkerParams {
+        suite,
+        local_id,
+        local_kem,
+        pending_responders,
+        mux,
+        state,
+        inbound_tx,
+        mut shutdown_rx,
+        connect_timeout,
+        grant_id,
+        path,
+    } = params;
+    let establish = async {
+        match path {
+            PendingPath::Initiator(path) => path.connect(suite, &local_id, connect_timeout).await,
             PendingPath::Responder { path, stream_rx } => {
-                let Ok(Ok(stream)) = tokio::time::timeout(params.connect_timeout, stream_rx).await
-                else {
-                    if let Ok(mut guard) = params.pending_responders.lock() {
+                let wait = connect_timeout + OFFER_SKEW;
+                let Ok(Ok(stream)) = tokio::time::timeout(wait, stream_rx).await else {
+                    if let Ok(mut guard) = pending_responders.lock() {
                         guard.remove(&path.state.rendezvous_token);
                     }
-                    return;
+                    return Err(Error::Protocol("direct peer did not connect"));
                 };
-                path.accept_stream(&params.local_id, &params.local_kem, stream)
-                    .await
+                path.accept_stream(&local_id, &local_kem, stream).await
             }
-        };
-        let Ok(mut path) = active_res else {
-            return;
-        };
-
-        let grant_id = path.grant().grant_id();
-        let remote_addrs = path.grant().remote_addrs().to_vec();
-        let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(256);
-        let (grant_update_tx, mut grant_update_rx) = mpsc::channel::<VerifiedDirectGrant>(8);
-
-        if let Ok(mut guard) = params.state.lock() {
-            for &net in &remote_addrs {
-                guard.routes.insert(net, grant_id);
-            }
-            guard.active.insert(
-                grant_id,
-                ActiveDirectHandle {
-                    remote_addrs: remote_addrs.clone(),
-                    outbound_tx,
-                    grant_update_tx,
-                },
-            );
         }
+    };
+    let established = tokio::select! {
+        biased;
+        _ = shutdown_rx.changed() => return None,
+        res = establish => res,
+    };
+    let mut path = match established {
+        Ok(path) => path,
+        Err(err) => {
+            tracing::debug!(error = %err, "direct path not established; staying on the gateway");
+            return None;
+        }
+    };
 
-        let mut renew_at = renewal_deadline(path.grant());
-        let close_reason = loop {
-            tokio::select! {
-                biased;
-                _ = params.shutdown_rx.changed() => break DirectCloseReason::Normal,
-                Some(new_grant) = grant_update_rx.recv() => {
-                    if path.update_grant(new_grant).is_ok() {
-                        renew_at = renewal_deadline(path.grant());
-                    }
-                }
-                () = tokio::time::sleep_until(tokio::time::Instant::from_std(renew_at)) => {
-                    let _ = params.mux.send_direct_control(&DirectControl::Renew {
-                        grant_id,
-                        counters: path.counters(),
-                    }).await;
-                    // Push next retry out to grant expiry so we don't tight-loop.
-                    renew_at = path.grant().expires_at();
-                }
-                res = path.recv_packet() => {
-                    match res {
-                        Ok(DirectRecvOutcome::Packet(pkt)) => {
-                            let _ = params.inbound_tx.try_send(pkt);
-                        }
-                        Ok(DirectRecvOutcome::PolicyDropped) => {}
-                        Ok(DirectRecvOutcome::MustClose(reason)) => break reason,
-                        Ok(DirectRecvOutcome::Eof) => break DirectCloseReason::Normal,
-                        Err(_) => break DirectCloseReason::TransportError,
-                    }
-                }
-                Some(pkt) = outbound_rx.recv() => {
-                    if path.send_packet(&pkt).await.is_err() {
-                        let reason = path
-                            .check_liveness(Instant::now())
-                            .err()
-                            .unwrap_or(DirectCloseReason::TransportError);
-                        break reason;
-                    }
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (grant_update_tx, mut grant_update_rx) = mpsc::channel::<VerifiedDirectGrant>(8);
+    let handle = ActiveDirectHandle {
+        remote_addrs: path.grant().remote_addrs().to_vec(),
+        outbound_tx,
+        grant_update_tx,
+    };
+    if !register_direct_handle(&state, grant_id, handle) {
+        return None;
+    }
+
+    let mut renew_at = renewal_deadline(path.grant());
+    // Nothing here waits for the peer or the gateway except `next_event`, so
+    // that revocation and expiry always take effect at once.
+    let close_reason = loop {
+        let can_queue = path.can_queue();
+        tokio::select! {
+            _ = shutdown_rx.changed() => break DirectCloseReason::Normal,
+            Some(new_grant) = grant_update_rx.recv() => {
+                if path.update_grant(new_grant).is_ok() {
+                    renew_at = renewal_deadline(path.grant());
                 }
             }
-        };
+            () = tokio::time::sleep_until(tokio::time::Instant::from_std(renew_at)) => {
+                let sent = mux.try_send_direct_control(&DirectControl::Renew {
+                    grant_id,
+                    counters: path.counters(),
+                });
+                renew_at = if sent.is_ok() {
+                    // Wait for the answer until the grant expires.
+                    path.grant().expires_at()
+                } else {
+                    Instant::now() + RENEW_RETRY
+                };
+            }
+            event = path.next_event() => match event {
+                Ok(PathEvent::Received(DirectRecvOutcome::Packet(pkt))) => {
+                    let _ = inbound_tx.try_send(pkt);
+                }
+                Ok(PathEvent::Flushed | PathEvent::Received(DirectRecvOutcome::PolicyDropped)) => {}
+                Ok(PathEvent::Received(DirectRecvOutcome::MustClose(reason))) => break reason,
+                Ok(PathEvent::Received(DirectRecvOutcome::Eof)) => break DirectCloseReason::Normal,
+                Err(err) => {
+                    tracing::debug!(%grant_id, error = %err, "direct path failed");
+                    break DirectCloseReason::TransportError;
+                }
+            },
+            Some(pkt) = outbound_rx.recv(), if can_queue => {
+                if queue_burst(&mut path, pkt, &mut outbound_rx, &state, &mux).is_err() {
+                    break path
+                        .check_liveness(Instant::now())
+                        .err()
+                        .unwrap_or(DirectCloseReason::TransportError);
+                }
+            }
+        }
+    };
 
-        unregister_direct_handle(&params.state, grant_id);
-        let (_closed, notice) = path.close(close_reason);
-        let _ = params.mux.send_direct_control(&notice).await;
-    });
+    unregister_direct_handle(&state, grant_id);
+    let (_closed, notice) = path.close(close_reason);
+    Some(notice)
+}
+
+/// Queue `first` and what else waits in `outbound_rx`. Packets that the grant
+/// does not allow go to the gateway, which decides about them and logs denials.
+fn queue_burst(
+    path: &mut DirectPath<Active>,
+    first: Vec<u8>,
+    outbound_rx: &mut mpsc::Receiver<Vec<u8>>,
+    state: &Mutex<OverlayState>,
+    mux: &TunnelMux,
+) -> Result<()> {
+    let mut next = Some(first);
+    let mut left = OUTBOUND_BURST;
+    while let Some(pkt) = next {
+        if let Admission::Denied(why) = path.queue_packet(&pkt, Instant::now())? {
+            tracing::debug!(why, "packet goes to the gateway instead of the direct path");
+            if let Ok(mut guard) = state.lock() {
+                guard.flows.pin_to_gateway(&pkt, Instant::now());
+            }
+            mux.try_send_ip_packet(pkt);
+        }
+        left -= 1;
+        next = if left > 0 && path.can_queue() {
+            outbound_rx.try_recv().ok()
+        } else {
+            None
+        };
+    }
+    Ok(())
 }
 
 fn renewal_deadline(grant: &VerifiedDirectGrant) -> Instant {
@@ -2111,13 +2408,17 @@ fn renewal_deadline(grant: &VerifiedDirectGrant) -> Instant {
 
 // ── Length-prefixed TCP wire helpers ────────────────────────────────────────
 
+/// The length prefix of `payload`.
+fn message_len(payload: &[u8]) -> Result<[u8; 4]> {
+    u32::try_from(payload.len())
+        .ok()
+        .filter(|_| payload.len() <= MAX_H2_MESSAGE_LEN)
+        .map(u32::to_be_bytes)
+        .ok_or(Error::Protocol("direct message exceeds max length"))
+}
+
 async fn write_len_prefixed(stream: &mut TcpStream, payload: &[u8]) -> Result<()> {
-    if payload.len() > MAX_H2_MESSAGE_LEN {
-        return Err(Error::Protocol("direct message exceeds max length"));
-    }
-    let len = u32::try_from(payload.len())
-        .map_err(|_| Error::Protocol("direct message exceeds max length"))?;
-    stream.write_all(&len.to_be_bytes()).await?;
+    stream.write_all(&message_len(payload)?).await?;
     stream.write_all(payload).await?;
     Ok(())
 }
@@ -2429,9 +2730,7 @@ mod tests {
                 payload: spoofed,
             })
             .expect("seal spoof");
-        write_len_prefixed(&mut path_a.state.stream, &wire_spoof)
-            .await
-            .expect("write spoof");
+        write_raw(path_a, &wire_spoof).await.expect("write spoof");
         assert_eq!(
             path_b.recv_packet().await.expect("recv spoof"),
             DirectRecvOutcome::PolicyDropped
@@ -2439,10 +2738,344 @@ mod tests {
         assert_eq!(path_b.counters().policy_drops, 1);
     }
 
+    /// Put `wire` on the connection without any checks.
+    async fn write_raw(path: &mut DirectPath<Active>, wire: &[u8]) -> Result<()> {
+        path.state.writer.push(wire)?;
+        path.state.writer.flush().await
+    }
+
+    const VIP_A: Ipv4Addr = Ipv4Addr::new(10, 100, 0, 2);
+    const VIP_B: Ipv4Addr = Ipv4Addr::new(10, 100, 0, 3);
     const SUITE: CipherSuite = CipherSuite::MlKem768MlDsa65Aes256Gcm;
 
     fn key() -> IdentityKeyPair {
         IdentityKeyPair::generate(SUITE.sig()).expect("identity")
+    }
+
+    fn allow_to(ip: Ipv4Addr, ports: &[&str]) -> pqpn_proto::DirectionalPolicy {
+        pqpn_proto::DirectionalPolicy {
+            allow: vec![pqpn_proto::PolicyRule {
+                net: IpNet::host(IpAddr::V4(ip)),
+                ports: ports.iter().map(|p| p.parse().unwrap()).collect(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// A UDP packet with `len` bytes of payload.
+    fn udp(src: Ipv4Addr, dst: Ipv4Addr, sport: u16, dport: u16, len: usize) -> Vec<u8> {
+        let mut pkt = vec![0u8; 28 + len];
+        let total = u16::try_from(pkt.len()).unwrap();
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&total.to_be_bytes());
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dport.to_be_bytes());
+        pkt
+    }
+
+    /// Two peers, A and B, and their gateway.
+    struct Peers {
+        gateway: IdentityKeyPair,
+        a: IdentityKeyPair,
+        b: IdentityKeyPair,
+        kem_b: KemKeyPair,
+    }
+
+    impl Peers {
+        fn new() -> Self {
+            Self {
+                gateway: key(),
+                a: key(),
+                b: key(),
+                kem_b: KemKeyPair::generate(SUITE.kem()).expect("kem"),
+            }
+        }
+
+        fn grant(
+            &self,
+            ttl: u32,
+            a_to_b: pqpn_proto::DirectionalPolicy,
+            b_to_a: pqpn_proto::DirectionalPolicy,
+        ) -> DirectPathGrant {
+            let body = DirectPathGrantBody {
+                grant_id: GrantId::from_bytes([0x42; 16]),
+                gateway_peer_id: self.gateway.peer_id(),
+                policy_epoch: 1,
+                issued_at: unix_now_secs(),
+                ttl: GrantTtl::try_new(ttl).expect("ttl"),
+                peer_a: self.a.peer_id(),
+                peer_a_addrs: vec![IpNet::host(IpAddr::V4(VIP_A))],
+                peer_b: self.b.peer_id(),
+                peer_b_addrs: vec![IpNet::host(IpAddr::V4(VIP_B))],
+                a_to_b,
+                b_to_a,
+            };
+            DirectPathGrant::sign(body, &self.gateway).expect("sign")
+        }
+
+        fn verify(&self, grant: &DirectPathGrant, local: &IdentityKeyPair) -> VerifiedDirectGrant {
+            let now = Instant::now();
+            VerifiedDirectGrant::verify(grant, self.gateway.public(), local.peer_id(), now)
+                .expect("verify")
+        }
+
+        /// Both ends of an active path for `grant`, and their gateway links.
+        async fn connect(&self, grant: &DirectPathGrant) -> (End, End) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let token = RendezvousToken::from_bytes([7; 16]);
+            let (link_a, watch_a) = watch::channel(GatewayLinkState::default());
+            let (link_b, watch_b) = watch::channel(GatewayLinkState::default());
+            let a = DirectPath::negotiating(
+                self.verify(grant, &self.a),
+                token,
+                Initiator {
+                    peer_endpoints: vec![listener.local_addr().expect("addr")],
+                },
+                watch_a,
+            );
+            let b = DirectPath::negotiating(self.verify(grant, &self.b), token, Responder, watch_b);
+            let wait = Duration::from_secs(5);
+            let (a, b) = tokio::try_join!(
+                a.connect(SUITE, &self.a, wait),
+                b.accept(&self.b, &self.kem_b, &listener, wait),
+            )
+            .expect("handshake");
+            (
+                End {
+                    path: a,
+                    link: link_a,
+                },
+                End {
+                    path: b,
+                    link: link_b,
+                },
+            )
+        }
+    }
+
+    struct End {
+        path: DirectPath<Active>,
+        link: watch::Sender<GatewayLinkState>,
+    }
+
+    /// Send `count` copies of `packet` while receiving as many, as the worker does.
+    async fn exchange(path: &mut DirectPath<Active>, packet: &[u8], count: usize) {
+        let (mut sent, mut received) = (0, 0);
+        while sent < count || received < count || !path.state.writer.pending.is_empty() {
+            let can_queue = sent < count && path.can_queue();
+            tokio::select! {
+                event = path.next_event() => match event.expect("path works") {
+                    PathEvent::Received(DirectRecvOutcome::Packet(_)) => received += 1,
+                    PathEvent::Flushed => {}
+                    other @ PathEvent::Received(_) => panic!("after {received}: {other:?}"),
+                },
+                () = tokio::task::yield_now(), if can_queue => {
+                    let queued = path.queue_packet(packet, Instant::now());
+                    assert_eq!(queued.expect("path works"), Admission::Queued);
+                    sent += 1;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_data_in_both_directions_neither_blocks_nor_corrupts_the_stream() {
+        let peers = Peers::new();
+        let grant = peers.grant(60, allow_to(VIP_B, &[]), allow_to(VIP_A, &[]));
+        let (mut a, mut b) = Box::pin(peers.connect(&grant)).await;
+        // Much more than the socket buffers hold, in packets that take several reads.
+        let (to_b, to_a) = (
+            udp(VIP_A, VIP_B, 1, 2, 60_000),
+            udp(VIP_B, VIP_A, 2, 1, 60_000),
+        );
+        tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(
+                exchange(&mut a.path, &to_b, 300),
+                exchange(&mut b.path, &to_a, 300),
+            )
+        })
+        .await
+        .expect("both directions finish");
+        assert_eq!(a.path.counters().rx_packets, 300);
+        assert_eq!(b.path.counters().rx_packets, 300);
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_does_not_read_cannot_delay_revocation() {
+        let peers = Peers::new();
+        let grant = peers.grant(60, allow_to(VIP_B, &[]), allow_to(VIP_A, &[]));
+        let (mut a, _b) = Box::pin(peers.connect(&grant)).await;
+        let packet = udp(VIP_A, VIP_B, 1, 2, 60_000);
+        // Until the socket takes no more and the queue is full.
+        loop {
+            while a.path.can_queue() {
+                a.path.queue_packet(&packet, Instant::now()).expect("queue");
+            }
+            let flushed = a.path.next_event();
+            if tokio::time::timeout(Duration::from_millis(300), flushed)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        let revoked = grant.body.grant_id;
+        a.link
+            .send_modify(|s| s.apply_revoke(DirectRevokeTarget::Grant(revoked)));
+        let outcome = tokio::time::timeout(Duration::from_secs(1), a.path.recv_packet())
+            .await
+            .expect("at once")
+            .expect("outcome");
+        assert_eq!(
+            outcome,
+            DirectRecvOutcome::MustClose(DirectCloseReason::Revoked)
+        );
+    }
+
+    #[tokio::test]
+    async fn time_passes_for_an_active_path() {
+        let peers = Peers::new();
+        // B may only answer.
+        let grant = peers.grant(1, allow_to(VIP_B, &[]), allow_to(VIP_A, &["tcp/1"]));
+        let (mut a, mut b) = Box::pin(peers.connect(&grant)).await;
+        let request = udp(VIP_A, VIP_B, 4000, 53, 1);
+        let answer = udp(VIP_B, VIP_A, 53, 4000, 1);
+
+        let start = Instant::now();
+        assert!(matches!(
+            b.path.admit_inbound(request.clone(), start),
+            DirectRecvOutcome::Packet(_)
+        ));
+        let minute = Duration::from_secs(60);
+        assert!(b.path.admit_outbound(&answer, start + minute).is_ok());
+        assert!(b.path.admit_outbound(&answer, start + 10 * minute).is_err());
+
+        // The expiry is checked against the present, not the first packet.
+        a.path.send_packet(&request).await.expect("grant is valid");
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(matches!(
+            a.path.send_packet(&request).await,
+            Err(Error::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_renewed_grant_applies_at_once_and_only_to_the_same_peers() {
+        let peers = Peers::new();
+        let wide = peers.grant(60, allow_to(VIP_B, &[]), allow_to(VIP_A, &["tcp/1"]));
+        let (mut a, mut b) = Box::pin(peers.connect(&wide)).await;
+        let now = Instant::now();
+        let request = udp(VIP_A, VIP_B, 4000, 53, 1);
+        let answer = udp(VIP_B, VIP_A, 53, 4000, 1);
+        assert!(a.path.admit_outbound(&request, now).is_ok());
+        b.path.admit_inbound(request.clone(), now);
+        assert!(b.path.admit_outbound(&answer, now).is_ok());
+
+        let narrow = peers.grant(
+            60,
+            allow_to(VIP_B, &["tcp/22"]),
+            allow_to(VIP_A, &["tcp/1"]),
+        );
+        a.path
+            .update_grant(peers.verify(&narrow, &peers.a))
+            .expect("same peers");
+        b.path
+            .update_grant(peers.verify(&narrow, &peers.b))
+            .expect("same peers");
+        assert!(a.path.admit_outbound(&request, now).is_err());
+        assert!(b.path.admit_outbound(&answer, now).is_err(), "forgotten");
+
+        let others = Peers {
+            gateway: key(),
+            ..Peers::new()
+        };
+        let foreign = others.grant(60, allow_to(VIP_B, &[]), allow_to(VIP_A, &[]));
+        let foreign = others.verify(&foreign, &others.a);
+        assert!(a.path.update_grant(foreign).is_err());
+    }
+
+    #[tokio::test]
+    async fn another_identity_cannot_use_the_rendezvous_token() {
+        let mut peers = Peers::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let token = RendezvousToken::from_bytes([7; 16]);
+        let grant = peers.grant(60, allow_to(VIP_B, &[]), allow_to(VIP_A, &[]));
+        let (_link_b, watch_b) = watch::channel(GatewayLinkState::default());
+        let b = DirectPath::negotiating(peers.verify(&grant, &peers.b), token, Responder, watch_b);
+        // Knows the token, and has a grant for itself, but is not A.
+        peers.a = key();
+        let own_grant = peers.grant(60, allow_to(VIP_B, &[]), allow_to(VIP_A, &[]));
+        let (_link_x, watch_x) = watch::channel(GatewayLinkState::default());
+        let intruder = DirectPath::negotiating(
+            peers.verify(&own_grant, &peers.a),
+            token,
+            Initiator {
+                peer_endpoints: vec![listener.local_addr().expect("addr")],
+            },
+            watch_x,
+        );
+        let wait = Duration::from_secs(5);
+        let (intruder, b) = tokio::join!(
+            intruder.connect(SUITE, &peers.a, wait),
+            b.accept(&peers.b, &peers.kem_b, &listener, wait),
+        );
+        assert!(intruder.is_err() && b.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_stalled_handshake_ends_on_revocation_and_on_its_deadline() {
+        let peers = Peers::new();
+        let grant = peers.grant(60, allow_to(VIP_B, &[]), allow_to(VIP_A, &[]));
+        // Accepts connections (in the kernel) but never answers.
+        let silent = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dial = |watch| {
+            DirectPath::negotiating(
+                peers.verify(&grant, &peers.a),
+                RendezvousToken::from_bytes([7; 16]),
+                Initiator {
+                    peer_endpoints: vec![silent.local_addr().expect("addr")],
+                },
+                watch,
+            )
+            .connect(SUITE, &peers.a, Duration::from_secs(1))
+        };
+
+        let (link, watch) = watch::channel(GatewayLinkState::default());
+        let revoke = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            link.send_replace(GatewayLinkState::Lost);
+        };
+        let start = Instant::now();
+        let (res, ()) = tokio::join!(dial(watch), revoke);
+        assert!(matches!(res, Err(Error::Closed)));
+        assert!(start.elapsed() < HANDSHAKE_TIMEOUT / 2);
+
+        let (_link, watch) = watch::channel(GatewayLinkState::default());
+        let res = tokio::time::timeout(HANDSHAKE_TIMEOUT * 2, dial(watch)).await;
+        let err = res.expect("has a deadline").expect_err("no answer");
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_endpoint_does_not_use_up_the_time_of_the_next() {
+        let good = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        // TEST-NET-1: dropped, or refused at once on a host without a route.
+        let dead = "192.0.2.1:4000".parse().unwrap();
+        let endpoints = [dead, dead, good.local_addr().expect("addr")];
+        let dialed = tokio::time::timeout(Duration::from_millis(500), dial_first(&endpoints)).await;
+        assert!(dialed.expect("in time").is_some());
+    }
+
+    #[test]
+    fn only_reachable_address_families_are_advertised() {
+        let ips: Vec<IpAddr> = vec!["192.168.1.2".parse().unwrap(), "fd00::2".parse().unwrap()];
+        let v4_only = advertised_endpoints("0.0.0.0:5000".parse().unwrap(), ips.clone());
+        assert_eq!(v4_only, ["192.168.1.2:5000".parse().unwrap()]);
+        let both = advertised_endpoints("[::]:5000".parse().unwrap(), ips);
+        assert_eq!(both.len(), 2);
     }
 
     /// A broker that offers everything, and the two sessions of
@@ -2974,9 +3607,7 @@ mod tests {
                 payload: transit,
             })
             .expect("seal transit");
-        write_len_prefixed(&mut path_a.state.stream, &wire)
-            .await
-            .expect("write transit");
+        write_raw(&mut path_a, &wire).await.expect("write transit");
         assert_eq!(
             path_b.recv_packet().await.expect("recv transit"),
             DirectRecvOutcome::PolicyDropped
