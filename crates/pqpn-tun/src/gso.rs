@@ -534,8 +534,10 @@ mod tests {
             }
             sum
         }
-        for len in 0..=67usize {
-            let data: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
+        for len in 0..=67u8 {
+            let data: Vec<u8> = (0..len)
+                .map(|i| i.wrapping_mul(37).wrapping_add(13))
+                .collect();
             assert_eq!(
                 checksum_fold(checksum_add(0x1234, &data)),
                 checksum_fold(ref_add(0x1234, &data)),
