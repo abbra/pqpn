@@ -38,9 +38,9 @@ admission, and that the same key without a certificate is refused.
   `node --test browser/tests/*.test.mjs browser/background.test.cjs` (plus `./browser/demo.sh` for interactive local demos).
 - **Android APK & emulator E2E**: `./contrib/ci/android-build.sh apk|release`
   and `./contrib/ci/android-emulator-test.sh` (plus `android-iperf.sh`).
-- **Tamarin symbolic proofs**: `./contrib/tamarin/prove.sh` (54 lemmas across
-  `handshake.spthy`, `rekey.spthy`, `replay.spthy`, `join.spthy`, and
-  `join_lifecycle.spthy`).
+- **Tamarin symbolic proofs**: `./contrib/tamarin/prove.sh` (62 lemmas across
+  `handshake.spthy`, `rekey.spthy`, `replay.spthy`, `join.spthy`,
+  `join_lifecycle.spthy`, and `direct_grant.spthy`).
 
 ## Live FreeIPA integration testing (`ci-freeipa`)
 

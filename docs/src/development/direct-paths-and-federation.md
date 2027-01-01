@@ -106,11 +106,20 @@ DirectPathGrantBody =
  || directional_policy(b_to_a)
 
 DirectionalPolicy =
-    allow_count:u16be || (IpNet || port_count:u16be || PortRange * port_count) * allow_count
+    acl_default:u8                 # 1 = allow, 0 = deny
+ || acl_count:u16be   || AclRule * acl_count     # most specific first
  || deny_count:u16be  || IpNet * deny_count
+ || allow_count:u16be || (IpNet || port_count:u16be || PortRange * port_count) * allow_count
+
+AclRule   = IpNet || action:u8 || has_ports:u8 [|| first:u16be || last:u16be]
+PortRange = is_udp:u8 || first:u16be || last:u16be
 
 DirectPathGrant = DirectPathGrantBody || B32(gateway_signature)
 ```
+
+The whole `DirectOffer` must fit one frame (64 KiB); a pair whose policy does not
+fit stays on the gateway. `L3Router` ignores ports in the global ACL, so a
+direct path requires that it allows the traffic both with and without the port.
 
 - **Signature:** Gateway signs `DirectPathGrantBody` with its existing ML-DSA
   identity key using domain-separated context `pqpn-direct/v1/path-grant`. Both
@@ -137,11 +146,19 @@ DirectPathGrant = DirectPathGrantBody || B32(gateway_signature)
   handshake (ML-KEM-768/1024 + ML-DSA-65/87 + AES-256-GCM + replay window +
   epoch rekey, matching `pqpn_screenshare::E2eChannel`), with `PeerAuthorizer`
   pinned strictly to the counterparty `PeerId` in the `VerifiedDirectGrant`.
-- **Fallback and flow pinning:** If direct connect or handshake fails within a
-  short timeout (~500 ms), traffic stays on the gateway seamlessly. Existing
+- **Candidate endpoints:** The gateway passes on only endpoints that can belong
+  to the peer: LAN addresses, and the address from which it sees the session
+  connect; never loopback, VPN or multicast addresses or ports below 1024. The
+  initiator dials all of them at once.
+- **Fallback and flow pinning:** If no endpoint answers within ~500 ms or the
+  handshake takes more than 5 s, traffic stays on the gateway and the peers
+  report `DirectClosed`, so that the gateway can offer a path again. Existing
   5-tuple flows stay pinned to the path they started on (gateway or direct) so
   activating a direct path never causes mid-stream TCP reordering or `Replies`
-  table desynchronization; only new flows are placed on the direct path.
+  table desynchronization; only new flows are placed on the direct path. While a
+  path is active, the client reads whole packets from the TUN instead of GSO
+  super-packets, which only the gateway tunnel carries. A packet that the grant
+  does not allow moves its flow to the gateway, which decides about it.
 - **Tier 2 (`udp-direct`, deferred):** NAT-to-NAT internet traversal requires a
   UDP carrier, a gateway reflexive-address probe, hole punching, NAT keepalives,
   and loss-tolerant rekey/control framing. Deferred until Tier 1 is proven and
@@ -173,7 +190,9 @@ it into TUN or forwarding to a local `routes=` subnet:
    `systemctl reload pqpn-server` changing policy, the gateway increments
    `policy_epoch` (on reload) and pushes `DirectRevoke` over the primary tunnel.
    Peers immediately close the direct path, clear its `Replies` table (matching
-   `SessionAccess::set_limits`), and fall back to the gateway.
+   `SessionAccess::set_limits`), and fall back to the gateway. Each peer is told
+   independently, so one that does not read delays nobody else. Revocations name
+   the grant or the epoch, never the peer, which may be resumed soon.
 2. **Gateway-tethered liveness (dead-man's switch):** A direct path is permitted
    only while the peer's primary gateway tunnel is alive and receiving
    keepalives. If an attacker or revoked peer blocks the victim's connection to
@@ -213,10 +232,10 @@ To keep invalid states unrepresentable at compile time:
   desktop and file transfers. Offloading gateway-spliced `TcpOpen` screenshare
   streams (`pqpn-screenshare`) is a separate, optional follow-up.
 
-**Status:** concrete protocol specified above; not yet implemented. Tier 1
-(`tcp-direct`) is the planned first target, gated on fail-closed lab tests
-(revocation, eclipse/gateway-drop, reload invalidation, asymmetric replies, and
-no-transit) and a Tamarin model in `contrib/tamarin/`.
+**Status:** Tier 1 (`tcp-direct`) is implemented for Linux `--tun` and `--netns`
+clients (`crates/pqpn-proto/src/direct.rs`, `crates/pqpn-transport/src/direct.rs`)
+and off by default. `contrib/tamarin/direct_grant.spthy` models the grant. Tier 2
+is not implemented.
 
 ## Gateway federation
 

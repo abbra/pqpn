@@ -196,6 +196,13 @@ allow_groups = ["staff"]   # optional: both peers must belong to at least one gr
 deny_groups = ["contractors"] # optional: wins over allow_groups
 ```
 
+Peers are only given addresses of each other that can be right: private (LAN)
+addresses, and with `scope = "any"` also the address from which the gateway sees
+the device connect. Loopback, VPN and multicast addresses and ports below 1024
+are ignored. Behind a proxy that does not pass on client addresses, only LAN
+addresses work. Traffic that the grant does not allow goes to the gateway, which
+decides and logs as usual.
+
 ## Client profile (`client.toml`, `<name>.toml`)
 
 ```toml
@@ -239,7 +246,7 @@ command = ["ssh", "10.100.0.7"]
 
 # Optional direct peer-to-peer L3 path opt-in (`--tun` / `--netns`, off by default):
 # direct_paths = "lan"       # "off" | "lan" | "any"
-# direct_listen_port = 0     # 0 = ephemeral TCP port
+# direct_listen_port = 0     # 0 = ephemeral TCP port, otherwise 1024 or higher
 ```
 
 ## Screenshare host configuration (`host.toml`)

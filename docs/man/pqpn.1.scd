@@ -381,7 +381,8 @@ Print shell completion definitions to standard output.
 	User client profiles (falls back to *~/.config/pqpn/<name>.toml*;
 	default profile is *client.toml*).  Supports optional *direct_paths*
 	(*off*, *lan*, or *any*; default *off*) and *direct_listen_port*
-	(*0* for an ephemeral TCP port) for opt-in direct peer-to-peer L3
+	(*0* for an ephemeral TCP port, otherwise 1024 or higher) for opt-in
+	direct peer-to-peer L3
 	offload in *--tun* and *--netns* modes.
 
 *$XDG_CONFIG_HOME/pqpn/screenshare-known-hosts.json*

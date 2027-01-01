@@ -295,7 +295,7 @@ files, `IPEQ` escrow recovery requests, `IPJQ` join requests, and
 | Frame and routing tests | Batch parsing, wire handling and routing behavior | `crates/pqpn-proto/src/frame.rs`, `routing.rs` |
 | Transport integration tests | In-memory HTTP/2, route configuration, proxying, routing, admission and lifecycle cases | `crates/pqpn-transport/src/lib.rs` |
 | FreeIPA integration scenarios | Documented live deployment scenarios | [Testing and FreeIPA CI](../development/ci.md); not evidence of a particular run |
-| Formal verification | Symbolic handshake, rekey, replay, join, and direct-grant models (60 lemmas total) | `contrib/tamarin/README.md`; all 5 handshake, 16 rekey, 7 replay, 18 join, 8 join-lifecycle, and 6 direct-grant lemmas verified with Tamarin 1.12.0; cross-theory composition and implementation correspondence remain outside the models |
+| Formal verification | Symbolic handshake, rekey, replay, join, and direct-grant models (62 lemmas total) | `contrib/tamarin/README.md`; all 5 handshake, 16 rekey, 7 replay, 18 join, 8 join-lifecycle, and 8 direct-grant lemmas verified with Tamarin 1.12.0; cross-theory composition and implementation correspondence remain outside the models |
 
 Tests exercise particular implementations and inputs; they do not prove the
 security properties of the protocol or equivalence to a future implementation.
