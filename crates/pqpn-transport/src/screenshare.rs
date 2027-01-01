@@ -3505,41 +3505,41 @@ mod tests {
             ClipboardPolicy::ToHost.intersect(ClipboardPolicy::FromHost),
             ClipboardPolicy::Disabled
         );
-        let a = ScreenshareCaps {
+        let permissive = ScreenshareCaps {
             view_only: false,
             clipboard: ClipboardPolicy::Bidirectional,
             audio: true,
             file_transfer: FileTransferPolicy::Bidirectional,
             max_session_secs: 7200,
         };
-        let b = ScreenshareCaps {
+        let strict = ScreenshareCaps {
             view_only: true,
             clipboard: ClipboardPolicy::FromHost,
             audio: false,
             file_transfer: FileTransferPolicy::ToHost,
             max_session_secs: 1800,
         };
-        let c = a.intersect(b);
-        assert!(c.view_only);
-        assert_eq!(c.clipboard, ClipboardPolicy::FromHost);
-        assert!(!c.audio);
+        let effective = permissive.intersect(strict);
+        assert!(effective.view_only);
+        assert_eq!(effective.clipboard, ClipboardPolicy::FromHost);
+        assert!(!effective.audio);
         // view_only = true must strip viewer-to-host uploads (H3).
-        assert_eq!(c.file_transfer, FileTransferPolicy::Disabled);
-        assert_eq!(c.max_session_secs, 1800);
+        assert_eq!(effective.file_transfer, FileTransferPolicy::Disabled);
+        assert_eq!(effective.max_session_secs, 1800);
 
-        let d = a.intersect(ScreenshareCaps {
+        let view_only = permissive.intersect(ScreenshareCaps {
             view_only: true,
             file_transfer: FileTransferPolicy::Bidirectional,
-            ..b
+            ..strict
         });
-        assert_eq!(d.file_transfer, FileTransferPolicy::FromHost);
+        assert_eq!(view_only.file_transfer, FileTransferPolicy::FromHost);
 
-        let e = a.intersect(ScreenshareCaps {
+        let interactive = permissive.intersect(ScreenshareCaps {
             view_only: false,
             file_transfer: FileTransferPolicy::ToHost,
-            ..b
+            ..strict
         });
-        assert_eq!(e.file_transfer, FileTransferPolicy::ToHost);
+        assert_eq!(interactive.file_transfer, FileTransferPolicy::ToHost);
 
         assert_eq!(
             FileTransferPolicy::ToHost.intersect(FileTransferPolicy::FromHost),

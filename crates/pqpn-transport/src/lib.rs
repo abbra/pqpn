@@ -1550,25 +1550,16 @@ mod tests {
         server.abort();
     }
 
-    #[tokio::test]
-    async fn kuipa_enrollment_bootstrap_admission() {
-        use http::{Method, StatusCode};
-        use pqpn_proto::{JoinAuthType, encode_test_join_request};
-        use std::collections::HashMap;
+    /// Mock kuipad that reads each whole request and answers 200 OK.
+    async fn spawn_mock_kuipad() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let suite = CipherSuite::default();
-        let gw_id = IdentityKeyPair::generate(suite.sig()).expect("gw id");
-        let gw_kem = KemKeyPair::generate(suite.kem()).expect("gw kem");
-        let unenrolled_id = IdentityKeyPair::generate(suite.sig()).expect("ephemeral client");
-
-        // Mock kuipad returning 200 OK for /ipa/ku/adv and /ipa/ku/join/...
-        let kuipad_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
-        let kuipad_addr = kuipad_listener.local_addr().expect("addr");
-        let kuipad_task = tokio::spawn(async move {
-            while let Ok((mut sock, _)) = kuipad_listener.accept().await {
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
                 tokio::spawn(async move {
                     let mut req = Vec::new();
                     let mut tmp = [0u8; 1024];
@@ -1607,7 +1598,21 @@ mod tests {
                 });
             }
         });
+        (addr, task)
+    }
 
+    #[tokio::test]
+    async fn kuipa_enrollment_bootstrap_admission() {
+        use http::{Method, StatusCode};
+        use pqpn_proto::{JoinAuthType, encode_test_join_request};
+        use std::collections::HashMap;
+
+        let suite = CipherSuite::default();
+        let gw_id = IdentityKeyPair::generate(suite.sig()).expect("gw id");
+        let gw_kem = KemKeyPair::generate(suite.kem()).expect("gw kem");
+        let unenrolled_id = IdentityKeyPair::generate(suite.sig()).expect("ephemeral client");
+
+        let (kuipad_addr, kuipad_task) = spawn_mock_kuipad().await;
         let mut servers = HashMap::new();
         servers.insert("ipa1.test".to_owned(), format!("http://{kuipad_addr}"));
         let gw = Arc::new(

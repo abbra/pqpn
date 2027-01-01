@@ -175,8 +175,8 @@ mod tests {
         assert!(load().is_err());
 
         // Nothing changes if it cannot be stored.
-        let lost = BlockList::load(Some(dir.join("missing/list"))).unwrap();
-        assert!(lost.add(a, "").is_err() && !lost.contains(a));
+        let unwritable = BlockList::load(Some(dir.join("missing/list"))).unwrap();
+        assert!(unwritable.add(a, "").is_err() && !unwritable.contains(a));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1546,78 +1546,76 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unauthorized_receivers_are_hidden_from_lookup_and_wrong_owner_ack_is_ignored() {
-        let reg = FileDropRegistry::new(FileDropConfig {
+    /// A "laptop" receiver's control stream, with its channel ends held open.
+    struct TestReceiver<'a> {
+        reg: &'a FileDropRegistry,
+        phase: ReceiverCtrlPhase,
+        pending: Option<(mpsc::Sender<String>, oneshot::Sender<()>)>,
+        meta: ReceiverMeta<'a>,
+        _ctrl_rx: mpsc::Receiver<String>,
+        _close_rx: oneshot::Receiver<()>,
+    }
+
+    impl<'a> TestReceiver<'a> {
+        fn new(
+            reg: &'a FileDropRegistry,
+            events: &'a EventLog,
+            peer_id: PeerId,
+            owner: &'a str,
+        ) -> Self {
+            let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
+            let (close_tx, close_rx) = oneshot::channel();
+            Self {
+                reg,
+                phase: ReceiverCtrlPhase::AwaitingRegister,
+                pending: Some((ctrl_tx, close_tx)),
+                meta: ReceiverMeta {
+                    peer_id,
+                    session_id: SessionId::from_bytes([peer_id.as_bytes()[0]; 16]),
+                    label: Some("laptop"),
+                    owner: Some(owner),
+                    groups: &[],
+                    events,
+                },
+                _ctrl_rx: ctrl_rx,
+                _close_rx: close_rx,
+            }
+        }
+
+        fn ctrl(&mut self, line: &str) -> Option<String> {
+            handle_receiver_ctrl_line(
+                self.reg,
+                &mut self.phase,
+                &mut self.pending,
+                self.meta,
+                line,
+            )
+        }
+
+        fn register(&mut self) {
+            let reply = self.ctrl(
+                r#"{"id":1,"method":"receiver.register","params":{"max_file_bytes":1048576}}"#,
+            );
+            assert!(reply.unwrap().contains("\"ok\":true"));
+        }
+
+        fn ready(&mut self, transfer_session_id: impl std::fmt::Display) -> Option<String> {
+            self.ctrl(&format!(
+                r#"{{"id":2,"method":"drop.ready","params":{{"transfer_session_id":"{transfer_session_id}"}}}}"#
+            ))
+        }
+    }
+
+    fn open_registry() -> FileDropRegistry {
+        FileDropRegistry::new(FileDropConfig {
             enabled: true,
             allow_any_receiver: true,
             ..FileDropConfig::default()
-        });
-        let events = EventLog::load(None, 32);
+        })
+    }
 
-        // Register Alice's "laptop" and Bob's "laptop" via receiver.register typestate.
-        let (a_tx, _a_rx) = mpsc::channel(4);
-        let (a_close, _a_close_rx) = oneshot::channel();
-        let mut phase_a = ReceiverCtrlPhase::AwaitingRegister;
-        let mut pend_a = Some((a_tx, a_close));
-        let meta_a = ReceiverMeta {
-            peer_id: peer(10),
-            session_id: SessionId::from_bytes([1; 16]),
-            label: Some("laptop"),
-            owner: Some("alice@IPA.TEST"),
-            groups: &[],
-            events: &events,
-        };
-        // Unregistered drop.ready is rejected.
-        assert!(
-            handle_receiver_ctrl_line(
-                &reg,
-                &mut phase_a,
-                &mut pend_a,
-                ReceiverMeta { ..meta_a },
-                r#"{"id":2,"method":"drop.ready","params":{"transfer_session_id":"ft-1"}}"#,
-            )
-            .unwrap()
-            .contains("not registered")
-        );
-        assert!(
-            handle_receiver_ctrl_line(
-                &reg,
-                &mut phase_a,
-                &mut pend_a,
-                ReceiverMeta { ..meta_a },
-                r#"{"id":1,"method":"receiver.register","params":{"max_file_bytes":1048576}}"#,
-            )
-            .unwrap()
-            .contains("\"ok\":true")
-        );
-
-        let (b_tx, _b_rx) = mpsc::channel(4);
-        let (b_close, _b_close_rx) = oneshot::channel();
-        let mut phase_b = ReceiverCtrlPhase::AwaitingRegister;
-        let mut pend_b = Some((b_tx, b_close));
-        let meta_b = ReceiverMeta {
-            peer_id: peer(20),
-            session_id: SessionId::from_bytes([2; 16]),
-            label: Some("laptop"),
-            owner: Some("bob@IPA.TEST"),
-            groups: &[],
-            events: &events,
-        };
-        assert!(
-            handle_receiver_ctrl_line(
-                &reg,
-                &mut phase_b,
-                &mut pend_b,
-                ReceiverMeta { ..meta_b },
-                r#"{"id":1,"method":"receiver.register","params":{"max_file_bytes":1048576}}"#,
-            )
-            .unwrap()
-            .contains("\"ok\":true")
-        );
-
-        // Alice calling prepare_transfer_splice("laptop") sees ONLY her own "laptop" (no Bob collision).
-        let alice_caller = FileDropCallerContext {
+    fn alice_phone() -> FileDropCallerContext {
+        FileDropCallerContext {
             peer_id: peer(11),
             session_id: SessionId::from_bytes([3; 16]),
             label: Some("alice-phone".to_owned()),
@@ -1625,7 +1623,24 @@ mod tests {
             groups: Vec::new(),
             privilege: CallerPrivilege::Standard,
             access_default_allow: true,
-        };
+        }
+    }
+
+    #[test]
+    fn unauthorized_receivers_are_hidden_from_lookup_and_wrong_owner_ack_is_ignored() {
+        let reg = open_registry();
+        let events = EventLog::load(None, 32);
+
+        // Alice and Bob each register a "laptop".
+        let mut alice = TestReceiver::new(&reg, &events, peer(10), "alice@IPA.TEST");
+        // Unregistered drop.ready is rejected.
+        assert!(alice.ready("ft-1").unwrap().contains("not registered"));
+        alice.register();
+        let mut bob = TestReceiver::new(&reg, &events, peer(20), "bob@IPA.TEST");
+        bob.register();
+
+        // Alice calling prepare_transfer_splice("laptop") sees ONLY her own "laptop" (no Bob collision).
+        let alice_caller = alice_phone();
         let mut prep = reg
             .prepare_transfer_splice(&alice_caller, "laptop")
             .unwrap();
@@ -1635,41 +1650,30 @@ mod tests {
         assert!(reg.prepare_transfer_splice(&alice_caller, "0").is_err());
 
         // Bob cannot spoof drop.ready for Alice's pending transfer.
-        let _ = handle_receiver_ctrl_line(
-            &reg,
-            &mut phase_b,
-            &mut pend_b,
-            ReceiverMeta { ..meta_b },
-            &format!(
-                r#"{{"method":"drop.ready","params":{{"transfer_session_id":"{}"}}}}"#,
-                prep.transfer_session_id
-            ),
-        );
+        let _ = bob.ready(&prep.transfer_session_id);
         assert!(prep.ack_rx.try_recv().is_err());
 
         // Alice's registered receiver resolves it cleanly.
-        let _ = handle_receiver_ctrl_line(
-            &reg,
-            &mut phase_a,
-            &mut pend_a,
-            ReceiverMeta { ..meta_a },
-            &format!(
-                r#"{{"method":"drop.ready","params":{{"transfer_session_id":"{}"}}}}"#,
-                prep.transfer_session_id
-            ),
-        );
+        let _ = alice.ready(&prep.transfer_session_id);
         assert!(matches!(prep.ack_rx.try_recv(), Ok(Ok(()))));
 
         // cleanup_session_pending removes pending splices for disconnected session.
         reg.cleanup_session_pending(SessionId::from_bytes([3; 16]));
         assert!(reg.inner.lock().unwrap().pending_splices.is_empty());
+    }
 
-        // PendingSpliceGuard RAII drop removes pending splice + both tokens + pending_ack (H14/M12).
-        let prep2 = reg
-            .prepare_transfer_splice(&alice_caller, "laptop")
+    // PendingSpliceGuard RAII drop removes pending splice + both tokens + pending_ack (H14/M12).
+    #[test]
+    fn dropping_the_splice_guard_removes_the_splice_its_tokens_and_ack() {
+        let reg = open_registry();
+        let events = EventLog::load(None, 32);
+        let mut alice = TestReceiver::new(&reg, &events, peer(10), "alice@IPA.TEST");
+        alice.register();
+        let prep = reg
+            .prepare_transfer_splice(&alice_phone(), "laptop")
             .unwrap();
         {
-            let _guard = PendingSpliceGuard::new(&reg, prep2.transfer_session_id, prep2.splice_id);
+            let _guard = PendingSpliceGuard::new(&reg, prep.transfer_session_id, prep.splice_id);
             assert_eq!(reg.inner.lock().unwrap().pending_splices.len(), 1);
             assert_eq!(reg.inner.lock().unwrap().sender_tokens.len(), 1);
             assert_eq!(reg.inner.lock().unwrap().receiver_tokens.len(), 1);
