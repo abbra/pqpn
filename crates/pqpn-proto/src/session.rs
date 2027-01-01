@@ -904,6 +904,21 @@ fn accept_window(window: &Mutex<ReplayWindow>, counter: u64) -> Result<()> {
     Ok(guard.accept(counter)?)
 }
 
+// Compile-time Send + Sync guarantees for async multi-threaded runtimes.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Session<Client, Init>>();
+    assert_send_sync::<Session<Client, HelloSent>>();
+    assert_send_sync::<Session<Client, Established>>();
+    assert_send_sync::<Session<Client, Rekeying>>();
+    assert_send_sync::<Session<Client, Closed>>();
+    assert_send_sync::<Session<Server, Init>>();
+    assert_send_sync::<Session<Server, AwaitingFinish>>();
+    assert_send_sync::<Session<Server, Established>>();
+    assert_send_sync::<Session<Server, Rekeying>>();
+    assert_send_sync::<Session<Server, Closed>>();
+};
+
 #[cfg(test)]
 mod in_place_tests {
     use pqpn_crypto::TrafficKey;
@@ -978,18 +993,3 @@ mod in_place_tests {
         assert_eq!(&buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + pt_len], pt);
     }
 }
-
-// Compile-time Send + Sync guarantees for async multi-threaded runtimes.
-const _: () = {
-    const fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<Session<Client, Init>>();
-    assert_send_sync::<Session<Client, HelloSent>>();
-    assert_send_sync::<Session<Client, Established>>();
-    assert_send_sync::<Session<Client, Rekeying>>();
-    assert_send_sync::<Session<Client, Closed>>();
-    assert_send_sync::<Session<Server, Init>>();
-    assert_send_sync::<Session<Server, AwaitingFinish>>();
-    assert_send_sync::<Session<Server, Established>>();
-    assert_send_sync::<Session<Server, Rekeying>>();
-    assert_send_sync::<Session<Server, Closed>>();
-};
