@@ -493,25 +493,30 @@ struct IpHasher {
     state: u64,
 }
 
+impl IpHasher {
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.state = (self.state ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
 impl Hasher for IpHasher {
     #[inline]
     fn write_u32(&mut self, v: u32) {
-        self.state = (self.state ^ u64::from(v)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.mix(u64::from(v));
     }
 
     #[inline]
-    #[expect(clippy::cast_possible_truncation)]
     fn write_u128(&mut self, v: u128) {
-        let lo = v as u64;
-        let hi = (v >> 64) as u64;
-        self.state = (self.state ^ lo).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        self.state = (self.state ^ hi).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for half in v.to_le_bytes().as_chunks::<8>().0 {
+            self.mix(u64::from_le_bytes(*half));
+        }
     }
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
         for &b in bytes {
-            self.state = (self.state ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            self.mix(u64::from(b));
         }
     }
 
