@@ -2194,14 +2194,73 @@ mod tests {
         let _ = srv.await;
     }
 
+    /// Live host session with two-way file transfer and no media, saving into `dir`.
+    fn spawn_file_transfer_host(
+        io: tokio::io::DuplexStream,
+        dir: std::path::PathBuf,
+        cmd_rx: mpsc::Receiver<crate::file_transfer::FileTransferCommand>,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        use crate::ironrdp_host::{
+            HostFileTransferConfig, LiveSessionStreams, serve_ironrdp_live_session,
+        };
+
+        tokio::spawn(async move {
+            // Held so that the session does not see its media sources end.
+            let (_video_tx, video_rx) = mpsc::channel(4);
+            let (_audio_tx, audio_rx) = mpsc::channel(4);
+            serve_ironrdp_live_session(
+                io,
+                ScreenshareCaps {
+                    file_transfer: pqpn_transport::FileTransferPolicy::Bidirectional,
+                    ..ScreenshareCaps::default()
+                },
+                LiveSessionStreams {
+                    width: 640,
+                    height: 360,
+                    video_rx,
+                    audio_rx,
+                    resize_tx: None,
+                    clipboard_rx: None,
+                    clipboard_tx: None,
+                    file_transfer: Some(HostFileTransferConfig {
+                        transfer_dir: dir,
+                        limits: crate::file_transfer::TransferLimits::default(),
+                        cmd_rx: Some(cmd_rx),
+                        event_tx: None,
+                    }),
+                },
+                Arc::new(RecordingInputSink::default()),
+            )
+            .await
+        })
+    }
+
+    /// Waits until the host confirms upload 1; returns the digest it confirmed.
+    async fn wait_uploaded(events: &mut mpsc::Receiver<ViewerEvent>) -> [u8; 32] {
+        use crate::file_transfer::FileTransferEvent;
+
+        loop {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                .await
+                .expect("upload timeout")
+                .expect("viewer ended before the upload");
+            if let ViewerEvent::FileTransfer(FileTransferEvent::Completed {
+                transfer_id: 1,
+                outbound: true,
+                sha256,
+                ..
+            }) = ev
+            {
+                return sha256;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn live_ironrdp_session_transfers_files_bidirectionally_over_dvc() {
         use crate::file_transfer::{
             FileTransferCommand, FileTransferDestination, FileTransferEvent, FileTransferSource,
-            SanitizedFileName, TransferLimits,
-        };
-        use crate::ironrdp_host::{
-            HostFileTransferConfig, LiveSessionStreams, serve_ironrdp_live_session,
+            SanitizedFileName,
         };
         use pqpn_transport::FileTransferPolicy;
 
@@ -2209,34 +2268,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         let (client_io, server_io) = tokio::io::duplex(262_144);
-        let (_video_tx, video_rx) = mpsc::channel(4);
-        let (_audio_tx, audio_rx) = mpsc::channel(4);
         let (host_cmd_tx, host_cmd_rx) = mpsc::channel(16);
-        let input_sink = Arc::new(RecordingInputSink::default());
-
-        let srv = tokio::spawn(serve_ironrdp_live_session(
-            server_io,
-            ScreenshareCaps {
-                file_transfer: FileTransferPolicy::Bidirectional,
-                ..ScreenshareCaps::default()
-            },
-            LiveSessionStreams {
-                width: 640,
-                height: 360,
-                video_rx,
-                audio_rx,
-                resize_tx: None,
-                clipboard_rx: None,
-                clipboard_tx: None,
-                file_transfer: Some(HostFileTransferConfig {
-                    transfer_dir: dir.clone(),
-                    limits: TransferLimits::default(),
-                    cmd_rx: Some(host_cmd_rx),
-                    event_tx: None,
-                }),
-            },
-            input_sink as Arc<dyn crate::ironrdp_host::InputSink>,
-        ));
+        let srv = spawn_file_transfer_host(server_io, dir.clone(), host_cmd_rx);
 
         let mut viewer = EmbeddedRdpViewer::connect_plain_with_options(
             client_io,
@@ -2258,7 +2291,7 @@ mod tests {
         });
 
         // 1. Viewer uploads 120 KiB file to host over PQPN_FILE_TRANSFER DVC.
-        let upload_bytes: Vec<u8> = (0..120_000usize).map(|i| (i % 199) as u8).collect();
+        let upload_bytes: Vec<u8> = (0..199).cycle().take(120_000).collect();
         let upload_sha = pqpn_crypto::kdf::sha256(&[&upload_bytes]).expect("sha");
         v_cmd_tx
             .send(ViewerCommand::FileTransfer(FileTransferCommand::SendFile {
@@ -2269,31 +2302,14 @@ mod tests {
             .await
             .expect("send upload");
 
-        let mut upload_ok = false;
-        while let Some(ev) = tokio::time::timeout(std::time::Duration::from_secs(5), v_ev_rx.recv())
-            .await
-            .expect("upload timeout")
-        {
-            if let ViewerEvent::FileTransfer(FileTransferEvent::Completed {
-                transfer_id: 1,
-                outbound: true,
-                sha256,
-                ..
-            }) = ev
-            {
-                assert_eq!(sha256, upload_sha);
-                upload_ok = true;
-                break;
-            }
-        }
-        assert!(upload_ok);
+        assert_eq!(wait_uploaded(&mut v_ev_rx).await, upload_sha);
         assert_eq!(
             std::fs::read(dir.join("upload.bin")).expect("read uploaded"),
             upload_bytes
         );
 
         // 2. Host pushes 90 KiB file down to viewer over the same DVC.
-        let download_bytes: Vec<u8> = (0..90_000usize).map(|i| (i % 173) as u8).collect();
+        let download_bytes: Vec<u8> = (0..173).cycle().take(90_000).collect();
         let download_sha = pqpn_crypto::kdf::sha256(&[&download_bytes]).expect("sha");
         host_cmd_tx
             .send(FileTransferCommand::SendFile {

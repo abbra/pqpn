@@ -944,10 +944,65 @@ mod tests {
         (mux, task)
     }
 
+    /// Gateway with file drop on, where Alice owns both the desktop and the laptop.
+    fn alice_gateway(gw_id: IdentityKeyPair, desktop: PeerId, laptop: PeerId) -> Arc<Gateway> {
+        let gateway = Arc::new(Gateway::with_config(
+            gw_id,
+            KemKeyPair::generate(SUITE.kem()).unwrap(),
+            PeerAllowlist::AllowAny,
+            GatewayConfig {
+                file_drop: FileDropConfig {
+                    enabled: true,
+                    allow_any_receiver: true,
+                    ..FileDropConfig::default()
+                },
+                ..GatewayConfig::default()
+            },
+        ));
+        gateway.reload_peer_labels(HashMap::from([
+            (desktop, "alice-desktop".to_owned()),
+            (laptop, "alice-laptop".to_owned()),
+        ]));
+        gateway.reload_peer_owners(HashMap::from([
+            (desktop, "alice@IPA.TEST".to_owned()),
+            (laptop, "alice@IPA.TEST".to_owned()),
+        ]));
+        gateway
+    }
+
+    fn private_temp_dir(peer: PeerId) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pqpn-filedrop-test-{}-{}",
+            std::process::id(),
+            peer.short_fingerprint()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        dir
+    }
+
+    /// Six files of different sizes and contents.
+    fn batch_files() -> Vec<(String, Vec<u8>)> {
+        (0..6u8)
+            .map(|idx| {
+                let data = (0..251)
+                    .cycle()
+                    .skip(usize::from(idx))
+                    .take(16_384 + usize::from(idx) * 1024)
+                    .collect();
+                (format!("batch-{idx}.bin"), data)
+            })
+            .collect()
+    }
+
     #[tokio::test]
     async fn standalone_file_drop_transfers_six_files_e2e_through_gateway() {
         let gw_id = IdentityKeyPair::generate(SUITE.sig()).unwrap();
-        let gw_kem = KemKeyPair::generate(SUITE.kem()).unwrap();
         let gw_peer = gw_id.peer_id();
 
         let recv_id = Arc::new(IdentityKeyPair::generate(SUITE.sig()).unwrap());
@@ -961,43 +1016,12 @@ mod tests {
         let fleet_peer = fleet_key.peer_id();
         let seal_id = SealId::from_bytes([0x5a; 16]);
 
-        let gateway = Arc::new(Gateway::with_config(
-            gw_id,
-            gw_kem,
-            PeerAllowlist::AllowAny,
-            GatewayConfig {
-                file_drop: FileDropConfig {
-                    enabled: true,
-                    allow_any_receiver: true,
-                    ..FileDropConfig::default()
-                },
-                ..GatewayConfig::default()
-            },
-        ));
-        gateway.reload_peer_labels(HashMap::from([
-            (recv_peer, "alice-desktop".to_owned()),
-            (send_peer, "alice-laptop".to_owned()),
-        ]));
-        gateway.reload_peer_owners(HashMap::from([
-            (recv_peer, "alice@IPA.TEST".to_owned()),
-            (send_peer, "alice@IPA.TEST".to_owned()),
-        ]));
+        let gateway = alice_gateway(gw_id, recv_peer, send_peer);
 
         let (recv_mux, t1) = connect_mux(gw_peer, &recv_id, Arc::clone(&gateway)).await;
         let (send_mux, t2) = connect_mux(gw_peer, &send_id, Arc::clone(&gateway)).await;
 
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "pqpn-filedrop-test-{}-{}",
-            std::process::id(),
-            recv_peer.short_fingerprint()
-        ));
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        let tmp_dir = private_temp_dir(recv_peer);
 
         let (recv_ev_tx, mut recv_ev_rx) = mpsc::channel(16);
         let agent = Arc::new(
@@ -1041,19 +1065,14 @@ mod tests {
         assert_eq!(list.receivers[0].name, "alice-desktop");
 
         // Send 6 files (> max_concurrent = 4) to exercise batching + streaming.
-        let mut items = Vec::new();
-        let mut expected = Vec::new();
-        for idx in 0..6u8 {
-            let name = format!("batch-{idx}.bin");
-            let data: Vec<u8> = (0..(16_384 + usize::from(idx) * 1024))
-                .map(|i| ((i + usize::from(idx)) % 251) as u8)
-                .collect();
-            expected.push((name.clone(), data.clone()));
-            items.push(FileDropOutboundItem {
-                name: SanitizedFileName::try_new(&name).unwrap(),
-                source: FileTransferSource::Bytes(data),
-            });
-        }
+        let expected = batch_files();
+        let items = expected
+            .iter()
+            .map(|(name, data)| FileDropOutboundItem {
+                name: SanitizedFileName::try_new(name).unwrap(),
+                source: FileTransferSource::Bytes(data.clone()),
+            })
+            .collect();
 
         let seals = vec![TrustedFleetSeal {
             name: "corp-devices".to_owned(),

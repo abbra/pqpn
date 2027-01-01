@@ -715,8 +715,7 @@ l+LyQ66SP5XDAiBJWSqD7RGCmxDPAhwi5WVJ1kHYCeqcs+Ro2P0kx/oa5Q==\n\
             },
         )
         .await
-        .err()
-        .expect("mismatched profile in E2eHandoff must fail closed");
+        .expect_err("mismatched profile in E2eHandoff must fail closed");
         assert!(
             matches!(err, Error::Trust(_)),
             "expected Error::Trust binding mismatch, got: {err}"

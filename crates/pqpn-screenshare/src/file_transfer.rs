@@ -2419,31 +2419,66 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// A viewer session with a 1024-byte file limit and a 1500-byte session limit.
+    struct ViewerSession {
+        wire_in: mpsc::Sender<TransferFrame>,
+        wire_out: mpsc::Receiver<TransferFrame>,
+        cmd: mpsc::Sender<FileTransferCommand>,
+        events: mpsc::Receiver<FileTransferEvent>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl ViewerSession {
+        fn start() -> Self {
+            let (wire_in, wire_in_rx) = mpsc::channel(16);
+            let (wire_out_tx, wire_out) = mpsc::channel(16);
+            let (cmd, cmd_rx) = mpsc::channel(16);
+            let (ev_tx, events) = mpsc::channel(32);
+            let session = FileTransferSession::new(
+                TransferRole::Viewer,
+                ActiveFileTransferPolicy::Bidirectional,
+                TransferLimits {
+                    max_file_bytes: 1024,
+                    max_session_bytes: 1500,
+                    max_concurrent: 4,
+                    chunk_bytes: 4096,
+                    window_chunks: 4,
+                },
+                wire_out_tx,
+                ev_tx,
+            );
+            Self {
+                wire_in,
+                wire_out,
+                cmd,
+                events,
+                task: tokio::spawn(session.run(cmd_rx, wire_in_rx)),
+            }
+        }
+
+        async fn offer(&self, transfer_id: u32, size_bytes: u64, name: &str) {
+            self.wire_in
+                .send(TransferFrame::Offer {
+                    transfer_id,
+                    size_bytes,
+                    name: SanitizedFileName::try_new(name).unwrap(),
+                })
+                .await
+                .unwrap();
+        }
+
+        async fn close(self) {
+            drop(self.cmd);
+            drop(self.wire_in);
+            self.task.await.unwrap();
+        }
+    }
+
     #[tokio::test]
-    async fn premature_complete_rejected_and_session_quota_blocks_inflight_and_failed_bypass() {
-        let (wire_in_tx, wire_in_rx) = mpsc::channel(16);
-        let (wire_out_tx, mut wire_out_rx) = mpsc::channel(16);
-        let (cmd_tx, cmd_rx) = mpsc::channel(16);
-        let (ev_tx, mut ev_rx) = mpsc::channel(32);
-
-        let limits = TransferLimits {
-            max_file_bytes: 1024,
-            max_session_bytes: 1500,
-            max_concurrent: 4,
-            chunk_bytes: 4096,
-            window_chunks: 4,
-        };
-        let session = FileTransferSession::new(
-            TransferRole::Viewer,
-            ActiveFileTransferPolicy::Bidirectional,
-            limits,
-            wire_out_tx,
-            ev_tx,
-        );
-        let task = tokio::spawn(session.run(cmd_rx, wire_in_rx));
-
-        // 1. Outbound premature Complete before Finish must fail (OutboundPhase typestate).
-        cmd_tx
+    async fn complete_before_finish_fails_the_outbound_transfer() {
+        let mut viewer = ViewerSession::start();
+        viewer
+            .cmd
             .send(FileTransferCommand::SendFile {
                 transfer_id: 1,
                 name: SanitizedFileName::try_new("out.bin").unwrap(),
@@ -2451,12 +2486,13 @@ mod tests {
             })
             .await
             .unwrap();
-        let _offer = wire_out_rx.recv().await.unwrap();
-        wire_in_tx
+        let _offer = viewer.wire_out.recv().await.unwrap();
+        viewer
+            .wire_in
             .send(TransferFrame::Complete { transfer_id: 1 })
             .await
             .unwrap();
-        let ev = ev_rx.recv().await.unwrap();
+        let ev = viewer.events.recv().await.unwrap();
         assert!(
             matches!(
                 ev,
@@ -2468,50 +2504,44 @@ mod tests {
             ),
             "premature Complete must fail: {ev:?}"
         );
-        let _cancel = wire_out_rx.recv().await.unwrap();
+        let _cancel = viewer.wire_out.recv().await.unwrap();
+        viewer.close().await;
+    }
 
-        // 2. Concurrent inbound offers summing above max_session_bytes (1500) must reject the 2nd.
-        wire_in_tx
-            .send(TransferFrame::Offer {
-                transfer_id: 10,
-                size_bytes: 1000,
-                name: SanitizedFileName::try_new("a.bin").unwrap(),
-            })
-            .await
-            .unwrap();
+    #[tokio::test]
+    async fn session_quota_counts_inflight_and_failed_transfers() {
+        let mut viewer = ViewerSession::start();
+
+        // 1. Concurrent inbound offers summing above max_session_bytes (1500) must reject the 2nd.
+        viewer.offer(10, 1000, "a.bin").await;
         assert!(matches!(
-            ev_rx.recv().await.unwrap(),
+            viewer.events.recv().await.unwrap(),
             FileTransferEvent::IncomingOffer {
                 transfer_id: 10,
                 ..
             }
         ));
-        wire_in_tx
-            .send(TransferFrame::Offer {
-                transfer_id: 11,
-                size_bytes: 600,
-                name: SanitizedFileName::try_new("b.bin").unwrap(),
-            })
-            .await
-            .unwrap();
+        viewer.offer(11, 600, "b.bin").await;
         assert!(matches!(
-            wire_out_rx.recv().await.unwrap(),
+            viewer.wire_out.recv().await.unwrap(),
             TransferFrame::Reject {
                 transfer_id: 11,
                 ..
             }
         ));
 
-        // 3. Bytes received in a failed transfer still count toward max_session_bytes.
-        cmd_tx
+        // 2. Bytes received in a failed transfer still count toward max_session_bytes.
+        viewer
+            .cmd
             .send(FileTransferCommand::Accept {
                 transfer_id: 10,
                 destination: FileTransferDestination::InMemory,
             })
             .await
             .unwrap();
-        let _accept = wire_out_rx.recv().await.unwrap();
-        wire_in_tx
+        let _accept = viewer.wire_out.recv().await.unwrap();
+        viewer
+            .wire_in
             .send(TransferFrame::Chunk {
                 transfer_id: 10,
                 seq: 0,
@@ -2520,51 +2550,40 @@ mod tests {
             .await
             .unwrap();
         // Finish with wrong digest -> fails, yet 1000 bytes remain charged.
-        wire_in_tx
+        viewer
+            .wire_in
             .send(TransferFrame::Finish {
                 transfer_id: 10,
                 sha256: [0u8; SHA256_LEN],
             })
             .await
             .unwrap();
-        let mut saw_fail = false;
-        while let Some(e) = ev_rx.recv().await {
+        loop {
+            let ev = viewer.events.recv().await.expect("transfer 10 must fail");
             if matches!(
-                e,
+                ev,
                 FileTransferEvent::Failed {
                     transfer_id: 10,
                     outbound: false,
                     ..
                 }
             ) {
-                saw_fail = true;
                 break;
             }
         }
-        assert!(saw_fail);
         // Drain Cancel sent by on_finish.
-        let _ = wire_out_rx.recv().await;
+        let _ = viewer.wire_out.recv().await;
 
         // Now offering 600 bytes (1000 + 600 > 1500) must be rejected!
-        wire_in_tx
-            .send(TransferFrame::Offer {
-                transfer_id: 12,
-                size_bytes: 600,
-                name: SanitizedFileName::try_new("c.bin").unwrap(),
-            })
-            .await
-            .unwrap();
+        viewer.offer(12, 600, "c.bin").await;
         assert!(matches!(
-            wire_out_rx.recv().await.unwrap(),
+            viewer.wire_out.recv().await.unwrap(),
             TransferFrame::Reject {
                 transfer_id: 12,
                 ..
             }
         ));
-
-        drop(cmd_tx);
-        drop(wire_in_tx);
-        let _ = task.await;
+        viewer.close().await;
     }
 
     #[test]
@@ -2655,16 +2674,38 @@ mod tests {
         w3.write_chunk(payload).expect("write");
         assert!(w3.commit(&[0u8; SHA256_LEN]).is_err());
 
-        let entries: Vec<String> = fs::read_dir(&dir)
+        let mut entries: Vec<_> = fs::read_dir(&dir)
             .expect("readdir")
-            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .map(|e| e.expect("entry").file_name())
             .collect();
-        assert!(
-            !entries.iter().any(|n| n.ends_with(".part")),
-            "no .part files may remain: {entries:?}"
+        entries.sort();
+        assert_eq!(
+            entries,
+            ["note (1).txt", "note.txt"],
+            "no .part files may remain"
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Waits for transfer 1 to complete; returns its digest and saved path.
+    async fn wait_completed(
+        events: &mut mpsc::Receiver<FileTransferEvent>,
+        want_outbound: bool,
+    ) -> ([u8; SHA256_LEN], Option<PathBuf>) {
+        loop {
+            if let FileTransferEvent::Completed {
+                transfer_id: 1,
+                outbound,
+                sha256,
+                saved_path,
+                ..
+            } = events.recv().await.expect("transfer must complete")
+                && outbound == want_outbound
+            {
+                return (sha256, saved_path);
+            }
+        }
     }
 
     #[tokio::test]
@@ -2673,7 +2714,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
 
         // 200 KiB payload -> spans multiple chunks and exercises credit refill.
-        let payload: Vec<u8> = (0..200_000usize).map(|i| (i % 251) as u8).collect();
+        let payload: Vec<u8> = (0..251).cycle().take(200_000).collect();
         let expected_sha = pqpn_crypto::kdf::sha256(&[&payload]).expect("sha");
 
         let (viewer_io, host_io) = tokio::io::duplex(64 * 1024);
@@ -2752,39 +2793,13 @@ mod tests {
             .await
             .expect("accept");
 
-        let mut host_saved: Option<PathBuf> = None;
-        while let Some(ev) = h_ev_rx.recv().await {
-            if let FileTransferEvent::Completed {
-                transfer_id: 1,
-                outbound: false,
-                sha256,
-                saved_path,
-                ..
-            } = ev
-            {
-                assert_eq!(sha256, expected_sha);
-                host_saved = saved_path;
-                break;
-            }
-        }
-        let saved = host_saved.expect("host saved file");
+        let (host_sha, saved) = wait_completed(&mut h_ev_rx, false).await;
+        assert_eq!(host_sha, expected_sha);
+        let saved = saved.expect("host saved file");
         assert_eq!(fs::read(&saved).expect("read saved"), payload);
 
-        let mut viewer_done = false;
-        while let Some(ev) = v_ev_rx.recv().await {
-            if let FileTransferEvent::Completed {
-                transfer_id: 1,
-                outbound: true,
-                sha256,
-                ..
-            } = ev
-            {
-                assert_eq!(sha256, expected_sha);
-                viewer_done = true;
-                break;
-            }
-        }
-        assert!(viewer_done);
+        let (viewer_sha, _) = wait_completed(&mut v_ev_rx, true).await;
+        assert_eq!(viewer_sha, expected_sha);
 
         drop(v_cmd_tx);
         drop(h_cmd_tx);
