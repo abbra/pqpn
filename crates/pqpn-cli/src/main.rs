@@ -1911,6 +1911,7 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
     )?;
 
     let direct_scope = file.direct_scope()?;
+    let direct_listen_port = file.direct_listen_port()?;
     if let Some(scope) = direct_scope {
         report.line("direct_paths", format!("{scope:?}"), "config");
     }
@@ -1940,7 +1941,7 @@ fn resolve_connect(args: ConnectArgs) -> Result<(ConnectSettings, Report), CliEr
             kuipa,
             kuipa_enroll,
             direct_scope,
-            direct_listen_port: file.direct_listen_port.unwrap_or(0),
+            direct_listen_port,
         },
         report,
     ))
@@ -2449,6 +2450,9 @@ fn spawn_browser_tokens_reloader(
 struct Established {
     mux: pqpn_transport::TunnelMux,
     route: pqpn_proto::RouteConfig,
+    /// What the client authenticated with, for direct paths.
+    #[cfg(target_os = "linux")]
+    identity: Arc<IdentityKeyPair>,
 }
 
 /// Resolves the client identity (kuipa enrollment/unlock, key file, or an
@@ -2599,6 +2603,8 @@ async fn open_session(
     Ok(Established {
         mux: est.mux,
         route: est.route,
+        #[cfg(target_os = "linux")]
+        identity: est.identity,
     })
 }
 
@@ -2761,6 +2767,8 @@ async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
             None,
         )
     };
+    #[cfg(target_os = "linux")]
+    let identity = est.identity;
     let (mux, route) = (est.mux, est.route);
     #[cfg(not(target_os = "linux"))]
     {
@@ -2777,12 +2785,16 @@ async fn run_connect(args: ConnectSettings) -> Result<(), CliError> {
     #[cfg(target_os = "linux")]
     match args.mode {
         DataplaneMode::Netns => {
-            let code = run_netns(mux, &route, &pushed, &args).await?;
+            let direct = start_direct_overlay(&mux, identity, &args).await?;
+            let code = run_netns(mux, &route, &pushed, &args, direct).await?;
             drop(status_guard);
             std::process::exit(code);
         }
         DataplaneMode::Tun => {
-            let code = run_host_tun(mux, &route, &pushed, &args).await?;
+            // Before any route changes: the addresses to advertise are those
+            // used without the tunnel, and a failure leaves the host as it was.
+            let direct = start_direct_overlay(&mux, identity, &args).await?;
+            let code = run_host_tun(mux, &route, &pushed, &args, direct).await?;
             drop(status_guard);
             std::process::exit(code);
         }
@@ -2934,7 +2946,7 @@ async fn run_on_demand(
             _ = tokio::signal::ctrl_c() => return Ok(()),
             _ = sigterm.recv() => return Ok(()),
         };
-        let Established { mux, route } = match established {
+        let Established { mux, route, .. } = match established {
             Ok(e) => e,
             Err(err) => {
                 let failed_at = status::now_unix();
@@ -2981,28 +2993,26 @@ async fn run_on_demand(
     }
 }
 
+/// A running [`pqpn_transport::DirectOverlay`] and the packets it receives.
+#[cfg(target_os = "linux")]
+type DirectPaths = (
+    Arc<pqpn_transport::DirectOverlay>,
+    tokio::sync::mpsc::Receiver<Vec<u8>>,
+);
+
 /// Start a [`pqpn_transport::DirectOverlay`] for `--tun` / `--netns` when
 /// `direct_paths` is opted in (`"lan"` or `"any"`). Returns `Ok(None)` when
 /// `direct_paths = "off"` (the default).
 #[cfg(target_os = "linux")]
 async fn start_direct_overlay(
     mux: &pqpn_transport::TunnelMux,
+    local_id: Arc<IdentityKeyPair>,
     args: &ConnectSettings,
-) -> Result<
-    Option<(
-        Arc<pqpn_transport::DirectOverlay>,
-        tokio::sync::mpsc::Receiver<Vec<u8>>,
-    )>,
-    CliError,
-> {
+) -> Result<Option<DirectPaths>, CliError> {
     let Some(scope) = args.direct_scope else {
         return Ok(None);
     };
-    let Some(id_path) = &args.identity else {
-        return Err("direct_paths requires a local identity key file".into());
-    };
     let suite: CipherSuite = args.suite.into();
-    let local_id = IdentityKeyPair::from_key_bytes(&read_secret_file(id_path)?)?;
     let local_kem = KemKeyPair::generate(suite.kem())?;
     let (in_tx, in_rx) = tokio::sync::mpsc::channel(256);
     let advertised_ips = discover_direct_ips(&args.server);
@@ -3014,7 +3024,7 @@ async fn start_direct_overlay(
         mux.clone(),
         pqpn_transport::DirectOverlayConfig {
             scope,
-            listen_addr: std::net::SocketAddr::from(([0, 0, 0, 0], args.direct_listen_port)),
+            listen_addr: direct_listen_addr(args.direct_listen_port),
             advertised_ips,
             connect_timeout: std::time::Duration::from_millis(500),
         },
@@ -3026,6 +3036,17 @@ async fn start_direct_overlay(
         overlay.local_addr()
     );
     Ok(Some((Arc::new(overlay), in_rx)))
+}
+
+/// All addresses: `[::]` accepts IPv4 too, unless the host has no IPv6.
+#[cfg(target_os = "linux")]
+fn direct_listen_addr(port: u16) -> std::net::SocketAddr {
+    let v6 = std::net::Ipv6Addr::UNSPECIFIED;
+    if std::net::TcpListener::bind((v6, 0)).is_ok() {
+        (v6, port).into()
+    } else {
+        (std::net::Ipv4Addr::UNSPECIFIED, port).into()
+    }
 }
 
 /// Discover reachable local underlay interface IP addresses without sending any
@@ -3061,6 +3082,7 @@ async fn run_netns(
     route: &pqpn_proto::RouteConfig,
     routes: &[IpNet],
     args: &ConnectSettings,
+    direct: Option<DirectPaths>,
 ) -> Result<i32, CliError> {
     use std::os::unix::process::ExitStatusExt;
 
@@ -3119,7 +3141,6 @@ async fn run_netns(
             }
         })
         .collect::<std::io::Result<Vec<_>>>()?;
-    let direct = start_direct_overlay(&mux, args).await?;
     let bridge = mux
         .bridge_packet_devices_with_direct(devices, direct)
         .await?;
@@ -3222,6 +3243,7 @@ async fn run_host_tun(
     route: &pqpn_proto::RouteConfig,
     routes: &[IpNet],
     args: &ConnectSettings,
+    direct: Option<DirectPaths>,
 ) -> Result<i32, CliError> {
     use std::os::unix::process::ExitStatusExt;
 
@@ -3274,7 +3296,6 @@ async fn run_host_tun(
         v4.len(),
         route.mtu
     );
-    let direct = start_direct_overlay(&mux, args).await?;
     let bridge = mux
         .bridge_packet_devices_with_direct(devices, direct)
         .await?;

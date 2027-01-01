@@ -442,11 +442,26 @@ pub struct ClientFile {
     pub screenshare_trusted_seals: Vec<pqpn_screenshare::TrustedFleetSeal>,
     /// Opt-in direct peer-to-peer path scope: `"off"` (default), `"lan"`, or `"any"`.
     pub direct_paths: Option<String>,
-    /// Optional fixed TCP listen port for direct peer paths (`0` = ephemeral).
+    /// Optional fixed TCP listen port for direct peer paths (`0` = ephemeral,
+    /// otherwise at least 1024: gateways do not pass on lower ones).
     pub direct_listen_port: Option<u16>,
 }
 
 impl ClientFile {
+    /// Validate `direct_listen_port`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error for a port that peers are never given.
+    pub fn direct_listen_port(&self) -> Result<u16, String> {
+        match self.direct_listen_port.unwrap_or(0) {
+            port @ 1..=1023 => Err(format!(
+                "direct_listen_port {port} must be 0 (ephemeral) or at least 1024"
+            )),
+            port => Ok(port),
+        }
+    }
+
     /// Parse and validate `direct_paths` (`"off"`, `"lan"`, or `"any"`).
     ///
     /// # Errors
@@ -938,7 +953,10 @@ mod tests {
             lan_client.direct_scope().expect("lan scope"),
             Some(pqpn_proto::DirectScope::Lan)
         );
-        assert_eq!(lan_client.direct_listen_port, Some(41234));
+        assert_eq!(lan_client.direct_listen_port(), Ok(41234));
+        assert_eq!(default_client.direct_listen_port(), Ok(0));
+        let low_port: ClientFile = toml::from_str("direct_listen_port = 443\n").expect("low port");
+        assert!(low_port.direct_listen_port().is_err());
         let bad_client: ClientFile =
             toml::from_str("direct_paths = \"wan\"\n").expect("bad client");
         assert!(bad_client.direct_scope().is_err());

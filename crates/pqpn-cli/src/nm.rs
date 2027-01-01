@@ -704,7 +704,7 @@ async fn run_tunnel(
     let mut reported: Option<RouteConfig> = None;
     let mut outage: Option<Outage> = None;
     loop {
-        let Established { mux, route } = established;
+        let Established { mux, route, .. } = established;
         let opened = tokio::time::Instant::now();
         drop_queued_packets(&*device);
         let mut bridge = AbortOnDrop(mux.bridge_packet_device(Arc::clone(&device)).await?);
